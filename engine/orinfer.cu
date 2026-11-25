@@ -249,6 +249,7 @@ struct Engine {
     pf::Pre P{};
     int pf_tmax = 0, pf_tlog = 0;
     int* d_pftoks = nullptr;
+    bool simt_attn = getenv("ORINFER_SIMT_ATTN") != nullptr;
 
     void alloc_prefill(int tmax, int tlog, bool dump) {
         using namespace pf;
@@ -273,6 +274,7 @@ struct Engine {
         for (auto f : {(const void*) pf::k_gemm<pf::FMT_Q8, E>, (const void*) pf::k_gemm<pf::FMT_Q8, QD>, (const void*) pf::k_gemm<pf::FMT_Q8, 2 * E>,
                        (const void*) pf::k_gemm<pf::FMT_Q8, CTRL_R>, (const void*) pf::k_gemm<pf::FMT_Q4K, E>, (const void*) pf::k_gemm<pf::FMT_Q50, FF>})
             CK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::GEMM_SMEM));
+        CK(cudaFuncSetAttribute(pf::k_pf_attn_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::FA_SMEM));
         printf("prefill scratch for chunks of %d tokens (%d logit rows)\n", tmax, tlog);
     }
 
@@ -336,7 +338,8 @@ struct Engine {
             PAttnL al{K[v.slot], V[v.slot], L.q_clip, L.rel_clip, L.k_conv, L.v_conv, swa, v.slot, cl.kconv, cl.vconv, cl.v};
             k_pf_qkv<<<T, GT, 0, st>>>(P, s.conv, al);
             k_ring<<<dim3(8, 3), 256, 0, st>>>(s.conv, v.slot, pos0, T, 0, KVD, P.Y + CAT_K, YLD, KVD, KVD, P.Y + cl.v, YLD);
-            k_pf_attn<<<dim3(HKV, (T + AQ - 1) / AQ), 256, 0, st>>>(P, K[v.slot], V[v.slot], L.rel_bias, swa);
+            if (simt_attn) k_pf_attn<<<dim3(HKV, (T + AQ - 1) / AQ), 256, 0, st>>>(P, K[v.slot], V[v.slot], L.rel_bias, swa);
+            else k_pf_attn_tc<<<dim3(H, (T + FQ - 1) / FQ), 128, FA_SMEM, st>>>(P, K[v.slot], V[v.slot], L.rel_bias, swa);
             gemm_q8_dense(L.o, QD, 0, E, P.oh, QD, T, P.oo, E);
             PGlueC gc{};
             gc.post_conv_w = L.attn_post_conv; gc.slot = v.slot; gc.push = push >= 0;
@@ -545,6 +548,37 @@ int main(int argc, char** argv) {
         return 0;
     }
 #endif
+    if (mode == "bench" && arg(argc, argv, "--rows")) {  // few-row decode: calls of R rows, logits for every row
+        const int R = atoi(arg(argc, argv, "--rows"));
+        const int depth = atoi(arg(argc, argv, "--depth", "256"));
+        const int calls = atoi(arg(argc, argv, "--calls", "32"));
+        const char* lockp = arg(argc, argv, "--lock");
+        const int lfd = lockp ? open(lockp, O_RDONLY) : -1;
+        auto lock = [&](int how) { if (lfd >= 0) flock(lfd, LOCK_UN), flock(lfd, how); };
+        lock(LOCK_SH);
+        Engine eng(model, std::max(ctx, depth + R * calls * 2 + 16), false);
+        eng.alloc_prefill(std::max(R, 256), std::max(R, 1), false);
+        std::vector<int> toks(depth + R * calls * 2);
+        uint32_t r = 777u;
+        for (auto& t : toks) { r = r * 1664525u + 1013904223u; t = (int) (r % VOCAB); }
+        for (int rep = 0; rep < 2; ++rep) {
+            eng.reset();
+            eng.prefill(toks.data(), depth, 0, 256, nullptr);
+            int pos = depth;
+            lock(LOCK_EX);
+            auto t0 = std::chrono::steady_clock::now();
+            for (int c = 0; c < calls; ++c, pos += R) {
+                CK(cudaMemcpyAsync(eng.d_pftoks, toks.data() + pos, R * 4, cudaMemcpyHostToDevice, eng.st));
+                eng.prefill_chunk(R, pos, 0);
+            }
+            CK(cudaStreamSynchronize(eng.st));
+            auto t1 = std::chrono::steady_clock::now();
+            lock(LOCK_SH);
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / calls;
+            printf("%srows %d @ depth %d: %.2f ms/call = %.2f ms/row\n", rep ? "" : "warmup ", R, depth, ms, ms / R);
+        }
+        return 0;
+    }
     if (mode == "bench" && arg(argc, argv, "--pp")) {
         const int pp = atoi(arg(argc, argv, "--pp"));
         const int chunk = atoi(arg(argc, argv, "--chunk", "512"));

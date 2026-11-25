@@ -589,6 +589,206 @@ __global__ void __launch_bounds__(256) k_pf_attn(Pre P, const half* Kc, const ha
     }
 }
 
+
+// ------------------------------------------------------------------------------------------ TC attention
+// Flash-attention on the f16 tensor cores. Block = (query head, 64 query tokens), 4 warps x 16 queries.
+// Per 64-key tile: S = Q K^T (mma), bias G = R . table[d]^T for the 127 distances this tile pair spans
+// (mma, R and table split hi+lo in f16 so the bias keeps ~f32 precision), s += G[i][i-j] - sink, causal /
+// window mask, online softmax, O += P V (mma, V via ldmatrix.trans). Key tiles outside the window of the
+// query tile are skipped. Zero sink logit and sigmoid(gate) at the end -> f16.
+constexpr int FQ = 64, FK = 64, LDK = HD + 8, LDT = NREL + 8, LDG = 80 + 4;
+constexpr int FA_R0 = (FQ * LDK * 2 > 4 * 16 * LDG * 4 ? FQ * LDK * 2 : 4 * 16 * LDG * 4);  // Q tile, later G scratch (bytes)
+constexpr size_t FA_SMEM = FA_R0 + (size_t) (2 * FK * LDK + 2 * 128 * LDT + 2 * FQ * LDT) * sizeof(half) + FQ * sizeof(float);
+
+__device__ __forceinline__ void ldsm_x4_t(unsigned (&r)[4], const half* p) {
+    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+
+__global__ void __launch_bounds__(128) k_pf_attn_tc(Pre P, const half* Kc, const half* Vc, const float* table, int swa) {
+    extern __shared__ __align__(16) unsigned char fsm[];
+    half* Qs = reinterpret_cast<half*>(fsm);            // [FQ][LDK]; reused as G scratch after the Q fragments are loaded
+    half* Ks = reinterpret_cast<half*>(fsm + FA_R0);     // [FK][LDK]
+    half* Vs = Ks + FK * LDK;                            // [FK][LDK]
+    half* Th = Vs + FK * LDK;                            // [128][LDT] table slice hi
+    half* Tl = Th + 128 * LDT;                           // lo
+    half* Rh = Tl + 128 * LDT;                           // [FQ][LDT]
+    half* Rl = Rh + FQ * LDT;
+    float* Sk = reinterpret_cast<float*>(Rl + FQ * LDT); // [FQ]
+    const int h = blockIdx.x, kvh = h / 3, t0 = blockIdx.y * FQ;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
+    const int nq = min(FQ, P.T - t0);
+    for (int i = tid; i < FQ * HD; i += 128) {
+        const int r = i / HD, d = i % HD;
+        Qs[r * LDK + d] = __float2half(r < nq ? P.q[(long) (t0 + r) * QD + h * HD + d] : 0.f);
+    }
+    for (int i = tid; i < FQ * NREL; i += 128) {
+        const int r = i / NREL, c = i % NREL;
+        const float v = r < nq ? P.r[(long) (t0 + r) * H * NREL + h * NREL + c] : 0.f;
+        const half hi = __float2half(v);
+        Rh[r * LDT + c] = hi; Rl[r * LDT + c] = __float2half(v - __half2float(hi));
+    }
+    if (tid < FQ) Sk[tid] = tid < nq ? P.sk[(long) (t0 + tid) * H + h] : 0.f;
+    __syncthreads();
+    unsigned qf[8][4], rh[4], rl[4];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) ldsm_x4(qf[k], Qs + (warp * 16 + (lane & 15)) * LDK + k * 16 + (lane >> 4) * 8);
+    ldsm_x4(rh, Rh + (warp * 16 + (lane & 15)) * LDT + (lane >> 4) * 8);
+    ldsm_x4(rl, Rl + (warp * 16 + (lane & 15)) * LDT + (lane >> 4) * 8);
+    __syncthreads();  // Qs is free from here on: per-warp G scratch [16][LDG] f32
+    float* G = reinterpret_cast<float*>(Qs) + warp * 16 * LDG;
+    const int pfirst = P.pos0 + t0, plast = P.pos0 + t0 + nq - 1;
+    const int kmin = swa ? max(0, pfirst - (NSWA - 1)) : 0;
+    const int r0 = warp * 16 + gid;                       // local query rows of this thread: r0, r0 + 8
+    const int p0 = P.pos0 + t0 + r0, p1 = p0 + 8;
+    float o[16][4], m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+#pragma unroll
+    for (int i = 0; i < 16; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    const float sk0 = Sk[r0], sk1 = Sk[r0 + 8];
+    for (int j0 = kmin - (kmin % FK) + 0 * 0; j0 <= plast; j0 += FK) {
+        // tile load: K, V (64 x 128) and the table rows for d = (t0+pos0) - j0 - 63 + idx, idx 0..127
+        for (int i = tid; i < FK * (HD / 8); i += 128) {
+            const int key = i / (HD / 8), seg = (i % (HD / 8)) * 8;
+            const int kp = j0 + key;
+            int4 kv = make_int4(0, 0, 0, 0), vv = kv;
+            if (kp >= 0 && kp <= plast) {
+                const int slot = swa ? kp % SWA_RING : kp;
+                kv = *reinterpret_cast<const int4*>(Kc + (size_t) slot * KVD + kvh * HD + seg);
+                vv = *reinterpret_cast<const int4*>(Vc + (size_t) slot * KVD + kvh * HD + seg);
+            }
+            *reinterpret_cast<int4*>(Ks + key * LDK + seg) = kv;
+            *reinterpret_cast<int4*>(Vs + key * LDK + seg) = vv;
+        }
+        const int dbase = pfirst - j0 - (FK - 1);
+        for (int i = tid; i < 128 * NREL; i += 128) {
+            const int idx = i / NREL, c = i % NREL;
+            const int d = min(max(dbase + idx, 0), EXT);
+            const float v = table[d * NREL + c];
+            const half hi = __float2half(v);
+            Th[idx * LDT + c] = hi; Tl[idx * LDT + c] = __float2half(v - __half2float(hi));
+        }
+        __syncthreads();
+        float sc[8][4];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sc[i][0] = sc[i][1] = sc[i][2] = sc[i][3] = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+#pragma unroll
+            for (int np = 0; np < 4; ++np) {
+                unsigned r[4];
+                ldsm_x4(r, Ks + (np * 16 + (lane & 7) + (lane >> 4) * 8) * LDK + k * 16 + ((lane >> 3) & 1) * 8);
+                mma16816(sc[2 * np], qf[k], r[0], r[1]);
+                mma16816(sc[2 * np + 1], qf[k], r[2], r[3]);
+            }
+        }
+        // bias: G[row][idx] for idx in [16*warp, 16*warp + 79) covers this warp's (i - j) offsets
+        //   d_idx = (16 warp + row) - key + 63  ->  local idx = d_idx - 16 warp in [0, 78]
+        const int ib = warp * 16;
+#pragma unroll
+        for (int half_ = 0; half_ < 2; ++half_) {  // G columns [ib + 40 half_, +40) in 5 n8 tiles
+            float g[5][4];
+#pragma unroll
+            for (int i = 0; i < 5; ++i) g[i][0] = g[i][1] = g[i][2] = g[i][3] = 0.f;
+#pragma unroll
+            for (int nt = 0; nt < 5; ++nt) {
+                const int c0 = ib + half_ * 40 + nt * 8;
+                unsigned th[2], tl[2];
+                {
+                    const half* bh = Th + (c0 + (lane & 7)) * LDT + ((lane >> 3) & 1) * 8;
+                    const half* bl = Tl + (c0 + (lane & 7)) * LDT + ((lane >> 3) & 1) * 8;
+                    unsigned a = (unsigned) __cvta_generic_to_shared(bh), b = (unsigned) __cvta_generic_to_shared(bl);
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(th[0]), "=r"(th[1]) : "r"(a));
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(tl[0]), "=r"(tl[1]) : "r"(b));
+                }
+                mma16816(g[nt], rh, th[0], th[1]);
+                mma16816(g[nt], rh, tl[0], tl[1]);
+                mma16816(g[nt], rl, th[0], th[1]);
+            }
+#pragma unroll
+            for (int nt = 0; nt < 5; ++nt) {
+                const int c = half_ * 40 + nt * 8 + tig * 2;
+                G[gid * LDG + c] = g[nt][0]; G[gid * LDG + c + 1] = g[nt][1];
+                G[(gid + 8) * LDG + c] = g[nt][2]; G[(gid + 8) * LDG + c + 1] = g[nt][3];
+            }
+        }
+        __syncwarp();
+        // scores: bias gather, sink, mask; row max
+        float mx[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int row = gid + (e >> 1) * 8, key = nt * 8 + tig * 2 + (e & 1);
+                const int p = P.pos0 + t0 + warp * 16 + row, kp = j0 + key;
+                const bool valid = warp * 16 + row < nq && kp >= 0 && kp <= p && (!swa || p - kp < NSWA);
+                const float b = G[row * LDG + (row - key + FK - 1)];
+                const float v = valid ? sc[nt][e] + b - ((e >> 1) ? sk1 : sk0) : -INFINITY;
+                sc[nt][e] = v;
+                mx[e >> 1] = fmaxf(mx[e >> 1], v);
+            }
+        }
+        __syncwarp();
+        float corr[2];
+#pragma unroll
+        for (int hr = 0; hr < 2; ++hr) {
+            mx[hr] = fmaxf(mx[hr], __shfl_xor_sync(0xffffffffu, mx[hr], 1));
+            mx[hr] = fmaxf(mx[hr], __shfl_xor_sync(0xffffffffu, mx[hr], 2));
+            const float mn = fmaxf(m[hr], mx[hr]);
+            corr[hr] = mn == -INFINITY ? 1.f : __expf(m[hr] - mn);
+            m[hr] = mn;
+        }
+        float rs[2] = {0.f, 0.f};
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int hr = e >> 1;
+                const float pv = m[hr] == -INFINITY ? 0.f : __expf(sc[nt][e] - m[hr]);
+                sc[nt][e] = pv; rs[hr] += pv;
+            }
+        }
+#pragma unroll
+        for (int hr = 0; hr < 2; ++hr) {
+            rs[hr] += __shfl_xor_sync(0xffffffffu, rs[hr], 1);
+            rs[hr] += __shfl_xor_sync(0xffffffffu, rs[hr], 2);
+            l[hr] = l[hr] * corr[hr] + rs[hr];
+        }
+#pragma unroll
+        for (int i = 0; i < 16; ++i) { o[i][0] *= corr[0]; o[i][1] *= corr[0]; o[i][2] *= corr[1]; o[i][3] *= corr[1]; }
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            unsigned a[4] = {pack2(sc[2 * kk][0], sc[2 * kk][1]), pack2(sc[2 * kk][2], sc[2 * kk][3]),
+                             pack2(sc[2 * kk + 1][0], sc[2 * kk + 1][1]), pack2(sc[2 * kk + 1][2], sc[2 * kk + 1][3])};
+#pragma unroll
+            for (int dp = 0; dp < 8; ++dp) {
+                unsigned r[4];
+                ldsm_x4_t(r, Vs + (kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * LDK + dp * 16 + (lane >> 4) * 8);
+                mma16816(o[2 * dp], a, r[0], r[1]);
+                mma16816(o[2 * dp + 1], a, r[2], r[3]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int hr = 0; hr < 2; ++hr) {
+        const int row = r0 + hr * 8;
+        if (row >= nq) continue;
+        const int t = t0 + row;
+        const float M = fmaxf(m[hr], 0.f), f = __expf(m[hr] - M);
+        const float inv = f / (l[hr] * f + __expf(-M));
+#pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int d = dt * 8 + tig * 2 + c;
+                const float gt = P.Y[(long) t * YLD + CAT_G + h * HD + d];
+                P.oh[(long) t * QD + h * HD + d] = __float2half(o[dt][2 * hr + c] * inv / (1.f + __expf(-gt)));
+            }
+        }
+    }
+    (void) p1;
+}
+
 struct PGlueC {
     const float* post_conv_w; int slot; int push;
     int nblk; int blk[4];

@@ -49,8 +49,8 @@ struct Engine {
         s.proj = dalloc<float>(8704); s.qf = dalloc<float>(QD); s.rf = dalloc<float>(H * NREL); s.sinks = dalloc<float>(32);
         s.part = dalloc<float>((size_t) NSPLIT * H * PART);
         s.oout = dalloc<float>(E); s.xf = dalloc<float>(E); s.cd = dalloc<float>(256);
-        s.probs = dalloc<float>(NEXP); s.ids = dalloc<int>(TOPK); s.wts = dalloc<float>(TOPK); s.ticket = dalloc<int>(4);
-        s.gu = dalloc<float>(TOPK * FF); s.dn = dalloc<float>(TOPK * E);
+        s.probs = dalloc<float>(NEXP); s.ids = dalloc<int>(TOPK); s.wts = dalloc<float>(TOPK); s.ticket = dalloc<int>(16);
+        s.actD = dalloc<int8_t>(TOPK * ACT_D); s.dn = dalloc<float>(TOPK * E);
         s.actH = dalloc<int8_t>(ACT_E); s.resnorm = dalloc<float>(E); s.logits = dalloc<float>(VOCAB_ROWS);
         s.dump = dump ? dalloc<float>((size_t) NSLOT * E) : nullptr;
         s.conv = dalloc<float>((size_t) NSLOT * 3 * C_TOT);
@@ -73,7 +73,7 @@ struct Engine {
     void reset() {
         CK(cudaMemset(s.pos, 0, 4));
         CK(cudaMemset(s.conv, 0, (size_t) NSLOT * 3 * C_TOT * 4));
-        CK(cudaMemset(s.ticket, 0, 16));
+        CK(cudaMemset(s.ticket, 0, 64));
     }
 
     static void blocks_for(const Visit& v, std::vector<int>& attn, int& push) {
@@ -120,8 +120,7 @@ struct Engine {
                 FQ8<2 * E> cdf{L.ctrl_down.codes, L.ctrl_down.scales};
                 k_mv<FQ8<2 * E>, 2 * E, 1, 8><<<192 / 8, 256, 0, st>>>(cdf, 192, 64, 128, s.actC, s.actC + ACT_C, s.actC + 2 * ACT_C, s.cd);
                 FQ8<CTRL_R> gf{L.ctrl_gf.codes, L.ctrl_gf.scales};
-                k_ctrl_gf<4><<<3 * 2 * E / 8 / 4, 128, 0, st>>>(gf, 0, 3, s);
-                k_glue_a2<<<1, GT, 0, st>>>(s, ga.norm_w[0], ga.norm_w[1], ga.norm_w[2]);
+                k_ctrl_gf<24><<<3 * 2 * E / 8 / 24, GT, 0, st>>>(gf, 0, 3, s, ga.norm_w[0], ga.norm_w[1], ga.norm_w[2]);
             }
             const CatLayout cl = cat_layout(v.il);
             {
@@ -134,7 +133,6 @@ struct Engine {
             AttnL al{K[v.slot], V[v.slot], L.rel_bias, L.q_clip, L.rel_clip, L.k_conv, L.v_conv, swa, v.slot, cl.kconv, cl.vconv, cl.v};
             k_glue_b<<<1, GT, 0, st>>>(s, al);
             k_attn<<<dim3(HKV, NSPLIT), 128, 0, st>>>(s, al);
-            k_attn_combine<<<1, GT, 0, st>>>(s);
             {
                 FQ8<QD> f{L.o.codes, L.o.scales};
                 k_mv<FQ8<QD>, QD, 1, 8><<<E / 8, 256, 0, st>>>(f, E, E, E, s.actO, s.actO, s.actO, s.oout);
@@ -150,15 +148,14 @@ struct Engine {
                 FQ8<2 * E> cdf{L.ctrl_down.codes + (size_t) 192 * 2 * E, L.ctrl_down.scales + (size_t) 192 * (2 * E / 32)};
                 k_mv<FQ8<2 * E>, 2 * E, 1, 8><<<64 / 8, 256, 0, st>>>(cdf, 64, 64, 64, s.actC + 3 * ACT_C, s.actC + 3 * ACT_C, s.actC + 3 * ACT_C, s.cd + 192);
                 FQ8<CTRL_R> gf{L.ctrl_gf.codes, L.ctrl_gf.scales};
-                k_ctrl_gf<4><<<2 * E / 8 / 4, 128, 0, st>>>(gf, 3, 1, s);
-                k_glue_c2<<<1, GT, 0, st>>>(s, L.ffn_norm);
+                k_ctrl_gf<24><<<2 * E / 8 / 24, GT, 0, st>>>(gf, 3, 1, s, L.ffn_norm, nullptr, nullptr);
             }
-            k_router<<<NEXP / 8, 256, 0, st>>>(L.router, L.exp_b, s, v.slot);
+            k_router<<<ROUTER_BLOCKS, 192, 0, st>>>(L.router, L.exp_b, s, v.slot);
             {
                 FQ4K<E> f{L.gu.qs, L.gu.meta};
-                k_exp_gu<4><<<dim3(2 * FF / 4 / 4, TOPK), 128, 0, st>>>(f, s.actX, s.ids, s.gu);
+                k_exp_gu<<<dim3(2 * FF / 4 / GU_NW, TOPK), GU_NW * 32, 0, st>>>(f, s.actX, s.ids, s.actD);
                 FQ50<FF> d{L.dn.qs, L.dn.qh, L.dn.d};
-                k_exp_dn<4><<<dim3(E / 8 / 4, TOPK), 128, 0, st>>>(d, s.ids, s.gu, s.dn);
+                k_exp_dn<4><<<dim3(E / 8 / 4, TOPK), 128, 0, st>>>(d, s.ids, s.actD, s.dn);
             }
         }
         GlueF gf{};

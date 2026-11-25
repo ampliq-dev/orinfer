@@ -139,27 +139,37 @@ struct FQ50 {
 };
 
 // ----------------------------------------------------------------------------------------------- core
-// Computes the RPW dot products of one warp; result for local row r ends up in lane 0's out[r]
-// (all lanes hold the reduced values after the butterfly).
-template <class F, int K, int RPW>
-__device__ __forceinline__ void warp_rows(const F& f, long row0, Act<K> a, float (&out)[RPW]) {
-    constexpr int CPR = F::CPR;
-    constexpr int TOT = RPW * CPR;
+// Split into a load phase and a dot phase so a kernel can do prologue work (e.g. quantize its activation
+// into shared memory) while the weight loads are in flight.
+template <class F, int RPW>
+struct Tile {
+    static constexpr int CPR = F::CPR, TOT = RPW * CPR, ITER = TOT / 32;
     static_assert(TOT % 32 == 0, "RPW*CPR must be a multiple of 32");
-    constexpr int ITER = TOT / 32;
-    const int lane = threadIdx.x & 31;
     typename F::R r[ITER];
+};
+
+template <class F, int K, int RPW>
+__device__ __forceinline__ void tile_load(const F& f, long row0, Tile<F, RPW>& t) {
+    constexpr int CPR = F::CPR;
+    const int lane = threadIdx.x & 31;
 #pragma unroll
-    for (int it = 0; it < ITER; ++it) {
+    for (int it = 0; it < Tile<F, RPW>::ITER; ++it) {
         const int c = lane + 32 * it;
-        f.load(row0 + c / CPR, c % CPR, r[it]);
+        f.load(row0 + c / CPR, c % CPR, t.r[it]);
     }
+}
+
+// result for local row r in out[r], valid in all lanes after the butterfly
+template <class F, int K, int RPW>
+__device__ __forceinline__ void tile_dot(const F& f, const Tile<F, RPW>& t, Act<K> a, float (&out)[RPW]) {
+    constexpr int CPR = F::CPR;
+    const int lane = threadIdx.x & 31;
 #pragma unroll
     for (int i = 0; i < RPW; ++i) out[i] = 0.f;
 #pragma unroll
-    for (int it = 0; it < ITER; ++it) {
+    for (int it = 0; it < Tile<F, RPW>::ITER; ++it) {
         const int c = lane + 32 * it;
-        const float v = f.dot(r[it], a, c % CPR);
+        const float v = f.dot(t.r[it], a, c % CPR);
         const int rl = c / CPR;
         // across the warp, iteration it touches only rows [lo, hi] (compile-time)
         const int lo = (32 * it) / CPR, hi = (32 * it + 31) / CPR;
@@ -172,6 +182,13 @@ __device__ __forceinline__ void warp_rows(const F& f, long row0, Act<K> a, float
 #pragma unroll
         for (int o = 16; o; o >>= 1) out[i] += __shfl_xor_sync(0xffffffffu, out[i], o);
     }
+}
+
+template <class F, int K, int RPW>
+__device__ __forceinline__ void warp_rows(const F& f, long row0, Act<K> a, float (&out)[RPW]) {
+    Tile<F, RPW> t;
+    tile_load<F, K, RPW>(f, row0, t);
+    tile_dot<F, K, RPW>(f, t, a, out);
 }
 
 }  // namespace mv

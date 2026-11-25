@@ -283,7 +283,21 @@ struct Engine {
         dim3 grid(gx, (g.M + pf::BM - 1) / pf::BM);
         pf::k_gemm<FMT, K><<<grid, pf::GT_, pf::GEMM_SMEM, st>>>(g);
     }
+    template <int K, int RPW>
+    void skinny_q8(const Q8M& w, long row0, int M, const half* X, int ldx, int T, float* Y, int ldy, int epi) {
+        pf::SkP p{};
+        p.row0 = row0; p.M = M; p.X = X; p.ldx = ldx; p.nr = T; p.Y = Y; p.ldy = ldy; p.epi = epi;
+        constexpr int NW = 4;
+        pf::k_skinny<mv::FQ8<K>, K, RPW, NW><<<(M / RPW + NW - 1) / NW, NW * 32, 0, st>>>(mv::FQ8<K>{w.codes, w.scales}, p);
+    }
     void gemm_q8_dense(const Q8M& w, int K, long row0, int M, const half* X, int ldx, int T, float* Y, int ldy, int epi = pf::EPI_F32) {
+        if (T <= pf::SR) {  // few-row path
+            if (K == E) skinny_q8<E, 2>(w, row0, M, X, ldx, T, Y, ldy, epi);
+            else if (K == QD) skinny_q8<QD, 1>(w, row0, M, X, ldx, T, Y, ldy, epi);
+            else if (K == 2 * E) skinny_q8<2 * E, 1>(w, row0, M, X, ldx, T, Y, ldy, epi);
+            else skinny_q8<CTRL_R, 8>(w, row0, M, X, ldx, T, Y, ldy, epi);
+            return;
+        }
         pf::GemmP g{};
         g.p0 = w.codes; g.p1 = w.scales; g.row0 = row0; g.M = M; g.X = X; g.ldx = ldx; g.T = T; g.Y = Y; g.ldy = ldy; g.epi = epi;
         const int gx = (T + pf::BN - 1) / pf::BN;
@@ -355,10 +369,19 @@ struct Engine {
                 gemm_q8_dense(L.ctrl_gf, CTRL_R, 3L * 2 * E, 2 * E, P.cdh + 3 * CTRL_R, 256, T, P.gf, 4 * 2 * E);
                 k_pf_ctrl<<<T, GT, 0, st>>>(P, 3, 1, L.ffn_norm, nullptr, nullptr);
             }
-            k_pf_router<<<T, 256, 0, st>>>(P, L.router, L.exp_b, v.slot);
+            k_pf_router<<<(T + RT - 1) / RT, 256, 0, st>>>(P, L.router, L.exp_b, v.slot);
             k_pf_group<<<1, NEXP, 0, st>>>(P);
             const int maxjobs = T * TOPK / BN + NEXP;
-            {
+            if (T <= SR) {
+                SkP g{};
+                g.M = 2 * FF; g.X = P.xhf; g.ldx = E; g.gather = P.perm; g.act = P.act; g.epi = EPI_SITU;
+                g.jobs = P.jobs; g.njobs = P.njobs; g.rows_per_exp = 2 * FF;
+                k_skinny<mv::FQ4K<E>, E, 4, 4><<<dim3(2 * FF / 16, maxjobs), 128, 0, st>>>(mv::FQ4K<E>{L.gu.qs, L.gu.meta}, g);
+                SkP d{};
+                d.M = E; d.X = P.act; d.ldx = FF; d.Y = P.dout; d.ldy = E; d.epi = EPI_F32;
+                d.jobs = P.jobs; d.njobs = P.njobs; d.rows_per_exp = E;
+                k_skinny<mv::FQ50<FF>, FF, 8, 4><<<dim3(E / 32, maxjobs), 128, 0, st>>>(mv::FQ50<FF>{L.dn.qs, L.dn.qh, L.dn.d}, d);
+            } else {
                 GemmP g{};
                 g.p0 = L.gu.qs; g.p1 = L.gu.meta; g.M = 2 * FF; g.X = P.xhf; g.ldx = E; g.gather = P.perm;
                 g.act = P.act; g.jobs = P.jobs; g.njobs = P.njobs; g.rows_per_exp = 2 * FF; g.epi = EPI_SITU;

@@ -149,15 +149,17 @@ __global__ void __launch_bounds__(GT_) k_gemm(GemmP p) {
         arow = p.X + (long) src * p.ldx + aq * 16;
     }
     constexpr int KT = K / BK;
-    WRaw w; int4 x0 = make_int4(0, 0, 0, 0), x1 = x0;
-    auto load = [&](int kt) {
-        w_load<FMT, K>(p, wrow, kt, wpart, w);
-        if (arow) { const int4* s = reinterpret_cast<const int4*>(arow + kt * BK); x0 = __ldg(s); x1 = __ldg(s + 1); }
+    // two register stages: the loads for k-tile kt+2 are in flight while kt is multiplied
+    WRaw w[2]; int4 x0[2], x1[2];
+    x0[0] = x0[1] = x1[0] = x1[1] = make_int4(0, 0, 0, 0);
+    auto load = [&](int kt, int sidx) {
+        w_load<FMT, K>(p, wrow, kt, wpart, w[sidx]);
+        if (arow) { const int4* s4 = reinterpret_cast<const int4*>(arow + kt * BK); x0[sidx] = __ldg(s4); x1[sidx] = __ldg(s4 + 1); }
     };
-    auto store = [&](int kt, int buf) {
-        w_store<FMT>(w, kt, wpart, As + (buf * BM + wr) * LDS + wpart * 32);
+    auto store = [&](int kt, int buf, int sidx) {
+        w_store<FMT>(w[sidx], kt, wpart, As + (buf * BM + wr) * LDS + wpart * 32);
         int4* d = reinterpret_cast<int4*>(Bs + (buf * BN + ar) * LDS + aq * 16);
-        d[0] = x0; d[1] = x1;
+        d[0] = x0[sidx]; d[1] = x1[sidx];
     };
     float acc[2][4][4];
 #pragma unroll
@@ -166,11 +168,7 @@ __global__ void __launch_bounds__(GT_) k_gemm(GemmP p) {
         for (int b = 0; b < 4; ++b)
 #pragma unroll
             for (int c = 0; c < 4; ++c) acc[a][b][c] = 0.f;
-    load(0); store(0, 0);
-    __syncthreads();
-    for (int kt = 0; kt < KT; ++kt) {
-        const int buf = kt & 1;
-        if (kt + 1 < KT) load(kt + 1);
+    auto compute = [&](int buf) {
         const half* A = As + buf * BM * LDS;
         const half* B = Bs + buf * BN * LDS;
 #pragma unroll
@@ -189,7 +187,22 @@ __global__ void __launch_bounds__(GT_) k_gemm(GemmP p) {
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) mma16816(acc[mt][nt], a[mt], b[nt][0], b[nt][1]);
         }
-        if (kt + 1 < KT) store(kt + 1, buf ^ 1);
+    };
+    load(0, 0);
+    if (KT > 1) load(1, 1);
+    store(0, 0, 0);
+    __syncthreads();
+    // iteration kt: stage (kt & 1) is free (stored at kt-1) -> load kt+2 into it; multiply buffer kt & 1;
+    // store stage ((kt+1) & 1) into buffer (kt+1) & 1
+    for (int kt = 0; kt < KT; kt += 2) {
+        if (kt + 2 < KT) load(kt + 2, 0);
+        compute(0);
+        if (kt + 1 < KT) store(kt + 1, 1, 1);
+        __syncthreads();
+        if (kt + 1 >= KT) break;
+        if (kt + 3 < KT) load(kt + 3, 1);
+        compute(1);
+        if (kt + 2 < KT) store(kt + 2, 0, 0);
         __syncthreads();
     }
     // epilogue
@@ -831,30 +844,37 @@ __global__ void __launch_bounds__(GT) k_pf_glue_c(Pre P, const float* conv, PGlu
     }
 }
 
-// router per token: sigmoid probs, top-8 by prob + bias, normalized weights (forced ids optional)
+// router, RT tokens per block (router weights read once per RT tokens): sigmoid probs, top-8 by
+// prob + bias, normalized weights (forced ids optional)
+constexpr int RT = 4;
 __global__ void __launch_bounds__(256) k_pf_router(Pre P, const float* __restrict__ W, const float* __restrict__ bias, int slot) {
-    const int t = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    __shared__ float pr[NEXP];
-    const float4* x = reinterpret_cast<const float4*>(P.xf + (long) t * E);
-    float4 xv[E / 4 / 32];
-#pragma unroll
-    for (int i = 0; i < E / 4 / 32; ++i) xv[i] = x[lane + 32 * i];
+    const int t0 = blockIdx.x * RT, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nt = min(RT, P.T - t0);
+    __shared__ __align__(16) float xs[RT][E];
+    __shared__ float pr[RT][NEXP];
+    for (int i = threadIdx.x; i < RT * E; i += 256) xs[i / E][i % E] = i / E < nt ? P.xf[(long) (t0 + i / E) * E + i % E] : 0.f;
+    __syncthreads();
     for (int r = warp; r < NEXP; r += 8) {
         const float4* w = reinterpret_cast<const float4*>(W + (size_t) r * E);
-        float a = 0.f;
-#pragma unroll
+        float a[RT] = {};
+#pragma unroll 6
         for (int i = 0; i < E / 4 / 32; ++i) {
             const float4 wv = __ldg(w + lane + 32 * i);
-            a += wv.x * xv[i].x + wv.y * xv[i].y + wv.z * xv[i].z + wv.w * xv[i].w;
+#pragma unroll
+            for (int k = 0; k < RT; ++k) {
+                const float4 xv = reinterpret_cast<const float4*>(xs[k])[lane + 32 * i];
+                a[k] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+            }
         }
-        a = warp_sum(a);
-        if (lane == 0) pr[r] = 1.f / (1.f + __expf(-a));
+#pragma unroll
+        for (int k = 0; k < RT; ++k) { a[k] = warp_sum(a[k]); if (lane == 0) pr[k][r] = 1.f / (1.f + __expf(-a[k])); }
     }
     __syncthreads();
-    if (warp) return;
+    if (warp >= nt) return;
+    const int t = t0 + warp;
     float sel[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) sel[j] = pr[lane * 4 + j] + bias[lane * 4 + j];
+    for (int j = 0; j < 4; ++j) sel[j] = pr[warp][lane * 4 + j] + bias[lane * 4 + j];
     int ids[TOPK];
     for (int k = 0; k < TOPK; ++k) {
         float bv = -INFINITY; int bi = 1 << 30;
@@ -875,7 +895,7 @@ __global__ void __launch_bounds__(256) k_pf_router(Pre P, const float* __restric
     }
     if (lane == 0) {
         float w8[TOPK], sum = 0.f;
-        for (int k = 0; k < TOPK; ++k) { w8[k] = pr[ids[k]]; sum += w8[k]; }
+        for (int k = 0; k < TOPK; ++k) { w8[k] = pr[warp][ids[k]]; sum += w8[k]; }
         for (int k = 0; k < TOPK; ++k) { P.ids[t * TOPK + k] = ids[k]; P.wts[t * TOPK + k] = w8[k] / (sum + 1e-20f) * W_SCALE; }
     }
 }
@@ -948,6 +968,169 @@ __global__ void __launch_bounds__(GT) k_pf_final(Pre P, const float* conv, PFina
     rms3(y, sh, g.norm);
     store3(P.resnorm + (long) blockIdx.x * E, y);
     store_h3(P.rh + (long) blockIdx.x * E, y);
+}
+
+}  // namespace pf
+}  // namespace ink
+
+namespace ink {
+namespace pf {
+// ------------------------------------------------------------------------------------------ few-row path
+// Skinny matvec for 1..8 activation rows (f16 [nr][K]): weights stream once in the decode plane layout
+// (mv.cuh tiles); each 16 B chunk is dequantized once and applied to every row. Dense, grouped-expert
+// (jobs from k_pf_group; SiTU epilogue for gate_up) and softcapped-head variants.
+constexpr int SR = 8;  // max rows
+
+template <int K>
+__device__ __forceinline__ void xdot16(const half* X, int ldx, int nr, int k0, const float (&w)[16], float (&a)[SR]) {
+#pragma unroll
+    for (int r = 0; r < SR; ++r) {
+        if (r >= nr) break;
+        const int4* xp = reinterpret_cast<const int4*>(X + (long) r * ldx + k0);
+        const int4 u0 = xp[0], u1 = xp[1];  // global or shared
+        const half2* h0 = reinterpret_cast<const half2*>(&u0); const half2* h1 = reinterpret_cast<const half2*>(&u1);
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f0 = __half22float2(h0[i]), f1 = __half22float2(h1[i]);
+            s += w[2 * i] * f0.x + w[2 * i + 1] * f0.y + w[8 + 2 * i] * f1.x + w[8 + 2 * i + 1] * f1.y;
+        }
+        a[r] += s;
+    }
+}
+
+// dequantize chunk kc of a tile and accumulate its dot with each activation row into a[]
+template <class F, int K> struct SkinnyDot;
+template <int K> struct SkinnyDot<mv::FQ8<K>, K> {
+    static __device__ __forceinline__ void run(const typename mv::FQ8<K>::R& r, int kc, const half* X, int ldx, int nr, float (&a)[SR]) {
+        const float d = __half2float(r.s);
+        const int c[4] = {r.c.x, r.c.y, r.c.z, r.c.w};
+        float w[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) w[i] = d * (float) (int8_t) ((c[i >> 2] >> (8 * (i & 3))) & 0xFF);
+        xdot16<K>(X, ldx, nr, kc * 16, w, a);
+    }
+};
+template <int K> struct SkinnyDot<mv::FQ4K<K>, K> {
+    static __device__ __forceinline__ void run(const typename mv::FQ4K<K>::R& r, int kc, const half* X, int ldx, int nr, float (&a)[SR]) {
+        const int sb = kc >> 3, g = (kc & 7) >> 1, h = kc & 1;
+        const unsigned A = (unsigned) r.m.y, B = (unsigned) r.m.z, C = (unsigned) r.m.w;
+        const int sh0 = 8 * ((2 * g) & 3), sh1 = sh0 + 8;
+        const unsigned a0 = (A >> sh0) & 0xFF, b0 = (B >> sh0) & 0xFF, c0 = (C >> sh0) & 0xFF;
+        const unsigned a1 = (A >> sh1) & 0xFF, b1 = (B >> sh1) & 0xFF, c1 = (C >> sh1) & 0xFF;
+        const bool lo = g < 2;
+        const int sc0 = lo ? (a0 & 63) : ((c0 & 0xF) | ((a0 >> 6) << 4)), m0 = lo ? (b0 & 63) : ((c0 >> 4) | ((b0 >> 6) << 4));
+        const int sc1 = lo ? (a1 & 63) : ((c1 & 0xF) | ((a1 >> 6) << 4)), m1 = lo ? (b1 & 63) : ((c1 >> 4) | ((b1 >> 6) << 4));
+        const float2 dm = __half22float2(*reinterpret_cast<const half2*>(&r.m.x));
+        const float d0 = dm.x * sc0, n0 = dm.y * m0, d1 = dm.x * sc1, n1 = dm.y * m1;
+        const int c[4] = {r.c.x, r.c.y, r.c.z, r.c.w};
+        float wl[16], wh[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int b = (c[i >> 2] >> (8 * (i & 3))) & 0xFF;
+            wl[i] = d0 * (float) (b & 0xF) - n0; wh[i] = d1 * (float) (b >> 4) - n1;
+        }
+        const int k0 = sb * 256 + g * 64 + h * 16;
+        xdot16<K>(X, ldx, nr, k0, wl, a);
+        xdot16<K>(X, ldx, nr, k0 + 32, wh, a);
+    }
+};
+template <int K> struct SkinnyDot<mv::FQ50<K>, K> {
+    static __device__ __forceinline__ void run(const typename mv::FQ50<K>::R& r, int kc, const half* X, int ldx, int nr, float (&a)[SR]) {
+        const float d = __half2float(r.d);
+        const int c[4] = {r.c.x, r.c.y, r.c.z, r.c.w};
+        float wl[16], wh[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int b = (c[j >> 2] >> (8 * (j & 3))) & 0xFF;
+            wl[j] = d * (float) ((int) ((b & 0xF) | (((r.h >> j) & 1) << 4)) - 16);
+            wh[j] = d * (float) ((int) ((b >> 4) | (((r.h >> (j + 16)) & 1) << 4)) - 16);
+        }
+        xdot16<K>(X, ldx, nr, kc * 32, wl, a);
+        xdot16<K>(X, ldx, nr, kc * 32 + 16, wh, a);
+    }
+};
+
+struct SkP {
+    long row0; int M;          // weight row offset (dense) and rows
+    const half* X; int ldx; const int* gather; int nr;
+    float* Y; int ldy; half* act; int epi;
+    const int4* jobs; const int* njobs; int rows_per_exp;
+};
+
+template <class F, int K, int RPW, int NW>
+__global__ void __launch_bounds__(NW * 32) k_skinny(F f, SkP p) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int wg = blockIdx.x * NW + warp;
+    if (wg * RPW >= p.M) return;
+    long wbase = p.row0; int nr = p.nr, out0 = 0;
+    const half* X = p.X;
+    __shared__ __align__(16) half xs[K == E ? SR * E : 8];  // gathered rows (grouped gate_up only)
+    if (p.jobs) {
+        if ((int) blockIdx.y >= *p.njobs) return;
+        const int4 j = p.jobs[blockIdx.y];
+        wbase += (long) j.x * p.rows_per_exp; nr = j.z; out0 = j.y;
+        if (p.gather) {  // copy the job's activation rows into shared memory
+            for (int i = threadIdx.x; i < nr * K / 8; i += NW * 32) {
+                const int r = i / (K / 8), c = i % (K / 8);
+                reinterpret_cast<int4*>(xs + r * K)[c] = reinterpret_cast<const int4*>(p.X + (long) p.gather[out0 + r] * p.ldx)[c];
+            }
+            __syncthreads();
+            X = xs;
+        } else X = p.X + (long) out0 * p.ldx;
+    }
+    const int ldx = (p.jobs && p.gather) ? K : p.ldx;
+    constexpr int CPR = F::CPR, ITER = RPW * CPR / 32;
+    mv::Tile<F, RPW> t;
+    mv::tile_load<F, K, RPW>(f, wbase + (long) wg * RPW, t);
+    float acc[RPW][SR];
+#pragma unroll
+    for (int i = 0; i < RPW; ++i)
+#pragma unroll
+        for (int r = 0; r < SR; ++r) acc[i][r] = 0.f;
+#pragma unroll
+    for (int it = 0; it < ITER; ++it) {
+        const int c = lane + 32 * it, rl = c / CPR;
+        float a[SR] = {};
+        SkinnyDot<F, K>::run(t.r[it], c % CPR, X, ldx, nr, a);
+        const int lo = (32 * it) / CPR, hi = (32 * it + 31) / CPR;
+#pragma unroll
+        for (int i = 0; i < RPW; ++i)
+            if (i >= lo && i <= hi && rl == i)
+#pragma unroll
+                for (int r = 0; r < SR; ++r) acc[i][r] += a[r];
+    }
+#pragma unroll
+    for (int i = 0; i < RPW; ++i)
+#pragma unroll
+        for (int r = 0; r < SR; ++r) {
+            if (r >= nr) break;
+            acc[i][r] = warp_sum(acc[i][r]);
+        }
+    const int row0 = wg * RPW;
+    if (p.epi == EPI_SITU) {  // rows [g g u u]: 2 activations per warp per token
+        if (lane < 2 * SR) {
+            const int r = lane >> 1, hlf = lane & 1;
+            if (r < nr) {
+                float g = 0.f, u = 0.f;
+#pragma unroll
+                for (int rr = 0; rr < SR; ++rr) if (rr == r) { g = hlf ? acc[1][rr] : acc[0][rr]; u = hlf ? acc[3 % RPW][rr] : acc[2 % RPW][rr]; }
+                p.act[(long) (out0 + r) * FF + 2 * wg + hlf] = __float2half(SITU_B * tanhf(g / SITU_B) / (1.f + __expf(-g)) * SITU_LB * tanhf(u / SITU_LB));
+            }
+        }
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < RPW; ++i)
+#pragma unroll
+        for (int r = 0; r < SR; ++r) {
+            if (r >= nr) break;
+            if (lane == (i * SR + r) % 32) {
+                const int m = row0 + i;
+                if (p.epi == EPI_SOFTCAP) { if (m < VOCAB) p.Y[(long) r * p.ldy + m] = SOFTCAP * tanhf(acc[i][r] / SOFTCAP); }
+                else if (m < p.M) p.Y[(long) (out0 + r) * p.ldy + m] = acc[i][r];
+            }
+        }
 }
 
 }  // namespace pf

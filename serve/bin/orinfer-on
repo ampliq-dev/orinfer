@@ -1,0 +1,20 @@
+#!/bin/sh
+# Start the orinfer API server (systemd unit "orinfer") and wait until the model is loaded.
+PORT=${ORINFER_PORT:-8080}
+sudo systemctl start orinfer || exit 1
+echo "orinfer: starting (model load takes ~10 s) ..."
+i=0
+while [ $i -lt 150 ]; do
+    if curl -s -m 3 "http://127.0.0.1:$PORT/health" | grep -q '"loaded": *true'; then
+        IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+        echo "orinfer: ready - web chat http://${IP:-127.0.0.1}:$PORT/   API http://${IP:-127.0.0.1}:$PORT/v1"
+        exit 0
+    fi
+    if ! systemctl is-active --quiet orinfer; then
+        echo "orinfer: the service stopped - see: journalctl -u orinfer -n 50"
+        exit 1
+    fi
+    sleep 2; i=$((i + 1))
+done
+echo "orinfer: still not loaded after 300 s - check: orinfer-status, journalctl -u orinfer -n 50"
+exit 1

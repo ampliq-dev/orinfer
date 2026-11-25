@@ -6,3 +6,5 @@ bench/matvec_bench
 *.orin
 build/
 __pycache__/
+.scratch/
+logs/

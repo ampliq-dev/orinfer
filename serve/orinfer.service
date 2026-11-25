@@ -1,0 +1,24 @@
+# /etc/systemd/system/orinfer.service — installed by serve/install.sh; NOT enabled at boot by default.
+#   start now:            orinfer-on            (or: sudo systemctl start orinfer)
+#   stop, free memory:    orinfer-off           (or: sudo systemctl stop orinfer)
+#   start at every boot:  sudo systemctl enable --now orinfer
+[Unit]
+Description=orinfer API server (Inkling-2-Mini, OpenAI/Anthropic API + web chat on port 8080)
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/data
+
+[Service]
+Type=simple
+User=orin
+Group=orin
+WorkingDirectory=/data/orinfer-serve
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/data/venv/bin/python /data/orinfer-serve/serve/server.py --config /data/orinfer-serve/serve/orinfer.json
+KillMode=control-group
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

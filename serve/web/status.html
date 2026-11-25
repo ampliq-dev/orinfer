@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>orinfer status</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<style>
+:root { --bg: #f6f5f2; --panel: #fff; --text: #1d1d1b; --muted: #6b6a66; --line: #dddad3; --accent: #2f6f5e; --danger: #b3412f; --ok: #3aa76d; --warn: #d9a520; }
+@media (prefers-color-scheme: dark) { :root { --bg: #161716; --panel: #1f201f; --text: #e7e6e2; --muted: #9a9993; --line: #343633; --accent: #5fb39b; --danger: #e0715d; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, sans-serif; }
+.wrap { max-width: 1100px; margin: 0 auto; padding: 18px 16px 40px; }
+h1 { font-size: 20px; margin: 0 0 4px; display: flex; align-items: center; gap: 10px; }
+h1 a { font-size: 13px; font-weight: 400; color: var(--accent); margin-left: auto; }
+.sub { color: var(--muted); margin-bottom: 16px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; margin-bottom: 18px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+.card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); margin: 0 0 8px; font-weight: 600; }
+.big { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.kv { display: flex; justify-content: space-between; gap: 10px; font-variant-numeric: tabular-nums; }
+.kv span:first-child { color: var(--muted); }
+.dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; background: var(--muted); }
+.dot.ok { background: var(--ok); } .dot.load { background: var(--warn); } .dot.bad { background: var(--danger); }
+table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; font-variant-numeric: tabular-nums; }
+th, td { padding: 6px 9px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+th { font-size: 12px; color: var(--muted); font-weight: 600; }
+.tw { overflow-x: auto; }
+.bad { color: var(--danger); }
+.muted { color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1><span class="dot" id="dot"></span> orinfer status <a href="/">&larr; chat</a></h1>
+  <div class="sub" id="sub">loading&hellip;</div>
+  <div class="grid">
+    <div class="card"><h2>Engine</h2><div class="big" id="engState">&ndash;</div>
+      <div class="kv"><span>pid</span><span id="engPid">&ndash;</span></div>
+      <div class="kv"><span>context</span><span id="engCtx">&ndash;</span></div>
+      <div class="kv"><span>load time</span><span id="engLoad">&ndash;</span></div>
+      <div class="kv"><span>up</span><span id="engUp">&ndash;</span></div>
+      <div class="kv"><span>restarts</span><span id="engRestarts">&ndash;</span></div></div>
+    <div class="card"><h2>Now</h2><div class="big" id="nowState">idle</div>
+      <div class="kv"><span>queue</span><span id="queue">0</span></div>
+      <div class="kv"><span>request</span><span id="curId">&ndash;</span></div>
+      <div class="kv"><span>running for</span><span id="curDur">&ndash;</span></div>
+      <div class="kv"><span>tokens so far</span><span id="curTok">&ndash;</span></div></div>
+    <div class="card"><h2>Last request</h2><div class="big" id="lastTg">&ndash;</div>
+      <div class="kv"><span>prefill</span><span id="lastPp">&ndash;</span></div>
+      <div class="kv"><span>first token</span><span id="lastTtft">&ndash;</span></div>
+      <div class="kv"><span>prompt / reused</span><span id="lastPrompt">&ndash;</span></div>
+      <div class="kv"><span>generated</span><span id="lastGen">&ndash;</span></div></div>
+    <div class="card"><h2>Memory</h2><div class="big" id="memAvail">&ndash;</div>
+      <div class="kv"><span>total</span><span id="memTotal">&ndash;</span></div>
+      <div class="kv"><span>engine RSS</span><span id="memRss">&ndash;</span></div>
+      <div class="kv"><span>CUDA free (engine)</span><span id="memGpu">&ndash;</span></div>
+      <div class="kv"><span>server up</span><span id="srvUp">&ndash;</span></div></div>
+  </div>
+  <div class="tw"><table>
+    <thead><tr><th>time</th><th>endpoint</th><th>status</th><th>queued</th><th>prompt</th><th>reused</th><th>generated</th><th>first token</th><th>prefill t/s</th><th>decode t/s</th><th>finish</th></tr></thead>
+    <tbody id="rows"><tr><td colspan="11" class="muted">no requests yet</td></tr></tbody>
+  </table></div>
+  <p class="muted" id="err"></p>
+</div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let key = "";
+try { key = (JSON.parse(localStorage.getItem("orinfer.settings") || "{}").key) || ""; } catch (e) { key = ""; }
+const dur = (s) => s == null ? "–" : s < 90 ? s.toFixed(0) + " s" : s < 5400 ? (s / 60).toFixed(0) + " min" : (s / 3600).toFixed(1) + " h";
+const mib = (v) => v == null ? "–" : v >= 1024 ? (v / 1024).toFixed(1) + " GiB" : v + " MiB";
+const n = (v, d) => v == null || v === 0 ? "–" : (+v).toFixed(d || 0);
+function set(id, v) { $(id).textContent = v; }
+async function tick() {
+  try {
+    const r = await fetch("/status.json", { cache: "no-store", headers: key ? { Authorization: "Bearer " + key } : {} });
+    if (r.status === 401) { $("err").textContent = "This server needs an API key: set it in the chat's settings."; return; }
+    const s = await r.json();
+    const e = s.engine;
+    $("dot").className = "dot " + (e.loaded ? "ok" : e.state === "loading" ? "load" : "bad");
+    set("sub", s.model + " · " + s.version);
+    set("engState", e.state); set("engPid", e.pid || "–"); set("engCtx", e.ctx ? e.ctx + " tokens" + (e.position != null ? " (at " + e.position + ")" : "") : "–");
+    set("engLoad", e.load_s ? e.load_s.toFixed(1) + " s" : "–"); set("engUp", dur(e.uptime_s)); set("engRestarts", e.restarts);
+    set("queue", s.queue_length);
+    const c = s.current;
+    set("nowState", c ? "generating" : "idle"); set("curId", c ? c.endpoint + " " + c.id : "–");
+    set("curDur", c ? (c.duration_ms / 1000).toFixed(1) + " s" : "–"); set("curTok", c ? (e.generated_now != null ? e.generated_now : c.gen_tokens) : "–");
+    const l = s.last;
+    set("lastTg", l ? n(l.decode_tps, 1) + " t/s" : "–"); set("lastPp", l ? n(l.prefill_tps) + " t/s" : "–");
+    set("lastTtft", l && l.ttft_ms != null ? (l.ttft_ms / 1000).toFixed(2) + " s" : "–");
+    set("lastPrompt", l ? l.prompt_tokens + " / " + l.reused_tokens : "–"); set("lastGen", l ? l.gen_tokens : "–");
+    const m = s.memory;
+    set("memAvail", mib(m.mem_available_mib) + " free"); set("memTotal", mib(m.mem_total_mib)); set("memRss", mib(m.engine_rss_mib));
+    set("memGpu", mib(m.gpu_free_mib)); set("srvUp", dur(s.uptime_s));
+    const rows = s.recent.map((j) => {
+      const t = new Date(j.created * 1000).toLocaleTimeString();
+      const cells = [t, j.endpoint + (j.stream ? " (stream)" : ""), j.status, (j.queued_ms / 1000).toFixed(1) + " s", j.prompt_tokens || "–",
+        j.reused_tokens ? j.reused_tokens + (j.reuse_source ? " " + j.reuse_source.replace("_ckpt", "") : "") : "–", j.gen_tokens,
+        j.ttft_ms != null ? (j.ttft_ms / 1000).toFixed(2) + " s" : "–", n(j.prefill_tps), n(j.decode_tps, 1), j.finish || "–"];
+      const tr = document.createElement("tr");
+      cells.forEach((v, i) => { const td = document.createElement("td"); td.textContent = v; if (i === 2 && j.status === "error") td.className = "bad"; tr.appendChild(td); });
+      return tr;
+    });
+    const tb = $("rows");
+    if (rows.length) { tb.innerHTML = ""; rows.forEach((r2) => tb.appendChild(r2)); }
+    $("err").textContent = "";
+  } catch (err) { $("dot").className = "dot bad"; $("err").textContent = "server unreachable (" + err.message + ")"; }
+}
+tick(); setInterval(tick, 2000);
+</script>
+</body>
+</html>

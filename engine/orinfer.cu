@@ -449,6 +449,8 @@ bool flag(int argc, char** argv, const char* k) {
 
 }  // namespace
 
+#include "serve.cuh"  // `serve` mode: resident engine behind serve/server.py
+
 int main(int argc, char** argv) {
     if (argc < 3) { fprintf(stderr, "usage: orinfer model.gguf run|bench ...\n"); return 1; }
     const char* model = argv[1];
@@ -458,6 +460,7 @@ int main(int argc, char** argv) {
     const bool nogpf = flag(argc, argv, "--nogprefetch");
     const int pf_kb = atoi(arg(argc, argv, "--pf-kb", "3072"));
     const int ctx = atoi(arg(argc, argv, "--ctx", "4096"));
+    if (mode == "serve") return serve::serve_main(argc, argv);
 
     if (mode == "gen" || mode == "chat") {
         // text in, streamed text out. gen: one prompt (-p TEXT or --prompt-file F; --raw = no chat format);

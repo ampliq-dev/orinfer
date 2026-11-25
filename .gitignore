@@ -1,5 +1,8 @@
 tools/llref/llbench
+tools/llref/lldump
+bench/matvec_bench
 *.nsys-rep
 *.sqlite
 *.orin
 build/
+__pycache__/

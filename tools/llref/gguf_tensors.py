@@ -1,5 +1,5 @@
 import sys, re, collections
-sys.path.insert(0, "/data/llama.cpp/gguf-py")
+sys.path.insert(0, "/data/deps/gguf-py")
 from gguf import GGUFReader
 r = GGUFReader(sys.argv[1])
 rows = []

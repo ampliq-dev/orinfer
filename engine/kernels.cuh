@@ -313,7 +313,7 @@ __global__ void __launch_bounds__(NW * 32) k_head(mv::FQ8<E> f, const int8_t* a,
 // quantized in the prologue; epilogue ctl[c][i] = x - tanh(f) x + tanh(g) msg
 template <int NW>
 __global__ void __launch_bounds__(NW * 32) k_ctrl_gf(mv::FQ8<CTRL_R> f, int c0, int nc, Scr s) {
-    constexpr int RPW = 8, AB = CTRL_R + CTRL_R / 8;
+    constexpr int RPW = 8, AB = 80;  // 64 + 8, padded to 16 B
     __shared__ __align__(16) int8_t act[4][AB];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int t = warp; t < nc * 2; t += NW) {  // 2 groups of 32 per controller

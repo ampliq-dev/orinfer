@@ -223,6 +223,7 @@ int main(int argc, char** argv) {
         const char* forcedir = arg(argc, argv, "--force");
         const char* logits_path = arg(argc, argv, "--logits");
         const int gen = atoi(arg(argc, argv, "--gen", "0"));
+        if (dumpdir) mkdir(dumpdir, 0775);
         Engine eng(model, std::max(ctx, n + gen + 16), dumpdir != nullptr);
         std::vector<std::vector<int>> forced(NSLOT);
         if (forcedir) {
@@ -265,7 +266,6 @@ int main(int argc, char** argv) {
                std::chrono::duration<double, std::milli>(t1 - t0).count() / (n + gen));
         if (lf) fclose(lf);
         if (dumpdir) {
-            mkdir(dumpdir, 0775);
             for (int sl = 0; sl < NSLOT; ++sl) {
                 FILE* f = fopen((std::string(dumpdir) + "/l_out-" + std::to_string(sl) + ".f32").c_str(), "wb");
                 fwrite(dump[sl].data(), 4, dump[sl].size(), f); fclose(f);

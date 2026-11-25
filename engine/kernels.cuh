@@ -136,10 +136,13 @@ __device__ __forceinline__ void depth_mix(const float* const* st, int S, const f
     }
 }
 
-// one step of a causal short convolution for channel c; st = slot state base + channel offset, layout [3][C_TOT]
-__device__ __forceinline__ float conv_step(float x, const float* w4, float* st, int c, float (&win)[4]) {
-    const float h0 = st[c], h1 = st[C_TOT + c], h2 = st[2 * C_TOT + c];
-    st[c] = h1; st[C_TOT + c] = h2; st[2 * C_TOT + c] = x;
+// one step of a causal short convolution for channel c. The history is a ring of 4 inputs per slot,
+// [4][C_TOT], entry (pos & 3) holds the input at pos: the step reads pos-1..pos-3 and writes pos, so blocks
+// that only read (write = false) never race with the one writer. st = slot base + channel offset.
+constexpr int CONV_RING = 4;
+__device__ __forceinline__ float conv_step(float x, const float* w4, float* st, int c, float (&win)[4], int pos, bool write = true) {
+    const float h0 = st[((pos - 3) & 3) * C_TOT + c], h1 = st[((pos - 2) & 3) * C_TOT + c], h2 = st[((pos - 1) & 3) * C_TOT + c];
+    if (write) st[(pos & 3) * C_TOT + c] = x;
     win[0] = x; win[1] = h2; win[2] = h1; win[3] = h0;  // window by lag
     return w4[c * 4 + 0] * h0 + w4[c * 4 + 1] * h1 + w4[c * 4 + 2] * h2 + w4[c * 4 + 3] * x;
 }
@@ -164,7 +167,7 @@ struct Scr {
     int8_t *actD; float *dn; // [8] q8_1 FF, [8][E]
     int8_t *actH; float *resnorm; float *logits;
     float *dump;    // [NSLOT][E] l_out per slot (debug) or nullptr
-    float *conv;    // [NSLOT][3][C_TOT]
+    float *conv;    // [NSLOT][CONV_RING][C_TOT]
     int *pos, *tok, *pred;
     int *forced;    // [NSLOT][8] or nullptr
     float *bmax; int *bidx;  // argmax partials
@@ -193,7 +196,8 @@ __device__ void finish_ffn(const Scr& s, const float* conv_w, int slot) {
     float w8[TOPK];
 #pragma unroll
     for (int e = 0; e < TOPK; ++e) w8[e] = s.wts[e];
-    float* st = s.conv + (size_t) slot * 3 * C_TOT + 2 * KVD + E;
+    float* st = s.conv + (size_t) slot * CONV_RING * C_TOT + 2 * KVD + E;
+    const int pos = *s.pos;
 #pragma unroll
     for (int k = 0; k < 3; ++k) {
         const int i = threadIdx.x + GT * k;
@@ -201,7 +205,7 @@ __device__ void finish_ffn(const Scr& s, const float* conv_w, int slot) {
 #pragma unroll
         for (int e = 0; e < TOPK; ++e) a += w8[e] * s.dn[e * E + i];
         float win[4];
-        const float o = conv_step(a, conv_w, st, i, win);
+        const float o = conv_step(a, conv_w, st, i, win, pos);
         y[k] = s.ffn_inp[i] + (a + o) * rsqrtf(5.f);
     }
     store3(s.cur, y);
@@ -260,16 +264,22 @@ __global__ void __launch_bounds__(GT) k_glue_a(Scr s, GlueA g) {
         depth_mix<4>(bank, 1, bo, g.msg_query, m, sh);
 #pragma unroll
         for (int j = 0; j < 4; ++j) store3(s.msg + j * E, m[j]);
+        float x[3][3], ss[6];
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
-            float x[3], mm[3];
 #pragma unroll
-            for (int k = 0; k < 3; ++k) { x[k] = in[g.swa ? 0 : j][k]; mm[k] = m[j][k]; }
-            store3(s.in4 + j * E, x);
-            rms3(x, sh); rms3(mm, sh);
+            for (int k = 0; k < 3; ++k) x[j][k] = in[g.swa ? 0 : j][k];
+            store3(s.in4 + j * E, x[j]);
+            ss[j] = x[j][0] * x[j][0] + x[j][1] * x[j][1] + x[j][2] * x[j][2];
+            ss[3 + j] = m[j][0] * m[j][0] + m[j][1] * m[j][1] + m[j][2] * m[j][2];
+        }
+        bsum<6>(ss, sh);
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const float rx = rsqrtf(ss[j] / E + EPS), rm = rsqrtf(ss[3 + j] / E + EPS);
             int8_t* a = s.actC + j * ACT_C;
 #pragma unroll
-            for (int k = 0; k < 3; ++k) { q8_store(a, 2 * E, k, x[k]); q8_store(a, 2 * E, k + 3, mm[k]); }
+            for (int k = 0; k < 3; ++k) { q8_store(a, 2 * E, k, x[j][k] * rx); q8_store(a, 2 * E, k + 3, m[j][k] * rm); }
         }
     } else {
         const int nin = g.swa ? 1 : 3;
@@ -370,16 +380,21 @@ __global__ void __launch_bounds__(NW * 32) k_ctrl_gf(mv::FQ8<CTRL_R> f, int c0, 
     if (!last) return;
     __threadfence();
     static_assert(NW * 32 == GT, "last block runs the GT-thread glue helpers");
-    __shared__ float sh[25];
+    __shared__ float sh[25 * 3];
     const float* ws[3] = {w0, w1, w2};
+    float x[3][3], ss[3] = {0.f, 0.f, 0.f};
     for (int j = 0; j < nc; ++j) {
-        const int cc = c0 + j;
-        float x[3];
 #pragma unroll
-        for (int k = 0; k < 3; ++k) x[k] = __ldcg(s.ctl + cc * E + threadIdx.x + GT * k);
-        rms3(x, sh, ws[j]);
-        if (c0 == 3) { store3(s.xf, x); q8_store3(s.actX, x); }
-        else q8_store3(s.actA + j * ACT_E, x);
+        for (int k = 0; k < 3; ++k) { x[j][k] = __ldcg(s.ctl + (c0 + j) * E + threadIdx.x + GT * k); ss[j] += x[j][k] * x[j][k]; }
+    }
+    bsum<3>(ss, sh);  // all controllers in one block reduction
+    for (int j = 0; j < nc; ++j) {
+        const float r = rsqrtf(ss[j] / E + EPS);
+        float y[3];
+#pragma unroll
+        for (int k = 0; k < 3; ++k) y[k] = x[j][k] * r * ws[j][threadIdx.x + GT * k];
+        if (c0 == 3) { store3(s.xf, y); q8_store3(s.actX, y); }
+        else q8_store3(s.actA + j * ACT_E, y);
     }
     if (threadIdx.x == 0) s.ticket[2] = 0;
 }
@@ -496,94 +511,93 @@ struct AttnL {
     int swa, slot, kconv, vconv, v_off;  // cat offsets
 };
 
-// after the concat projection: Q/R clip (+tau), K/V short conv (+dynamic taps), K clip, V rms -> KV cache
-__global__ void __launch_bounds__(GT) k_glue_b(Scr s, AttnL a) {
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int pos = *s.pos;
-    const float tau = a.swa ? 1.f : 1.f + LOG_ALPHA * logf(fmaxf(1.f, (pos + 1.f) / LOG_FLOOR));
-    {   // Q head = warp
-        const int h = warp;
-        float4 q = reinterpret_cast<const float4*>(s.proj + CAT_Q + h * HD)[lane];
-        const float4 cs = reinterpret_cast<const float4*>(a.q_clip + h * HD)[lane];
-        q.x *= cs.x; q.y *= cs.y; q.z *= cs.z; q.w *= cs.w;
-        const float n = sqrtf(warp_sum(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w));
-        const float f = QK_CLIP / fmaxf(n, QK_CLIP) * tau;
-        q.x *= f; q.y *= f; q.z *= f; q.w *= f;
-        reinterpret_cast<float4*>(s.qf + h * HD)[lane] = q;
-        // R head = warp, 16 lanes
-        float r = lane < NREL ? s.proj[CAT_R + h * NREL + lane] * a.rel_clip[h * NREL + lane] : 0.f;
-        const float rn = sqrtf(warp_sum(r * r));
-        r = r * (REL_CLIP / fmaxf(rn, REL_CLIP)) * tau;
-        if (lane < NREL) s.rf[h * NREL + lane] = r;
-        if (lane == 0) s.sinks[h] = s.proj[CAT_S + h];
-    }
-    const int kslot = a.swa ? pos % NSWA : pos;
-    float* st = s.conv + (size_t) a.slot * 3 * C_TOT;
-    if (warp < 2 * HKV) {
-        const bool isv = warp >= HKV;
-        const int hd = isv ? warp - HKV : warp;
-        const int base = isv ? a.v_off : CAT_K;
-        const float* w4 = isv ? a.v_conv : a.k_conv;
-        float* sst = st + (isv ? KVD : 0);
-        float dyn[4] = {0.f, 0.f, 0.f, 0.f};
-        if (!a.swa) {
-            const int dp = isv ? a.vconv : a.kconv;
-#pragma unroll
-            for (int l = 0; l < 4; ++l) dyn[l] = s.proj[dp + hd * 4 + l];
-        }
-        float v[4];
-        float ss = 0.f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int c = hd * HD + lane * 4 + i;
-            const float x = s.proj[base + c];
-            float win[4];
-            float o = conv_step(x, w4, sst, c, win);
-            if (!a.swa) o += win[0] * dyn[0] + win[1] * dyn[1] + win[2] * dyn[2] + win[3] * dyn[3];
-            v[i] = (x + o) * (a.swa ? rsqrtf(5.f) : (1.f / 3.f));
-            ss += v[i] * v[i];
-        }
-        ss = warp_sum(ss);
-        float f;
-        if (!isv) f = QK_CLIP / fmaxf(sqrtf(ss), QK_CLIP);
-        else f = rsqrtf(ss / HD + EPS);
-        half* dst = (isv ? a.V : a.K) + (size_t) kslot * KVD + hd * HD + lane * 4;
-        reinterpret_cast<half2*>(dst)[0] = __floats2half2_rn(v[0] * f, v[1] * f);
-        reinterpret_cast<half2*>(dst)[1] = __floats2half2_rn(v[2] * f, v[3] * f);
-    }
-}
-
-// split-K decode attention: block = (kv head, split); 3 query heads per kv head; bias = R.table[dist] - sink
+// Decode attention, fused with the projection epilogue. Block = (kv head, split), 4 warps.
+// Prologue (every block): warps 0-2 build query head kvh*3+w (clip, tau, 1/sqrt(d)) and its R row and sink;
+// warp 3 builds the current K (short conv + dynamic taps, clip) and V (short conv, rms) of this kv head.
+// Split 0 also writes K/V to the cache and the conv inputs to the ring. Cached keys [first, pos) are
+// split across blocks; split 0 warp 0 adds the current key from shared memory.
+// bias(i, j) = R_i . table[min(i - j, EXT)] - sink_i; zero sink logit in the final merge.
 __global__ void __launch_bounds__(128) k_attn(Scr s, AttnL a) {
     const int kvh = blockIdx.x, sp = blockIdx.y;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int pos = *s.pos;
-    const int first = a.swa ? max(0, pos - (NSWA - 1)) : 0;
-    const int n = pos + 1 - first;
-    const int chunk = (n + NSPLIT - 1) / NSPLIT;
-    const int j0 = first + sp * chunk, j1 = min(j0 + chunk, pos + 1);
+    __shared__ __align__(16) float sq[3][HD], skc[HD], svc[HD];
+    __shared__ float sr[3][NREL], ssk[3];
     const float scale = rsqrtf((float) HD);
+    if (warp < 3) {
+        const float tau = a.swa ? 1.f : 1.f + LOG_ALPHA * logf(fmaxf(1.f, (pos + 1.f) / LOG_FLOOR));
+        const int h = kvh * 3 + warp;
+        float4 q = reinterpret_cast<const float4*>(s.proj + CAT_Q + h * HD)[lane];
+        const float4 cs = reinterpret_cast<const float4*>(a.q_clip + h * HD)[lane];
+        q.x *= cs.x; q.y *= cs.y; q.z *= cs.z; q.w *= cs.w;
+        const float n = sqrtf(warp_sum(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w));
+        const float f = QK_CLIP / fmaxf(n, QK_CLIP) * tau * scale;
+        q.x *= f; q.y *= f; q.z *= f; q.w *= f;
+        reinterpret_cast<float4*>(sq[warp])[lane] = q;
+        float r = lane < NREL ? s.proj[CAT_R + h * NREL + lane] * a.rel_clip[h * NREL + lane] : 0.f;
+        const float rn = sqrtf(warp_sum(r * r));
+        r = r * (REL_CLIP / fmaxf(rn, REL_CLIP)) * tau;
+        if (lane < NREL) sr[warp][lane] = r;
+        if (lane == 0) ssk[warp] = s.proj[CAT_S + h];
+    } else {
+        const int kslot = a.swa ? pos % NSWA : pos;
+        float* st = s.conv + (size_t) a.slot * CONV_RING * C_TOT;
+        const bool wr = sp == 0;
+#pragma unroll
+        for (int isv = 0; isv < 2; ++isv) {
+            const int base = isv ? a.v_off : CAT_K;
+            const float* w4 = isv ? a.v_conv : a.k_conv;
+            float* sst = st + (isv ? KVD : 0);
+            float dyn[4] = {0.f, 0.f, 0.f, 0.f};
+            if (!a.swa) {
+                const int dp = isv ? a.vconv : a.kconv;
+#pragma unroll
+                for (int l = 0; l < 4; ++l) dyn[l] = s.proj[dp + kvh * 4 + l];
+            }
+            float v[4], ss = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int c = kvh * HD + lane * 4 + i;
+                const float x = s.proj[base + c];
+                float win[4];
+                float o = conv_step(x, w4, sst, c, win, pos, wr);
+                if (!a.swa) o += win[0] * dyn[0] + win[1] * dyn[1] + win[2] * dyn[2] + win[3] * dyn[3];
+                v[i] = (x + o) * (a.swa ? rsqrtf(5.f) : (1.f / 3.f));
+                ss += v[i] * v[i];
+            }
+            ss = warp_sum(ss);
+            const float f = isv ? rsqrtf(ss / HD + EPS) : QK_CLIP / fmaxf(sqrtf(ss), QK_CLIP);
+            // the cache holds F16; use the F16-rounded value for the current key too (as a later read would)
+            const half2 h01 = __floats2half2_rn(v[0] * f, v[1] * f), h23 = __floats2half2_rn(v[2] * f, v[3] * f);
+            float* dsm = isv ? svc : skc;
+            const float2 f01 = __half22float2(h01), f23 = __half22float2(h23);
+            dsm[lane * 4 + 0] = f01.x; dsm[lane * 4 + 1] = f01.y; dsm[lane * 4 + 2] = f23.x; dsm[lane * 4 + 3] = f23.y;
+            if (wr) {
+                half2* dst = reinterpret_cast<half2*>((isv ? a.V : a.K) + (size_t) kslot * KVD + kvh * HD + lane * 4);
+                dst[0] = h01; dst[1] = h23;
+            }
+        }
+    }
+    __syncthreads();
+    const int first = a.swa ? max(0, pos - (NSWA - 1)) : 0;
+    const int n = pos - first;  // cached keys
+    const int chunk = (n + NSPLIT - 1) / NSPLIT;
+    const int j0 = first + sp * chunk, j1 = min(j0 + chunk, pos);
     float q[3][4], R[3], sink[3];
 #pragma unroll
     for (int h = 0; h < 3; ++h) {
-        const float4 qv = reinterpret_cast<const float4*>(s.qf + (kvh * 3 + h) * HD)[lane];
-        q[h][0] = qv.x * scale; q[h][1] = qv.y * scale; q[h][2] = qv.z * scale; q[h][3] = qv.w * scale;
-        R[h] = lane < NREL ? s.rf[(kvh * 3 + h) * NREL + lane] : 0.f;
-        sink[h] = s.sinks[kvh * 3 + h];
+        const float4 qv = reinterpret_cast<const float4*>(sq[h])[lane];
+        q[h][0] = qv.x; q[h][1] = qv.y; q[h][2] = qv.z; q[h][3] = qv.w;
+        R[h] = lane < NREL ? sr[h][lane] : 0.f;
+        sink[h] = ssk[h];
     }
     float m[3] = {-INFINITY, -INFINITY, -INFINITY}, l[3] = {0.f, 0.f, 0.f}, acc[3][4] = {};
-    for (int j = j0 + warp; j < j1; j += 4) {
-        const int slot = a.swa ? j % NSWA : j;
-        const half2* kp = reinterpret_cast<const half2*>(a.K + (size_t) slot * KVD + kvh * HD + lane * 4);
-        const float2 k01 = __half22float2(kp[0]), k23 = __half22float2(kp[1]);
-        const int dist = min(pos - j, EXT);
+    auto visit_key = [&](float2 k01, float2 k23, float2 v01, float2 v23, int dist) {
         const float t = lane < NREL ? a.table[dist * NREL + lane] : 0.f;
         float sc[3];
 #pragma unroll
         for (int h = 0; h < 3; ++h)
             sc[h] = warp_sum(q[h][0] * k01.x + q[h][1] * k01.y + q[h][2] * k23.x + q[h][3] * k23.y + R[h] * t) - sink[h];
-        const half2* vp = reinterpret_cast<const half2*>(a.V + (size_t) slot * KVD + kvh * HD + lane * 4);
-        const float2 v01 = __half22float2(vp[0]), v23 = __half22float2(vp[1]);
 #pragma unroll
         for (int h = 0; h < 3; ++h) {
             const float mn = fmaxf(m[h], sc[h]);
@@ -593,6 +607,16 @@ __global__ void __launch_bounds__(128) k_attn(Scr s, AttnL a) {
             acc[h][2] = acc[h][2] * corr + p * v23.x; acc[h][3] = acc[h][3] * corr + p * v23.y;
             m[h] = mn;
         }
+    };
+    if (sp == 0 && warp == 0) {
+        const float4 kv = reinterpret_cast<const float4*>(skc)[lane], vv = reinterpret_cast<const float4*>(svc)[lane];
+        visit_key(make_float2(kv.x, kv.y), make_float2(kv.z, kv.w), make_float2(vv.x, vv.y), make_float2(vv.z, vv.w), 0);
+    }
+    for (int j = j0 + warp; j < j1; j += 4) {
+        const int slot = a.swa ? j % NSWA : j;
+        const half2* kp = reinterpret_cast<const half2*>(a.K + (size_t) slot * KVD + kvh * HD + lane * 4);
+        const half2* vp = reinterpret_cast<const half2*>(a.V + (size_t) slot * KVD + kvh * HD + lane * 4);
+        visit_key(__half22float2(kp[0]), __half22float2(kp[1]), __half22float2(vp[0]), __half22float2(vp[1]), min(pos - j, EXT));
     }
     __shared__ float sm[4][3], sl[4][3], sa[4][3][HD];
     if (lane == 0) {
@@ -670,13 +694,14 @@ struct GlueC {
 __global__ void __launch_bounds__(GT) k_glue_c(Scr s, GlueC g) {
     __shared__ float sh[25 * 5];
     float c[3];
-    float* st = s.conv + (size_t) g.slot * 3 * C_TOT + 2 * KVD;
+    float* st = s.conv + (size_t) g.slot * CONV_RING * C_TOT + 2 * KVD;
+    const int pos = *s.pos;
 #pragma unroll
     for (int k = 0; k < 3; ++k) {
         const int i = threadIdx.x + GT * k;
         const float x = s.oout[i];
         float win[4];
-        const float o = conv_step(x, g.post_conv_w, st, i, win);
+        const float o = conv_step(x, g.post_conv_w, st, i, win, pos);
         const float att = (x + o) * rsqrtf(5.f);
         c[k] = g.push ? att : s.inpsa[i] + att;
     }

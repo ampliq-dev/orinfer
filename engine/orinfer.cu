@@ -5,7 +5,10 @@
 #include "kernels.cuh"
 #include "model.h"
 
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cstring>
@@ -68,10 +71,10 @@ struct Engine {
         const Visit& v = visits[vi];
         const Layer& L = m.L[v.il];
         if (vi > 0) {
-            add(s.conv + (size_t) visits[vi - 1].slot * 3 * C_TOT, (size_t) 3 * C_TOT * 4);
+            add(s.conv + (size_t) visits[vi - 1].slot * CONV_RING * C_TOT, (size_t) CONV_RING * C_TOT * 4);
             add(m.L[visits[vi - 1].il].ffn_post_conv, E * 16);
         }
-        add(s.conv + (size_t) v.slot * 3 * C_TOT, (size_t) 3 * C_TOT * 4);
+        add(s.conv + (size_t) v.slot * CONV_RING * C_TOT, (size_t) CONV_RING * C_TOT * 4);
         add(s.nb, 6 * E * 4); add(s.po, 2 * E * 4);
         add(L.attn_res_query, (is_swa(v.il) ? 1 : 3) * E * 4);
         if (is_swa(v.il)) add(L.attn_norm, E * 4); else { add(L.q_norm, E * 4); add(L.k_norm, E * 4); add(L.v_norm, E * 4); }
@@ -103,7 +106,7 @@ struct Engine {
         s.actD = dalloc<int8_t>(TOPK * ACT_D); s.dn = dalloc<float>(TOPK * E);
         s.actH = dalloc<int8_t>(ACT_E); s.resnorm = dalloc<float>(E); s.logits = dalloc<float>(VOCAB_ROWS);
         s.dump = dump ? dalloc<float>((size_t) NSLOT * E) : nullptr;
-        s.conv = dalloc<float>((size_t) NSLOT * 3 * C_TOT);
+        s.conv = dalloc<float>((size_t) NSLOT * CONV_RING * C_TOT);
         s.pos = dalloc<int>(1); s.tok = dalloc<int>(1); s.pred = dalloc<int>(1);
         s.forced = nullptr;
         s.bmax = dalloc<float>(AM_BLOCKS); s.bidx = dalloc<int>(AM_BLOCKS);
@@ -123,7 +126,7 @@ struct Engine {
 
     void reset() {
         CK(cudaMemset(s.pos, 0, 4));
-        CK(cudaMemset(s.conv, 0, (size_t) NSLOT * 3 * C_TOT * 4));
+        CK(cudaMemset(s.conv, 0, (size_t) NSLOT * CONV_RING * C_TOT * 4));
         CK(cudaMemset(s.ticket, 0, 64));
     }
 
@@ -186,7 +189,6 @@ struct Engine {
             }
             AttnL al{K[v.slot], V[v.slot], L.rel_bias, L.q_clip, L.rel_clip, L.k_conv, L.v_conv, swa, v.slot, cl.kconv, cl.vconv, cl.v};
             fork_pf(pf_q8(L.o, QD));
-            k_glue_b<<<1, GT, 0, st>>>(s, al);
             k_attn<<<dim3(HKV, NSPLIT), 128, 0, st>>>(s, al);
             join();
             {
@@ -355,6 +357,11 @@ int main(int argc, char** argv) {
         const int tg = atoi(arg(argc, argv, "--tg", "128"));
         const int depth = atoi(arg(argc, argv, "--depth", "0"));
         const int reps = atoi(arg(argc, argv, "--reps", "3"));
+        // --lock FILE: hold it shared while loading / filling the context, exclusive only while timing
+        const char* lockp = arg(argc, argv, "--lock");
+        const int lfd = lockp ? open(lockp, O_RDONLY) : -1;
+        auto lock = [&](int how) { if (lfd >= 0) flock(lfd, LOCK_UN), flock(lfd, how); };
+        lock(LOCK_SH);
         Engine eng(model, std::max(ctx, depth + tg + 16), false);
         eng.prefetch = !nopf; eng.gprefetch = !nogpf; eng.pf_bytes = (size_t) pf_kb << 10;
         if (!eager) eng.capture();
@@ -364,10 +371,12 @@ int main(int argc, char** argv) {
             CK(cudaMemcpy(eng.s.tok, &tok0, 4, cudaMemcpyHostToDevice));
             for (int i = 0; i < depth; ++i) eng.step(eager);  // fill context (greedy tokens)
             CK(cudaStreamSynchronize(eng.st));
+            lock(LOCK_EX);
             auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; i < tg; ++i) eng.step(eager);
             CK(cudaStreamSynchronize(eng.st));
             auto t1 = std::chrono::steady_clock::now();
+            lock(LOCK_SH);
             const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             if (r == 0) { printf("warmup: %.2f ms/token\n", ms / tg); continue; }
             printf("tg%d @ depth %d: %.2f ms/token = %.2f tok/s\n", tg, depth, ms / tg, 1000.0 * tg / ms);

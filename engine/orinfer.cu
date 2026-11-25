@@ -3,6 +3,7 @@
 //   orinfer <model.gguf> run   --tokens f.i32 --n N [--dump dir] [--force dumpdir] [--logits out.f32] [--gen G] [--eager]
 //   orinfer <model.gguf> bench [--tg 128] [--depth D] [--reps 3] [--eager]
 #include "kernels.cuh"
+#include "prefill.cuh"
 #include "model.h"
 
 #include <fcntl.h>
@@ -115,7 +116,7 @@ struct Engine {
         size_t kvb = 0;
         for (int sl = 0; sl < NSLOT; ++sl) {
             const int il = sl < NPHYS ? sl : CORE0 + (sl - NPHYS) % (CORE1 - CORE0);
-            const size_t cap = is_swa(il) ? NSWA : (size_t) max_ctx;
+            const size_t cap = is_swa(il) ? SWA_RING : (size_t) max_ctx;
             K[sl] = dalloc<half>(cap * KVD); V[sl] = dalloc<half>(cap * KVD);
             kvb += 2 * cap * KVD * 2;
         }
@@ -243,6 +244,156 @@ struct Engine {
         CK(cudaGraphDestroy(g));
     }
 
+
+    // ------------------------------------------------------------------ prefill (chunk) path
+    pf::Pre P{};
+    int pf_tmax = 0, pf_tlog = 0;
+    int* d_pftoks = nullptr;
+
+    void alloc_prefill(int tmax, int tlog, bool dump) {
+        using namespace pf;
+        pf_tmax = tmax; pf_tlog = tlog;
+        const size_t T = tmax, TE = T * E;
+        P.cur = dalloc<float>(TE); P.inpsa = dalloc<float>(TE); P.ffn_inp = dalloc<float>(TE); P.prelude = dalloc<float>(TE);
+        P.nb = dalloc<float>(6 * TE); P.po = dalloc<float>(2 * TE);
+        P.in4 = dalloc<float>(4 * TE); P.msg = dalloc<float>(4 * TE); P.ctl = dalloc<float>(4 * TE);
+        P.xh = dalloc<half>(3 * TE); P.ch = dalloc<half>(4 * T * 2 * E);
+        P.cd = dalloc<float>(T * 256); P.cdh = dalloc<half>(T * 256); P.gf = dalloc<float>(T * 4 * 2 * E);
+        P.Y = dalloc<float>(T * YLD); P.q = dalloc<float>(T * QD); P.r = dalloc<float>(T * H * NREL); P.sk = dalloc<float>(T * H);
+        P.oh = dalloc<half>(T * QD); P.oo = dalloc<float>(TE); P.xf = dalloc<float>(TE); P.xhf = dalloc<half>(TE);
+        P.ids = dalloc<int>(T * TOPK); P.wts = dalloc<float>(T * TOPK);
+        P.perm = dalloc<int>(T * TOPK); P.pidx = dalloc<int>(T * TOPK); P.jobs = dalloc<int4>(T * TOPK / BN + NEXP + 1); P.njobs = dalloc<int>(1);
+        P.act = dalloc<half>(T * TOPK * FF); P.dout = dalloc<float>(T * TOPK * E); P.yraw = dalloc<float>(TE);
+        P.rh = dalloc<half>((size_t) tlog * E); P.resnorm = dalloc<float>((size_t) tlog * E);
+        P.logits = dalloc<float>((size_t) tlog * VOCAB);
+        P.dump = dump ? dalloc<float>((size_t) NSLOT * TE) : nullptr;
+        P.forced = nullptr;
+        d_pftoks = dalloc<int>(T);
+        P.toks = d_pftoks;
+        for (auto f : {(const void*) pf::k_gemm<pf::FMT_Q8, E>, (const void*) pf::k_gemm<pf::FMT_Q8, QD>, (const void*) pf::k_gemm<pf::FMT_Q8, 2 * E>,
+                       (const void*) pf::k_gemm<pf::FMT_Q8, CTRL_R>, (const void*) pf::k_gemm<pf::FMT_Q4K, E>, (const void*) pf::k_gemm<pf::FMT_Q50, FF>})
+            CK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::GEMM_SMEM));
+        printf("prefill scratch for chunks of %d tokens (%d logit rows)\n", tmax, tlog);
+    }
+
+    template <int FMT, int K>
+    void gemm(pf::GemmP g, int gx) {
+        dim3 grid(gx, (g.M + pf::BM - 1) / pf::BM);
+        pf::k_gemm<FMT, K><<<grid, pf::GT_, pf::GEMM_SMEM, st>>>(g);
+    }
+    void gemm_q8_dense(const Q8M& w, int K, long row0, int M, const half* X, int ldx, int T, float* Y, int ldy, int epi = pf::EPI_F32) {
+        pf::GemmP g{};
+        g.p0 = w.codes; g.p1 = w.scales; g.row0 = row0; g.M = M; g.X = X; g.ldx = ldx; g.T = T; g.Y = Y; g.ldy = ldy; g.epi = epi;
+        const int gx = (T + pf::BN - 1) / pf::BN;
+        if (K == E) gemm<pf::FMT_Q8, E>(g, gx);
+        else if (K == QD) gemm<pf::FMT_Q8, QD>(g, gx);
+        else if (K == 2 * E) gemm<pf::FMT_Q8, 2 * E>(g, gx);
+        else if (K == CTRL_R) gemm<pf::FMT_Q8, CTRL_R>(g, gx);
+        else { fprintf(stderr, "bad K\n"); exit(1); }
+    }
+
+    // one chunk of T tokens at positions pos0.. (tokens already in d_pftoks); logits for rows t >= tl_first
+    void prefill_chunk(int T, int pos0, int tl_first) {
+        using namespace pf;
+        P.T = T; P.pos0 = pos0;
+        const long TE = (long) T * E;
+        for (size_t vi = 0; vi < visits.size(); ++vi) {
+            const Visit& v = visits[vi];
+            const Layer& L = m.L[v.il];
+            const bool swa = is_swa(v.il), looped = v.pass > 0;
+            std::vector<int> bl; int push;
+            blocks_for(v, bl, push);
+            PGlueA ga{};
+            if (vi > 0) { ga.prev = 1; ga.prev_conv_w = m.L[visits[vi - 1].il].ffn_post_conv; ga.prev_slot = visits[vi - 1].slot; }
+            ga.embed = vi == 0; ga.tok_embd = m.tok_embd; ga.tok_norm = m.tok_norm;
+            ga.save_prelude = v.ip == CORE0 && v.pass == 0;
+            ga.pass_reset = v.ip == CORE0 && v.pass > 0; ga.po_idx = v.pass > 0 ? v.pass - 1 : 0;
+            ga.push = push;
+            ga.nblk = (int) bl.size();
+            for (int i = 0; i < ga.nblk; ++i) ga.blk[i] = bl[i];
+            ga.query = L.attn_res_query; ga.nq = v.il == 0 ? 0 : (swa ? 1 : 3);
+            ga.swa = swa; ga.looped = looped;
+            if (looped) { ga.bank_blk = B12 + v.pass - 1; ga.bank_po = v.pass - 1; ga.msg_query = L.msg_query; }
+            if (swa) ga.norm_w[0] = ga.norm_w[1] = ga.norm_w[2] = L.attn_norm;
+            else { ga.norm_w[0] = L.q_norm; ga.norm_w[1] = L.k_norm; ga.norm_w[2] = L.v_norm; }
+            ga.slot = v.slot;
+            k_pf_glue_a<<<T, GT, 0, st>>>(P, s.conv, ga);
+            if (vi > 0) k_ring<<<dim3(8, 3), 256, 0, st>>>(s.conv, visits[vi - 1].slot, pos0, T, 2 * KVD + E, E, P.yraw, E, 0, 0, nullptr, 0);
+            if (looped) {
+                for (int j = 0; j < 3; ++j)
+                    gemm_q8_dense(L.ctrl_down, 2 * E, j * CTRL_R, CTRL_R, P.ch + (long) j * T * 2 * E, 2 * E, T, P.cd + j * CTRL_R, 256);
+                k_pf_cvt<<<64, 256, 0, st>>>(P.cd, P.cdh, T * 256);
+                for (int j = 0; j < 3; ++j)
+                    gemm_q8_dense(L.ctrl_gf, CTRL_R, (long) j * 2 * E, 2 * E, P.cdh + j * CTRL_R, 256, T, P.gf + (long) j * 2 * E, 4 * 2 * E);
+                k_pf_ctrl<<<T, GT, 0, st>>>(P, 0, 3, ga.norm_w[0], ga.norm_w[1], ga.norm_w[2]);
+            }
+            const CatLayout cl = cat_layout(v.il);
+            const bool same = swa && !looped;
+            const half* x0 = P.xh; const half* x1 = same ? P.xh : P.xh + TE; const half* x2 = same ? P.xh : P.xh + 2 * TE;
+            gemm_q8_dense(L.cat, E, 0, CAT_SEG0, x0, E, T, P.Y, YLD);
+            gemm_q8_dense(L.cat, E, CAT_SEG0, cl.v - CAT_SEG0, x1, E, T, P.Y + CAT_SEG0, YLD);
+            gemm_q8_dense(L.cat, E, cl.v, cl.rows - cl.v, x2, E, T, P.Y + cl.v, YLD);
+            PAttnL al{K[v.slot], V[v.slot], L.q_clip, L.rel_clip, L.k_conv, L.v_conv, swa, v.slot, cl.kconv, cl.vconv, cl.v};
+            k_pf_qkv<<<T, GT, 0, st>>>(P, s.conv, al);
+            k_ring<<<dim3(8, 3), 256, 0, st>>>(s.conv, v.slot, pos0, T, 0, KVD, P.Y + CAT_K, YLD, KVD, KVD, P.Y + cl.v, YLD);
+            k_pf_attn<<<dim3(HKV, (T + AQ - 1) / AQ), 256, 0, st>>>(P, K[v.slot], V[v.slot], L.rel_bias, swa);
+            gemm_q8_dense(L.o, QD, 0, E, P.oh, QD, T, P.oo, E);
+            PGlueC gc{};
+            gc.post_conv_w = L.attn_post_conv; gc.slot = v.slot; gc.push = push >= 0;
+            std::vector<int> fb = bl; if (push >= 0) fb.push_back(push);
+            gc.nblk = (int) fb.size();
+            for (int i = 0; i < gc.nblk; ++i) gc.blk[i] = fb[i];
+            gc.query = L.ffn_res_query; gc.ffn_norm = L.ffn_norm; gc.looped = looped;
+            k_pf_glue_c<<<T, GT, 0, st>>>(P, s.conv, gc);
+            k_ring<<<dim3(8, 3), 256, 0, st>>>(s.conv, v.slot, pos0, T, 2 * KVD, E, P.oo, E, 0, 0, nullptr, 0);
+            if (looped) {
+                gemm_q8_dense(L.ctrl_down, 2 * E, 3 * CTRL_R, CTRL_R, P.ch + 3L * T * 2 * E, 2 * E, T, P.cd + 3 * CTRL_R, 256);
+                k_pf_cvt<<<64, 256, 0, st>>>(P.cd, P.cdh, T * 256);
+                gemm_q8_dense(L.ctrl_gf, CTRL_R, 3L * 2 * E, 2 * E, P.cdh + 3 * CTRL_R, 256, T, P.gf, 4 * 2 * E);
+                k_pf_ctrl<<<T, GT, 0, st>>>(P, 3, 1, L.ffn_norm, nullptr, nullptr);
+            }
+            k_pf_router<<<T, 256, 0, st>>>(P, L.router, L.exp_b, v.slot);
+            k_pf_group<<<1, NEXP, 0, st>>>(P);
+            const int maxjobs = T * TOPK / BN + NEXP;
+            {
+                GemmP g{};
+                g.p0 = L.gu.qs; g.p1 = L.gu.meta; g.M = 2 * FF; g.X = P.xhf; g.ldx = E; g.gather = P.perm;
+                g.act = P.act; g.jobs = P.jobs; g.njobs = P.njobs; g.rows_per_exp = 2 * FF; g.epi = EPI_SITU;
+                gemm<FMT_Q4K, E>(g, maxjobs);
+                GemmP d{};
+                d.p0 = L.dn.qs; d.p1 = L.dn.qh; d.p2 = L.dn.d; d.M = E; d.X = P.act; d.ldx = FF;
+                d.Y = P.dout; d.ldy = E; d.jobs = P.jobs; d.njobs = P.njobs; d.rows_per_exp = E; d.epi = EPI_F32;
+                gemm<FMT_Q50, FF>(d, maxjobs);
+            }
+            k_pf_combine<<<T, GT, 0, st>>>(P);
+        }
+        PFinal fin{};
+        fin.prev_conv_w = m.L[visits.back().il].ffn_post_conv; fin.prev_slot = visits.back().slot;
+        fin.blk[0] = B0; fin.blk[1] = B6; fin.blk[2] = B12 + 2; fin.blk[3] = B18;
+        fin.query = m.out_res_query; fin.norm = m.out_norm; fin.t_first = tl_first;
+        k_pf_final<<<T - tl_first, GT, 0, st>>>(P, s.conv, fin);
+        k_ring<<<dim3(8, 3), 256, 0, st>>>(s.conv, visits.back().slot, pos0, T, 2 * KVD + E, E, P.yraw, E, 0, 0, nullptr, 0);
+        gemm_q8_dense(m.head, E, 0, VOCAB_ROWS, P.rh, E, T - tl_first, P.logits, VOCAB, EPI_SOFTCAP);
+        CK(cudaGetLastError());
+    }
+
+    // prompt of n tokens from host memory at position pos0 in chunks of `chunk`; if lg != nullptr all
+    // prompt logits are copied there ([n][VOCAB]); afterwards s.pos = pos0 + n, s.tok = s.pred = argmax(last)
+    void prefill(const int* toks, int n, int pos0, int chunk, float* lg) {
+        for (int c0 = 0; c0 < n; c0 += chunk) {
+            const int T = std::min(chunk, n - c0);
+            CK(cudaMemcpyAsync(d_pftoks, toks + c0, T * 4, cudaMemcpyHostToDevice, st));
+            const int tl_first = lg ? 0 : T - 1;
+            prefill_chunk(T, pos0 + c0, tl_first);
+            if (lg) CK(cudaMemcpyAsync(lg + (size_t) c0 * VOCAB, P.logits, (size_t) T * VOCAB * 4, cudaMemcpyDeviceToHost, st));
+            if (c0 + T >= n) CK(cudaMemcpyAsync(s.logits, P.logits + (size_t) (T - 1 - tl_first) * VOCAB, VOCAB * 4, cudaMemcpyDeviceToDevice, st));
+        }
+        const int pn = pos0 + n;
+        CK(cudaMemcpyAsync(s.pos, &pn, 4, cudaMemcpyHostToDevice, st));
+        k_argmax<<<AM_BLOCKS, 256, 0, st>>>(s, 0);
+        CK(cudaStreamSynchronize(st));
+    }
+
     void step(bool eager) {
         if (eager || !graph) enqueue_token();
         else CK(cudaGraphLaunch(graph, st));
@@ -297,6 +448,45 @@ int main(int argc, char** argv) {
         eng.prefetch = !nopf; eng.gprefetch = !nogpf; eng.pf_bytes = (size_t) pf_kb << 10;
         eng.reset();
         if (!eager) eng.capture();
+        const int pchunk = atoi(arg(argc, argv, "--prefill", "0"));
+        if (pchunk > 0) {  // prompt through the chunk path, then greedy decode
+            eng.alloc_prefill(pchunk, logits_path ? pchunk : 1, dumpdir != nullptr);
+            if (forcedir) {
+                if (n > pchunk) { fprintf(stderr, "--force with --prefill needs one chunk\n"); return 1; }
+                std::vector<int> f((size_t) NSLOT * n * TOPK);
+                for (int sl = 0; sl < NSLOT; ++sl) for (int i = 0; i < n * TOPK; ++i) f[(size_t) sl * n * TOPK + i] = forced[sl][i];
+                eng.P.forced = dalloc<int>(f.size());
+                CK(cudaMemcpy(eng.P.forced, f.data(), f.size() * 4, cudaMemcpyHostToDevice));
+            }
+            std::vector<float> lgall(logits_path ? (size_t) n * VOCAB : 0);
+            auto t0 = std::chrono::steady_clock::now();
+            eng.prefill(toks.data(), n, 0, pchunk, logits_path ? lgall.data() : nullptr);
+            auto t1 = std::chrono::steady_clock::now();
+            printf("prefill %d tokens (chunk %d) in %.3f s = %.1f tok/s (incl. logits copies)\n", n, pchunk,
+                   std::chrono::duration<double>(t1 - t0).count(), n / std::chrono::duration<double>(t1 - t0).count());
+            FILE* lfp = nullptr;
+            if (logits_path) { lfp = fopen(logits_path, "wb"); fwrite(lgall.data(), 4, lgall.size(), lfp); }
+            if (dumpdir) {
+                if (n > pchunk) { fprintf(stderr, "--dump with --prefill needs one chunk\n"); return 1; }
+                std::vector<float> d((size_t) NSLOT * n * E);
+                CK(cudaMemcpy(d.data(), eng.P.dump, d.size() * 4, cudaMemcpyDeviceToHost));
+                for (int sl = 0; sl < NSLOT; ++sl) {
+                    FILE* f = fopen((std::string(dumpdir) + "/l_out-" + std::to_string(sl) + ".f32").c_str(), "wb");
+                    fwrite(d.data() + (size_t) sl * n * E, 4, (size_t) n * E, f); fclose(f);
+                }
+            }
+            for (int g = 0; g <= gen; ++g) {
+                int pred;
+                CK(cudaMemcpy(&pred, eng.s.pred, 4, cudaMemcpyDeviceToHost));
+                printf("gen %d: %d\n", g, pred);
+                if (g < gen) {
+                    eng.step(eager); CK(cudaStreamSynchronize(eng.st));
+                    if (lfp) { std::vector<float> l(VOCAB); CK(cudaMemcpy(l.data(), eng.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost)); fwrite(l.data(), 4, VOCAB, lfp); }
+                }
+            }
+            if (lfp) fclose(lfp);
+            return 0;
+        }
         std::vector<std::vector<float>> dump(NSLOT);
         std::vector<float> lg(VOCAB), rn(E);
         FILE* lf = logits_path ? fopen(logits_path, "wb") : nullptr;
@@ -355,6 +545,37 @@ int main(int argc, char** argv) {
         return 0;
     }
 #endif
+    if (mode == "bench" && arg(argc, argv, "--pp")) {
+        const int pp = atoi(arg(argc, argv, "--pp"));
+        const int chunk = atoi(arg(argc, argv, "--chunk", "512"));
+        const int depth = atoi(arg(argc, argv, "--depth", "0"));
+        const int reps = atoi(arg(argc, argv, "--reps", "3"));
+        const char* lockp = arg(argc, argv, "--lock");
+        const int lfd = lockp ? open(lockp, O_RDONLY) : -1;
+        auto lock = [&](int how) { if (lfd >= 0) flock(lfd, LOCK_UN), flock(lfd, how); };
+        lock(LOCK_SH);
+        Engine eng(model, std::max(ctx, depth + pp + 16), false);
+        eng.alloc_prefill(chunk, 1, false);
+        std::vector<int> toks(depth + pp);
+        uint32_t r = 12345u;
+        for (auto& t : toks) { r = r * 1664525u + 1013904223u; t = (int) (r % VOCAB); }
+        if (const char* tf = arg(argc, argv, "--text")) {  // real text tokens instead of random ids
+            const auto tt = read_i32(tf);
+            for (size_t i = 0; i < toks.size(); ++i) toks[i] = tt[i % tt.size()];
+        }
+        for (int rep = 0; rep <= reps; ++rep) {
+            eng.reset();
+            if (depth > 0) eng.prefill(toks.data(), depth, 0, chunk, nullptr);
+            lock(LOCK_EX);
+            auto t0 = std::chrono::steady_clock::now();
+            eng.prefill(toks.data() + depth, pp, depth, chunk, nullptr);
+            auto t1 = std::chrono::steady_clock::now();
+            lock(LOCK_SH);
+            const double sec = std::chrono::duration<double>(t1 - t0).count();
+            printf("%spp%d @ depth %d (chunk %d): %.1f ms = %.1f tok/s\n", rep == 0 ? "warmup " : "", pp, depth, chunk, sec * 1e3, pp / sec);
+        }
+        return 0;
+    }
     if (mode == "bench") {
         const int tg = atoi(arg(argc, argv, "--tg", "128"));
         const int depth = atoi(arg(argc, argv, "--depth", "0"));

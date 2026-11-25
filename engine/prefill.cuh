@@ -1,0 +1,754 @@
+// prefill.cuh — multi-token (chunk) path for Inkling-2-Mini on sm_87.
+//
+// Weight GEMMs run on the f16 tensor cores (mma.m16n8k16, f32 accumulate): each block dequantizes a
+// 128-row x 64-k tile of GGUF blocks (Q8_0 / Q4_K / Q5_0, bit-exact codes, f16 products) into shared
+// memory and multiplies it by an f16 activation tile of 64 tokens. Activations are f16 (no q8_1).
+// Experts: tokens are grouped per expert on the device (deterministic order), the grouped GEMMs gather
+// their activation rows; gate_up applies SiTU in the epilogue, down writes per-(token, slot) rows that a
+// combine kernel sums in fixed slot order.
+// Per-token glue runs one 768-thread block per token (helpers from kernels.cuh). Short convolutions read
+// earlier tokens of the chunk from the raw-input buffers and older ones from the conv ring; the ring is
+// updated (last 3 positions) by k_ring after every reader of that part has run.
+#pragma once
+#include "kernels.cuh"
+
+namespace ink {
+namespace pf {
+
+constexpr int BM = 128, BN = 64, BK = 64, LDS = BK + 8;  // smem row stride in halves (144 B: ldmatrix conflict-free)
+constexpr int GT_ = 256;                                 // GEMM threads (8 warps: 4 along M x 2 along N)
+constexpr size_t GEMM_SMEM = 2 * (BM + BN) * LDS * sizeof(half);
+enum { FMT_Q8 = 0, FMT_Q4K = 1, FMT_Q50 = 2 };
+enum { EPI_F32 = 0, EPI_SITU = 1, EPI_SOFTCAP = 2 };
+
+struct GemmP {
+    const void *p0, *p1, *p2;  // weight planes (Q8: codes, scales | Q4K: qs, meta | Q5: qs, qh, d)
+    long row0;                 // first weight row of this GEMM (row offset into the planes)
+    int M;                     // rows computed
+    const half* X; int ldx;    // activation rows [n][K]
+    const int* gather;         // row index per n (grouped gate_up) or nullptr
+    int T;                     // dense: number of activation rows
+    float* Y; int ldy;         // f32 out [n][m] (EPI_F32 / EPI_SOFTCAP)
+    half* act;                 // EPI_SITU out [p][FF]
+    const int4* jobs; const int* njobs; int rows_per_exp;  // grouped: job = {expert, p0, count, -}
+    int epi;
+};
+
+__device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const half* p) {
+    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void mma16816(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ unsigned pack2(float a, float b) {
+    half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<unsigned*>(&h);
+}
+
+// raw weight data one thread stages for its (row, 32-value half) of a k-tile
+struct WRaw { int4 a, b; int4 m; unsigned h; half d; };
+
+template <int FMT, int K>
+__device__ __forceinline__ void w_load(const GemmP& p, long row, int kt, int part, WRaw& r) {
+    if (FMT == FMT_Q8) {
+        const int4* c = reinterpret_cast<const int4*>((const int8_t*) p.p0 + row * K + kt * 64 + part * 32);
+        r.a = __ldg(c); r.b = __ldg(c + 1);
+        r.d = __ldg((const half*) p.p1 + row * (K / 32) + kt * 2 + part);
+    } else if (FMT == FMT_Q4K) {
+        const int sb = kt >> 2, g = kt & 3;
+        const int4* q = reinterpret_cast<const int4*>((const uint8_t*) p.p0 + row * (K / 2) + sb * 128 + g * 32);
+        r.a = __ldg(q); r.b = __ldg(q + 1);
+        r.m = __ldg(reinterpret_cast<const int4*>((const uint8_t*) p.p1 + (row * (K / 256) + sb) * 16));
+    } else {
+        const long b = row * (K / 32) + kt * 2 + part;
+        r.a = __ldg(reinterpret_cast<const int4*>((const uint8_t*) p.p0 + b * 16));
+        r.h = __ldg((const unsigned*) p.p1 + b);
+        r.d = __ldg((const half*) p.p2 + b);
+    }
+}
+
+// dequantize the staged data into 32 halves at dst (16 B aligned)
+template <int FMT>
+__device__ __forceinline__ void w_store(const WRaw& r, int kt, int part, half* dst) {
+    unsigned o[16];
+    if (FMT == FMT_Q8) {
+        const float d = __half2float(r.d);
+        const int w[8] = {r.a.x, r.a.y, r.a.z, r.a.w, r.b.x, r.b.y, r.b.z, r.b.w};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int v = w[i];
+            o[2 * i] = pack2(d * (float) (int8_t) (v & 0xFF), d * (float) (int8_t) ((v >> 8) & 0xFF));
+            o[2 * i + 1] = pack2(d * (float) (int8_t) ((v >> 16) & 0xFF), d * (float) (int8_t) (v >> 24));
+        }
+    } else if (FMT == FMT_Q4K) {
+        const int g = kt & 3, j = 2 * g + part;  // sub-block
+        const unsigned A = (unsigned) r.m.y, B = (unsigned) r.m.z, C = (unsigned) r.m.w;
+        const int sh = 8 * (j & 3);
+        const unsigned a = (A >> sh) & 0xFF, b = (B >> sh) & 0xFF, c = (C >> sh) & 0xFF;
+        const int sc = j < 4 ? (a & 63) : ((c & 0xF) | ((a >> 6) << 4));
+        const int mn = j < 4 ? (b & 63) : ((c >> 4) | ((b >> 6) << 4));
+        const float2 dm = __half22float2(*reinterpret_cast<const half2*>(&r.m.x));
+        const float d = dm.x * sc, m = dm.y * mn;
+        const int w[8] = {r.a.x, r.a.y, r.a.z, r.a.w, r.b.x, r.b.y, r.b.z, r.b.w};
+        const int s = part * 4;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const unsigned v = ((unsigned) w[i] >> s) & 0x0F0F0F0Fu;
+            o[2 * i] = pack2(d * (float) (v & 0xFF) - m, d * (float) ((v >> 8) & 0xFF) - m);
+            o[2 * i + 1] = pack2(d * (float) ((v >> 16) & 0xFF) - m, d * (float) (v >> 24) - m);
+        }
+    } else {
+        const float d = __half2float(r.d);
+        const int w[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {  // values 4i..4i+3 (low nibbles) and 16+4i.. (high nibbles)
+            const unsigned v = (unsigned) w[i];
+            float lo[4], hi[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int j = 4 * i + k;
+                lo[k] = d * (float) ((int) (((v >> (8 * k)) & 0xF) | (((r.h >> j) & 1) << 4)) - 16);
+                hi[k] = d * (float) ((int) (((v >> (8 * k + 4)) & 0xF) | (((r.h >> (j + 16)) & 1) << 4)) - 16);
+            }
+            o[2 * i] = pack2(lo[0], lo[1]); o[2 * i + 1] = pack2(lo[2], lo[3]);
+            o[8 + 2 * i] = pack2(hi[0], hi[1]); o[8 + 2 * i + 1] = pack2(hi[2], hi[3]);
+        }
+    }
+    int4* d4 = reinterpret_cast<int4*>(dst);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) d4[i] = make_int4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]);
+}
+
+template <int FMT, int K>
+__global__ void __launch_bounds__(GT_) k_gemm(GemmP p) {
+    extern __shared__ __align__(16) half sm[];
+    half* As = sm;                      // [2][BM][LDS]
+    half* Bs = sm + 2 * BM * LDS;       // [2][BN][LDS]
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wm = warp & 3, wn = warp >> 2;
+    // job
+    long wrow0 = p.row0; int n0, cnt, outp0;
+    if (p.jobs) {
+        if ((int) blockIdx.x >= *p.njobs) return;
+        const int4 j = p.jobs[blockIdx.x];
+        wrow0 += (long) j.x * p.rows_per_exp; n0 = j.y; cnt = j.z; outp0 = j.y;
+    } else {
+        n0 = blockIdx.x * BN; cnt = min(BN, p.T - n0); outp0 = n0;
+    }
+    const int m0 = blockIdx.y * BM;
+    // weight staging: row tid>>1, half tid&1
+    const int wr = tid >> 1, wpart = tid & 1;
+    const long wrow = wrow0 + min(m0 + wr, p.M - 1);
+    // activation staging: row tid>>2, 16 halves at (tid&3)*16
+    const int ar = tid >> 2, aq = tid & 3;
+    const half* arow = nullptr;
+    if (ar < cnt) {
+        const int src = p.gather ? p.gather[n0 + ar] : n0 + ar;
+        arow = p.X + (long) src * p.ldx + aq * 16;
+    }
+    constexpr int KT = K / BK;
+    WRaw w; int4 x0 = make_int4(0, 0, 0, 0), x1 = x0;
+    auto load = [&](int kt) {
+        w_load<FMT, K>(p, wrow, kt, wpart, w);
+        if (arow) { const int4* s = reinterpret_cast<const int4*>(arow + kt * BK); x0 = __ldg(s); x1 = __ldg(s + 1); }
+    };
+    auto store = [&](int kt, int buf) {
+        w_store<FMT>(w, kt, wpart, As + (buf * BM + wr) * LDS + wpart * 32);
+        int4* d = reinterpret_cast<int4*>(Bs + (buf * BN + ar) * LDS + aq * 16);
+        d[0] = x0; d[1] = x1;
+    };
+    float acc[2][4][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[a][b][c] = 0.f;
+    load(0); store(0, 0);
+    __syncthreads();
+    for (int kt = 0; kt < KT; ++kt) {
+        const int buf = kt & 1;
+        if (kt + 1 < KT) load(kt + 1);
+        const half* A = As + buf * BM * LDS;
+        const half* B = Bs + buf * BN * LDS;
+#pragma unroll
+        for (int k16 = 0; k16 < BK / 16; ++k16) {
+            unsigned a[2][4], b[4][2];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) ldsm_x4(a[mt], A + (wm * 32 + mt * 16 + (lane & 15)) * LDS + k16 * 16 + (lane >> 4) * 8);
+#pragma unroll
+            for (int np = 0; np < 2; ++np) {
+                unsigned r[4];
+                ldsm_x4(r, B + (wn * 32 + np * 16 + (lane & 7) + (lane >> 4) * 8) * LDS + k16 * 16 + ((lane >> 3) & 1) * 8);
+                b[2 * np][0] = r[0]; b[2 * np][1] = r[1]; b[2 * np + 1][0] = r[2]; b[2 * np + 1][1] = r[3];
+            }
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) mma16816(acc[mt][nt], a[mt], b[nt][0], b[nt][1]);
+        }
+        if (kt + 1 < KT) store(kt + 1, buf ^ 1);
+        __syncthreads();
+    }
+    // epilogue
+    const int gid = lane >> 2, tig = lane & 3;
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                const int m = m0 + wm * 32 + mt * 16 + gid + hf * 8;
+                const float v0 = acc[mt][nt][2 * hf], v1 = acc[mt][nt][2 * hf + 1];
+                const int n = wn * 32 + nt * 8 + tig * 2;
+                if (p.epi == EPI_SITU) {
+                    // rows [g g u u] per 4: gate rows (m%4 < 2) take the up value from lane + 8 (row m + 2)
+                    const float u0 = __shfl_down_sync(0xffffffffu, v0, 8), u1 = __shfl_down_sync(0xffffffffu, v1, 8);
+                    if ((m & 3) < 2) {
+                        const int i = (m >> 2) * 2 + (m & 3);
+                        const float g[2] = {v0, v1}, u[2] = {u0, u1};
+#pragma unroll
+                        for (int c = 0; c < 2; ++c) {
+                            if (n + c < cnt) {
+                                const float a = SITU_B * tanhf(g[c] / SITU_B) / (1.f + __expf(-g[c])) * SITU_LB * tanhf(u[c] / SITU_LB);
+                                p.act[(long) (outp0 + n + c) * FF + i] = __float2half(a);
+                            }
+                        }
+                    }
+                } else if (m < p.M) {
+                    const float vv[2] = {v0, v1};
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        if (n + c >= cnt) continue;
+                        if (p.epi == EPI_SOFTCAP) { if (m < VOCAB) p.Y[(long) (outp0 + n + c) * p.ldy + m] = SOFTCAP * tanhf(vv[c] / SOFTCAP); }
+                        else p.Y[(long) (outp0 + n + c) * p.ldy + m] = vv[c];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------ chunk scratch
+struct Pre {
+    int T, pos0;
+    const int* toks;
+    float *cur, *inpsa, *ffn_inp, *prelude;   // [T][E]
+    float *nb, *po;                           // [6][T][E], [2][T][E]
+    float *in4, *msg, *ctl;                   // [4][T][E]
+    half *xh;                                 // [3][T][E] attention inputs (normalized)
+    half *ch;                                 // [4][T][2E] controller down inputs
+    float *cd; half *cdh;                     // [T][256] f32 / f16
+    float *gf;                                // [T][4*2E] controller gain/forget outputs
+    float *Y;                                 // [T][YLD] concat projection out
+    float *q, *r, *sk;                        // [T][QD] (scaled), [T][H*NREL], [T][H]
+    half *oh;                                 // [T][QD] gated attention out
+    float *oo;                                // [T][E] o-proj out (raw post-conv input)
+    float *xf; half *xhf;                     // [T][E] FFN input (router f32, experts f16)
+    int *ids; float *wts;                     // [T][8]
+    int *perm, *pidx; int4* jobs; int* njobs; // [8T], [T][8], jobs, 1
+    half *act; float *dout;                   // [8T][FF], [8T][E]
+    float *yraw;                              // [T][E] raw FFN-out conv input
+    half *rh; float *resnorm;                 // final norm rows (f16 for the head) [T][E]
+    float *logits;                            // [Tl][VOCAB]
+    float *dump;                              // [NSLOT][T][E] or nullptr
+    int *forced;                              // [NSLOT][T][8] or nullptr
+};
+constexpr int YLD = 8672;
+
+__device__ __forceinline__ void store_h3(half* p, const float (&v)[3]) {
+#pragma unroll
+    for (int k = 0; k < 3; ++k) p[threadIdx.x + GT * k] = __float2half(v[k]);
+}
+
+// causal short conv of channel c for token t of the chunk; src = raw inputs of this part [T][ld] (+ channel
+// base), ring = slot ring base + part offset; returns w . [h3 h2 h1 x]; win by lag
+__device__ __forceinline__ float conv_chunk(const float* src, int ld, const float* ring, int t, int pos0, int c, const float* w4,
+                                            float (&win)[4]) {
+    win[0] = src[(long) t * ld + c];
+#pragma unroll
+    for (int lag = 1; lag < 4; ++lag)
+        win[lag] = t - lag >= 0 ? src[(long) (t - lag) * ld + c] : ring[((pos0 + t - lag) & 3) * C_TOT + c];
+    return w4[c * 4 + 0] * win[3] + w4[c * 4 + 1] * win[2] + w4[c * 4 + 2] * win[1] + w4[c * 4 + 3] * win[0];
+}
+
+// last up-to-3 raw inputs of the chunk into the ring (after every reader of the part ran)
+__global__ void k_ring(float* conv, int slot, int pos0, int T, int off1, int C1, const float* src1, int ld1, int off2, int C2,
+                       const float* src2, int ld2) {
+    const int t = T - 1 - blockIdx.y;
+    if (t < 0) return;
+    float* st = conv + (size_t) slot * CONV_RING * C_TOT + ((pos0 + t) & 3) * C_TOT;
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < C1 + C2; c += gridDim.x * blockDim.x) {
+        if (c < C1) st[off1 + c] = src1[(long) t * ld1 + c];
+        else st[off2 + c - C1] = src2[(long) t * ld2 + c - C1];
+    }
+}
+
+// FFN finish of the previous visit for token t: expert-sum raw input in yraw, post-conv, residual
+__device__ void pf_finish_ffn(const Pre& P, const float* conv, const float* w4, int slot, int t, float (&y)[3]) {
+    const float* ring = conv + (size_t) slot * CONV_RING * C_TOT + 2 * KVD + E;
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int i = threadIdx.x + GT * k;
+        float win[4];
+        const float o = conv_chunk(P.yraw, E, ring, t, P.pos0, i, w4, win);
+        y[k] = P.ffn_inp[(long) t * E + i] + (win[0] + o) * rsqrtf(5.f);
+    }
+}
+
+struct PGlueA {
+    int prev; const float* prev_conv_w; int prev_slot;
+    int embed; const uint8_t* tok_embd; const float* tok_norm;
+    int save_prelude, pass_reset; int po_idx; int push;
+    int nblk; int blk[4];
+    const float* query; int nq;
+    int swa, looped; int bank_blk, bank_po; const float* msg_query;
+    const float* norm_w[3];
+    int slot;
+};
+
+__global__ void __launch_bounds__(GT) k_pf_glue_a(Pre P, const float* conv, PGlueA g) {
+    __shared__ float sh[25 * 20];
+    const int t = blockIdx.x;
+    const long TE = (long) P.T * E, o = (long) t * E;
+    float c[3];
+    if (g.prev) {
+        pf_finish_ffn(P, conv, g.prev_conv_w, g.prev_slot, t, c);
+        if (P.dump) store3(P.dump + (size_t) g.prev_slot * TE + o, c);
+    }
+    if (g.embed) {
+        const uint8_t* row = g.tok_embd + (size_t) P.toks[t] * (E / 32) * 34;
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const int i = threadIdx.x + GT * k;
+            const uint8_t* b = row + (i / 32) * 34;
+            c[k] = __half2float(*reinterpret_cast<const half*>(b)) * (float) (int8_t) b[2 + i % 32];
+        }
+        rms3(c, sh, g.tok_norm);
+    }
+    if (g.pass_reset) {
+        float tt[3] = {c[0], c[1], c[2]};
+        rms3(tt, sh);
+        store3(P.po + g.po_idx * TE + o, tt);
+        load3(c, P.prelude + o);
+    }
+    if (g.save_prelude) store3(P.prelude + o, c);
+    store3(P.inpsa + o, c);
+    float cn[3] = {c[0], c[1], c[2]};
+    rms3(cn, sh);
+    if (g.push >= 0) store3(P.nb + g.push * TE + o, cn);
+    const float* blk[4];
+    for (int i = 0; i < g.nblk; ++i) blk[i] = P.nb + g.blk[i] * TE + o;
+    float in[3][3];
+    if (g.nq == 0) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) for (int k = 0; k < 3; ++k) in[j][k] = c[k];
+    } else if (g.nq == 1) {
+        float oo[1][3];
+        depth_mix<1>(blk, g.nblk, cn, g.query, oo, sh);
+#pragma unroll
+        for (int j = 0; j < 3; ++j) for (int k = 0; k < 3; ++k) in[j][k] = oo[0][k];
+    } else {
+        depth_mix<3>(blk, g.nblk, cn, g.query, in, sh);
+    }
+    if (g.looped) {
+        float bo[3]; load3(bo, P.po + g.bank_po * TE + o);
+        float m[4][3];
+        const float* bank[1] = {P.nb + g.bank_blk * TE + o};
+        depth_mix<4>(bank, 1, bo, g.msg_query, m, sh);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) store3(P.msg + j * TE + o, m[j]);
+        float x[3][3], ss[6];
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+#pragma unroll
+            for (int k = 0; k < 3; ++k) x[j][k] = in[g.swa ? 0 : j][k];
+            store3(P.in4 + j * TE + o, x[j]);
+            ss[j] = x[j][0] * x[j][0] + x[j][1] * x[j][1] + x[j][2] * x[j][2];
+            ss[3 + j] = m[j][0] * m[j][0] + m[j][1] * m[j][1] + m[j][2] * m[j][2];
+        }
+        bsum<6>(ss, sh);
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const float rx = rsqrtf(ss[j] / E + EPS), rm = rsqrtf(ss[3 + j] / E + EPS);
+            half* a = P.ch + ((long) j * P.T + t) * 2 * E;
+#pragma unroll
+            for (int k = 0; k < 3; ++k) {
+                a[threadIdx.x + GT * k] = __float2half(x[j][k] * rx);
+                a[E + threadIdx.x + GT * k] = __float2half(m[j][k] * rm);
+            }
+        }
+    } else {
+        const int nin = g.swa ? 1 : 3;
+        for (int j = 0; j < nin; ++j) {
+            float x[3] = {in[j][0], in[j][1], in[j][2]};
+            rms3(x, sh, g.norm_w[j]);
+            store_h3(P.xh + j * TE + o, x);
+        }
+    }
+}
+
+// cd f32 -> f16 for the gain/forget GEMM
+__global__ void k_pf_cvt(const float* a, half* b, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) b[i] = __float2half(a[i]);
+}
+
+// loop controllers, elementwise part + norms: ctl = x - tanh(f) x + tanh(g) msg, then rms * w -> f16 / f32
+// gf row layout per controller: [2E] with gain at 2i, forget at 2i+1; c0 = first controller, nc of them
+__global__ void __launch_bounds__(GT) k_pf_ctrl(Pre P, int c0, int nc, const float* w0, const float* w1, const float* w2) {
+    __shared__ float sh[25 * 3];
+    const int t = blockIdx.x;
+    const long TE = (long) P.T * E, o = (long) t * E;
+    const float* ws[3] = {w0, w1, w2};
+    float x[3][3], ss[3] = {0.f, 0.f, 0.f};
+    for (int j = 0; j < nc; ++j) {
+        const int cc = c0 + j;
+        const float* gfr = P.gf + (long) t * 4 * 2 * E + (long) j * 2 * E;
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const int i = threadIdx.x + GT * k;
+            const float xi = P.in4[cc * TE + o + i], m = P.msg[cc * TE + o + i];
+            const float v = xi - tanhf(gfr[2 * i + 1]) * xi + tanhf(gfr[2 * i]) * m;
+            x[j][k] = v; ss[j] += v * v;
+        }
+    }
+    bsum<3>(ss, sh);
+    for (int j = 0; j < nc; ++j) {
+        const float r = rsqrtf(ss[j] / E + EPS);
+        float y[3];
+#pragma unroll
+        for (int k = 0; k < 3; ++k) y[k] = x[j][k] * r * ws[j][threadIdx.x + GT * k];
+        if (c0 == 3) { store3(P.xf + o, y); store_h3(P.xhf + o, y); }
+        else store_h3(P.xh + j * TE + o, y);
+    }
+}
+
+// after the concat projection, per token: Q (clip, tau, 1/sqrt d), R (clip, tau), sinks; K and V short conv
+// over the chunk (+ dynamic taps), K clip, V rms, K/V into the cache
+struct PAttnL {
+    half *K, *V; const float* q_clip; const float* rel_clip; const float* k_conv; const float* v_conv;
+    int swa, slot, kconv, vconv, v_off;
+};
+__global__ void __launch_bounds__(GT) k_pf_qkv(Pre P, const float* conv, PAttnL a) {
+    const int t = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int pos = P.pos0 + t;
+    const float* y = P.Y + (long) t * YLD;
+    const float tau = a.swa ? 1.f : 1.f + LOG_ALPHA * logf(fmaxf(1.f, (pos + 1.f) / LOG_FLOOR));
+    {
+        const int h = warp;
+        float4 q = reinterpret_cast<const float4*>(y + CAT_Q + h * HD)[lane];
+        const float4 cs = reinterpret_cast<const float4*>(a.q_clip + h * HD)[lane];
+        q.x *= cs.x; q.y *= cs.y; q.z *= cs.z; q.w *= cs.w;
+        const float n = sqrtf(warp_sum(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w));
+        const float f = QK_CLIP / fmaxf(n, QK_CLIP) * tau * rsqrtf((float) HD);
+        q.x *= f; q.y *= f; q.z *= f; q.w *= f;
+        reinterpret_cast<float4*>(P.q + (long) t * QD + h * HD)[lane] = q;
+        float r = lane < NREL ? y[CAT_R + h * NREL + lane] * a.rel_clip[h * NREL + lane] : 0.f;
+        const float rn = sqrtf(warp_sum(r * r));
+        r = r * (REL_CLIP / fmaxf(rn, REL_CLIP)) * tau;
+        if (lane < NREL) P.r[(long) t * H * NREL + h * NREL + lane] = r;
+        if (lane == 0) P.sk[(long) t * H + h] = y[CAT_S + h];
+    }
+    if (warp >= 2 * HKV) return;
+    const bool isv = warp >= HKV;
+    const int hd = isv ? warp - HKV : warp;
+    const int base = isv ? a.v_off : CAT_K;
+    const float* w4 = isv ? a.v_conv : a.k_conv;
+    const float* ring = conv + (size_t) a.slot * CONV_RING * C_TOT + (isv ? KVD : 0);
+    float dyn[4] = {0.f, 0.f, 0.f, 0.f};
+    if (!a.swa) {
+        const int dp = isv ? a.vconv : a.kconv;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) dyn[l] = y[dp + hd * 4 + l];
+    }
+    float v[4], ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c = hd * HD + lane * 4 + i;
+        float win[4];
+        float o = conv_chunk(P.Y + base, YLD, ring, t, P.pos0, c, w4, win);
+        if (!a.swa) o += win[0] * dyn[0] + win[1] * dyn[1] + win[2] * dyn[2] + win[3] * dyn[3];
+        v[i] = (win[0] + o) * (a.swa ? rsqrtf(5.f) : (1.f / 3.f));
+        ss += v[i] * v[i];
+    }
+    ss = warp_sum(ss);
+    const float f = isv ? rsqrtf(ss / HD + EPS) : QK_CLIP / fmaxf(sqrtf(ss), QK_CLIP);
+    const int kslot = a.swa ? pos % SWA_RING : pos;
+    half2* dst = reinterpret_cast<half2*>((isv ? a.V : a.K) + (size_t) kslot * KVD + hd * HD + lane * 4);
+    dst[0] = __floats2half2_rn(v[0] * f, v[1] * f);
+    dst[1] = __floats2half2_rn(v[2] * f, v[3] * f);
+}
+
+// chunk attention. Block = (kv head, 16 query tokens) -> 48 query vectors (3 heads); 8 warps x 6 vectors.
+// Key tiles of 32 from the cache in shared memory; tiles outside [window start, last query] are skipped,
+// and per query a tile wholly outside its causal/window range is skipped. bias = R . table[dist] - sink,
+// zero sink logit at the end; output gated by sigmoid(gate) -> f16.
+constexpr int AQ = 16, AK = 32, KST = HD + 2;  // K/V smem row stride (halves): conflict-free half2 reads
+__global__ void __launch_bounds__(256) k_pf_attn(Pre P, const half* Kc, const half* Vc, const float* table, int swa) {
+    __shared__ float qs[3 * AQ][HD];
+    __shared__ float rs[3 * AQ][NREL];
+    __shared__ float sks[3 * AQ];
+    __shared__ __align__(16) half Ks[AK * KST], Vs[AK * KST];
+    const int kvh = blockIdx.x, t0 = blockIdx.y * AQ;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nq = min(AQ, P.T - t0);
+    for (int i = threadIdx.x; i < 3 * AQ * HD; i += 256) {
+        const int qv = i / HD, d = i % HD, hh = qv / AQ, qi = qv % AQ;
+        qs[qv][d] = qi < nq ? P.q[(long) (t0 + qi) * QD + (kvh * 3 + hh) * HD + d] : 0.f;
+    }
+    for (int i = threadIdx.x; i < 3 * AQ * NREL; i += 256) {
+        const int qv = i / NREL, r = i % NREL, hh = qv / AQ, qi = qv % AQ;
+        rs[qv][r] = qi < nq ? P.r[(long) (t0 + qi) * H * NREL + (kvh * 3 + hh) * NREL + r] : 0.f;
+    }
+    if (threadIdx.x < 3 * AQ) {
+        const int hh = threadIdx.x / AQ, qi = threadIdx.x % AQ;
+        sks[threadIdx.x] = qi < nq ? P.sk[(long) (t0 + qi) * H + kvh * 3 + hh] : 0.f;
+    }
+    const int pfirst = P.pos0 + t0, plast = P.pos0 + t0 + nq - 1;
+    const int kmin = swa ? max(0, pfirst - (NSWA - 1)) : 0;
+    float m[6], l[6], acc[6][4];
+#pragma unroll
+    for (int v = 0; v < 6; ++v) { m[v] = -INFINITY; l[v] = 0.f; acc[v][0] = acc[v][1] = acc[v][2] = acc[v][3] = 0.f; }
+    for (int kt0 = kmin; kt0 <= plast; kt0 += AK) {
+        __syncthreads();
+        {   // tile load: key = tid/8, 16 dims at (tid%8)*16
+            const int key = threadIdx.x >> 3, seg = (threadIdx.x & 7) * 16;
+            const int kp = kt0 + key;
+            half2* kd = reinterpret_cast<half2*>(Ks + key * KST + seg);
+            half2* vd = reinterpret_cast<half2*>(Vs + key * KST + seg);
+            if (kp <= plast) {
+                const int slot = swa ? kp % SWA_RING : kp;
+                const int4* ks = reinterpret_cast<const int4*>(Kc + (size_t) slot * KVD + kvh * HD + seg);
+                const int4* vs = reinterpret_cast<const int4*>(Vc + (size_t) slot * KVD + kvh * HD + seg);
+                const int4 k0 = ks[0], k1 = ks[1], v0 = vs[0], v1 = vs[1];
+                const half2* kk0 = reinterpret_cast<const half2*>(&k0); const half2* kk1 = reinterpret_cast<const half2*>(&k1);
+                const half2* vv0 = reinterpret_cast<const half2*>(&v0); const half2* vv1 = reinterpret_cast<const half2*>(&v1);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { kd[i] = kk0[i]; kd[4 + i] = kk1[i]; vd[i] = vv0[i]; vd[4 + i] = vv1[i]; }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) { kd[i] = __floats2half2_rn(0.f, 0.f); vd[i] = kd[i]; }
+            }
+        }
+        __syncthreads();
+        const int kp = kt0 + lane;
+#pragma unroll
+        for (int v = 0; v < 6; ++v) {
+            const int qv = warp * 6 + v, qi = qv % AQ;
+            if (qi >= nq) continue;
+            const int p = P.pos0 + t0 + qi;
+            if (kt0 > p || (swa && kt0 + AK - 1 < p - (NSWA - 1))) continue;  // tile outside this query's range
+            const bool valid = kp <= p && (!swa || p - kp < NSWA);
+            float s = 0.f;
+            const half2* kr = reinterpret_cast<const half2*>(Ks + lane * KST);
+#pragma unroll 16
+            for (int d = 0; d < HD / 2; ++d) {
+                const float2 kf = __half22float2(kr[d]);
+                s += qs[qv][2 * d] * kf.x + qs[qv][2 * d + 1] * kf.y;
+            }
+            const float4* tr = reinterpret_cast<const float4*>(table + min(max(p - kp, 0), EXT) * NREL);
+            float b = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float4 tv = __ldg(tr + i);
+                b += rs[qv][4 * i] * tv.x + rs[qv][4 * i + 1] * tv.y + rs[qv][4 * i + 2] * tv.z + rs[qv][4 * i + 3] * tv.w;
+            }
+            s = valid ? s + b - sks[qv] : -INFINITY;
+            const float mt = warp_max(s);
+            const float mn = fmaxf(m[v], mt);
+            if (mn == -INFINITY) continue;
+            const float corr = __expf(m[v] - mn), pj = valid ? __expf(s - mn) : 0.f;
+            l[v] = l[v] * corr + warp_sum(pj);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[v][i] *= corr;
+            m[v] = mn;
+            for (int j = 0; j < AK; ++j) {
+                const float pv = __shfl_sync(0xffffffffu, pj, j);
+                const half2* vr = reinterpret_cast<const half2*>(Vs + j * KST + lane * 4);
+                const float2 a01 = __half22float2(vr[0]), a23 = __half22float2(vr[1]);
+                acc[v][0] += pv * a01.x; acc[v][1] += pv * a01.y; acc[v][2] += pv * a23.x; acc[v][3] += pv * a23.y;
+            }
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 6; ++v) {
+        const int qv = warp * 6 + v, hh = qv / AQ, qi = qv % AQ;
+        if (qi >= nq) continue;
+        const int t = t0 + qi, h = kvh * 3 + hh;
+        const float M = fmaxf(m[v], 0.f);
+        const float f = __expf(m[v] - M);
+        const float den = l[v] * f + __expf(-M);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = lane * 4 + i;
+            const float g = P.Y[(long) t * YLD + CAT_G + h * HD + d];
+            P.oh[(long) t * QD + h * HD + d] = __float2half(acc[v][i] * f / den / (1.f + __expf(-g)));
+        }
+    }
+}
+
+struct PGlueC {
+    const float* post_conv_w; int slot; int push;
+    int nblk; int blk[4];
+    const float* query; const float* ffn_norm; int looped;
+};
+__global__ void __launch_bounds__(GT) k_pf_glue_c(Pre P, const float* conv, PGlueC g) {
+    __shared__ float sh[25 * 5];
+    const int t = blockIdx.x;
+    const long TE = (long) P.T * E, o = (long) t * E;
+    const float* ring = conv + (size_t) g.slot * CONV_RING * C_TOT + 2 * KVD;
+    float c[3];
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int i = threadIdx.x + GT * k;
+        float win[4];
+        const float cv = conv_chunk(P.oo, E, ring, t, P.pos0, i, g.post_conv_w, win);
+        const float att = (win[0] + cv) * rsqrtf(5.f);
+        c[k] = g.push ? att : P.inpsa[o + i] + att;
+    }
+    store3(P.ffn_inp + o, c);
+    float cn[3] = {c[0], c[1], c[2]};
+    rms3(cn, sh);
+    const float* blk[4];
+    for (int i = 0; i < g.nblk; ++i) blk[i] = P.nb + g.blk[i] * TE + o;
+    float xm[1][3];
+    depth_mix<1>(blk, g.nblk, cn, g.query, xm, sh);
+    if (g.looped) {
+        store3(P.in4 + 3 * TE + o, xm[0]);
+        float x[3] = {xm[0][0], xm[0][1], xm[0][2]}, mm[3];
+        load3(mm, P.msg + 3 * TE + o);
+        rms3(x, sh); rms3(mm, sh);
+        half* a = P.ch + ((long) 3 * P.T + t) * 2 * E;
+#pragma unroll
+        for (int k = 0; k < 3; ++k) { a[threadIdx.x + GT * k] = __float2half(x[k]); a[E + threadIdx.x + GT * k] = __float2half(mm[k]); }
+    } else {
+        float x[3] = {xm[0][0], xm[0][1], xm[0][2]};
+        rms3(x, sh, g.ffn_norm);
+        store3(P.xf + o, x);
+        store_h3(P.xhf + o, x);
+    }
+}
+
+// router per token: sigmoid probs, top-8 by prob + bias, normalized weights (forced ids optional)
+__global__ void __launch_bounds__(256) k_pf_router(Pre P, const float* __restrict__ W, const float* __restrict__ bias, int slot) {
+    const int t = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    __shared__ float pr[NEXP];
+    const float4* x = reinterpret_cast<const float4*>(P.xf + (long) t * E);
+    float4 xv[E / 4 / 32];
+#pragma unroll
+    for (int i = 0; i < E / 4 / 32; ++i) xv[i] = x[lane + 32 * i];
+    for (int r = warp; r < NEXP; r += 8) {
+        const float4* w = reinterpret_cast<const float4*>(W + (size_t) r * E);
+        float a = 0.f;
+#pragma unroll
+        for (int i = 0; i < E / 4 / 32; ++i) {
+            const float4 wv = __ldg(w + lane + 32 * i);
+            a += wv.x * xv[i].x + wv.y * xv[i].y + wv.z * xv[i].z + wv.w * xv[i].w;
+        }
+        a = warp_sum(a);
+        if (lane == 0) pr[r] = 1.f / (1.f + __expf(-a));
+    }
+    __syncthreads();
+    if (warp) return;
+    float sel[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) sel[j] = pr[lane * 4 + j] + bias[lane * 4 + j];
+    int ids[TOPK];
+    for (int k = 0; k < TOPK; ++k) {
+        float bv = -INFINITY; int bi = 1 << 30;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) if (sel[j] > bv) { bv = sel[j]; bi = lane * 4 + j; }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o); const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        ids[k] = bi;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) if (lane * 4 + j == bi) sel[j] = -INFINITY;
+    }
+    if (P.forced) {
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k) ids[k] = P.forced[((long) slot * P.T + t) * TOPK + k];
+    }
+    if (lane == 0) {
+        float w8[TOPK], sum = 0.f;
+        for (int k = 0; k < TOPK; ++k) { w8[k] = pr[ids[k]]; sum += w8[k]; }
+        for (int k = 0; k < TOPK; ++k) { P.ids[t * TOPK + k] = ids[k]; P.wts[t * TOPK + k] = w8[k] / (sum + 1e-20f) * W_SCALE; }
+    }
+}
+
+// deterministic grouping of (token, slot) pairs by expert, in token order within an expert; job list of
+// <= BN pairs per job. One block of 128 threads (thread = expert); ids staged in shared memory chunks.
+__global__ void __launch_bounds__(NEXP) k_pf_group(Pre P) {
+    __shared__ int sid[1024];
+    __shared__ int cnt[NEXP], off[NEXP], joff[NEXP];
+    const int e = threadIdx.x, n = P.T * TOPK;
+    int c = 0;
+    for (int b = 0; b < n; b += 1024) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < 1024 && b + i < n; i += NEXP) sid[i] = P.ids[b + i];
+        __syncthreads();
+        const int lim = min(1024, n - b);
+        for (int i = 0; i < lim; ++i) c += sid[i] == e;
+    }
+    cnt[e] = c;
+    __syncthreads();
+    if (e == 0) {
+        int a = 0, j = 0;
+        for (int x = 0; x < NEXP; ++x) { off[x] = a; joff[x] = j; a += cnt[x]; j += (cnt[x] + BN - 1) / BN; }
+        *P.njobs = j;
+    }
+    __syncthreads();
+    int pos = off[e];
+    for (int b = 0; b < n; b += 1024) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < 1024 && b + i < n; i += NEXP) sid[i] = P.ids[b + i];
+        __syncthreads();
+        const int lim = min(1024, n - b);
+        for (int i = 0; i < lim; ++i)
+            if (sid[i] == e) { P.perm[pos] = (b + i) / TOPK; P.pidx[b + i] = pos; ++pos; }
+    }
+    for (int j = 0; j * BN < c; ++j) P.jobs[joff[e] + j] = make_int4(e, off[e] + j * BN, min(BN, c - j * BN), 0);
+}
+
+// raw FFN-out conv input per token: sum over slots in fixed order of weight * down row
+__global__ void __launch_bounds__(GT) k_pf_combine(Pre P) {
+    const int t = blockIdx.x;
+    int pi[TOPK]; float w[TOPK];
+#pragma unroll
+    for (int k = 0; k < TOPK; ++k) { pi[k] = P.pidx[t * TOPK + k]; w[k] = P.wts[t * TOPK + k]; }
+#pragma unroll
+    for (int kk = 0; kk < 3; ++kk) {
+        const int i = threadIdx.x + GT * kk;
+        float a = 0.f;
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k) a += w[k] * P.dout[(long) pi[k] * E + i];
+        P.yraw[(long) t * E + i] = a;
+    }
+}
+
+// last visit's FFN finish + output mix + norm for tokens t >= t_first (rows t - t_first of rh)
+struct PFinal { const float* prev_conv_w; int prev_slot; int blk[4]; const float* query; const float* norm; int t_first; };
+__global__ void __launch_bounds__(GT) k_pf_final(Pre P, const float* conv, PFinal g) {
+    __shared__ float sh[25 * 5];
+    const int t = g.t_first + blockIdx.x;
+    const long TE = (long) P.T * E, o = (long) t * E;
+    float c[3];
+    pf_finish_ffn(P, conv, g.prev_conv_w, g.prev_slot, t, c);
+    if (P.dump) store3(P.dump + (size_t) g.prev_slot * TE + o, c);
+    rms3(c, sh);
+    const float* blk[4];
+    for (int i = 0; i < 4; ++i) blk[i] = P.nb + g.blk[i] * TE + o;
+    float x[1][3];
+    depth_mix<1>(blk, 4, c, g.query, x, sh);
+    float y[3] = {x[0][0], x[0][1], x[0][2]};
+    rms3(y, sh, g.norm);
+    store3(P.resnorm + (long) blockIdx.x * E, y);
+    store_h3(P.rh + (long) blockIdx.x * E, y);
+}
+
+}  // namespace pf
+}  // namespace ink

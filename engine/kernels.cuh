@@ -551,7 +551,7 @@ __global__ void __launch_bounds__(128) k_attn(Scr s, AttnL a) {
         if (lane < NREL) sr[warp][lane] = r;
         if (lane == 0) ssk[warp] = s.proj[CAT_S + h];
     } else {
-        const int kslot = a.swa ? pos % NSWA : pos;
+        const int kslot = a.swa ? pos % SWA_RING : pos;
         float* st = s.conv + (size_t) a.slot * CONV_RING * C_TOT;
         const bool wr = sp == 0;
 #pragma unroll
@@ -624,7 +624,7 @@ __global__ void __launch_bounds__(128) k_attn(Scr s, AttnL a) {
         visit_key(make_float2(kv.x, kv.y), make_float2(kv.z, kv.w), make_float2(vv.x, vv.y), make_float2(vv.z, vv.w), 0);
     }
     for (int j = j0 + warp; j < j1; j += 4) {
-        const int slot = a.swa ? j % NSWA : j;
+        const int slot = a.swa ? j % SWA_RING : j;
         const half2* kp = reinterpret_cast<const half2*>(a.K + (size_t) slot * KVD + kvh * HD + lane * 4);
         const half2* vp = reinterpret_cast<const half2*>(a.V + (size_t) slot * KVD + kvh * HD + lane * 4);
         visit_key(__half22float2(kp[0]), __half22float2(kp[1]), __half22float2(vp[0]), __half22float2(vp[1]), min(pos - j, EXT));

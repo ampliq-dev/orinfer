@@ -16,6 +16,9 @@ constexpr int NEXP = 128, TOPK = 8, FF = 1152;
 constexpr int NPHYS = 24, CORE0 = 6, CORE1 = 18, PASSES = 3, BLOCK = 6, NVISIT = 48, NSLOT = 48;
 constexpr int VOCAB = 200058, VOCAB_ROWS = 200064 /* head rows computed, multiple of 8 */;
 constexpr int CTRL_R = 64;
+// prefill chunk limit; the SWA KV ring holds window + chunk so a chunk never overwrites keys its own
+// earlier queries still need
+constexpr int PF_TMAX = 2048, SWA_RING = NSWA + PF_TMAX;
 constexpr int C_TOT = 2 * KVD + 2 * E;  // conv history channels: K | V | attn-out | ffn-out
 constexpr float EPS = 1e-6f, QK_CLIP = 22.627416610717773f, REL_CLIP = 8.0f;
 constexpr float LOG_FLOOR = 8192.f, LOG_ALPHA = 0.10000000149011612f;

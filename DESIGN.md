@@ -256,6 +256,36 @@ why DSpark speculation cannot win much here: at 68% acceptance a step yields 1.6
 **Speculative decoding is out of scope for v1.** Before reconsidering it, measure the expert
 overlap of adjacent tokens on real text.
 
+## 3.5 As built on the scratch track (leg 3) — where measurement changed the design
+
+Tags as above: [M] measured, [I] inferred.
+
+- **Streaming rate settled [M]** (`build/mvbench`, the engine's own kernels, graph mode, distinct buffers,
+  so no L2 reuse): Q8_0 7.5 MB 165–171 GB/s, concatenated 21 MB 172, head 176, 2.5 MB 150, 1.25 MB 97–128;
+  Q4_K 8 experts 161; Q5_0 8 experts 160; plain read of the same bytes 169–178. In the engine: concat 170,
+  o-proj 166, gate_up 155–158, down 161, head 174 GB/s. The ≥160 GB/s premise of §3.3 holds.
+- **Container [changed]:** no `.orin` file and no converter. The engine reads the GGUF directly (O_DIRECT,
+  ~7 s for 16.5 GB) and re-lays it out on the GPU into one arena. Only the arena stays resident.
+- **Layout [changed]:** concat row order is by activation: q | gate | rel | sink (input 0), k | kconv (input 1),
+  v | vconv (input 2), 8,600 / 8,664 rows. Q4_K keeps its 144 B blocks split into a qs plane and a 16 B meta
+  plane. Expert gate/up rows are interleaved [g0 g1 u0 u1 …] so one warp's 4 rows give 2 SiTU outputs.
+  Controller gain/forget rows are interleaved. The head computes only 200,064 rows.
+- **Kernels per token [M]:** 482 on the critical path + 48 L2-prefetch kernels on a side branch
+  (vs ≈485 planned). Per non-loop visit: glue_a, concat matvec, attention (projection epilogue + split-K +
+  merge + gate + q8_1, in one kernel), o-proj, glue_c, router (+top-k in its last block), gate_up (+SiTU +
+  q8_1), down. Loop visits add ctrl_down ×2 and ctrl gain/forget ×2 (the latter also do the norms).
+- **The glue is costlier than planned [M]:** single-block glue kernels take 9–19 µs, not 3–5. A phase timer
+  (`-DGLUE_PROF`) shows they are latency- and issue-bound on one SM (depth-mix 6–8 µs, finish-FFN 4–5 µs).
+  Non-streaming critical-path time is ≈4.2 ms/token against the 2–3 ms planned.
+- **What did not help [M]:** prefetching the next weight matrix into L2 during a glue kernel shortens that
+  matvec (concat 124→115 µs, o-proj 45→36) but slows the latency-bound glue by the same amount: net zero.
+  Prefetching the router weights does not help either. What did help, a little: `L2::evict_first` on weight
+  streams plus prefetching the next visit's small glue inputs (conv state, norms, queries, rel table) during
+  the expert stream.
+- **Short-conv state** is a ring of 4 inputs per slot (entry pos & 3), not a shifted window. Then blocks that
+  only read (attention splits 1..15) never race with the one block that writes.
+- **Result [M]:** 26.95 ms/token = 37.1 tok/s at tg128, depth 0 (§3.3 predicted ≈26 ms, 37–40 tok/s).
+
 ---
 
 ## 4. Prefill path

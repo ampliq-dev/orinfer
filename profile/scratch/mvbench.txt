@@ -1,0 +1,39 @@
+check q8_0     rel err 7.78e-08 ok
+check q8_0     rel err 8.75e-08 ok
+check q8_0     rel err 4.60e-08 ok
+check q4_K     rel err 1.00e-07 ok
+check q5_0     rel err 1.07e-03 (ds.y rounding expected ~1e-4)
+q8_0 k/v 1024x2304 [rpw 2 nw 4]                  2.51 MB  stream     19.4 us  128.9 GB/s   graph     17.2 us  145.5 GB/s
+  read-only same pattern [rpw 2 nw 4]            2.36 MB  stream     17.6 us  134.0 GB/s   graph     15.3 us  153.9 GB/s
+q8_0 k/v 1024x2304 [rpw 2 nw 8]                  2.51 MB  stream     19.3 us  130.0 GB/s   graph     17.1 us  146.7 GB/s
+  read-only same pattern [rpw 2 nw 8]            2.36 MB  stream     17.6 us  134.2 GB/s   graph     15.3 us  153.8 GB/s
+q8_0 q/gate 3072x2304 [rpw 2 nw 4]               7.52 MB  stream     47.5 us  158.3 GB/s   graph     45.4 us  165.7 GB/s
+  read-only same pattern [rpw 2 nw 4]            7.08 MB  stream     44.2 us  160.0 GB/s   graph     41.9 us  168.8 GB/s
+q8_0 q/gate 3072x2304 [rpw 2 nw 8]               7.52 MB  stream     47.2 us  159.2 GB/s   graph     45.2 us  166.5 GB/s
+  read-only same pattern [rpw 2 nw 8]            7.08 MB  stream     44.2 us  160.1 GB/s   graph     42.1 us  168.3 GB/s
+q8_0 o-proj 2304x3072 [rpw 1 nw 4]               7.52 MB  stream     46.2 us  162.6 GB/s   graph     44.2 us  170.3 GB/s
+  read-only same pattern [rpw 1 nw 4]            7.08 MB  stream     43.8 us  161.5 GB/s   graph     41.6 us  170.1 GB/s
+q8_0 o-proj 2304x3072 [rpw 1 nw 8]               7.52 MB  stream     46.3 us  162.5 GB/s   graph     44.2 us  170.1 GB/s
+  read-only same pattern [rpw 1 nw 8]            7.08 MB  stream     43.8 us  161.7 GB/s   graph     41.6 us  170.3 GB/s
+q8_0 o-proj 2304x3072 [rpw 2 nw 8]               7.52 MB  stream     48.3 us  155.8 GB/s   graph     46.0 us  163.4 GB/s
+  read-only same pattern [rpw 2 nw 8]            7.08 MB  stream     44.3 us  159.9 GB/s   graph     42.0 us  168.4 GB/s
+q8_0 concat qkvg+rel+sink 8608x2304 [rpw 2 nw 4]    21.07 MB  stream    125.0 us  168.6 GB/s   graph    122.7 us  171.7 GB/s
+  read-only same pattern [rpw 2 nw 4]           19.83 MB  stream    115.5 us  171.7 GB/s   graph    113.3 us  175.0 GB/s
+q8_0 concat qkvg+rel+sink 8608x2304 [rpw 2 nw 8]    21.07 MB  stream    124.7 us  168.9 GB/s   graph    122.7 us  171.8 GB/s
+  read-only same pattern [rpw 2 nw 8]           19.83 MB  stream    115.6 us  171.6 GB/s   graph    113.4 us  175.0 GB/s
+q8_0 concat qkvg+rel+sink 8608x2304 [rpw 4 nw 8]    21.07 MB  stream    124.6 us  169.1 GB/s   graph    122.5 us  172.0 GB/s
+  read-only same pattern [rpw 4 nw 8]           19.83 MB  stream    116.1 us  170.8 GB/s   graph    113.8 us  174.2 GB/s
+q8_0 head 200064x2304 [rpw 2 nw 8]             489.76 MB  stream   2791.9 us  175.4 GB/s   graph   2788.9 us  175.6 GB/s
+  read-only same pattern [rpw 2 nw 8]          460.95 MB  stream   2635.1 us  174.9 GB/s   graph   2632.9 us  175.1 GB/s
+q8_0 head 200064x2304 [rpw 4 nw 8]             489.76 MB  stream   2778.5 us  176.3 GB/s   graph   2775.7 us  176.4 GB/s
+  read-only same pattern [rpw 4 nw 8]          460.95 MB  stream   2606.0 us  176.9 GB/s   graph   2603.7 us  177.0 GB/s
+q8_0 ctrl_down x4 256x4608 [rpw 1 nw 8]          1.25 MB  stream     12.0 us  104.6 GB/s   graph      9.7 us  128.7 GB/s
+  read-only same pattern [rpw 1 nw 8]            1.18 MB  stream     10.8 us  108.8 GB/s   graph      8.6 us  137.9 GB/s
+q8_0 ctrl gain+forget x4 18432x64 [rpw 8 nw 4]     1.25 MB  stream     14.0 us   89.7 GB/s   graph     11.7 us  106.8 GB/s
+  read-only same pattern [rpw 8 nw 4]            1.18 MB  stream     13.5 us   87.1 GB/s   graph     11.2 us  105.3 GB/s
+q4_K experts gate_up 8x(2304x2304) [rpw 4 nw 4]    23.89 MB  stream    146.5 us  163.1 GB/s   graph    144.2 us  165.6 GB/s
+q4_K experts gate_up 8x(2304x2304) [rpw 4 nw 8]    23.89 MB  stream    152.0 us  157.2 GB/s   graph    149.7 us  159.5 GB/s
+q4_K experts gate_up 8x(2304x2304) [rpw 8 nw 8]    23.89 MB  stream    153.3 us  155.8 GB/s   graph    151.1 us  158.1 GB/s
+q5_0 experts down 8x(2304x1152) [rpw 8 nw 4]    14.60 MB  stream     95.9 us  152.2 GB/s   graph     93.0 us  156.9 GB/s
+q5_0 experts down 8x(2304x1152) [rpw 8 nw 8]    14.60 MB  stream     96.7 us  150.9 GB/s   graph     93.7 us  155.8 GB/s
+q5_0 experts down 8x(2304x1152) [rpw 16 nw 4]    14.60 MB  stream     97.0 us  150.5 GB/s   graph     94.0 us  155.3 GB/s

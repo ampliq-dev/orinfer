@@ -11,6 +11,14 @@
 namespace ink {
 
 constexpr int GT = 768;
+
+// phase timing for glue kernels (debug): -DGLUE_PROF records %globaltimer at marks into g_prof
+#ifdef GLUE_PROF
+__device__ unsigned long long g_prof[32];
+#define PMARK(i) do { if (threadIdx.x == 0) { unsigned long long t_; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t_)); g_prof[i] = t_; } } while (0)
+#else
+#define PMARK(i) do {} while (0)
+#endif
 constexpr int NSPLIT = 16;          // attention key splits
 constexpr int PART = 2 + HD;        // m, l, acc[128]
 
@@ -202,7 +210,9 @@ __device__ void finish_ffn(const Scr& s, const float* conv_w, int slot) {
 
 __global__ void __launch_bounds__(GT) k_glue_a(Scr s, GlueA g) {
     __shared__ float sh[25 * 20];
+    PMARK(0);
     if (g.prev) { finish_ffn(s, g.prev_conv_w, g.prev_slot); __syncthreads(); }
+    PMARK(1);
     float c[3];
     if (g.embed) {
         const int tok = *s.tok;
@@ -225,8 +235,10 @@ __global__ void __launch_bounds__(GT) k_glue_a(Scr s, GlueA g) {
     }
     if (g.save_prelude) store3(s.prelude, c);
     store3(s.inpsa, c);
+    PMARK(2);
     float cn[3] = {c[0], c[1], c[2]};
     rms3(cn, sh);
+    PMARK(3);
     if (g.push_nb) store3(g.push_nb, cn);
     float in[3][3];
     if (g.nq == 0) {
@@ -240,6 +252,7 @@ __global__ void __launch_bounds__(GT) k_glue_a(Scr s, GlueA g) {
     } else {
         depth_mix<3>(g.blk, g.nblk, cn, g.query, in, sh);
     }
+    PMARK(4);
     if (g.looped) {
         float bo[3]; load3(bo, g.bank_out_nb);
         float m[4][3];
@@ -263,7 +276,9 @@ __global__ void __launch_bounds__(GT) k_glue_a(Scr s, GlueA g) {
         for (int j = 0; j < nin; ++j) {
             float x[3] = {in[j][0], in[j][1], in[j][2]};
             rms3(x, sh, g.norm_w[j]);
+            PMARK(5 + 2 * j);
             q8_store3(s.actA + j * ACT_E, x);
+            PMARK(6 + 2 * j);
         }
     }
 }
@@ -711,6 +726,17 @@ __global__ void __launch_bounds__(GT) k_glue_final(Scr s, GlueF g) {
     rms3(y, sh, g.norm);
     store3(s.resnorm, y);
     q8_store3(s.actH, y);
+}
+
+// L2 prefetch of up to 3 address ranges (fire-and-forget, 128 B lines); runs on a parallel graph branch
+// while a single-block glue kernel works, so the next matvec finds its first rows in L2.
+constexpr int PF_N = 24;
+struct Pf { const char* p[PF_N]; unsigned n[PF_N]; };
+__global__ void __launch_bounds__(512) k_prefetch(Pf a) {
+    const unsigned tid = blockIdx.x * blockDim.x + threadIdx.x, nth = gridDim.x * blockDim.x;
+    for (int r = 0; r < PF_N; ++r)
+        for (unsigned off = tid * 128u; off < a.n[r]; off += nth * 128u)
+            asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(a.p[r] + off));
 }
 
 // greedy argmax over VOCAB; last block writes pred/tok and advances pos

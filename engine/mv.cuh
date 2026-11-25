@@ -19,11 +19,23 @@ namespace mv {
 
 __device__ __forceinline__ int dp4a(int a, int b, int c) { return __dp4a(a, b, c); }
 
+// weight stream: bypass L1, mark evict-first in L2 so streaming does not flush the small per-token data
+#ifndef MV_NO_EVICT_FIRST
+__device__ __forceinline__ int4 ldg_stream(const int4* p) {
+    int4 r;
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.s32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p), "l"(pol));
+    return r;
+}
+#else
 __device__ __forceinline__ int4 ldg_stream(const int4* p) {
     int4 r;
     asm volatile("ld.global.nc.L1::no_allocate.v4.s32 {%0,%1,%2,%3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
     return r;
 }
+#endif
 
 // q8_1 activation view
 template <int K>

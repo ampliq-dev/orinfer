@@ -37,8 +37,58 @@ struct Engine {
     std::vector<Visit> visits = make_visits();
     half* K[NSLOT]; half* V[NSLOT];
     int max_ctx;
-    cudaStream_t st;
+    cudaStream_t st, st2;
     cudaGraphExec_t graph = nullptr;
+    std::vector<cudaEvent_t> ev; size_t evi = 0;
+    bool prefetch = false;      // big-matrix L2 prefetch during glue (measured: no net gain)
+    bool gprefetch = true;      // glue-input prefetch during the expert stream
+    size_t pf_bytes = 3u << 20;
+
+    cudaEvent_t next_ev() { if (evi == ev.size()) { cudaEvent_t e; CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming)); ev.push_back(e); } return ev[evi++]; }
+    cudaEvent_t join_ev = nullptr;
+    // fork a prefetch of the given ranges onto st2; join() makes st wait for it
+    void fork_pf(Pf p) {
+        if (!prefetch) return;
+        cudaEvent_t f = next_ev(); join_ev = next_ev();
+        CK(cudaEventRecord(f, st)); CK(cudaStreamWaitEvent(st2, f, 0));
+        k_prefetch<<<15, 512, 0, st2>>>(p);
+        CK(cudaEventRecord(join_ev, st2));
+    }
+    void join() { if (join_ev) { CK(cudaStreamWaitEvent(st, join_ev, 0)); join_ev = nullptr; } }
+    void fork_any(const Pf& p, int blocks) {
+        cudaEvent_t f = next_ev(); join_ev = next_ev();
+        CK(cudaEventRecord(f, st)); CK(cudaStreamWaitEvent(st2, f, 0));
+        k_prefetch<<<blocks, 512, 0, st2>>>(p);
+        CK(cudaEventRecord(join_ev, st2));
+    }
+    // small inputs of the glue kernels of visit vi (and of the FFN finish of visit vi-1)
+    Pf glue_inputs(size_t vi) {
+        Pf p{}; int n = 0;
+        auto add = [&](const void* ptr, size_t bytes) { if (ptr && n < PF_N) { p.p[n] = (const char*) ptr; p.n[n] = (unsigned) bytes; ++n; } };
+        const Visit& v = visits[vi];
+        const Layer& L = m.L[v.il];
+        if (vi > 0) {
+            add(s.conv + (size_t) visits[vi - 1].slot * 3 * C_TOT, (size_t) 3 * C_TOT * 4);
+            add(m.L[visits[vi - 1].il].ffn_post_conv, E * 16);
+        }
+        add(s.conv + (size_t) v.slot * 3 * C_TOT, (size_t) 3 * C_TOT * 4);
+        add(s.nb, 6 * E * 4); add(s.po, 2 * E * 4);
+        add(L.attn_res_query, (is_swa(v.il) ? 1 : 3) * E * 4);
+        if (is_swa(v.il)) add(L.attn_norm, E * 4); else { add(L.q_norm, E * 4); add(L.k_norm, E * 4); add(L.v_norm, E * 4); }
+        add(L.msg_query, 4 * E * 4);
+        add(L.k_conv, KVD * 16); add(L.v_conv, KVD * 16); add(L.q_clip, QD * 4); add(L.rel_clip, H * NREL * 4);
+        add(L.rel_bias, (EXT + 1) * NREL * 4);
+        add(L.attn_post_conv, E * 16); add(L.ffn_res_query, E * 4); add(L.ffn_norm, E * 4); add(L.exp_b, NEXP * 4);
+        return p;
+    }
+    // first rows of a Q8_0 plane matrix, about pf_bytes in total
+    Pf pf_q8(const Q8M& w, int K) {
+        const size_t rows = std::min<size_t>(w.rows, pf_bytes / (K + K / 16));
+        Pf p{};
+        p.p[0] = (const char*) w.codes; p.n[0] = (unsigned) (rows * K);
+        p.p[1] = (const char*) w.scales; p.n[1] = (unsigned) (rows * K / 16);
+        return p;
+    }
 
     Engine(const char* path, int ctx, bool dump) : max_ctx(ctx) {
         load_model(path, m);
@@ -66,6 +116,7 @@ struct Engine {
         }
         printf("kv cache: %.1f MiB (ctx %d)\n", kvb / 1048576.0, max_ctx);
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        CK(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking));
     }
 
     void enable_forced() { s.forced = dalloc<int>(NSLOT * TOPK); }
@@ -94,6 +145,7 @@ struct Engine {
 
     void enqueue_token() {
         using namespace mv;
+        evi = 0;
         for (size_t vi = 0; vi < visits.size(); ++vi) {
             const Visit& v = visits[vi];
             const Layer& L = m.L[v.il];
@@ -114,6 +166,7 @@ struct Engine {
             if (looped) { ga.bank_nb = s.nb + (B12 + v.pass - 1) * E; ga.bank_out_nb = s.po + (v.pass - 1) * E; ga.msg_query = L.msg_query; }
             if (swa) ga.norm_w[0] = ga.norm_w[1] = ga.norm_w[2] = L.attn_norm;
             else { ga.norm_w[0] = L.q_norm; ga.norm_w[1] = L.k_norm; ga.norm_w[2] = L.v_norm; }
+            fork_pf(pf_q8(L.cat, E));
             k_glue_a<<<1, GT, 0, st>>>(s, ga);
 
             if (looped) {
@@ -123,6 +176,7 @@ struct Engine {
                 k_ctrl_gf<24><<<3 * 2 * E / 8 / 24, GT, 0, st>>>(gf, 0, 3, s, ga.norm_w[0], ga.norm_w[1], ga.norm_w[2]);
             }
             const CatLayout cl = cat_layout(v.il);
+            join();
             {
                 const bool same = swa && !looped;
                 FQ8<E> f{L.cat.codes, L.cat.scales};
@@ -131,8 +185,10 @@ struct Engine {
                                                                      same ? s.actA : s.actA + 2 * ACT_E, s.proj);
             }
             AttnL al{K[v.slot], V[v.slot], L.rel_bias, L.q_clip, L.rel_clip, L.k_conv, L.v_conv, swa, v.slot, cl.kconv, cl.vconv, cl.v};
+            fork_pf(pf_q8(L.o, QD));
             k_glue_b<<<1, GT, 0, st>>>(s, al);
             k_attn<<<dim3(HKV, NSPLIT), 128, 0, st>>>(s, al);
+            join();
             {
                 FQ8<QD> f{L.o.codes, L.o.scales};
                 k_mv<FQ8<QD>, QD, 1, 8><<<E / 8, 256, 0, st>>>(f, E, E, E, s.actO, s.actO, s.actO, s.oout);
@@ -143,6 +199,7 @@ struct Engine {
             gc.nblk = (int) fb.size();
             for (int i = 0; i < gc.nblk; ++i) gc.blk[i] = s.nb + fb[i] * E;
             gc.query = L.ffn_res_query; gc.ffn_norm = L.ffn_norm; gc.looped = looped;
+            { Pf p{}; p.p[0] = (const char*) L.router; p.n[0] = NEXP * E * 4; fork_pf(p); }
             k_glue_c<<<1, GT, 0, st>>>(s, gc);
             if (looped) {
                 FQ8<2 * E> cdf{L.ctrl_down.codes + (size_t) 192 * 2 * E, L.ctrl_down.scales + (size_t) 192 * (2 * E / 32)};
@@ -150,13 +207,16 @@ struct Engine {
                 FQ8<CTRL_R> gf{L.ctrl_gf.codes, L.ctrl_gf.scales};
                 k_ctrl_gf<24><<<2 * E / 8 / 24, GT, 0, st>>>(gf, 3, 1, s, L.ffn_norm, nullptr, nullptr);
             }
+            join();
             k_router<<<ROUTER_BLOCKS, 192, 0, st>>>(L.router, L.exp_b, s, v.slot);
+            if (gprefetch && vi + 1 < visits.size()) fork_any(glue_inputs(vi + 1), 4);
             {
                 FQ4K<E> f{L.gu.qs, L.gu.meta};
                 k_exp_gu<<<dim3(2 * FF / 4 / GU_NW, TOPK), GU_NW * 32, 0, st>>>(f, s.actX, s.ids, s.actD);
                 FQ50<FF> d{L.dn.qs, L.dn.qh, L.dn.d};
                 k_exp_dn<4><<<dim3(E / 8 / 4, TOPK), 128, 0, st>>>(d, s.ids, s.actD, s.dn);
             }
+            join();
         }
         GlueF gf{};
         gf.prev_conv_w = m.L[visits.back().il].ffn_post_conv; gf.prev_slot = visits.back().slot;
@@ -211,6 +271,9 @@ int main(int argc, char** argv) {
     const char* model = argv[1];
     const std::string mode = argv[2];
     const bool eager = flag(argc, argv, "--eager");
+    const bool nopf = !flag(argc, argv, "--prefetch");
+    const bool nogpf = flag(argc, argv, "--nogprefetch");
+    const int pf_kb = atoi(arg(argc, argv, "--pf-kb", "3072"));
     const int ctx = atoi(arg(argc, argv, "--ctx", "4096"));
 
     if (mode == "run") {
@@ -227,6 +290,7 @@ int main(int argc, char** argv) {
             eng.enable_forced();
             for (int sl = 0; sl < NSLOT; ++sl) forced[sl] = read_i32(std::string(forcedir) + "/ffn_moe_topk-" + std::to_string(sl) + ".c0.i32");
         }
+        eng.prefetch = !nopf; eng.gprefetch = !nogpf; eng.pf_bytes = (size_t) pf_kb << 10;
         eng.reset();
         if (!eager) eng.capture();
         std::vector<std::vector<float>> dump(NSLOT);
@@ -272,11 +336,27 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+#ifdef GLUE_PROF
+    if (mode == "gprof") {
+        Engine eng(model, ctx, false);
+        eng.prefetch = false; eng.gprefetch = !nogpf;
+        eng.reset();
+        int tok0 = 1000;
+        CK(cudaMemcpy(eng.s.tok, &tok0, 4, cudaMemcpyHostToDevice));
+        for (int i = 0; i < 4; ++i) eng.step(true);
+        CK(cudaDeviceSynchronize());
+        unsigned long long p[32];
+        CK(cudaMemcpyFromSymbol(p, g_prof, sizeof p));
+        for (int i = 1; i < 12; ++i) if (p[i] > p[0]) printf("mark %d: +%.2f us\n", i, (p[i] - p[0]) / 1e3);
+        return 0;
+    }
+#endif
     if (mode == "bench") {
         const int tg = atoi(arg(argc, argv, "--tg", "128"));
         const int depth = atoi(arg(argc, argv, "--depth", "0"));
         const int reps = atoi(arg(argc, argv, "--reps", "3"));
         Engine eng(model, std::max(ctx, depth + tg + 16), false);
+        eng.prefetch = !nopf; eng.gprefetch = !nogpf; eng.pf_bytes = (size_t) pf_kb << 10;
         if (!eager) eng.capture();
         int tok0 = 1000;
         for (int r = 0; r < reps + 1; ++r) {

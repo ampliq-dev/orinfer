@@ -35,6 +35,30 @@ std::vector<Visit> make_visits() {
 
 enum { B0 = 0, B6 = 1, B12 = 2, B18 = 5 };
 
+// ---- launch by device format: fn(format object, integral_constant<fmt>) for the formats in MASK
+constexpr unsigned FM(int f) { return 1u << f; }
+constexpr unsigned M_CTRL = FM(F_Q8_0) | FM(F_BF16);
+constexpr unsigned M_GU = FM(F_Q4_K) | FM(F_Q5_K) | FM(F_NVFP4) | FM(F_IQ4_XS);
+constexpr unsigned M_DN = FM(F_Q5_0) | FM(F_NVFP4) | FM(F_IQ4_NL);
+constexpr unsigned M_HEAD = FM(F_Q8_0) | FM(F_Q6_K);
+constexpr unsigned M_DENSE_E = FM(F_Q8_0) | FM(F_Q6_K) | FM(F_Q5_K) | FM(F_BF16);
+template <int K, unsigned MASK, class Fn>
+void with_fmt(const WQ& w, Fn&& fn) {
+    using std::integral_constant;
+#define WF_CASE(FMV, FT)                                                                                      \
+    case FMV:                                                                                                 \
+        if constexpr ((MASK & FM(FMV)) != 0) { fn(mv::FT<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]), integral_constant<int, FMV>{}); return; } \
+        break;
+    switch (w.fmt) {
+        WF_CASE(F_Q8_0, FQ8) WF_CASE(F_Q4_K, FQ4K) WF_CASE(F_Q5_0, FQ50) WF_CASE(F_NVFP4, FNV4) WF_CASE(F_Q5_K, FQ5K)
+        WF_CASE(F_Q6_K, FQ6K) WF_CASE(F_IQ4_XS, FIQ4XS) WF_CASE(F_IQ4_NL, FIQ4NL) WF_CASE(F_BF16, FBF16)
+    }
+#undef WF_CASE
+    fprintf(stderr, "weight format %s is not supported for this tensor role (K=%d)\n", fmt_name(w.fmt), K);
+    exit(1);
+}
+inline WQ q8w(const Q8M& q) { WQ w; w.fmt = F_Q8_0; w.p[0] = q.codes; w.p[1] = q.scales; w.rows = q.rows; return w; }
+
 template <class T> T* dalloc(size_t n) { T* p; CK(cudaMalloc(&p, n * sizeof(T))); CK(cudaMemset(p, 0, n * sizeof(T))); return p; }
 
 struct Engine {
@@ -103,7 +127,7 @@ struct Engine {
         s.cur = dalloc<float>(E); s.inpsa = dalloc<float>(E); s.ffn_inp = dalloc<float>(E); s.prelude = dalloc<float>(E);
         s.nb = dalloc<float>(6 * E); s.po = dalloc<float>(2 * E); s.in4 = dalloc<float>(4 * E); s.msg = dalloc<float>(4 * E);
         s.ctl = dalloc<float>(4 * E);
-        s.actA = dalloc<int8_t>(3 * ACT_E); s.actO = dalloc<int8_t>(ACT_O); s.actX = dalloc<int8_t>(ACT_E); s.actC = dalloc<int8_t>(4 * ACT_C);
+        s.actA = dalloc<int8_t>(3 * ACT_E); s.actO = dalloc<int8_t>(ACT_O); s.actX = dalloc<int8_t>(ACT_E); s.actC = dalloc<int8_t>(4 * ACT_C); s.ctlf = dalloc<float>(4 * 2 * E);
         s.proj = dalloc<float>(8704); s.qf = dalloc<float>(QD); s.rf = dalloc<float>(H * NREL); s.sinks = dalloc<float>(32);
         s.part = dalloc<float>((size_t) NSPLIT * H * PART);
         s.oout = dalloc<float>(E); s.xf = dalloc<float>(E); s.cd = dalloc<float>(256);
@@ -178,19 +202,36 @@ struct Engine {
             k_glue_a<<<1, GT, 0, st>>>(s, ga);
 
             if (looped) {
-                FQ8<2 * E> cdf{L.ctrl_down.codes, L.ctrl_down.scales};
-                k_mv<FQ8<2 * E>, 2 * E, 1, 8><<<192 / 8, 256, 0, st>>>(cdf, 192, 64, 128, s.actC, s.actC + ACT_C, s.actC + 2 * ACT_C, s.cd);
-                FQ8<CTRL_R> gf{L.ctrl_gf.codes, L.ctrl_gf.scales};
-                k_ctrl_gf<24, 4><<<3 * 2 * E / 8 / 24 / 4, GT, 0, st>>>(gf, 0, 3, s, ga.norm_w[0], ga.norm_w[1], ga.norm_w[2]);
+                with_fmt<2 * E, M_CTRL>(L.ctrl_down, [&](auto f, auto) {
+                    using F = decltype(f); constexpr int R = mv::rpw_for(F::CPR);
+                    if constexpr (mv::F32Act<F>::value)
+                        k_mvf<F, 2 * E, R, 8><<<192 / R / 8, 256, 0, st>>>(f, 192, 64, 128, s.ctlf, s.ctlf + 2 * E, s.ctlf + 4 * E, s.cd);
+                    else k_mv<F, 2 * E, R, 8><<<192 / R / 8, 256, 0, st>>>(f, 192, 64, 128, s.actC, s.actC + ACT_C, s.actC + 2 * ACT_C, s.cd);
+                });
+                with_fmt<CTRL_R, M_CTRL>(L.ctrl_gf, [&](auto f, auto) {
+                    using F = decltype(f); constexpr int R = mv::rpw_for(F::CPR), G = R == 8 ? 4 : 2;
+                    k_ctrl_gf<F, 24, G><<<3 * 2 * E / R / 24 / G, GT, 0, st>>>(f, 0, 3, s, ga.norm_w[0], ga.norm_w[1], ga.norm_w[2]);
+                });
             }
             const CatLayout cl = cat_layout(v.il);
             join();
             {
                 const bool same = swa && !looped;
-                FQ8<E> f{L.cat.codes, L.cat.scales};
-                const int warps = cl.rows / 2;
-                k_mv<FQ8<E>, E, 2, 8><<<(warps + 7) / 8, 256, 0, st>>>(f, cl.rows, CAT_SEG0, cl.v, s.actA, same ? s.actA : s.actA + ACT_E,
-                                                                     same ? s.actA : s.actA + 2 * ACT_E, s.proj);
+                SegP sp{};
+                sp.nseg = L.nseg;
+                int blk = 0; bool allq8 = true;
+                for (int i = 0; i < L.nseg; ++i) {
+                    const CatSeg& c = L.seg[i];
+                    const int per = seg_rpw(c.w.fmt, E) * 8;
+                    sp.blk0[i] = blk; sp.row0[i] = c.row0; sp.act[i] = c.act; sp.w[i] = c.w;
+                    blk += (c.rows + per - 1) / per;
+                    allq8 = allq8 && c.w.fmt == F_Q8_0;
+                }
+                sp.blk0[L.nseg] = blk;
+                sp.a[0] = s.actA; sp.a[1] = same ? s.actA : s.actA + ACT_E; sp.a[2] = same ? s.actA : s.actA + 2 * ACT_E;
+                sp.y = s.proj;
+                if (allq8) k_mv_seg<8, true><<<blk, 256, 0, st>>>(sp);
+                else k_mv_seg<8, false><<<blk, 256, 0, st>>>(sp);
             }
             AttnL al{K[v.slot], V[v.slot], L.rel_bias, L.q_clip, L.rel_clip, L.k_conv, L.v_conv, swa, v.slot, cl.kconv, cl.vconv, cl.v};
             fork_pf(pf_q8(L.o, QD));
@@ -209,20 +250,27 @@ struct Engine {
             { Pf p{}; p.p[0] = (const char*) L.router; p.n[0] = NEXP * E * 4; fork_pf(p); }
             k_glue_c<<<1, GT, 0, st>>>(s, gc);
             if (looped) {
-                FQ8<2 * E> cdf{L.ctrl_down.codes + (size_t) 192 * 2 * E, L.ctrl_down.scales + (size_t) 192 * (2 * E / 32)};
-                k_mv<FQ8<2 * E>, 2 * E, 1, 8><<<64 / 8, 256, 0, st>>>(cdf, 64, 64, 64, s.actC + 3 * ACT_C, s.actC + 3 * ACT_C, s.actC + 3 * ACT_C, s.cd + 192);
-                FQ8<CTRL_R> gf{L.ctrl_gf.codes, L.ctrl_gf.scales};
-                k_ctrl_gf<24, 2><<<2 * E / 8 / 24 / 2, GT, 0, st>>>(gf, 3, 1, s, L.ffn_norm, nullptr, nullptr);
+                with_fmt<2 * E, M_CTRL>(wq_rows(L.ctrl_down, 2 * E, 192), [&](auto f, auto) {
+                    using F = decltype(f); constexpr int R = mv::rpw_for(F::CPR);
+                    if constexpr (mv::F32Act<F>::value) {
+                        const float* a = s.ctlf + 6 * E;
+                        k_mvf<F, 2 * E, R, 8><<<64 / R / 8, 256, 0, st>>>(f, 64, 64, 64, a, a, a, s.cd + 192);
+                    } else k_mv<F, 2 * E, R, 8><<<64 / R / 8, 256, 0, st>>>(f, 64, 64, 64, s.actC + 3 * ACT_C, s.actC + 3 * ACT_C, s.actC + 3 * ACT_C, s.cd + 192);
+                });
+                with_fmt<CTRL_R, M_CTRL>(L.ctrl_gf, [&](auto f, auto) {
+                    using F = decltype(f); constexpr int R = mv::rpw_for(F::CPR), G = R == 8 ? 2 : 1;
+                    k_ctrl_gf<F, 24, G><<<2 * E / R / 24 / G, GT, 0, st>>>(f, 3, 1, s, L.ffn_norm, nullptr, nullptr);
+                });
             }
             join();
             k_router<<<ROUTER_BLOCKS, 192, 0, st>>>(L.router, L.exp_b, s, v.slot);
             if (gprefetch && vi + 1 < visits.size()) fork_any(glue_inputs(vi + 1), 4);
-            {
-                FQ4K<E> f{L.gu.qs, L.gu.meta};
-                k_exp_gu<<<dim3(2 * FF / 4 / GU_NW, TOPK), GU_NW * 32, 0, st>>>(f, s.actX, s.ids, s.actD);
-                FQ50<FF> d{L.dn.qs, L.dn.qh, L.dn.d};
-                k_exp_dn<4><<<dim3(E / 8 / 4, TOPK), 128, 0, st>>>(d, s.ids, s.actD, s.dn);
-            }
+            with_fmt<E, M_GU>(L.gu, [&](auto f, auto) {
+                k_exp_gu<decltype(f)><<<dim3(2 * FF / 4 / GU_NW, TOPK), GU_NW * 32, 0, st>>>(f, s.actX, s.ids, s.actD, L.gu.es);
+            });
+            with_fmt<FF, M_DN>(L.dn, [&](auto f, auto) {
+                k_exp_dn<decltype(f), 4><<<dim3(E / 8 / 4, TOPK), 128, 0, st>>>(f, s.ids, s.actD, s.dn, L.dn.es);
+            });
             join();
         }
         GlueF gf{};
@@ -230,7 +278,10 @@ struct Engine {
         gf.blk[0] = s.nb + B0 * E; gf.blk[1] = s.nb + B6 * E; gf.blk[2] = s.nb + (B12 + 2) * E; gf.blk[3] = s.nb + B18 * E;
         gf.query = m.out_res_query; gf.norm = m.out_norm;
         k_glue_final<<<1, GT, 0, st>>>(s, gf);
-        k_head<8><<<VOCAB_ROWS / 2 / 8, 256, 0, st>>>(mv::FQ8<E>{m.head.codes, m.head.scales}, s.actH, s.logits);
+        with_fmt<E, M_HEAD>(m.head, [&](auto f, auto) {
+            using F = decltype(f); constexpr int R = mv::rpw_for(F::CPR);
+            k_head<F, 8><<<VOCAB_ROWS / R / 8, 256, 0, st>>>(f, s.actH, s.logits);
+        });
         k_argmax<<<AM_BLOCKS, 256, 0, st>>>(s, 1);
         CK(cudaGetLastError());
     }
@@ -273,40 +324,44 @@ struct Engine {
         P.forced = nullptr;
         d_pftoks = dalloc<int>(T);
         P.toks = d_pftoks;
-        for (auto f : {(const void*) pf::k_gemm<pf::FMT_Q8, E>, (const void*) pf::k_gemm<pf::FMT_Q8, QD>, (const void*) pf::k_gemm<pf::FMT_Q8, 2 * E>,
-                       (const void*) pf::k_gemm<pf::FMT_Q8, CTRL_R>, (const void*) pf::k_gemm<pf::FMT_Q4K, E>, (const void*) pf::k_gemm<pf::FMT_Q50, FF>})
-            CK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::GEMM_SMEM));
         CK(cudaFuncSetAttribute(pf::k_pf_attn_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::FA_SMEM));
         printf("prefill scratch for chunks of %d tokens (%d logit rows)\n", tmax, tlog);
     }
 
     template <int FMT, int K>
     void gemm(pf::GemmP g, int gx) {
+        static bool attr = false;  // per instantiation: > 48 KiB dynamic shared memory
+        if (!attr) { CK(cudaFuncSetAttribute(pf::k_gemm<FMT, K>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::GEMM_SMEM)); attr = true; }
         dim3 grid(gx, (g.M + pf::BM - 1) / pf::BM);
         pf::k_gemm<FMT, K><<<grid, pf::GT_, pf::GEMM_SMEM, st>>>(g);
     }
-    template <int K, int RPW>
-    void skinny_q8(const Q8M& w, long row0, int M, const half* X, int ldx, int T, float* Y, int ldy, int epi) {
-        pf::SkP p{};
-        p.row0 = row0; p.M = M; p.X = X; p.ldx = ldx; p.nr = T; p.Y = Y; p.ldy = ldy; p.epi = epi;
-        constexpr int NW = 4;
-        pf::k_skinny<mv::FQ8<K>, K, RPW, NW><<<(M / RPW + NW - 1) / NW, NW * 32, 0, st>>>(mv::FQ8<K>{w.codes, w.scales}, p);
+    // dense weight product Y[t][m] = W[row0 + m] . X[t] for t < T, any supported format; few rows -> skinny kernels
+    template <int K, unsigned MASK>
+    void dense_k(const WQ& w, int M, const half* X, int ldx, int T, float* Y, int ldy, int epi) {
+        with_fmt<K, MASK>(w, [&](auto f, auto tag) {
+            using F = decltype(f);
+            constexpr int FMT = decltype(tag)::value;
+            if constexpr (FMT != F_BF16) {  // BF16 (small tensors) always takes the GEMM
+                if (T <= pf::SR) {
+                    constexpr int R = mv::rpw_for(F::CPR), NW = 4;
+                    pf::SkP p{};
+                    p.row0 = 0; p.M = M; p.X = X; p.ldx = ldx; p.nr = T; p.Y = Y; p.ldy = ldy; p.epi = epi;
+                    pf::k_skinny<F, K, R, NW><<<(M / R + NW - 1) / NW, NW * 32, 0, st>>>(f, p);
+                    return;
+                }
+            }
+            pf::GemmP g{};
+            g.p0 = w.p[0]; g.p1 = w.p[1]; g.p2 = w.p[2]; g.p3 = w.p[3];
+            g.row0 = 0; g.M = M; g.X = X; g.ldx = ldx; g.T = T; g.Y = Y; g.ldy = ldy; g.epi = epi;
+            gemm<FMT, K>(g, (T + pf::BN - 1) / pf::BN);
+        });
     }
-    void gemm_q8_dense(const Q8M& w, int K, long row0, int M, const half* X, int ldx, int T, float* Y, int ldy, int epi = pf::EPI_F32) {
-        if (T <= pf::SR) {  // few-row path
-            if (K == E) skinny_q8<E, 2>(w, row0, M, X, ldx, T, Y, ldy, epi);
-            else if (K == QD) skinny_q8<QD, 1>(w, row0, M, X, ldx, T, Y, ldy, epi);
-            else if (K == 2 * E) skinny_q8<2 * E, 1>(w, row0, M, X, ldx, T, Y, ldy, epi);
-            else skinny_q8<CTRL_R, 8>(w, row0, M, X, ldx, T, Y, ldy, epi);
-            return;
-        }
-        pf::GemmP g{};
-        g.p0 = w.codes; g.p1 = w.scales; g.row0 = row0; g.M = M; g.X = X; g.ldx = ldx; g.T = T; g.Y = Y; g.ldy = ldy; g.epi = epi;
-        const int gx = (T + pf::BN - 1) / pf::BN;
-        if (K == E) gemm<pf::FMT_Q8, E>(g, gx);
-        else if (K == QD) gemm<pf::FMT_Q8, QD>(g, gx);
-        else if (K == 2 * E) gemm<pf::FMT_Q8, 2 * E>(g, gx);
-        else if (K == CTRL_R) gemm<pf::FMT_Q8, CTRL_R>(g, gx);
+    void dense(const WQ& w0, int K, long row0, int M, const half* X, int ldx, int T, float* Y, int ldy, int epi = pf::EPI_F32) {
+        const WQ w = wq_rows(w0, K, row0);
+        if (K == E) dense_k<E, M_DENSE_E>(w, M, X, ldx, T, Y, ldy, epi);
+        else if (K == QD) dense_k<QD, FM(F_Q8_0)>(w, M, X, ldx, T, Y, ldy, epi);
+        else if (K == 2 * E) dense_k<2 * E, M_CTRL>(w, M, X, ldx, T, Y, ldy, epi);
+        else if (K == CTRL_R) dense_k<CTRL_R, M_CTRL>(w, M, X, ldx, T, Y, ldy, epi);
         else { fprintf(stderr, "bad K\n"); exit(1); }
     }
 
@@ -339,24 +394,25 @@ struct Engine {
             if (vi > 0) k_ring<<<dim3(8, 3), 256, 0, st>>>(s.conv, visits[vi - 1].slot, pos0, T, 2 * KVD + E, E, P.yraw, E, 0, 0, nullptr, 0);
             if (looped) {
                 for (int j = 0; j < 3; ++j)
-                    gemm_q8_dense(L.ctrl_down, 2 * E, j * CTRL_R, CTRL_R, P.ch + (long) j * T * 2 * E, 2 * E, T, P.cd + j * CTRL_R, 256);
+                    dense(L.ctrl_down, 2 * E, j * CTRL_R, CTRL_R, P.ch + (long) j * T * 2 * E, 2 * E, T, P.cd + j * CTRL_R, 256);
                 k_pf_cvt<<<64, 256, 0, st>>>(P.cd, P.cdh, T * 256);
                 for (int j = 0; j < 3; ++j)
-                    gemm_q8_dense(L.ctrl_gf, CTRL_R, (long) j * 2 * E, 2 * E, P.cdh + j * CTRL_R, 256, T, P.gf + (long) j * 2 * E, 4 * 2 * E);
+                    dense(L.ctrl_gf, CTRL_R, (long) j * 2 * E, 2 * E, P.cdh + j * CTRL_R, 256, T, P.gf + (long) j * 2 * E, 4 * 2 * E);
                 k_pf_ctrl<<<T, GT, 0, st>>>(P, 0, 3, ga.norm_w[0], ga.norm_w[1], ga.norm_w[2]);
             }
             const CatLayout cl = cat_layout(v.il);
             const bool same = swa && !looped;
             const half* x0 = P.xh; const half* x1 = same ? P.xh : P.xh + TE; const half* x2 = same ? P.xh : P.xh + 2 * TE;
-            gemm_q8_dense(L.cat, E, 0, CAT_SEG0, x0, E, T, P.Y, YLD);
-            gemm_q8_dense(L.cat, E, CAT_SEG0, cl.v - CAT_SEG0, x1, E, T, P.Y + CAT_SEG0, YLD);
-            gemm_q8_dense(L.cat, E, cl.v, cl.rows - cl.v, x2, E, T, P.Y + cl.v, YLD);
+            {
+                const half* xs[3] = {x0, x1, x2};
+                for (int i = 0; i < L.nseg; ++i) dense(L.seg[i].w, E, 0, L.seg[i].rows, xs[L.seg[i].act], E, T, P.Y + L.seg[i].row0, YLD);
+            }
             PAttnL al{K[v.slot], V[v.slot], L.q_clip, L.rel_clip, L.k_conv, L.v_conv, swa, v.slot, cl.kconv, cl.vconv, cl.v};
             k_pf_qkv<<<T, GT, 0, st>>>(P, s.conv, al);
             k_ring<<<dim3(8, 3), 256, 0, st>>>(s.conv, v.slot, pos0, T, 0, KVD, P.Y + CAT_K, YLD, KVD, KVD, P.Y + cl.v, YLD);
             if (simt_attn) k_pf_attn<<<dim3(HKV, (T + AQ - 1) / AQ), 256, 0, st>>>(P, K[v.slot], V[v.slot], L.rel_bias, swa);
             else k_pf_attn_tc<<<dim3(H, (T + FQ - 1) / FQ), 128, FA_SMEM, st>>>(P, K[v.slot], V[v.slot], L.rel_bias, swa);
-            gemm_q8_dense(L.o, QD, 0, E, P.oh, QD, T, P.oo, E);
+            dense(q8w(L.o), QD, 0, E, P.oh, QD, T, P.oo, E);
             PGlueC gc{};
             gc.post_conv_w = L.attn_post_conv; gc.slot = v.slot; gc.push = push >= 0;
             std::vector<int> fb = bl; if (push >= 0) fb.push_back(push);
@@ -366,9 +422,9 @@ struct Engine {
             k_pf_glue_c<<<T, GT, 0, st>>>(P, s.conv, gc);
             k_ring<<<dim3(8, 3), 256, 0, st>>>(s.conv, v.slot, pos0, T, 2 * KVD, E, P.oo, E, 0, 0, nullptr, 0);
             if (looped) {
-                gemm_q8_dense(L.ctrl_down, 2 * E, 3 * CTRL_R, CTRL_R, P.ch + 3L * T * 2 * E, 2 * E, T, P.cd + 3 * CTRL_R, 256);
+                dense(L.ctrl_down, 2 * E, 3 * CTRL_R, CTRL_R, P.ch + 3L * T * 2 * E, 2 * E, T, P.cd + 3 * CTRL_R, 256);
                 k_pf_cvt<<<64, 256, 0, st>>>(P.cd, P.cdh, T * 256);
-                gemm_q8_dense(L.ctrl_gf, CTRL_R, 3L * 2 * E, 2 * E, P.cdh + 3 * CTRL_R, 256, T, P.gf, 4 * 2 * E);
+                dense(L.ctrl_gf, CTRL_R, 3L * 2 * E, 2 * E, P.cdh + 3 * CTRL_R, 256, T, P.gf, 4 * 2 * E);
                 k_pf_ctrl<<<T, GT, 0, st>>>(P, 3, 1, L.ffn_norm, nullptr, nullptr);
             }
             k_pf_router<<<(T + RT - 1) / RT, 256, 0, st>>>(P, L.router, L.exp_b, v.slot);
@@ -377,21 +433,23 @@ struct Engine {
             if (T <= SR) {
                 SkP g{};
                 g.M = 2 * FF; g.X = P.xhf; g.ldx = E; g.gather = P.perm; g.act = P.act; g.epi = EPI_SITU;
-                g.jobs = P.jobs; g.njobs = P.njobs; g.rows_per_exp = 2 * FF;
-                k_skinny<mv::FQ4K<E>, E, 4, 4><<<dim3(2 * FF / 16, maxjobs), 128, 0, st>>>(mv::FQ4K<E>{L.gu.qs, L.gu.meta}, g);
+                g.jobs = P.jobs; g.njobs = P.njobs; g.rows_per_exp = 2 * FF; g.es = L.gu.es;
+                with_fmt<E, M_GU>(L.gu, [&](auto f, auto) { k_skinny<decltype(f), E, 4, 4><<<dim3(2 * FF / 16, maxjobs), 128, 0, st>>>(f, g); });
                 SkP d{};
                 d.M = E; d.X = P.act; d.ldx = FF; d.Y = P.dout; d.ldy = E; d.epi = EPI_F32;
-                d.jobs = P.jobs; d.njobs = P.njobs; d.rows_per_exp = E;
-                k_skinny<mv::FQ50<FF>, FF, 8, 4><<<dim3(E / 32, maxjobs), 128, 0, st>>>(mv::FQ50<FF>{L.dn.qs, L.dn.qh, L.dn.d}, d);
+                d.jobs = P.jobs; d.njobs = P.njobs; d.rows_per_exp = E; d.es = L.dn.es;
+                with_fmt<FF, M_DN>(L.dn, [&](auto f, auto) { k_skinny<decltype(f), FF, 8, 4><<<dim3(E / 32, maxjobs), 128, 0, st>>>(f, d); });
             } else {
                 GemmP g{};
-                g.p0 = L.gu.qs; g.p1 = L.gu.meta; g.M = 2 * FF; g.X = P.xhf; g.ldx = E; g.gather = P.perm;
+                g.p0 = L.gu.p[0]; g.p1 = L.gu.p[1]; g.p2 = L.gu.p[2]; g.p3 = L.gu.p[3]; g.es = L.gu.es;
+                g.M = 2 * FF; g.X = P.xhf; g.ldx = E; g.gather = P.perm;
                 g.act = P.act; g.jobs = P.jobs; g.njobs = P.njobs; g.rows_per_exp = 2 * FF; g.epi = EPI_SITU;
-                gemm<FMT_Q4K, E>(g, maxjobs);
+                with_fmt<E, M_GU>(L.gu, [&](auto, auto tag) { gemm<decltype(tag)::value, E>(g, maxjobs); });
                 GemmP d{};
-                d.p0 = L.dn.qs; d.p1 = L.dn.qh; d.p2 = L.dn.d; d.M = E; d.X = P.act; d.ldx = FF;
+                d.p0 = L.dn.p[0]; d.p1 = L.dn.p[1]; d.p2 = L.dn.p[2]; d.p3 = L.dn.p[3]; d.es = L.dn.es;
+                d.M = E; d.X = P.act; d.ldx = FF;
                 d.Y = P.dout; d.ldy = E; d.jobs = P.jobs; d.njobs = P.njobs; d.rows_per_exp = E; d.epi = EPI_F32;
-                gemm<FMT_Q50, FF>(d, maxjobs);
+                with_fmt<FF, M_DN>(L.dn, [&](auto, auto tag) { gemm<decltype(tag)::value, FF>(d, maxjobs); });
             }
             k_pf_combine<<<T, GT, 0, st>>>(P);
         }
@@ -401,7 +459,7 @@ struct Engine {
         fin.query = m.out_res_query; fin.norm = m.out_norm; fin.t_first = tl_first;
         k_pf_final<<<T - tl_first, GT, 0, st>>>(P, s.conv, fin);
         k_ring<<<dim3(8, 3), 256, 0, st>>>(s.conv, visits.back().slot, pos0, T, 2 * KVD + E, E, P.yraw, E, 0, 0, nullptr, 0);
-        gemm_q8_dense(m.head, E, 0, VOCAB_ROWS, P.rh, E, T - tl_first, P.logits, VOCAB, EPI_SOFTCAP);
+        dense(m.head, E, 0, VOCAB_ROWS, P.rh, E, T - tl_first, P.logits, VOCAB, EPI_SOFTCAP);
         CK(cudaGetLastError());
     }
 

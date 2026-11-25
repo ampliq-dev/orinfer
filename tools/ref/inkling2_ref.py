@@ -52,7 +52,11 @@ class W:
         key = (name, e)
         if key not in self.cache:
             t = self.t[name]
-            self.cache[key] = dequantize(t.data[e], t.tensor_type).astype(np.float32)
+            wt = dequantize(t.data[e], t.tensor_type).astype(np.float32)
+            sname = name[:-len(".weight")] + ".scale"  # per-expert scale (NVFP4 experts), applied to the weight
+            if sname in self.t:
+                wt = wt * np.float32(np.asarray(self.t[sname].data, dtype=np.float32).reshape(-1)[e])
+            self.cache[key] = wt
         return self.cache[key]
 
 

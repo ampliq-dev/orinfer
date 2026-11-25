@@ -159,6 +159,7 @@ struct Scr {
     int8_t *actO;   // q8_1 3072
     int8_t *actX;   // q8_1 E
     int8_t *actC;   // [4] q8_1 4608
+    float *ctlf;    // [4][4608] the same controller inputs in f32 (BF16 controller weights take f32 activations)
     float *proj;    // concat projection out (<= 8672)
     float *qf, *rf, *sinks;
     float *part;    // [NSPLIT][H][PART]
@@ -280,6 +281,9 @@ __global__ void __launch_bounds__(GT) k_glue_a(Scr s, GlueA g) {
             int8_t* a = s.actC + j * ACT_C;
 #pragma unroll
             for (int k = 0; k < 3; ++k) { q8_store(a, 2 * E, k, x[j][k] * rx); q8_store(a, 2 * E, k + 3, m[j][k] * rm); }
+            float* cf = s.ctlf + j * 2 * E + threadIdx.x;
+#pragma unroll
+            for (int k = 0; k < 3; ++k) { cf[GT * k] = x[j][k] * rx; cf[GT * (k + 3)] = m[j][k] * rm; }
         }
     } else {
         const int nin = g.swa ? 1 : 3;
@@ -320,15 +324,88 @@ __global__ void __launch_bounds__(NW * 32) k_mv(F f, int rows, int seg1, int seg
     for (int i = 0; i < RPW; ++i) if (lane == i) y[row0 + i] = out[i];
 }
 
+// concatenated attention input projection as row segments, each with its own format and q8_1 activation.
+// Blocks [blk0[s], blk0[s+1]) belong to segment s. ALLQ8 compiles only the Q8_0 path (both files' common case:
+// keeps the register budget of the all-Q8_0 kernel).
+struct SegP {
+    int nseg; int blk0[MAX_SEG + 1]; int row0[MAX_SEG]; int act[MAX_SEG]; WQ w[MAX_SEG];
+    const int8_t* a[3]; float* y;
+};
+template <class F, int NW>
+__device__ __forceinline__ void seg_rows(const F& f, int lb, int rows, const int8_t* a, float* __restrict__ y) {
+    constexpr int RPW = mv::rpw_for(F::CPR);
+    const int wg = lb * NW + (threadIdx.x >> 5);
+    if (wg * RPW >= rows) return;
+    float out[RPW];
+    mv::warp_rows<F, E, RPW>(f, (long) wg * RPW, mv::Act<E>{a}, out);
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int i = 0; i < RPW; ++i) if (lane == i) y[wg * RPW + i] = out[i];
+}
+// BF16 rows (a few dozen per layer): one row per warp, no load batching (keeps registers low)
+template <int K, int NW>
+__device__ __forceinline__ void seg_rows_bf16(const mv::FBF16<K>& f, int lb, int rows, const int8_t* a, float* __restrict__ y) {
+    const int wg = lb * NW + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    constexpr int RPWB = mv::rpw_for(K / 32);  // block geometry is shared with the batched formats
+    for (int rr = 0; rr < RPWB; ++rr) {
+        const int row = wg * RPWB + rr;
+        if (row >= rows) return;
+        float acc = 0.f;
+        for (int kc = lane; kc < K / 32; kc += 32) {
+            typename mv::FBF16<K>::R r;
+            f.load(row, kc, r);
+            acc += f.dot(r, mv::Act<K>{a}, kc);
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) y[row] = acc;
+    }
+}
+inline int seg_rpw(int fmt, int K) { return fmt == F_Q8_0 ? mv::rpw_for(K / 16) : mv::rpw_for(K / 32); }
+
+template <int NW, bool ALLQ8>
+__global__ void __launch_bounds__(NW * 32) k_mv_seg(SegP P) {
+    int s = 0;
+    while (s + 1 < P.nseg && (int) blockIdx.x >= P.blk0[s + 1]) ++s;
+    const WQ& w = P.w[s];
+    const int lb = blockIdx.x - P.blk0[s];
+    const int8_t* a = P.a[P.act[s]];
+    float* y = P.y + P.row0[s];
+    if (ALLQ8) { seg_rows<mv::FQ8<E>, NW>(mv::FQ8<E>::mk(w.p[0], w.p[1], 0, 0), lb, w.rows, a, y); return; }
+    switch (w.fmt) {
+        case F_Q8_0: seg_rows<mv::FQ8<E>, NW>(mv::FQ8<E>::mk(w.p[0], w.p[1], 0, 0), lb, w.rows, a, y); break;
+        case F_Q6_K: seg_rows<mv::FQ6K<E>, NW>(mv::FQ6K<E>::mk(w.p[0], w.p[1], w.p[2], w.p[3]), lb, w.rows, a, y); break;
+        case F_Q5_K: seg_rows<mv::FQ5K<E>, NW>(mv::FQ5K<E>::mk(w.p[0], w.p[1], w.p[2], 0), lb, w.rows, a, y); break;
+        case F_BF16: seg_rows_bf16<E, NW>(mv::FBF16<E>::mk(w.p[0], 0, 0, 0), lb, w.rows, a, y); break;
+        default: break;
+    }
+}
+
+// dense matvec with f32 activations (BF16 weights: loop controllers), up to 3 row segments
+template <class F, int K, int RPW, int NW>
+__global__ void __launch_bounds__(NW * 32) k_mvf(F f, int rows, int seg1, int seg2, const float* a0, const float* a1, const float* a2,
+                                                 float* __restrict__ y) {
+    const int wg = blockIdx.x * NW + (threadIdx.x >> 5);
+    if (wg * RPW >= rows) return;
+    const int row0 = wg * RPW;
+    const float* a = row0 < seg1 ? a0 : (row0 < seg2 ? a1 : a2);
+    mv::Tile<F, RPW> t;
+    mv::tile_load<F, K, RPW>(f, row0, t);
+    float out[RPW];
+    mv::tile_dotf<F, K, RPW>(f, t, a, out);
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int i = 0; i < RPW; ++i) if (lane == i) y[row0 + i] = out[i];
+}
+
 // head: softcapped logits for rows < VOCAB
-template <int NW>
-__global__ void __launch_bounds__(NW * 32) k_head(mv::FQ8<E> f, const int8_t* a, float* __restrict__ y) {
-    constexpr int RPW = 2;
+template <class F, int NW>
+__global__ void __launch_bounds__(NW * 32) k_head(F f, const int8_t* a, float* __restrict__ y) {
+    constexpr int RPW = mv::rpw_for(F::CPR);
     const int wg = blockIdx.x * NW + (threadIdx.x >> 5);
     if (wg * RPW >= VOCAB_ROWS) return;
     const int row0 = wg * RPW;
     float out[RPW];
-    mv::warp_rows<mv::FQ8<E>, E, RPW>(f, row0, mv::Act<E>{a}, out);
+    mv::warp_rows<F, E, RPW>(f, row0, mv::Act<E>{a}, out);
     const int lane = threadIdx.x & 31;
 #pragma unroll
     for (int i = 0; i < RPW; ++i)
@@ -339,11 +416,12 @@ __global__ void __launch_bounds__(NW * 32) k_head(mv::FQ8<E> f, const int8_t* a,
 // quantized in the prologue; epilogue ctl[c][i] = x - tanh(f) x + tanh(g) msg.
 // The last block then RMS-normalizes the controller outputs (weights w[j]) and quantizes them:
 // attention controllers (c0 = 0) -> actA[j]; FFN controller (c0 = 3) -> xf and actX.
-template <int NW, int GPW>
-__global__ void __launch_bounds__(NW * 32) k_ctrl_gf(mv::FQ8<CTRL_R> f, int c0, int nc, Scr s, const float* w0, const float* w1,
+template <class F, int NW, int GPW>
+__global__ void __launch_bounds__(NW * 32) k_ctrl_gf(F f, int c0, int nc, Scr s, const float* w0, const float* w1,
                                                      const float* w2) {
-    constexpr int RPW = 8, AB = 80;  // 64 + 8, padded to 16 B
+    constexpr int RPW = mv::rpw_for(F::CPR), AB = 80;  // 64 + 8, padded to 16 B
     __shared__ __align__(16) int8_t act[4][AB];
+    __shared__ float actf[4][CTRL_R];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int t = warp; t < nc * 2; t += NW) {  // 2 groups of 32 per controller
         const int c = t >> 1, gidx = t & 1;
@@ -353,11 +431,11 @@ __global__ void __launch_bounds__(NW * 32) k_ctrl_gf(mv::FQ8<CTRL_R> f, int c0, 
         const int q = amax == 0.f ? 0 : (int) roundf(v / d);
         const float sum = warp_sum((float) q);
         act[c][gidx * 32 + lane] = (int8_t) q;
+        actf[c][gidx * 32 + lane] = v;
         if (lane == 0) reinterpret_cast<half2*>(&act[c][CTRL_R])[gidx] = __floats2half2_rn(d, d * sum);
     }
     __syncthreads();
     // each warp owns GPW row groups of RPW rows, strided by the grid; all loads issued before any dot
-    using F = mv::FQ8<CTRL_R>;
     mv::Tile<F, RPW> t[GPW];
     const int nwarps = gridDim.x * NW;
     const int wg0 = blockIdx.x * NW + warp;
@@ -372,10 +450,11 @@ __global__ void __launch_bounds__(NW * 32) k_ctrl_gf(mv::FQ8<CTRL_R> f, int c0, 
         if (row0 >= nc * 2 * E) break;
         const int c = row0 / (2 * E);
         float out[RPW];
-        mv::tile_dot<F, CTRL_R, RPW>(f, t[gi], mv::Act<CTRL_R>{act[c]}, out);
+        if constexpr (mv::F32Act<F>::value) mv::tile_dotf<F, CTRL_R, RPW>(f, t[gi], actf[c], out);
+        else mv::tile_dot<F, CTRL_R, RPW>(f, t[gi], mv::Act<CTRL_R>{act[c]}, out);
         const int ch0 = (row0 % (2 * E)) / 2;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < RPW / 2; ++j) {
             if (lane == j) {
                 const int cc = c0 + c, i = ch0 + j;
                 const float x = s.in4[cc * E + i], m = s.msg[cc * E + i];
@@ -414,16 +493,20 @@ __global__ void __launch_bounds__(NW * 32) k_ctrl_gf(mv::FQ8<CTRL_R> f, int c0, 
 // activations (one q8_1 group) and writes them quantized: actD[slot] = q8_1 of the down input (FF).
 constexpr int ACT_D = FF + FF / 8;
 constexpr int GU_NW = 16;
-__global__ void __launch_bounds__(GU_NW * 32) k_exp_gu(mv::FQ4K<E> f, const int8_t* a, const int* ids, int8_t* actD) {
+template <class F>
+__global__ void __launch_bounds__(GU_NW * 32) k_exp_gu(F f, const int8_t* a, const int* ids, int8_t* actD, const float* es) {
     constexpr int RPW = 4;
+    static_assert(mv::rpw_for(F::CPR) == 4, "gate_up rows are [g g u u] per warp");
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int wg = blockIdx.x * GU_NW + warp;
-    const long row0 = (long) ids[blockIdx.y] * 2 * FF + wg * RPW;
+    const int ex = ids[blockIdx.y];
+    const long row0 = (long) ex * 2 * FF + wg * RPW;
     float out[RPW];
-    mv::warp_rows<mv::FQ4K<E>, E, RPW>(f, row0, mv::Act<E>{a}, out);
+    mv::warp_rows<F, E, RPW>(f, row0, mv::Act<E>{a}, out);
     __shared__ float v[32];
     if (lane < 2) {
-        const float g = lane ? out[1] : out[0], u = lane ? out[3] : out[2];
+        const float sc = es ? es[ex] : 1.f;
+        const float g = sc * (lane ? out[1] : out[0]), u = sc * (lane ? out[3] : out[2]);
         v[2 * warp + lane] = SITU_B * tanhf(g / SITU_B) / (1.f + __expf(-g)) * SITU_LB * tanhf(u / SITU_LB);
     }
     __syncthreads();
@@ -440,17 +523,20 @@ __global__ void __launch_bounds__(GU_NW * 32) k_exp_gu(mv::FQ4K<E> f, const int8
 }
 
 // experts down (Q5_0): activation actD[slot] (q8_1); out dn[slot][E]
-template <int NW>
-__global__ void __launch_bounds__(NW * 32) k_exp_dn(mv::FQ50<FF> f, const int* ids, const int8_t* actD, float* dn) {
+template <class F, int NW>
+__global__ void __launch_bounds__(NW * 32) k_exp_dn(F f, const int* ids, const int8_t* actD, float* dn, const float* es) {
     constexpr int RPW = 8;
+    static_assert(mv::rpw_for(F::CPR) == 8, "down: 8 rows per warp");
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int wg = blockIdx.x * NW + warp;
     if (wg * RPW >= E) return;
-    const long row0 = (long) ids[blockIdx.y] * E + wg * RPW;
+    const int ex = ids[blockIdx.y];
+    const long row0 = (long) ex * E + wg * RPW;
     float out[RPW];
-    mv::warp_rows<mv::FQ50<FF>, FF, RPW>(f, row0, mv::Act<FF>{actD + blockIdx.y * ACT_D}, out);
+    mv::warp_rows<F, FF, RPW>(f, row0, mv::Act<FF>{actD + blockIdx.y * ACT_D}, out);
+    const float sc = es ? es[ex] : 1.f;
 #pragma unroll
-    for (int i = 0; i < RPW; ++i) if (lane == i) dn[blockIdx.y * E + wg * RPW + i] = out[i];
+    for (int i = 0; i < RPW; ++i) if (lane == i) dn[blockIdx.y * E + wg * RPW + i] = sc * out[i];
 }
 
 // router: 128 x 2304 F32, sigmoid; the last block picks top-8 (by prob + bias) and normalizes weights.
@@ -729,6 +815,9 @@ __global__ void __launch_bounds__(GT) k_glue_c(Scr s, GlueC g) {
         int8_t* a = s.actC + 3 * ACT_C;
 #pragma unroll
         for (int k = 0; k < 3; ++k) { q8_store(a, 2 * E, k, x[k]); q8_store(a, 2 * E, k + 3, mm[k]); }
+        float* cf = s.ctlf + 3 * 2 * E + threadIdx.x;
+#pragma unroll
+        for (int k = 0; k < 3; ++k) { cf[GT * k] = x[k]; cf[GT * (k + 3)] = mm[k]; }
     } else {
         float x[3] = {xm[0][0], xm[0][1], xm[0][2]};
         rms3(x, sh, g.ffn_norm);

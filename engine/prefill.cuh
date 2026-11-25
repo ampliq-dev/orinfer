@@ -18,11 +18,12 @@ namespace pf {
 constexpr int BM = 128, BN = 64, BK = 64, LDS = BK + 8;  // smem row stride in halves (144 B: ldmatrix conflict-free)
 constexpr int GT_ = 256;                                 // GEMM threads (8 warps: 4 along M x 2 along N)
 constexpr size_t GEMM_SMEM = 2 * (BM + BN) * LDS * sizeof(half);
-enum { FMT_Q8 = 0, FMT_Q4K = 1, FMT_Q50 = 2 };
+enum { FMT_Q8 = F_Q8_0, FMT_Q4K = F_Q4_K, FMT_Q50 = F_Q5_0 };  // GEMM formats are the device formats (model.h Fmt)
 enum { EPI_F32 = 0, EPI_SITU = 1, EPI_SOFTCAP = 2 };
 
 struct GemmP {
-    const void *p0, *p1, *p2;  // weight planes (Q8: codes, scales | Q4K: qs, meta | Q5: qs, qh, d)
+    const void *p0, *p1, *p2, *p3;  // weight planes (Q8: codes, scales | Q4K: qs, meta | Q5: qs, qh, d | others: mv.cuh)
+    const float* es;           // grouped: per-expert output scale or nullptr
     long row0;                 // first weight row of this GEMM (row offset into the planes)
     int M;                     // rows computed
     const half* X; int ldx;    // activation rows [n][K]
@@ -121,6 +122,29 @@ __device__ __forceinline__ void w_store(const WRaw& r, int kt, int part, half* d
     for (int i = 0; i < 4; ++i) d4[i] = make_int4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]);
 }
 
+// formats with 32 contiguous values per chunk (mv.cuh) stage one chunk per (row, half of the k-tile)
+template <int FMT, int K> struct GW { using R = WRaw; static constexpr bool generic = false; };
+#define GW_GEN(FM, FT) template <int K> struct GW<FM, K> { using F = mv::FT<K>; using R = typename F::R; static constexpr bool generic = true; };
+GW_GEN(F_NVFP4, FNV4) GW_GEN(F_Q5_K, FQ5K) GW_GEN(F_Q6_K, FQ6K) GW_GEN(F_IQ4_XS, FIQ4XS) GW_GEN(F_IQ4_NL, FIQ4NL) GW_GEN(F_BF16, FBF16)
+#undef GW_GEN
+
+template <int FMT, int K>
+__device__ __forceinline__ void w_load2(const GemmP& p, long row, int kt, int part, typename GW<FMT, K>::R& r) {
+    if constexpr (GW<FMT, K>::generic) GW<FMT, K>::F::mk(p.p0, p.p1, p.p2, p.p3).template load<false>(row, kt * 2 + part, r);
+    else w_load<FMT, K>(p, row, kt, part, r);
+}
+template <int FMT, int K>
+__device__ __forceinline__ void w_store2(const typename GW<FMT, K>::R& r, int kt, int part, half* dst) {
+    if constexpr (GW<FMT, K>::generic) {
+        float w[32];
+        GW<FMT, K>::F::deq32(r, kt * 2 + part, w);
+        int4* d4 = reinterpret_cast<int4*>(dst);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            d4[i] = make_int4(pack2(w[8 * i], w[8 * i + 1]), pack2(w[8 * i + 2], w[8 * i + 3]), pack2(w[8 * i + 4], w[8 * i + 5]), pack2(w[8 * i + 6], w[8 * i + 7]));
+    } else w_store<FMT>(r, kt, part, dst);
+}
+
 template <int FMT, int K>
 __global__ void __launch_bounds__(GT_) k_gemm(GemmP p) {
     extern __shared__ __align__(16) half sm[];
@@ -130,10 +154,12 @@ __global__ void __launch_bounds__(GT_) k_gemm(GemmP p) {
     const int wm = warp & 3, wn = warp >> 2;
     // job
     long wrow0 = p.row0; int n0, cnt, outp0;
+    float esc = 1.f;
     if (p.jobs) {
         if ((int) blockIdx.x >= *p.njobs) return;
         const int4 j = p.jobs[blockIdx.x];
         wrow0 += (long) j.x * p.rows_per_exp; n0 = j.y; cnt = j.z; outp0 = j.y;
+        if (p.es) esc = p.es[j.x];
     } else {
         n0 = blockIdx.x * BN; cnt = min(BN, p.T - n0); outp0 = n0;
     }
@@ -150,14 +176,14 @@ __global__ void __launch_bounds__(GT_) k_gemm(GemmP p) {
     }
     constexpr int KT = K / BK;
     // two register stages: the loads for k-tile kt+2 are in flight while kt is multiplied
-    WRaw w[2]; int4 x0[2], x1[2];
+    typename GW<FMT, K>::R w[2]; int4 x0[2], x1[2];
     x0[0] = x0[1] = x1[0] = x1[1] = make_int4(0, 0, 0, 0);
     auto load = [&](int kt, int sidx) {
-        w_load<FMT, K>(p, wrow, kt, wpart, w[sidx]);
+        w_load2<FMT, K>(p, wrow, kt, wpart, w[sidx]);
         if (arow) { const int4* s4 = reinterpret_cast<const int4*>(arow + kt * BK); x0[sidx] = __ldg(s4); x1[sidx] = __ldg(s4 + 1); }
     };
     auto store = [&](int kt, int buf, int sidx) {
-        w_store<FMT>(w[sidx], kt, wpart, As + (buf * BM + wr) * LDS + wpart * 32);
+        w_store2<FMT, K>(w[sidx], kt, wpart, As + (buf * BM + wr) * LDS + wpart * 32);
         int4* d = reinterpret_cast<int4*>(Bs + (buf * BN + ar) * LDS + aq * 16);
         d[0] = x0[sidx]; d[1] = x1[sidx];
     };
@@ -214,7 +240,7 @@ __global__ void __launch_bounds__(GT_) k_gemm(GemmP p) {
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
                 const int m = m0 + wm * 32 + mt * 16 + gid + hf * 8;
-                const float v0 = acc[mt][nt][2 * hf], v1 = acc[mt][nt][2 * hf + 1];
+                const float v0 = esc * acc[mt][nt][2 * hf], v1 = esc * acc[mt][nt][2 * hf + 1];
                 const int n = wn * 32 + nt * 8 + tig * 2;
                 if (p.epi == EPI_SITU) {
                     // rows [g g u u] per 4: gate rows (m%4 < 2) take the up value from lane + 8 (row m + 2)
@@ -1000,7 +1026,17 @@ __device__ __forceinline__ void xdot16(const half* X, int ldx, int nr, int k0, c
 }
 
 // dequantize chunk kc of a tile and accumulate its dot with each activation row into a[]
-template <class F, int K> struct SkinnyDot;
+template <class F, int K> struct SkinnyDot {  // formats with 32 contiguous values per chunk (mv.cuh deq32)
+    static __device__ __forceinline__ void run(const typename F::R& r, int kc, const half* X, int ldx, int nr, float (&a)[SR]) {
+        float w[32];
+        F::deq32(r, kc, w);
+        float w0[16], w1[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) { w0[i] = w[i]; w1[i] = w[16 + i]; }
+        xdot16<K>(X, ldx, nr, kc * 32, w0, a);
+        xdot16<K>(X, ldx, nr, kc * 32 + 16, w1, a);
+    }
+};
 template <int K> struct SkinnyDot<mv::FQ8<K>, K> {
     static __device__ __forceinline__ void run(const typename mv::FQ8<K>::R& r, int kc, const half* X, int ldx, int nr, float (&a)[SR]) {
         const float d = __half2float(r.s);
@@ -1056,6 +1092,7 @@ struct SkP {
     const half* X; int ldx; const int* gather; int nr;
     float* Y; int ldy; half* act; int epi;
     const int4* jobs; const int* njobs; int rows_per_exp;
+    const float* es;           // grouped: per-expert output scale or nullptr
 };
 
 template <class F, int K, int RPW, int NW>
@@ -1064,12 +1101,14 @@ __global__ void __launch_bounds__(NW * 32) k_skinny(F f, SkP p) {
     const int wg = blockIdx.x * NW + warp;
     if (wg * RPW >= p.M) return;
     long wbase = p.row0; int nr = p.nr, out0 = 0;
+    float esc = 1.f;
     const half* X = p.X;
     __shared__ __align__(16) half xs[K == E ? SR * E : 8];  // gathered rows (grouped gate_up only)
     if (p.jobs) {
         if ((int) blockIdx.y >= *p.njobs) return;
         const int4 j = p.jobs[blockIdx.y];
         wbase += (long) j.x * p.rows_per_exp; nr = j.z; out0 = j.y;
+        if (p.es) esc = p.es[j.x];
         if (p.gather) {  // copy the job's activation rows into shared memory
             for (int i = threadIdx.x; i < nr * K / 8; i += NW * 32) {
                 const int r = i / (K / 8), c = i % (K / 8);
@@ -1105,7 +1144,7 @@ __global__ void __launch_bounds__(NW * 32) k_skinny(F f, SkP p) {
 #pragma unroll
         for (int r = 0; r < SR; ++r) {
             if (r >= nr) break;
-            acc[i][r] = warp_sum(acc[i][r]);
+            acc[i][r] = esc * warp_sum(acc[i][r]);
         }
     const int row0 = wg * RPW;
     if (p.epi == EPI_SITU) {  // rows [g g u u]: 2 activations per warp per token

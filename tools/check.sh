@@ -1,9 +1,16 @@
 #!/bin/bash
 # correctness regression: S1 forced-routing per-visit vs llama.cpp and FP64; S2 free-running logits; S3 greedy.
-# run on the Jetson from the repo root; GPU work under the shared lock.
+# run on the Jetson from the repo root. Model-loading runs go through the shared-machine wrapper (gpu-run model).
+#   tools/check.sh [quick]            AD-Q4_K file, references in /data/orinfer-ref
+#   FILE=ud tools/check.sh [quick]    UD-IQ4_XS file (NVFP4 experts), references in /data/orinfer-scratch-ref/ud
 set -e
-M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf; R=/data/orinfer-ref; O=/data/orinfer-scratch-ref
-L="flock -s /data/locks/gpu.lock"
+if [ "$FILE" = "ud" ]; then
+    M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf; R=/data/orinfer-scratch-ref/ud; O=/data/orinfer-scratch-ref/ud/out
+else
+    M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf; R=/data/orinfer-ref; O=/data/orinfer-scratch-ref
+fi
+mkdir -p $O
+L="/data/locks/gpu-run model"
 $L ./build/orinfer $M run --tokens $R/s1/tokens.i32 --force $R/s1 --dump $O/s1f --logits $O/s1f/logits.f32 ${EXTRA} | grep -E "tokens in"
 echo "S1 forced, engine vs llama.cpp:  $(python3 tools/ref/cmp_visits.py $R/s1 $O/s1f | tail -1)"
 echo "S1 forced, engine vs FP64:       $(python3 tools/ref/cmp_visits.py $R/ref64_s1_forced $O/s1f | tail -1)"

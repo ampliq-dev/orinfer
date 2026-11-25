@@ -4,6 +4,8 @@
 //   orinfer <model.gguf> bench [--tg 128] [--depth D] [--reps 3] [--eager]
 #include "kernels.cuh"
 #include "prefill.cuh"
+#include "frontend.h"
+#include <iostream>
 #include "model.h"
 
 #include <fcntl.h>
@@ -457,6 +459,78 @@ int main(int argc, char** argv) {
     const int pf_kb = atoi(arg(argc, argv, "--pf-kb", "3072"));
     const int ctx = atoi(arg(argc, argv, "--ctx", "4096"));
 
+    if (mode == "gen" || mode == "chat") {
+        // text in, streamed text out. gen: one prompt (-p TEXT or --prompt-file F; --raw = no chat format);
+        // chat: interactive, one user line per turn, the KV/conv state carries over between turns.
+        if (!fe::init(model)) { fprintf(stderr, "tokenizer load failed\n"); return 1; }
+        const int n_gen = atoi(arg(argc, argv, "--n", "1024"));
+        const int gctx = atoi(arg(argc, argv, "--ctx", "8192"));
+        const bool raw = flag(argc, argv, "--raw"), show_ids = flag(argc, argv, "--ids");
+        const std::string effort = arg(argc, argv, "--effort", "0.9"), system = arg(argc, argv, "--system", "");
+        fe::Sampler smp;
+        smp.temp = (float) atof(arg(argc, argv, "--temp", "0"));
+        smp.top_k = atoi(arg(argc, argv, "--top-k", "40"));
+        smp.top_p = (float) atof(arg(argc, argv, "--top-p", "0.95"));
+        smp.rng.seed((unsigned) atoi(arg(argc, argv, "--seed", "1")));
+        std::string prompt = arg(argc, argv, "-p", "");
+        if (const char* pf = arg(argc, argv, "--prompt-file")) { FILE* f = fopen(pf, "rb"); char b[65536]; size_t n = fread(b, 1, sizeof b, f); fclose(f); prompt.assign(b, n); }
+        Engine eng(model, gctx, false);
+        eng.alloc_prefill(ink::PF_TMAX, 1, false);
+        eng.reset();
+        eng.capture();
+        int pos = 0;
+        std::vector<int> gen_ids;
+        auto turn = [&](const std::string& text, bool add_special) -> int {
+            auto toks = fe::tokenize(text, add_special);
+            const int n = (int) toks.size();
+            if (pos + n + 1 >= gctx) { fprintf(stderr, "\n[context full]\n"); return -2; }
+            const int chunk = std::min(n, ink::PF_TMAX);  // measured: the largest chunk is fastest
+            auto t0 = std::chrono::steady_clock::now();
+            eng.prefill(toks.data(), n, pos, chunk, nullptr);
+            auto t1 = std::chrono::steady_clock::now();
+            pos += n;
+            int last = -1, ng = 0;
+            std::vector<float> lg(smp.temp > 0 ? VOCAB : 0);
+            for (; ng < n_gen && pos < gctx - 1; ++ng) {
+                int tok;
+                CK(cudaStreamSynchronize(eng.st));  // the decode graph runs on a non-blocking stream
+                if (smp.temp > 0) {
+                    CK(cudaMemcpy(lg.data(), eng.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost));
+                    tok = smp.sample(lg.data(), VOCAB);
+                    CK(cudaMemcpy(eng.s.tok, &tok, 4, cudaMemcpyHostToDevice));
+                } else {
+                    CK(cudaMemcpy(&tok, eng.s.pred, 4, cudaMemcpyDeviceToHost));  // argmax also set s.tok
+                }
+                gen_ids.push_back(tok);
+                if (fe::is_eog(tok)) { last = tok; break; }
+                fputs(fe::piece(tok).c_str(), stdout); fflush(stdout);
+                eng.step(false);
+                ++pos;
+            }
+            CK(cudaStreamSynchronize(eng.st));
+            auto t2 = std::chrono::steady_clock::now();
+            const double ps = std::chrono::duration<double>(t1 - t0).count(), ds = std::chrono::duration<double>(t2 - t1).count();
+            fprintf(stderr, "\n[prefill %d tokens in %.2f s = %.1f tok/s | decode %d tokens in %.2f s = %.1f tok/s | ctx %d]\n", n, ps,
+                    n / ps, ng, ds, ng / std::max(ds, 1e-9), pos);
+            return last;
+        };
+        if (mode == "gen") {
+            turn(raw ? prompt : fe::chat_turn(prompt, true, system, effort), true);
+            if (show_ids) { printf("\n[ids]"); for (int t : gen_ids) printf(" %d", t); printf("\n"); }
+            return 0;
+        }
+        std::string line; bool first = true; int pending = -1;
+        fprintf(stderr, "chat: one line per turn, empty line or EOF to quit\n");
+        while (true) {
+            fprintf(stderr, "\n> "); fflush(stderr);
+            if (!std::getline(std::cin, line) || line.empty()) break;
+            std::string text = (pending >= 0 ? fe::piece(pending) : std::string()) + fe::chat_turn(line, first, system, effort);
+            pending = turn(text, first);
+            first = false;
+            if (pending == -2) break;
+        }
+        return 0;
+    }
     if (mode == "run") {
         const auto toks = read_i32(arg(argc, argv, "--tokens"));
         const int n = std::min<int>(atoi(arg(argc, argv, "--n", "1000000")), toks.size());
@@ -604,7 +678,8 @@ int main(int argc, char** argv) {
     }
     if (mode == "bench" && arg(argc, argv, "--pp")) {
         const int pp = atoi(arg(argc, argv, "--pp"));
-        const int chunk = atoi(arg(argc, argv, "--chunk", "512"));
+        // default chunk: the whole prompt up to PF_TMAX (measured: the largest chunk is fastest)
+        const int chunk = atoi(arg(argc, argv, "--chunk", std::to_string(std::min(pp, ink::PF_TMAX)).c_str()));
         const int depth = atoi(arg(argc, argv, "--depth", "0"));
         const int reps = atoi(arg(argc, argv, "--reps", "3"));
         const char* lockp = arg(argc, argv, "--lock");

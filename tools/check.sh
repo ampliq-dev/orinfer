@@ -11,11 +11,11 @@ else
 fi
 mkdir -p $O
 L="/data/locks/gpu-run model"
-$L ./build/orinfer $M run --tokens $R/s1/tokens.i32 --force $R/s1 --dump $O/s1f --logits $O/s1f/logits.f32 ${EXTRA} | grep -E "tokens in"
+$L ${BIN:-./build/orinfer} $M run --tokens $R/s1/tokens.i32 --force $R/s1 --dump $O/s1f --logits $O/s1f/logits.f32 ${EXTRA} | grep -E "tokens in"
 echo "S1 forced, engine vs llama.cpp:  $(python3 tools/ref/cmp_visits.py $R/s1 $O/s1f | tail -1)"
 echo "S1 forced, engine vs FP64:       $(python3 tools/ref/cmp_visits.py $R/ref64_s1_forced $O/s1f | tail -1)"
 echo "S1 forced logits vs llama.cpp:   $(python3 tools/ref/cmp_logits.py $R/s1 $O/s1f/logits.f32)"
 [ "$1" = "quick" ] && exit 0
-$L ./build/orinfer $M run --tokens $R/s3/tokens.i32 --n 1100 --gen 8 --logits $O/s2_logits.f32 ${EXTRA} | grep -E "gen|tokens in" | tr '\n' ' '; echo
+$L ${BIN:-./build/orinfer} $M run --tokens $R/s3/tokens.i32 --n 1100 --gen 8 --logits $O/s2_logits.f32 ${EXTRA} | grep -E "gen|tokens in" | tr '\n' ' '; echo
 echo "llama.cpp greedy: $(python3 -c "import numpy as np; print(np.fromfile('$R/s3/tokens.i32',dtype=np.int32)[1100:].tolist())")"
 echo "S2 free-running: $(python3 tools/cmp_s2.py $R/s2 $O/s2_logits.f32 1100)"

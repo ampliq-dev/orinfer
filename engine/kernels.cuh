@@ -362,7 +362,9 @@ __device__ __forceinline__ void seg_rows_bf16(const mv::FBF16<K>& f, int lb, int
 }
 inline int seg_rpw(int fmt, int K) { return fmt == F_Q8_0 ? mv::rpw_for(K / 16) : mv::rpw_for(K / 32); }
 
-template <int NW, bool ALLQ8>
+// SET: bit mask (1 << Fmt) of the formats compiled in; the host picks the smallest variant that covers a layer
+// (the register budget is the max over the compiled formats; BF16 rows use the light one-row-per-warp path)
+template <int NW, unsigned SET>
 __global__ void __launch_bounds__(NW * 32) k_mv_seg(SegP P) {
     int s = 0;
     while (s + 1 < P.nseg && (int) blockIdx.x >= P.blk0[s + 1]) ++s;
@@ -370,15 +372,13 @@ __global__ void __launch_bounds__(NW * 32) k_mv_seg(SegP P) {
     const int lb = blockIdx.x - P.blk0[s];
     const int8_t* a = P.a[P.act[s]];
     float* y = P.y + P.row0[s];
-    if (ALLQ8) { seg_rows<mv::FQ8<E>, NW>(mv::FQ8<E>::mk(w.p[0], w.p[1], 0, 0), lb, w.rows, a, y); return; }
-    switch (w.fmt) {
-        case F_Q8_0: seg_rows<mv::FQ8<E>, NW>(mv::FQ8<E>::mk(w.p[0], w.p[1], 0, 0), lb, w.rows, a, y); break;
-        case F_Q6_K: seg_rows<mv::FQ6K<E>, NW>(mv::FQ6K<E>::mk(w.p[0], w.p[1], w.p[2], w.p[3]), lb, w.rows, a, y); break;
-        case F_Q5_K: seg_rows<mv::FQ5K<E>, NW>(mv::FQ5K<E>::mk(w.p[0], w.p[1], w.p[2], 0), lb, w.rows, a, y); break;
-        case F_BF16: seg_rows_bf16<E, NW>(mv::FBF16<E>::mk(w.p[0], 0, 0, 0), lb, w.rows, a, y); break;
-        default: break;
-    }
+    if constexpr ((SET & (1u << F_Q8_0)) != 0) if (w.fmt == F_Q8_0) { seg_rows<mv::FQ8<E>, NW>(mv::FQ8<E>::mk(w.p[0], w.p[1], 0, 0), lb, w.rows, a, y); return; }
+    if constexpr ((SET & (1u << F_Q6_K)) != 0) if (w.fmt == F_Q6_K) { seg_rows<mv::FQ6K<E>, NW>(mv::FQ6K<E>::mk(w.p[0], w.p[1], w.p[2], w.p[3]), lb, w.rows, a, y); return; }
+    if constexpr ((SET & (1u << F_Q5_K)) != 0) if (w.fmt == F_Q5_K) { seg_rows<mv::FQ5K<E>, NW>(mv::FQ5K<E>::mk(w.p[0], w.p[1], w.p[2], 0), lb, w.rows, a, y); return; }
+    if constexpr ((SET & (1u << F_BF16)) != 0) if (w.fmt == F_BF16) { seg_rows_bf16<E, NW>(mv::FBF16<E>::mk(w.p[0], 0, 0, 0), lb, w.rows, a, y); return; }
 }
+constexpr unsigned SEG_Q8 = 1u << F_Q8_0, SEG_Q8B = SEG_Q8 | (1u << F_BF16), SEG_Q8B6 = SEG_Q8B | (1u << F_Q6_K),
+                   SEG_ALL = SEG_Q8B6 | (1u << F_Q5_K);
 
 // dense matvec with f32 activations (BF16 weights: loop controllers), up to 3 row segments
 template <class F, int K, int RPW, int NW>

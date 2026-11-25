@@ -272,7 +272,10 @@ __global__ void __launch_bounds__(GT_) k_gemm(GemmP p) {
 
 // ------------------------------------------------------------------------------------------ chunk scratch
 struct Pre {
-    int T, pos0;
+    int T;
+    const int* dpos;                          // position of the chunk's first token (device; read, never written,
+                                              // by the chunk kernels; k_advance moves it at the end) -> graph-capturable
+    __device__ __forceinline__ int pos0() const { return *dpos; }
     const int* toks;
     float *cur, *inpsa, *ffn_inp, *prelude;   // [T][E]
     float *nb, *po;                           // [6][T][E], [2][T][E]
@@ -314,16 +317,20 @@ __device__ __forceinline__ float conv_chunk(const float* src, int ld, const floa
 }
 
 // last up-to-3 raw inputs of the chunk into the ring (after every reader of the part ran)
-__global__ void k_ring(float* conv, int slot, int pos0, int T, int off1, int C1, const float* src1, int ld1, int off2, int C2,
+__global__ void k_ring(float* conv, int slot, const int* dpos, int T, int off1, int C1, const float* src1, int ld1, int off2, int C2,
                        const float* src2, int ld2) {
     const int t = T - 1 - blockIdx.y;
     if (t < 0) return;
+    const int pos0 = *dpos;
     float* st = conv + (size_t) slot * CONV_RING * C_TOT + ((pos0 + t) & 3) * C_TOT;
     for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < C1 + C2; c += gridDim.x * blockDim.x) {
         if (c < C1) st[off1 + c] = src1[(long) t * ld1 + c];
         else st[off2 + c - C1] = src2[(long) t * ld2 + c - C1];
     }
 }
+
+__global__ void k_setpos(int* pos, int v) { *pos = v; }
+__global__ void k_advance(int* pos, int n) { *pos += n; }
 
 // FFN finish of the previous visit for token t: expert-sum raw input in yraw, post-conv, residual
 __device__ void pf_finish_ffn(const Pre& P, const float* conv, const float* w4, int slot, int t, float (&y)[3]) {
@@ -332,7 +339,7 @@ __device__ void pf_finish_ffn(const Pre& P, const float* conv, const float* w4, 
     for (int k = 0; k < 3; ++k) {
         const int i = threadIdx.x + GT * k;
         float win[4];
-        const float o = conv_chunk(P.yraw, E, ring, t, P.pos0, i, w4, win);
+        const float o = conv_chunk(P.yraw, E, ring, t, P.pos0(), i, w4, win);
         y[k] = P.ffn_inp[(long) t * E + i] + (win[0] + o) * rsqrtf(5.f);
     }
 }
@@ -472,7 +479,7 @@ struct PAttnL {
 };
 __global__ void __launch_bounds__(GT) k_pf_qkv(Pre P, const float* conv, PAttnL a) {
     const int t = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int pos = P.pos0 + t;
+    const int pos = P.pos0() + t;
     const float* y = P.Y + (long) t * YLD;
     const float tau = a.swa ? 1.f : 1.f + LOG_ALPHA * logf(fmaxf(1.f, (pos + 1.f) / LOG_FLOOR));
     {
@@ -507,7 +514,7 @@ __global__ void __launch_bounds__(GT) k_pf_qkv(Pre P, const float* conv, PAttnL 
     for (int i = 0; i < 4; ++i) {
         const int c = hd * HD + lane * 4 + i;
         float win[4];
-        float o = conv_chunk(P.Y + base, YLD, ring, t, P.pos0, c, w4, win);
+        float o = conv_chunk(P.Y + base, YLD, ring, t, P.pos0(), c, w4, win);
         if (!a.swa) o += win[0] * dyn[0] + win[1] * dyn[1] + win[2] * dyn[2] + win[3] * dyn[3];
         v[i] = (win[0] + o) * (a.swa ? rsqrtf(5.f) : (1.f / 3.f));
         ss += v[i] * v[i];
@@ -545,7 +552,7 @@ __global__ void __launch_bounds__(256) k_pf_attn(Pre P, const half* Kc, const ha
         const int hh = threadIdx.x / AQ, qi = threadIdx.x % AQ;
         sks[threadIdx.x] = qi < nq ? P.sk[(long) (t0 + qi) * H + kvh * 3 + hh] : 0.f;
     }
-    const int pfirst = P.pos0 + t0, plast = P.pos0 + t0 + nq - 1;
+    const int pfirst = P.pos0() + t0, plast = P.pos0() + t0 + nq - 1;
     const int kmin = swa ? max(0, pfirst - (NSWA - 1)) : 0;
     float m[6], l[6], acc[6][4];
 #pragma unroll
@@ -577,7 +584,7 @@ __global__ void __launch_bounds__(256) k_pf_attn(Pre P, const half* Kc, const ha
         for (int v = 0; v < 6; ++v) {
             const int qv = warp * 6 + v, qi = qv % AQ;
             if (qi >= nq) continue;
-            const int p = P.pos0 + t0 + qi;
+            const int p = P.pos0() + t0 + qi;
             if (kt0 > p || (swa && kt0 + AK - 1 < p - (NSWA - 1))) continue;  // tile outside this query's range
             const bool valid = kp <= p && (!swa || p - kp < NSWA);
             float s = 0.f;
@@ -676,10 +683,10 @@ __global__ void __launch_bounds__(128) k_pf_attn_tc(Pre P, const half* Kc, const
     ldsm_x4(rl, Rl + (warp * 16 + (lane & 15)) * LDT + (lane >> 4) * 8);
     __syncthreads();  // Qs is free from here on: per-warp G scratch [16][LDG] f32
     float* G = reinterpret_cast<float*>(Qs) + warp * 16 * LDG;
-    const int pfirst = P.pos0 + t0, plast = P.pos0 + t0 + nq - 1;
+    const int pfirst = P.pos0() + t0, plast = P.pos0() + t0 + nq - 1;
     const int kmin = swa ? max(0, pfirst - (NSWA - 1)) : 0;
     const int r0 = warp * 16 + gid;                       // local query rows of this thread: r0, r0 + 8
-    const int p0 = P.pos0 + t0 + r0, p1 = p0 + 8;
+    const int p0 = P.pos0() + t0 + r0, p1 = p0 + 8;
     float o[16][4], m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
 #pragma unroll
     for (int i = 0; i < 16; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
@@ -758,7 +765,7 @@ __global__ void __launch_bounds__(128) k_pf_attn_tc(Pre P, const half* Kc, const
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int row = gid + (e >> 1) * 8, key = nt * 8 + tig * 2 + (e & 1);
-                const int p = P.pos0 + t0 + warp * 16 + row, kp = j0 + key;
+                const int p = P.pos0() + t0 + warp * 16 + row, kp = j0 + key;
                 const bool valid = warp * 16 + row < nq && kp >= 0 && kp <= p && (!swa || p - kp < NSWA);
                 const float b = G[row * LDG + (row - key + FK - 1)];
                 const float v = valid ? sc[nt][e] + b - ((e >> 1) ? sk1 : sk0) : -INFINITY;
@@ -843,7 +850,7 @@ __global__ void __launch_bounds__(GT) k_pf_glue_c(Pre P, const float* conv, PGlu
     for (int k = 0; k < 3; ++k) {
         const int i = threadIdx.x + GT * k;
         float win[4];
-        const float cv = conv_chunk(P.oo, E, ring, t, P.pos0, i, g.post_conv_w, win);
+        const float cv = conv_chunk(P.oo, E, ring, t, P.pos0(), i, g.post_conv_w, win);
         const float att = (win[0] + cv) * rsqrtf(5.f);
         c[k] = g.push ? att : P.inpsa[o + i] + att;
     }

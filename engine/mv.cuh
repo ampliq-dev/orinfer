@@ -208,6 +208,24 @@ __device__ __forceinline__ void deq_lut(const int4& c, float s0, float s1, unsig
 }
 
 // ----------------------------------------------------------------------------------------------- NVFP4
+// Code layout (the loader's, different from the other formats): word i of a chunk holds the codes of values
+// 4i..4i+3 in its low half-word (nibble k = value 4i+k) and of values 16+4i..16+4i+3 in its high half-word.
+// A half-word is then directly a prmt selector for 4 values. prmt treats selector bit 3 as "replicate the
+// sign of the byte": with a magnitude table (all bytes < 128) negative codes (bit 3 set) give 0, so
+//   pos = prmt(mag, sel)          magnitudes of the positive codes, 0 for the negative ones
+//   all = prmt(mag, sel & 0x7777) all magnitudes;  neg = all ^ pos
+//   sum = dp4a(pos, x) - dp4a(neg, x)
+#define MV_MAG_FP4 pk4(0, 1, 2, 3), pk4(4, 6, 8, 12)
+// raw PTX prmt (default mode honours selector bit 3; the __byte_perm intrinsic masks it to 3 bits)
+__device__ __forceinline__ unsigned prmt(unsigned a, unsigned b, unsigned c) {
+    unsigned d;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+}
+__device__ __forceinline__ void fp4_dot(unsigned sel, int x, int& sp, int& sn) {
+    const unsigned pos = prmt(MV_MAG_FP4, sel), all = prmt(MV_MAG_FP4, sel & 0x7777u);
+    sp = dp4a((int) pos, x, sp); sn = dp4a((int) (all ^ pos), x, sn);
+}
 template <int K>
 struct FNV4 {
     static constexpr int CPR = K / 32;
@@ -222,17 +240,24 @@ struct FNV4 {
     __device__ __forceinline__ float dot(const R& r, Act<K> a, int kc) const {
         const int4* ap = reinterpret_cast<const int4*>(a.qs + kc * 32);
         const int4 x0 = ap[0], x1 = ap[1];
-        const int w[4] = {r.c.x, r.c.y, r.c.z, r.c.w};
+        const unsigned w[4] = {(unsigned) r.c.x, (unsigned) r.c.y, (unsigned) r.c.z, (unsigned) r.c.w};
         const int lo[4] = {x0.x, x0.y, x0.z, x0.w}, hi[4] = {x1.x, x1.y, x1.z, x1.w};
-        int s0 = 0, s1 = 0;
+        int p0 = 0, n0 = 0, p1 = 0, n1 = 0;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            s0 = dp4a(lut16((unsigned) w[i] & 0x0F0F0F0Fu, MV_LUT_FP4), lo[i], s0);
-            s1 = dp4a(lut16(((unsigned) w[i] >> 4) & 0x0F0F0F0Fu, MV_LUT_FP4), hi[i], s1);
-        }
-        return __low2float(a.ds()[kc]) * (ue4m3(r.s & 0xFF) * (float) s0 + ue4m3(r.s >> 8) * (float) s1);
+        for (int i = 0; i < 4; ++i) { fp4_dot(w[i], lo[i], p0, n0); fp4_dot(w[i] >> 16, hi[i], p1, n1); }
+        return __low2float(a.ds()[kc]) * (ue4m3(r.s & 0xFF) * (float) (p0 - n0) + ue4m3(r.s >> 8) * (float) (p1 - n1));
     }
-    static __device__ __forceinline__ void deq32(const R& r, int, float (&w)[32]) { deq_lut(r.c, ue4m3(r.s & 0xFF), ue4m3(r.s >> 8), MV_LUT_FP4, w); }
+    static __device__ __forceinline__ void deq32(const R& r, int, float (&w)[32]) {
+        const float s0 = ue4m3(r.s & 0xFF), s1 = ue4m3(r.s >> 8);
+        const unsigned c[4] = {(unsigned) r.c.x, (unsigned) r.c.y, (unsigned) r.c.z, (unsigned) r.c.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                w[4 * i + k] = s0 * lut_val((c[i] >> (4 * k)) & 0xF, MV_LUT_FP4);
+                w[16 + 4 * i + k] = s1 * lut_val((c[i] >> (16 + 4 * k)) & 0xF, MV_LUT_FP4);
+            }
+    }
 };
 
 // ----------------------------------------------------------------------------------------------- IQ4_NL

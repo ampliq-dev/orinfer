@@ -85,11 +85,14 @@ __global__ void k_relayout(const uint8_t* __restrict__ src, RelP P) {
                 for (int j = 0; j < 4; ++j) P.p[1][dr * (K / 16) + b * 4 + j] = s[j];
                 const uint8_t* q = s + 4;
                 for (int c = 0; c < 2; ++c) {  // chunk = sub-blocks 2c (values 0..15) and 2c+1 (values 16..31)
+                    // code of chunk value v (ggml: byte j of a sub-block = elements j and j+8)
+                    auto code = [&](int v) { const int sb = 2 * c + (v >> 4), e = v & 15; return (q[sb * 8 + (e & 7)] >> (e >= 8 ? 4 : 0)) & 0xF; };
                     uint8_t* d = P.p[0] + dr * (K / 2) + (2 * b + c) * 16;
-                    for (int j = 0; j < 16; ++j) {
-                        const int lo = (q[(2 * c) * 8 + (j & 7)] >> (j >= 8 ? 4 : 0)) & 0xF;
-                        const int hi = (q[(2 * c + 1) * 8 + (j & 7)] >> (j >= 8 ? 4 : 0)) & 0xF;
-                        d[j] = (uint8_t) (lo | (hi << 4));
+                    for (int i = 0; i < 4; ++i) {  // word i: values 4i..4i+3 (low half-word), 16+4i..16+4i+3 (high)
+                        d[4 * i + 0] = (uint8_t) (code(4 * i) | (code(4 * i + 1) << 4));
+                        d[4 * i + 1] = (uint8_t) (code(4 * i + 2) | (code(4 * i + 3) << 4));
+                        d[4 * i + 2] = (uint8_t) (code(16 + 4 * i) | (code(16 + 4 * i + 1) << 4));
+                        d[4 * i + 3] = (uint8_t) (code(16 + 4 * i + 2) | (code(16 + 4 * i + 3) << 4));
                     }
                 }
             } break;

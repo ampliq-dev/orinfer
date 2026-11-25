@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <map>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -219,19 +220,22 @@ struct Engine {
                 const bool same = swa && !looped;
                 SegP sp{};
                 sp.nseg = L.nseg;
-                int blk = 0; bool allq8 = true;
+                int blk = 0; unsigned set = 0;
                 for (int i = 0; i < L.nseg; ++i) {
                     const CatSeg& c = L.seg[i];
                     const int per = seg_rpw(c.w.fmt, E) * 8;
                     sp.blk0[i] = blk; sp.row0[i] = c.row0; sp.act[i] = c.act; sp.w[i] = c.w;
                     blk += (c.rows + per - 1) / per;
-                    allq8 = allq8 && c.w.fmt == F_Q8_0;
+                    set |= 1u << c.w.fmt;
                 }
                 sp.blk0[L.nseg] = blk;
                 sp.a[0] = s.actA; sp.a[1] = same ? s.actA : s.actA + ACT_E; sp.a[2] = same ? s.actA : s.actA + 2 * ACT_E;
                 sp.y = s.proj;
-                if (allq8) k_mv_seg<8, true><<<blk, 256, 0, st>>>(sp);
-                else k_mv_seg<8, false><<<blk, 256, 0, st>>>(sp);
+                if ((set & ~SEG_Q8) == 0) k_mv_seg<8, SEG_Q8><<<blk, 256, 0, st>>>(sp);
+                else if ((set & ~SEG_Q8B) == 0) k_mv_seg<8, SEG_Q8B><<<blk, 256, 0, st>>>(sp);
+                else if ((set & ~SEG_Q8B6) == 0) k_mv_seg<8, SEG_Q8B6><<<blk, 256, 0, st>>>(sp);
+                else if ((set & ~SEG_ALL) == 0) k_mv_seg<8, SEG_ALL><<<blk, 256, 0, st>>>(sp);
+                else { fprintf(stderr, "attention projection format not supported\n"); exit(1); }
             }
             AttnL al{K[v.slot], V[v.slot], L.rel_bias, L.q_clip, L.rel_clip, L.k_conv, L.v_conv, swa, v.slot, cl.kconv, cl.vconv, cl.v};
             fork_pf(pf_q8(L.o, QD));
@@ -325,13 +329,35 @@ struct Engine {
         d_pftoks = dalloc<int>(T);
         P.toks = d_pftoks;
         CK(cudaFuncSetAttribute(pf::k_pf_attn_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::FA_SMEM));
+        P.dpos = s.pos;
+        prep_gemms();
         printf("prefill scratch for chunks of %d tokens (%d logit rows)\n", tmax, tlog);
     }
 
     template <int FMT, int K>
-    void gemm(pf::GemmP g, int gx) {
+    static void gemm_attr() {
         static bool attr = false;  // per instantiation: > 48 KiB dynamic shared memory
         if (!attr) { CK(cudaFuncSetAttribute(pf::k_gemm<FMT, K>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::GEMM_SMEM)); attr = true; }
+    }
+    // set the attribute of every GEMM this model uses before any capture
+    void prep_gemms() {
+        auto e = [](auto, auto tag) { gemm_attr<decltype(tag)::value, E>(); };
+        for (int il = 0; il < NPHYS; ++il) {
+            const Layer& L = m.L[il];
+            for (int i = 0; i < L.nseg; ++i) with_fmt<E, M_DENSE_E>(L.seg[i].w, e);
+            if (L.ctrl_down.fmt != F_NONE) {
+                with_fmt<2 * E, M_CTRL>(L.ctrl_down, [](auto, auto tag) { gemm_attr<decltype(tag)::value, 2 * E>(); });
+                with_fmt<CTRL_R, M_CTRL>(L.ctrl_gf, [](auto, auto tag) { gemm_attr<decltype(tag)::value, CTRL_R>(); });
+            }
+            with_fmt<E, M_GU>(L.gu, e);
+            with_fmt<FF, M_DN>(L.dn, [](auto, auto tag) { gemm_attr<decltype(tag)::value, FF>(); });
+        }
+        gemm_attr<F_Q8_0, QD>();
+        with_fmt<E, M_HEAD>(m.head, e);
+    }
+    template <int FMT, int K>
+    void gemm(pf::GemmP g, int gx) {
+        gemm_attr<FMT, K>();
         dim3 grid(gx, (g.M + pf::BM - 1) / pf::BM);
         pf::k_gemm<FMT, K><<<grid, pf::GT_, pf::GEMM_SMEM, st>>>(g);
     }
@@ -365,10 +391,57 @@ struct Engine {
         else { fprintf(stderr, "bad K\n"); exit(1); }
     }
 
+    // ---- chunk graphs: one executable graph per (T, logits for every row or the last only), captured on first
+    // use and cached; every launch reads the position from s.pos and advances it by T
+    bool pf_graphs = getenv("ORINFER_PF_EAGER") == nullptr;
+    std::map<int, cudaGraphExec_t> chunk_graphs;
+    std::vector<int> chunk_order;
+    double capture_ms = 0; int captures = 0;
+    static constexpr size_t MAX_CHUNK_GRAPHS = 48;
+    void run_chunk(int T, int tl_first) {
+        if (!pf_graphs) { enqueue_chunk(T, tl_first); return; }
+        const int key = T * 2 + (tl_first == 0 ? 1 : 0);
+        auto it = chunk_graphs.find(key);
+        if (it == chunk_graphs.end()) {
+            auto t0 = std::chrono::steady_clock::now();
+            if (chunk_graphs.size() >= MAX_CHUNK_GRAPHS) {  // evict the oldest
+                CK(cudaStreamSynchronize(st));
+                CK(cudaGraphExecDestroy(chunk_graphs[chunk_order.front()]));
+                chunk_graphs.erase(chunk_order.front()); chunk_order.erase(chunk_order.begin());
+            }
+            cudaGraph_t g;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            enqueue_chunk(T, tl_first);
+            CK(cudaStreamEndCapture(st, &g));
+            cudaGraphExec_t ex;
+            CK(cudaGraphInstantiate(&ex, g, 0));
+            CK(cudaGraphDestroy(g));
+            it = chunk_graphs.emplace(key, ex).first; chunk_order.push_back(key);
+            capture_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); ++captures;
+        }
+        CK(cudaGraphLaunch(it->second, st));
+    }
+    // few-row call (speculative verify / several sequences later): R tokens already in d_pftoks at position s.pos,
+    // logits of every row into P.logits, s.pos += R. One row takes the decode graph (the specialized 1-token path).
+    void rows_call(int R) {
+        if (R == 1 && graph) {
+            CK(cudaMemcpyAsync(s.tok, d_pftoks, 4, cudaMemcpyDeviceToDevice, st));
+            CK(cudaGraphLaunch(graph, st));
+            CK(cudaMemcpyAsync(P.logits, s.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToDevice, st));
+            return;
+        }
+        run_chunk(R, 0);
+    }
     // one chunk of T tokens at positions pos0.. (tokens already in d_pftoks); logits for rows t >= tl_first
     void prefill_chunk(int T, int pos0, int tl_first) {
+        pf::k_setpos<<<1, 1, 0, st>>>(s.pos, pos0);
+        run_chunk(T, tl_first);
+    }
+    // the chunk's kernels on st (position from s.pos, which the last kernel advances by T)
+    void enqueue_chunk(int T, int tl_first) {
         using namespace pf;
-        P.T = T; P.pos0 = pos0;
+        P.T = T; P.dpos = s.pos;
+        const int* pos0 = s.pos;
         const long TE = (long) T * E;
         for (size_t vi = 0; vi < visits.size(); ++vi) {
             const Visit& v = visits[vi];
@@ -460,22 +533,22 @@ struct Engine {
         k_pf_final<<<T - tl_first, GT, 0, st>>>(P, s.conv, fin);
         k_ring<<<dim3(8, 3), 256, 0, st>>>(s.conv, visits.back().slot, pos0, T, 2 * KVD + E, E, P.yraw, E, 0, 0, nullptr, 0);
         dense(m.head, E, 0, VOCAB_ROWS, P.rh, E, T - tl_first, P.logits, VOCAB, EPI_SOFTCAP);
+        k_advance<<<1, 1, 0, st>>>(s.pos, T);
         CK(cudaGetLastError());
     }
 
     // prompt of n tokens from host memory at position pos0 in chunks of `chunk`; if lg != nullptr all
     // prompt logits are copied there ([n][VOCAB]); afterwards s.pos = pos0 + n, s.tok = s.pred = argmax(last)
     void prefill(const int* toks, int n, int pos0, int chunk, float* lg) {
+        pf::k_setpos<<<1, 1, 0, st>>>(s.pos, pos0);
         for (int c0 = 0; c0 < n; c0 += chunk) {
             const int T = std::min(chunk, n - c0);
             CK(cudaMemcpyAsync(d_pftoks, toks + c0, T * 4, cudaMemcpyHostToDevice, st));
             const int tl_first = lg ? 0 : T - 1;
-            prefill_chunk(T, pos0 + c0, tl_first);
+            run_chunk(T, tl_first);
             if (lg) CK(cudaMemcpyAsync(lg + (size_t) c0 * VOCAB, P.logits, (size_t) T * VOCAB * 4, cudaMemcpyDeviceToHost, st));
             if (c0 + T >= n) CK(cudaMemcpyAsync(s.logits, P.logits + (size_t) (T - 1 - tl_first) * VOCAB, VOCAB * 4, cudaMemcpyDeviceToDevice, st));
         }
-        const int pn = pos0 + n;
-        CK(cudaMemcpyAsync(s.pos, &pn, 4, cudaMemcpyHostToDevice, st));
         k_argmax<<<AM_BLOCKS, 256, 0, st>>>(s, 0);
         CK(cudaStreamSynchronize(st));
     }
@@ -713,6 +786,8 @@ int main(int argc, char** argv) {
         lock(LOCK_SH);
         Engine eng(model, std::max(ctx, depth + R * calls * 2 + 16), false);
         eng.alloc_prefill(std::max(R, 256), std::max(R, 1), false);
+        eng.reset();
+        if (!flag(argc, argv, "--eager")) eng.capture();
         std::vector<int> toks(depth + R * calls * 2);
         uint32_t r = 777u;
         for (auto& t : toks) { r = r * 1664525u + 1013904223u; t = (int) (r % VOCAB); }
@@ -724,13 +799,14 @@ int main(int argc, char** argv) {
             auto t0 = std::chrono::steady_clock::now();
             for (int c = 0; c < calls; ++c, pos += R) {
                 CK(cudaMemcpyAsync(eng.d_pftoks, toks.data() + pos, R * 4, cudaMemcpyHostToDevice, eng.st));
-                eng.prefill_chunk(R, pos, 0);
+                eng.rows_call(R);
             }
             CK(cudaStreamSynchronize(eng.st));
             auto t1 = std::chrono::steady_clock::now();
             lock(LOCK_SH);
             const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / calls;
-            printf("%srows %d @ depth %d: %.2f ms/call = %.2f ms/row\n", rep ? "" : "warmup ", R, depth, ms, ms / R);
+            printf("%srows %d @ depth %d: %.2f ms/call = %.2f ms/row (%s; %d captures, %.1f ms)\n", rep ? "" : "warmup ", R, depth, ms, ms / R,
+                   eng.pf_graphs ? "graph" : "eager", eng.captures, eng.capture_ms);
         }
         return 0;
     }

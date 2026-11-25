@@ -24,6 +24,8 @@ bool init(const char* path) {
     return true;
 }
 
+const llama_model* model() { return g_model; }
+
 std::vector<int> tokenize(const std::string& text, bool add_special) {
     std::vector<llama_token> t(text.size() + 16);
     int n = llama_tokenize(g_vocab, text.c_str(), (int) text.size(), t.data(), (int) t.size(), add_special, true);

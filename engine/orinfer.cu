@@ -5,6 +5,8 @@
 #include "kernels.cuh"
 #include "prefill.cuh"
 #include "frontend.h"
+#include "mm.h"
+#include "vision.h"
 #include <iostream>
 #include "model.h"
 
@@ -407,7 +409,9 @@ struct Engine {
 
     // prompt of n tokens from host memory at position pos0 in chunks of `chunk`; if lg != nullptr all
     // prompt logits are copied there ([n][VOCAB]); afterwards s.pos = pos0 + n, s.tok = s.pred = argmax(last)
-    void prefill(const int* toks, int n, int pos0, int chunk, float* lg) {
+    // d_emb (device, [rows][E]): input embeddings for the positions whose id is < 0 (row -1-id), or nullptr
+    void prefill(const int* toks, int n, int pos0, int chunk, float* lg, const float* d_emb = nullptr) {
+        P.emb = d_emb;
         for (int c0 = 0; c0 < n; c0 += chunk) {
             const int T = std::min(chunk, n - c0);
             CK(cudaMemcpyAsync(d_pftoks, toks + c0, T * 4, cudaMemcpyHostToDevice, st));
@@ -420,6 +424,23 @@ struct Engine {
         CK(cudaMemcpyAsync(s.pos, &pn, 4, cudaMemcpyHostToDevice, st));
         k_argmax<<<AM_BLOCKS, 256, 0, st>>>(s, 0);
         CK(cudaStreamSynchronize(st));
+        P.emb = nullptr;
+    }
+
+    // [vision] a mixed prompt (token ids + image embedding rows, mm.h) at position pos0; same contract as prefill()
+    float* d_emb = nullptr; size_t d_emb_rows = 0;
+    void prefill_seq(const mm::Seq& q, int pos0, int chunk, float* lg) {
+        const float* e = nullptr;
+        if (q.rows() > 0) {
+            if ((size_t) q.rows() > d_emb_rows) {
+                if (d_emb) CK(cudaFree(d_emb));
+                d_emb_rows = q.rows();
+                CK(cudaMalloc(&d_emb, d_emb_rows * E * sizeof(float)));
+            }
+            CK(cudaMemcpyAsync(d_emb, q.emb.data(), q.emb.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+            e = d_emb;
+        }
+        prefill(q.toks.data(), q.size(), pos0, chunk, lg, e);
     }
 
     void step(bool eager) {
@@ -478,15 +499,44 @@ int main(int argc, char** argv) {
         eng.alloc_prefill(ink::PF_TMAX, 1, false);
         eng.reset();
         eng.capture();
+        // [vision] --image F (repeatable; gen: all go before the text, chat: attached to the first turn),
+        // --mmproj F (default: mmproj-Inkling-2-Mini-Q8_0.gguf next to the model), --image-max-tokens N.
+        // In chat, a line "/image F" attaches an image to the next turn.
+        std::vector<std::string> img_paths;
+        for (int i = 3; i < argc - 1; ++i) if (!strcmp(argv[i], "--image")) img_paths.push_back(argv[i + 1]);
+        std::string mmproj = arg(argc, argv, "--mmproj", "");
+        if (mmproj.empty()) {
+            const std::string mp(model);
+            const size_t sl = mp.rfind('/');
+            mmproj = (sl == std::string::npos ? std::string() : mp.substr(0, sl + 1)) + "mmproj-Inkling-2-Mini-Q8_0.gguf";
+        }
+        vis::Options vopt;
+        vopt.max_tokens = atoi(arg(argc, argv, "--image-max-tokens", "0"));
+        vopt.verbose = flag(argc, argv, "--vision-verbose");
+        auto load_image = [&](const std::string& p, vis::Image& im) -> bool {
+            if (!vis::ready() && !vis::init(mmproj.c_str(), vopt)) return false;
+            std::string err;
+            if (!vis::encode_file(p, im, &err)) { fprintf(stderr, "[image %s: %s]\n", p.c_str(), err.c_str()); return false; }
+            fprintf(stderr, "[image %s: %dx%d px -> %dx%d grid = %d tokens, encode %.0f ms]\n", p.c_str(), im.src_w, im.src_h,
+                    im.grid_x, im.grid_y, im.rows, im.encode_ms);
+            return true;
+        };
         int pos = 0;
         std::vector<int> gen_ids;
-        auto turn = [&](const std::string& text, bool add_special) -> int {
-            auto toks = fe::tokenize(text, add_special);
-            const int n = (int) toks.size();
+        const char* dump_seq = arg(argc, argv, "--dump-seq");  // DIR: write each turn's seq.i32 / emb.f32 (vref layout)
+        int turn_no = 0;
+        auto turn = [&](const mm::Seq& q) -> int {
+            const int n = q.size();
+            if (dump_seq) {
+                const std::string b = std::string(dump_seq) + "/turn" + std::to_string(turn_no);
+                FILE* f = fopen((b + ".seq.i32").c_str(), "wb"); fwrite(q.toks.data(), 4, q.toks.size(), f); fclose(f);
+                f = fopen((b + ".emb.f32").c_str(), "wb"); fwrite(q.emb.data(), 4, q.emb.size(), f); fclose(f);
+            }
+            ++turn_no;
             if (pos + n + 1 >= gctx) { fprintf(stderr, "\n[context full]\n"); return -2; }
             const int chunk = std::min(n, ink::PF_TMAX);  // measured: the largest chunk is fastest
             auto t0 = std::chrono::steady_clock::now();
-            eng.prefill(toks.data(), n, pos, chunk, nullptr);
+            eng.prefill_seq(q, pos, chunk, nullptr);
             auto t1 = std::chrono::steady_clock::now();
             pos += n;
             int last = -1, ng = 0;
@@ -510,22 +560,46 @@ int main(int argc, char** argv) {
             CK(cudaStreamSynchronize(eng.st));
             auto t2 = std::chrono::steady_clock::now();
             const double ps = std::chrono::duration<double>(t1 - t0).count(), ds = std::chrono::duration<double>(t2 - t1).count();
-            fprintf(stderr, "\n[prefill %d tokens in %.2f s = %.1f tok/s | decode %d tokens in %.2f s = %.1f tok/s | ctx %d]\n", n, ps,
-                    n / ps, ng, ds, ng / std::max(ds, 1e-9), pos);
+            fprintf(stderr, "\n[prefill %d tokens (%d image) in %.2f s = %.1f tok/s | decode %d tokens in %.2f s = %.1f tok/s | ctx %d]\n",
+                    n, q.rows(), ps, n / ps, ng, ds, ng / std::max(ds, 1e-9), pos);
+            if (show_ids) { printf("\n[ids]"); for (int t : gen_ids) printf(" %d", t); printf("\n"); fflush(stdout); }
+            gen_ids.clear();
             return last;
         };
+        auto text_seq = [](const std::string& text, bool add_special) { mm::Seq q; q.toks = fe::tokenize(text, add_special); return q; };
+        std::vector<vis::Image> pend_imgs;  // images attached to the next user turn
+        for (auto& p : img_paths) { pend_imgs.emplace_back(); if (!load_image(p, pend_imgs.back())) return 1; }
+        auto image_turn = [&](const std::string& text, bool first, int prefix) {
+            std::vector<vis::Part> parts;
+            for (auto& im : pend_imgs) { vis::Part p; p.image = &im; parts.push_back(p); }
+            if (!text.empty()) { vis::Part p; p.text = text; parts.push_back(p); }
+            mm::Seq q;
+            vis::append_user_turn(q, parts, first, system, effort, prefix);
+            pend_imgs.clear();
+            return q;
+        };
         if (mode == "gen") {
-            turn(raw ? prompt : fe::chat_turn(prompt, true, system, effort), true);
-            if (show_ids) { printf("\n[ids]"); for (int t : gen_ids) printf(" %d", t); printf("\n"); }
+            if (raw && !pend_imgs.empty()) { fprintf(stderr, "--raw does not take --image\n"); return 1; }
+            turn(raw ? text_seq(prompt, true) : pend_imgs.empty() ? text_seq(fe::chat_turn(prompt, true, system, effort), true)
+                                                                  : image_turn(prompt, true, -1));
             return 0;
         }
         std::string line; bool first = true; int pending = -1;
-        fprintf(stderr, "chat: one line per turn, empty line or EOF to quit\n");
+        fprintf(stderr, "chat: one line per turn, empty line or EOF to quit; \"/image PATH\" attaches an image to the next turn\n");
         while (true) {
             fprintf(stderr, "\n> "); fflush(stderr);
-            if (!std::getline(std::cin, line) || line.empty()) break;
-            std::string text = (pending >= 0 ? fe::piece(pending) : std::string()) + fe::chat_turn(line, first, system, effort);
-            pending = turn(text, first);
+            if (!std::getline(std::cin, line) || (line.empty() && pend_imgs.empty())) break;
+            if (line.rfind("/image ", 0) == 0) {
+                pend_imgs.emplace_back();
+                if (!load_image(line.substr(7), pend_imgs.back())) pend_imgs.pop_back();
+                continue;
+            }
+            if (pend_imgs.empty()) {
+                std::string text = (pending >= 0 ? fe::piece(pending) : std::string()) + fe::chat_turn(line, first, system, effort);
+                pending = turn(text_seq(text, first));
+            } else {
+                pending = turn(image_turn(line, first, pending));
+            }
             first = false;
             if (pending == -2) break;
         }
@@ -559,8 +633,18 @@ int main(int argc, char** argv) {
                 CK(cudaMemcpy(eng.P.forced, f.data(), f.size() * 4, cudaMemcpyHostToDevice));
             }
             std::vector<float> lgall(logits_path ? (size_t) n * VOCAB : 0);
+            mm::Seq q;  // [vision] --emb F: rows for the negative ids of --tokens (vref's seq.i32 / emb.f32)
+            q.toks.assign(toks.begin(), toks.begin() + n);
+            if (const char* ef = arg(argc, argv, "--emb")) {
+                FILE* f = fopen(ef, "rb");
+                if (!f) { fprintf(stderr, "cannot open %s\n", ef); return 1; }
+                fseek(f, 0, SEEK_END); q.emb.resize(ftell(f) / 4); fseek(f, 0, SEEK_SET);
+                if (fread(q.emb.data(), 4, q.emb.size(), f) != q.emb.size()) return 1;
+                fclose(f);
+                printf("input embeddings: %d rows\n", q.rows());
+            }
             auto t0 = std::chrono::steady_clock::now();
-            eng.prefill(toks.data(), n, 0, pchunk, logits_path ? lgall.data() : nullptr);
+            eng.prefill_seq(q, 0, pchunk, logits_path ? lgall.data() : nullptr);
             auto t1 = std::chrono::steady_clock::now();
             printf("prefill %d tokens (chunk %d) in %.3f s = %.1f tok/s (incl. logits copies)\n", n, pchunk,
                    std::chrono::duration<double>(t1 - t0).count(), n / std::chrono::duration<double>(t1 - t0).count());
@@ -587,6 +671,8 @@ int main(int argc, char** argv) {
             if (lfp) fclose(lfp);
             return 0;
         }
+        for (int i = 0; i < n; ++i)
+            if (toks[i] < 0) { fprintf(stderr, "embedding inputs need the chunk path (--prefill C)\n"); return 1; }
         std::vector<std::vector<float>> dump(NSLOT);
         std::vector<float> lg(VOCAB), rn(E);
         FILE* lf = logits_path ? fopen(logits_path, "wb") : nullptr;

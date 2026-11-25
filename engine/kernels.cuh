@@ -339,7 +339,7 @@ __global__ void __launch_bounds__(NW * 32) k_head(mv::FQ8<E> f, const int8_t* a,
 // quantized in the prologue; epilogue ctl[c][i] = x - tanh(f) x + tanh(g) msg.
 // The last block then RMS-normalizes the controller outputs (weights w[j]) and quantizes them:
 // attention controllers (c0 = 0) -> actA[j]; FFN controller (c0 = 3) -> xf and actX.
-template <int NW>
+template <int NW, int GPW>
 __global__ void __launch_bounds__(NW * 32) k_ctrl_gf(mv::FQ8<CTRL_R> f, int c0, int nc, Scr s, const float* w0, const float* w1,
                                                      const float* w2) {
     constexpr int RPW = 8, AB = 80;  // 64 + 8, padded to 16 B
@@ -356,12 +356,23 @@ __global__ void __launch_bounds__(NW * 32) k_ctrl_gf(mv::FQ8<CTRL_R> f, int c0, 
         if (lane == 0) reinterpret_cast<half2*>(&act[c][CTRL_R])[gidx] = __floats2half2_rn(d, d * sum);
     }
     __syncthreads();
-    const int wg = blockIdx.x * NW + warp;
-    const int row0 = wg * RPW;  // relative to controller c0
-    if (row0 < nc * 2 * E) {
+    // each warp owns GPW row groups of RPW rows, strided by the grid; all loads issued before any dot
+    using F = mv::FQ8<CTRL_R>;
+    mv::Tile<F, RPW> t[GPW];
+    const int nwarps = gridDim.x * NW;
+    const int wg0 = blockIdx.x * NW + warp;
+#pragma unroll
+    for (int gi = 0; gi < GPW; ++gi) {
+        const int row0 = (wg0 + gi * nwarps) * RPW;
+        if (row0 < nc * 2 * E) mv::tile_load<F, CTRL_R, RPW>(f, (long) c0 * 2 * E + row0, t[gi]);
+    }
+#pragma unroll
+    for (int gi = 0; gi < GPW; ++gi) {
+        const int row0 = (wg0 + gi * nwarps) * RPW;  // relative to controller c0
+        if (row0 >= nc * 2 * E) break;
         const int c = row0 / (2 * E);
         float out[RPW];
-        mv::warp_rows<mv::FQ8<CTRL_R>, CTRL_R, RPW>(f, (long) c0 * 2 * E + row0, mv::Act<CTRL_R>{act[c]}, out);
+        mv::tile_dot<F, CTRL_R, RPW>(f, t[gi], mv::Act<CTRL_R>{act[c]}, out);
         const int ch0 = (row0 % (2 * E)) / 2;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {

@@ -45,6 +45,7 @@ struct Engine {
     std::vector<cudaEvent_t> ev; size_t evi = 0;
     bool prefetch = false;      // big-matrix L2 prefetch during glue (measured: no net gain)
     bool gprefetch = true;      // glue-input prefetch during the expert stream
+    bool pf_router = false;     // also the next router's weights
     size_t pf_bytes = 3u << 20;
 
     cudaEvent_t next_ev() { if (evi == ev.size()) { cudaEvent_t e; CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming)); ev.push_back(e); } return ev[evi++]; }
@@ -82,6 +83,7 @@ struct Engine {
         add(L.k_conv, KVD * 16); add(L.v_conv, KVD * 16); add(L.q_clip, QD * 4); add(L.rel_clip, H * NREL * 4);
         add(L.rel_bias, (EXT + 1) * NREL * 4);
         add(L.attn_post_conv, E * 16); add(L.ffn_res_query, E * 4); add(L.ffn_norm, E * 4); add(L.exp_b, NEXP * 4);
+        if (pf_router) add(L.router, (size_t) NEXP * E * 4);
         return p;
     }
     // first rows of a Q8_0 plane matrix, about pf_bytes in total
@@ -176,7 +178,7 @@ struct Engine {
                 FQ8<2 * E> cdf{L.ctrl_down.codes, L.ctrl_down.scales};
                 k_mv<FQ8<2 * E>, 2 * E, 1, 8><<<192 / 8, 256, 0, st>>>(cdf, 192, 64, 128, s.actC, s.actC + ACT_C, s.actC + 2 * ACT_C, s.cd);
                 FQ8<CTRL_R> gf{L.ctrl_gf.codes, L.ctrl_gf.scales};
-                k_ctrl_gf<24><<<3 * 2 * E / 8 / 24, GT, 0, st>>>(gf, 0, 3, s, ga.norm_w[0], ga.norm_w[1], ga.norm_w[2]);
+                k_ctrl_gf<24, 4><<<3 * 2 * E / 8 / 24 / 4, GT, 0, st>>>(gf, 0, 3, s, ga.norm_w[0], ga.norm_w[1], ga.norm_w[2]);
             }
             const CatLayout cl = cat_layout(v.il);
             join();
@@ -207,7 +209,7 @@ struct Engine {
                 FQ8<2 * E> cdf{L.ctrl_down.codes + (size_t) 192 * 2 * E, L.ctrl_down.scales + (size_t) 192 * (2 * E / 32)};
                 k_mv<FQ8<2 * E>, 2 * E, 1, 8><<<64 / 8, 256, 0, st>>>(cdf, 64, 64, 64, s.actC + 3 * ACT_C, s.actC + 3 * ACT_C, s.actC + 3 * ACT_C, s.cd + 192);
                 FQ8<CTRL_R> gf{L.ctrl_gf.codes, L.ctrl_gf.scales};
-                k_ctrl_gf<24><<<2 * E / 8 / 24, GT, 0, st>>>(gf, 3, 1, s, L.ffn_norm, nullptr, nullptr);
+                k_ctrl_gf<24, 2><<<2 * E / 8 / 24 / 2, GT, 0, st>>>(gf, 3, 1, s, L.ffn_norm, nullptr, nullptr);
             }
             join();
             k_router<<<ROUTER_BLOCKS, 192, 0, st>>>(L.router, L.exp_b, s, v.slot);
@@ -364,11 +366,17 @@ int main(int argc, char** argv) {
         lock(LOCK_SH);
         Engine eng(model, std::max(ctx, depth + tg + 16), false);
         eng.prefetch = !nopf; eng.gprefetch = !nogpf; eng.pf_bytes = (size_t) pf_kb << 10;
+        eng.pf_router = flag(argc, argv, "--pf-router");
         if (!eager) eng.capture();
         int tok0 = 1000;
         for (int r = 0; r < reps + 1; ++r) {
             eng.reset();
             CK(cudaMemcpy(eng.s.tok, &tok0, 4, cudaMemcpyHostToDevice));
+            if (r == 0 && depth > 0) {  // warm-up without the (slow) context fill
+                for (int i = 0; i < 16; ++i) eng.step(eager);
+                CK(cudaStreamSynchronize(eng.st));
+                continue;
+            }
             for (int i = 0; i < depth; ++i) eng.step(eager);  // fill context (greedy tokens)
             CK(cudaStreamSynchronize(eng.st));
             lock(LOCK_EX);

@@ -1,98 +1,146 @@
 # STATUS — orinfer-scratch (from-scratch track)
 
-Updated 2026-11-25, end of leg 3. Branch `scratch`, local commits only. DESIGN.md §3.5 records where the
-measurements changed the design.
+Updated 2026-11-26, end of leg 4 (prefill + few-row). Branch `scratch`, local commits only.
+DESIGN.md §3.5 covers the decode design as built; this file covers the prefill design as built (below).
 
 ## What exists
 
 | Path | What |
 |---|---|
-| `engine/mv.cuh` | decode matvec core for Q8_0 / Q4_K / Q5_0 "plane" layouts, q8_1 activations, dp4a, load/dot split, L2 evict-first streams |
-| `engine/gguf.h`, `engine/model.{h,cu}` | GGUF v3 reader; loader into one `cudaMalloc` arena (O_DIRECT reads, GPU re-layout, no re-quantization, staging freed) |
-| `engine/kernels.cuh` | all decode kernels (glue A/C, fused attention, router + top-k, experts, controllers, head, argmax, prefetch) |
-| `engine/orinfer.cu` | engine (visit plan, CUDA-graph capture, side-branch prefetch) + CLI `run` / `bench` |
-| `bench/mvbench.cu` | microbenchmark of the engine's own matvec kernels (CPU-checked) |
-| `tools/check.sh` | correctness regression: S1 forced per visit + logits, S2 free-running logits, S3 greedy |
-| `tools/cmp_s2.py`, `tools/prof_budget.py` | free-running logits check; per-token kernel budget from an nsys sqlite |
-| `profile/scratch/` | `tg128_v4.budget.txt` (nsys budget), `mvbench.txt` (under `flock -x`) |
+| `engine/mv.cuh` | decode matvec core: Q8_0 / Q4_K / Q5_0 plane layouts, q8_1 activations, dp4a |
+| `engine/gguf.h`, `engine/model.{h,cu}` | GGUF reader, loader into one arena (O_DIRECT, GPU re-layout, no re-quantization) |
+| `engine/kernels.cuh` | decode (1 token) kernels |
+| `engine/prefill.cuh` | chunk path: f16 tensor-core GEMMs over dequantized GGUF tiles (dense + grouped experts), tensor-core flash attention with in-kernel relative bias, per-token glue, chunk short-convs, router, grouping, combine; skinny matvec kernels for 1–8 rows |
+| `engine/orinfer.cu` | engine, CUDA-graph decode, `prefill()` / `prefill_chunk()`, CLI |
+| `tools/check.sh`, `tools/cmp_s2.py` | correctness regression (decode path); free-running logits check |
+| `tools/prof_budget.py`, `tools/prof_pp.py` | decode / prefill kernel budgets from nsys sqlite |
 
-Build: `flock -s /data/locks/gpu.lock make -j6` → `build/orinfer`, `build/mvbench`.
-- Run: `build/orinfer <gguf> run --tokens f.i32 [--n N] [--gen G] [--logits out.f32] [--dump dir] [--force lldumpdir] [--eager]`.
-- Bench: `build/orinfer <gguf> bench --tg 128 [--depth D] [--reps R] [--lock /data/locks/gpu.lock]`.
-  With `--lock`, the run holds the lock shared while loading and filling the context, and exclusive only
+CLI:
+- `run --tokens f.i32 [--n N] [--prefill C] [--gen G] [--logits out] [--dump dir] [--force lldumpdir]`.
+  With `--prefill C`, the prompt goes through the chunk path in chunks of C. Then G greedy decode steps.
+  `--logits` writes all prompt rows, then the decode rows.
+- `bench --tg 128 [--depth D]`, `bench --pp N --chunk C [--depth D]`, `bench --rows R [--depth 256]`.
+  Add `--lock /data/locks/gpu.lock` to hold the lock shared while loading/filling and exclusive only
   while timing.
-- Debug: `-DGLUE_PROF` build + `gprof` mode times the phases inside `k_glue_a`.
+- `ORINFER_SIMT_ATTN=1` uses the earlier SIMT chunk attention, for A/B.
 
-## Verified (measured on this box, final build = HEAD of leg 3)
+## Verified (measured)
 
-**Correctness** (tolerances from DESIGN §8.3):
-- **S1** (13 tokens, one per call, routing forced from the llama.cpp dump):
-  - per-visit `l_out` max rel. RMS 2.03e-2 vs llama.cpp (limit 2.5e-2);
-  - 1.28e-2 vs the FP64 arbiter, where llama.cpp itself is at 2.16e-2;
-  - logits KLD 3.7e-4, top-1 13/13.
-- **S2** free-running (1,100 tokens through the decode path, crosses the 1,024 SWA window), within tolerance:
-  - KLD mean 1.73e-3 (≤ 3e-3);
-  - top-1 99.09 % (≥ 98.5 %);
-  - NLL +0.24 % vs llama.cpp's 1.248225 (±0.5 %).
-- **S3**: the 8 greedy tokens after the 1,100-token prompt equal llama.cpp's exactly.
-- **S5** free-running (3,000 tokens):
-  - KLD 1.83e-3 and NLL +0.21 % (vs 1.112237): pass.
-  - **Top-1 98.30 %: just below the 98.5 % target.** All 51 mismatches are low-margin: llama.cpp's
-    log-prob gap to the engine's choice is median 0.058, max 0.33 (22 are below 0.05).
-  - By row range: 98.73 % on rows < 1100, 98.05 % on rows ≥ 1100.
-  - For scale: llama.cpp against itself under a different batch shape gets 99.27 %.
-- **Determinism**: two runs are bit-identical.
+### Correctness
 
-**Speed** (`flock -x`, MAXN + jetson_clocks, CUDA graph, greedy loop entirely on the device):
+Decode path (unchanged from leg 3, re-run this leg):
+- S1 forced per visit ≤ 2.03e-2 vs llama.cpp;
+- S2 KLD 1.73e-3, top-1 99.09 %, NLL +0.24 %;
+- S3 greedy 8/8;
+- S5 KLD 1.83e-3, NLL +0.21 %, **top-1 98.30 %**.
 
-| Test | orinfer-scratch | llama.cpp | ninfer-all port (other track) |
+Chunk (prefill) path:
+
+| Check | Result |
+|---|---|
+| S1 forced, per visit vs FP64 arbiter | max rel. RMS **5.5e-4** (llama.cpp 2.16e-2, decode path 1.28e-2): f16 activations instead of q8_1 |
+| S1 forced, vs llama.cpp / vs the engine's own single-token path | 2.11e-2 / 1.29e-2 (that is the q8_1 noise of the other two) |
+| S2, 1,100 tokens, chunks of 512 (boundaries at 512, 1024; crosses the 1,024 window) | KLD 1.25e-3, top-1 99.00 %, NLL +0.155 % |
+| S2 chunk 512 vs chunk 1024 | identical to 5 digits (chunk-invariant) |
+| S3: prefill 1,100, then 8 greedy decode steps | tokens = llama.cpp's 8/8; decode-row logits vs all-single-token run: KLD ≤ 1.2e-3 per row, top-1 8/8 |
+| S5, 3,000 tokens, chunks of 1,024 (SIMT attention) | KLD 1.52e-3, NLL +0.188 %, top-1 98.57 % |
+| S5, chunks of 512 (tensor-core attention, final) | KLD 1.49e-3, NLL +0.119 %, **top-1 98.47 %** |
+| Few-row path: S2 fed as 8-row calls (all weight products through the skinny kernels) | KLD 1.41e-3, top-1 99.00 %, NLL +0.091 %, greedy 8/8 |
+
+S5 top-1 sits in a 98.30–98.57 % band across paths. It is not loosened. All low-margin cases seen so far
+are near-ties (leg 3 analysis).
+
+### Speed
+
+Exclusive lock, random token ids, MAXN + jetson_clocks.
+
+**Prefill:**
+
+| Test | orinfer-scratch | ninfer-all port | llama.cpp |
 |---|---|---|---|
-| tg128 @ depth 0 | **27.04 ms = 36.98 tok/s** (best build 26.95 ms = 37.1) | 22.9 | 29.87 |
-| tg128 @ depth 8192 | **29.66 ms = 33.7 tok/s** | 20.2 | 27.16 |
+| pp256 (chunk 256) | **580 tok/s** | 404 | 298 |
+| pp1024 (chunk 1024) | **877 tok/s** | — | 238 |
+| pp2048 (chunk 2048) | **940 tok/s** | 633 | 169 |
+| pp256 @ depth 8192 | **573–584 tok/s** | — | 125 |
 
-- Kernels per token: 482 on the critical path, plus 48 prefetch kernels on a side branch (530 graph nodes).
-- Load: 16.5 GB in ~7 s.
+Chunk-size sweep for pp2048 (before the tensor-core attention): chunk 2048 655, chunk 1024 618, chunk 512
+552 tok/s. **The biggest chunk wins.** At chunk 2048 every visit streams the expert banks once for 2,048
+tokens.
 
-Per-token budget (nsys, `profile/scratch/tg128_v4.budget.txt`):
-- weight streams 22.8 ms: gate_up 7.45, concat 5.97, down 4.35, head 2.81, o-proj 2.17;
-- glue_a 0.90, attention 0.87, controller gain/forget 1.00, router 0.65, glue_c 0.44, ctrl_down 0.37;
-- sum ≈ 27.0 ms.
-- Floor with these bytes at 176 GB/s: ≈ 21.8 ms.
+**Budget, pp2048** (nsys, `tools/prof_pp.py`, 2,207 ms):
+- expert GEMMs 1,165 ms (53 %; 12.5 TFLOP in 1.17 s = 10.7 TFLOP/s on f16 tensor cores; compute/dequant-bound);
+- dense projection GEMMs ~390 ms (~13 TFLOP/s);
+- attention 161 ms (7 %; was 1,089 ms with the SIMT kernel);
+- per-token glue (router, glue_a/c, ctrl, qkv, combine, group) ~470 ms (21 %).
 
-**Matvec microbench** (`profile/scratch/mvbench.txt`, graph mode, distinct buffers):
-- Q8_0: 7.5 MB 165–171 GB/s; 21 MB concat 172; 490 MB head 176; 2.5 MB 150.
-- Experts: Q4_K 8× gate_up 158–166; Q5_0 8× down 155–160.
-- Plain read of the same bytes: 169–178.
+**Budget, pp256** (446 ms):
+- expert GEMMs 308 ms (69 %). The 28 GB of expert weights a chunk reads stream at only ~92 GB/s, so this
+  is the bound: latency/dequant per block, one k-tile in flight;
+- dense GEMMs ~55 ms;
+- attention 10 ms;
+- glue ~60 ms.
 
-## Not done / naive
+**Budget, pp256 @ depth 8192** (438 ms):
+- attention 43.6 ms (was 10 ms at depth 0: 8 full-attention visits over 8,448 keys);
+- expert GEMMs 269 ms vs 308 ms at depth 0. Their cost depends on the routing (job count) and the routing
+  differs at depth;
+- the two effects cancel, which is why the total is flat. Checked with nsys: not a missing-depth bug.
 
-- **Prefill does not exist.** Prompts go through the single-token path at ~28 ms/token (≈ 35 tok/s, vs
-  llama.cpp's 300). Next leg's main item (DESIGN §4).
-- Batched decode (T > 1) does not exist.
-- Glue is still ≈ 4.2 ms/token on the critical path: single-block kernels, latency/issue-bound on one SM.
-- The attention is split-K over 16 fixed splits with a scalar inner loop. It is fine at depth ≤ 8k
-  (+2.6 ms at 8192), but not tuned.
-- Sampling: greedy only. No tokenizer (token ids in, logits out).
+**Decode (unchanged):** tg128 37.0 tok/s (27.0 ms), tg128 @ depth 8192 33.7 tok/s.
+
+**Few-row decode** (`bench --rows R --depth 256`, logits for every row; chunk machinery + skinny kernels,
+eager launches):
+
+| Rows | orinfer ms/call | llama.cpp ms/call |
+|---|---|---|
+| 1 | 56.6 (the graph-captured decode path does 27.0) | 44.0 |
+| 2 | 73.2 | 64.3 |
+| 3 | 91.1 | — |
+| 4 | 108.9 | 87.5 |
+| 8 | 180.4 (the tensor-core GEMM path did 124.1) | 133.9 |
+
+**Not competitive yet.** The 1-row figure against the 27 ms graph decode suggests the ~1,000 eagerly
+launched kernels per call dominate *(inferred, not profiled)*.
+
+**Expert union on real text** (llama.cpp routing of S2, 1,100 tokens × 48 visits, offline):
+
+| Consecutive rows | Experts/visit, mean (p90) | Independent random tokens |
+|---|---|---|
+| 1 | 8 | 8 |
+| 2 | 12.9 (15) | 15.5 |
+| 3 | 16.9 (21) | 22.5 |
+| 4 | 20.3 (25) | 29.1 |
+| 8 | 30.9 (39) | 51.6 |
+
+## Prefill design as built (deviations from DESIGN §4)
+
+- **f16 tensor cores, not int8.** Weight tiles (128 rows × 64 k) are dequantized from the GGUF blocks into
+  shared memory (bit-exact codes, f16 products) and multiplied by f16 activations (`mma.m16n8k16`, f32
+  accumulate). No per-32-block scale epilogue, and no q8_1 activation noise: 20× closer to FP64 than q8_1.
+- **Experts:** a deterministic device grouping (thread per expert, token order) builds a job list of
+  ≤ 64 pairs. The grouped GEMMs gather their rows. gate_up applies SiTU in the epilogue. down writes
+  per-(token, slot) rows, which a combine kernel sums in fixed slot order.
+- **Attention:** FA2-style on the tensor cores, block = (head, 64 queries).
+  - The relative bias for each query tile × key tile is G = R · table[d]ᵀ over the 127 distances the pair
+    spans: one more small MMA, with R and the table split hi+lo (3 MMAs, ~f32 precision). Each score then
+    gathers G[i][i−j].
+  - Sink logit, causal and window masks are in-kernel. Key tiles outside the query tile's window are skipped.
+- **SWA KV ring is 3,072** (= window + max chunk), so a chunk never overwrites keys its own queries still need.
+- **Short convs:** each token reads earlier chunk tokens from the raw-input buffers and older ones from
+  the 4-entry ring. `k_ring` writes the last 3 positions after all readers of that part have run.
+- **Glue:** per-token, one 768-thread block per token, reusing the decode helpers. The loop controllers
+  run as GEMMs (K=4608, K=64) plus a per-token elementwise/norm kernel.
+- Prefill launches are eager (about 1,060 kernels per chunk). The graph is only used for decode.
 
 ## Next
 
-1. **Prefill** (DESIGN §4): T-token glue (one block per token), int8 `mma.m16n8k32` GEMMs for the dense
-   projections, a device-side grouping of tokens per expert plus grouped GEMMs, flash attention with
-   in-kernel bias, and short convs over the chunk with the ring history. Validate against single-token
-   results on S2 (`run` already produces them).
-2. **Glue latency.** Merge glue_c into the router blocks (each block recomputes the mix; block 0 writes
-   state). Shorten glue_a's dependent phases. Merge ctrl_down into glue (1.25 MB in 15 blocks).
-3. **gate_up** at 155 µs in the engine vs 144 µs in isolation: the side-branch prefetch shares bandwidth
-   with it. Try issuing the prefetch during `down` instead.
-
-## Pitfalls found
-
-- Extracting the Q4_K 6-bit scales with a dynamic byte index forces the 16 B meta into local memory:
-  64 GB/s instead of 161.
-- Weight prefetch into L2 during a glue kernel speeds up the next matvec, but slows the latency-bound glue
-  by the same amount: net zero. The router-weight prefetch is net zero too. Both are behind flags
-  (`--prefetch`, `--pf-router`).
-- Quantizing the down-input inside the down kernel's prologue costs 15 µs per launch (107 vs 91 µs). The
-  gate_up kernel emits q8_1 instead.
-- The PTX `ld...L2::evict_first.v4.s32` form is rejected by ptxas. Use `createpolicy` + `L2::cache_hint`.
-- Do not leave a loaded model waiting on `flock -x`. Probe with `flock -x -n` first, or use `--lock`.
+1. **Few-row decode:**
+   - Capture the chunk path per row count in CUDA graphs, with the chunk position read from device memory.
+   - Profile the skinny kernels: per-row f32 FMAs plus per-row f16 loads; try half2 math.
+   - Target: below llama.cpp's 64 / 88 / 134 ms at 2 / 4 / 8 rows.
+2. **Expert GEMM:**
+   - A `cp.async` multi-stage pipeline for the raw weight bytes (more bytes in flight → pp256).
+   - BN = 128 for chunk 2048, to halve dequant per FLOP.
+   - Or an int8 MMA path on the raw codes (no dequant).
+3. Per-token glue at pp2048 (~470 ms): merge router + group, batch the glue over tokens.
+4. Front end (tokenizer via libllama, sampling, text CLI): not started.

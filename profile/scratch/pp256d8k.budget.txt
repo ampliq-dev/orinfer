@@ -1,0 +1,21 @@
+wall 438.4 ms, busy 436.9 ms, 1059 kernels
+k_gemm< grid 160x18                                                         268.66 ms  61.5%     96 x    2798.5 us
+k_pf_attn_tc                                                                 43.56 ms  10.0%     48 x     907.6 us
+k_gemm< grid 4x52                                                            25.56 ms   5.8%     48 x     532.4 us
+k_gemm< grid 4x18                                                            13.70 ms   3.1%     48 x     285.4 us
+k_pf_glue_a                                                                  11.86 ms   2.7%     48 x     247.2 us
+k_pf_router                                                                  10.61 ms   2.4%     48 x     221.1 us
+k_gemm< grid 4x1                                                             10.30 ms   2.4%     96 x     107.3 us
+k_pf_ctrl                                                                     9.55 ms   2.2%     48 x     199.0 us
+k_pf_glue_c                                                                   9.44 ms   2.2%     48 x     196.6 us
+k_gemm< grid 4x8                                                              7.03 ms   1.6%     80 x      87.9 us
+k_pf_combine                                                                  5.64 ms   1.3%     48 x     117.6 us
+k_pf_group                                                                    5.46 ms   1.2%     48 x     113.7 us
+k_pf_qkv                                                                      5.26 ms   1.2%     48 x     109.6 us
+k_gemm< grid 4x36                                                             4.03 ms   0.9%     96 x      42.0 us
+k_skinny<mv::FQ8<                                                             3.18 ms   0.7%      1 x    3181.0 us
+k_gemm< grid 4x9                                                              2.11 ms   0.5%     16 x     132.0 us
+k_ring                                                                        0.59 ms   0.1%    144 x       4.1 us
+k_pf_cvt                                                                      0.30 ms   0.1%     48 x       6.2 us
+k_pf_final                                                                    0.01 ms   0.0%      1 x      13.8 us
+k_argmax                                                                      0.01 ms   0.0%      1 x      12.3 us

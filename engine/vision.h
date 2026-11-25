@@ -1,8 +1,11 @@
 // vision.h — image input for Inkling-2-Mini: image bytes -> input embedding rows, and the chat format with
-// image parts. The encoder is llama.cpp's libmtmd (unmodified, linked from /data/llama.cpp/build/bin),
-// run in-process on the GPU with the mmproj GGUF, so preprocessing and embeddings are llama.cpp's own.
+// image parts. Two encoders, both on the GPU in-process, both reading the mmproj GGUF:
+//   NATIVE (default): vision_enc.cu (f16 tensor cores) + llama.cpp's inkling2v preprocessing ported to
+//                     vision.cpp (stb_image decode, size policy, Pillow-compatible bicubic downscale);
+//   MTMD:             llama.cpp's libmtmd (unmodified, /data/llama.cpp/build/bin): bit-identical to
+//                     llama-server's embeddings, but ~3x slower on large images.
 //
-// Call fe::init(model) first (the tokenizer); vis::init() reuses its vocab-only llama_model.
+// Call fe::init(model) first (the tokenizer); the MTMD backend reuses its vocab-only llama_model.
 #pragma once
 #include "mm.h"
 
@@ -12,11 +15,14 @@
 
 namespace vis {
 
+enum class Backend { NATIVE, MTMD };
+
 struct Options {
-    int max_tokens = 0;    // process-wide cap on image tokens (0 = the model's 4096). Same as llama-server
-                           // --image-max-tokens: larger images are downscaled by mtmd (aspect kept, 40 px grid)
-    bool warmup = false;   // run mtmd's warm-up encode at init (allocates the largest compute buffer up front)
-    bool verbose = false;  // mtmd log output
+    Backend backend = Backend::NATIVE;
+    int max_tokens = 0;    // process-wide cap on image tokens (0 = the model's 4096). Same policy as llama-server
+                           // --image-max-tokens: larger images are downscaled (aspect kept, 40 px grid, bicubic)
+    bool warmup = false;   // MTMD: run mtmd's warm-up encode at init
+    bool verbose = false;  // MTMD: mtmd log output
 };
 
 struct Image {
@@ -31,11 +37,9 @@ bool init(const char* mmproj_path, const Options& opt = Options());
 void shutdown();
 bool ready();
 
-// Decode (PNG, JPEG, BMP, GIF, TGA, PSD, HDR, PNM via stb_image) and encode. max_tokens > 0 caps this
-// image below the process cap: the image is first box-downscaled by the engine (aspect kept, to the
-// 40-pixel grid). That pre-scale is the engine's own, not llama.cpp's bicubic, so with a per-call cap the
-// embeddings are not llama.cpp's; with no per-call cap (or one at or above the image's size) they are.
-// Returns false and sets *err on failure.
+// Decode (PNG, JPEG, BMP, GIF, TGA, PSD, HDR, PNM via stb_image; alpha dropped) and encode. max_tokens > 0
+// caps this image below the process cap, with the same downscale policy (= llama-server started with
+// --image-max-tokens max_tokens). Thread-unsafe (one encode at a time). Returns false and sets *err on failure.
 bool encode_file(const std::string& path, Image& out, std::string* err = nullptr, int max_tokens = 0);
 bool encode_bytes(const uint8_t* data, size_t n, Image& out, std::string* err = nullptr, int max_tokens = 0);
 

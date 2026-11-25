@@ -480,6 +480,26 @@ int main(int argc, char** argv) {
     const int pf_kb = atoi(arg(argc, argv, "--pf-kb", "3072"));
     const int ctx = atoi(arg(argc, argv, "--ctx", "4096"));
 
+    if (mode == "encode") {  // [vision] image -> embeddings only (no language model load): timing and dumps
+        //   orinfer M encode --image F [--mmproj P] [--vision-encoder native|mtmd] [--image-max-tokens N] [--reps R] [--out emb.f32]
+        if (!fe::init(model)) { fprintf(stderr, "tokenizer load failed\n"); return 1; }
+        std::string mp = arg(argc, argv, "--mmproj", "");
+        if (mp.empty()) { const std::string s(model); const size_t sl = s.rfind('/'); mp = (sl == std::string::npos ? "" : s.substr(0, sl + 1)) + "mmproj-Inkling-2-Mini-Q8_0.gguf"; }
+        vis::Options o;
+        o.backend = std::string(arg(argc, argv, "--vision-encoder", "native")) == "mtmd" ? vis::Backend::MTMD : vis::Backend::NATIVE;
+        o.max_tokens = atoi(arg(argc, argv, "--image-max-tokens", "0"));
+        if (!vis::init(mp.c_str(), o)) return 1;
+        const int reps = atoi(arg(argc, argv, "--reps", "1"));
+        vis::Image im; std::string err;
+        printf("%s encoder:", o.backend == vis::Backend::MTMD ? "mtmd" : "native");
+        for (int r = 0; r < reps; ++r) {
+            if (!vis::encode_file(arg(argc, argv, "--image", ""), im, &err, atoi(arg(argc, argv, "--cap", "0")))) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+            printf(" %.1f", im.encode_ms);
+        }
+        printf(" ms | %dx%d px -> %dx%d grid = %d tokens\n", im.src_w, im.src_h, im.grid_x, im.grid_y, im.rows);
+        if (const char* op = arg(argc, argv, "--out")) { FILE* f = fopen(op, "wb"); fwrite(im.emb.data(), 4, im.emb.size(), f); fclose(f); }
+        return 0;
+    }
     if (mode == "gen" || mode == "chat") {
         // text in, streamed text out. gen: one prompt (-p TEXT or --prompt-file F; --raw = no chat format);
         // chat: interactive, one user line per turn, the KV/conv state carries over between turns.
@@ -511,6 +531,7 @@ int main(int argc, char** argv) {
             mmproj = (sl == std::string::npos ? std::string() : mp.substr(0, sl + 1)) + "mmproj-Inkling-2-Mini-Q8_0.gguf";
         }
         vis::Options vopt;
+        vopt.backend = std::string(arg(argc, argv, "--vision-encoder", "native")) == "mtmd" ? vis::Backend::MTMD : vis::Backend::NATIVE;
         vopt.max_tokens = atoi(arg(argc, argv, "--image-max-tokens", "0"));
         vopt.verbose = flag(argc, argv, "--vision-verbose");
         auto load_image = [&](const std::string& p, vis::Image& im) -> bool {

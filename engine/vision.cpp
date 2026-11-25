@@ -1,21 +1,31 @@
-// vision.cpp — see vision.h. libmtmd (llama.cpp beb9d49, unmodified) does decode, preprocessing and the
-// vision tower; this file adds the per-call cap, the chat format and the engine-facing types.
+// vision.cpp — see vision.h. Two encoders behind one API:
+//   native (default): stb_image decode + llama.cpp's inkling2v preprocessing ported here (size policy,
+//                     Pillow-compatible bicubic) + the CUDA tower in vision_enc.cu;
+//   mtmd:             llama.cpp's libmtmd (beb9d49, unmodified) does decode, preprocessing and the tower.
 #include "vision.h"
+#include "vision_enc.h"
 #include "frontend.h"
 
 #include "llama.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"  // /data/llama.cpp/vendor/stb (the decoder libmtmd uses)
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 
 namespace vis {
 namespace {
-mtmd_context* g_ctx = nullptr;
+mtmd_context* g_ctx = nullptr;     // mtmd backend
+venc::Encoder* g_enc = nullptr;    // native backend
 int g_cap = 4096;                  // effective process-wide token cap
 constexpr int ALIGN = 40;          // patch 20 x merge 2
 constexpr int MODEL_MAX = 4096;    // mtmd: set_limit_image_tokens(1, 4096) for inkling2v
@@ -40,48 +50,115 @@ void target_size(int w, int h, int cap_tokens, int& tw, int& th, bool& resize) {
     tw = wb; th = hb;
 }
 
-// area-average (box) resample of an RGB8 image, for downscaling
-std::vector<uint8_t> box_resize(const uint8_t* src, int sw, int sh, int dw, int dh) {
-    std::vector<float> tmp((size_t) dw * sh * 3);
-    const double fx = (double) sw / dw, fy = (double) sh / dh;
-    for (int x = 0; x < dw; ++x) {  // horizontal pass
-        const double a = x * fx, b = a + fx;
-        for (int y = 0; y < sh; ++y) {
-            double acc[3] = {0, 0, 0};
-            for (int sx = (int) a; sx < std::min(sw, (int) std::ceil(b)); ++sx) {
-                const double wgt = std::min<double>(b, sx + 1) - std::max<double>(a, sx);
-                for (int c = 0; c < 3; ++c) acc[c] += wgt * src[((size_t) y * sw + sx) * 3 + c];
-            }
-            for (int c = 0; c < 3; ++c) tmp[((size_t) y * dw + x) * 3 + c] = (float) (acc[c] / fx);
+// Pillow-compatible bicubic resample of RGB8 (a = -0.5, 22-bit fixed point, horizontal then vertical pass):
+// a transcription of img_tool::resize_pillow in llama.cpp tools/mtmd/mtmd-image.cpp (MIT), bicubic only.
+std::vector<uint8_t> resize_bicubic(const uint8_t* src, int sw, int sh, int dw, int dh) {
+    constexpr int PB = 22;
+    auto filt = [](double x) {
+        constexpr double a = -0.5;
+        if (x < 0) x = -x;
+        if (x < 1.0) return ((a + 2.0) * x - (a + 3.0)) * x * x + 1;
+        if (x < 2.0) return (((x - 5) * x + 8) * x - 4) * a;
+        return 0.0;
+    };
+    auto clip8 = [](int v) { return (uint8_t) (v < 0 ? 0 : v > 255 ? 255 : v); };
+    auto weights = [&](int in, int out, std::vector<int>& bounds, std::vector<int32_t>& w) {
+        double scale = (double) in / out, fs = scale < 1.0 ? 1.0 : scale;
+        const double support = 2.0 * fs;
+        const int ks = (int) std::ceil(support) * 2 + 1;
+        std::vector<double> pre((size_t) out * ks);
+        bounds.resize((size_t) out * 2);
+        for (int xx = 0; xx < out; ++xx) {
+            const double center = (xx + 0.5) * scale, ss = 1.0 / fs;
+            double ww = 0;
+            int xmin = (int) (center - support + 0.5); if (xmin < 0) xmin = 0;
+            int xmax = (int) (center + support + 0.5); if (xmax > in) xmax = in;
+            xmax -= xmin;
+            int x = 0;
+            for (; x < xmax; ++x) { const double v = filt((x + xmin - center + 0.5) * ss); pre[(size_t) xx * ks + x] = v; ww += v; }
+            for (x = 0; x < xmax; ++x) if (ww != 0.0) pre[(size_t) xx * ks + x] /= ww;
+            for (; x < ks; ++x) pre[(size_t) xx * ks + x] = 0;
+            bounds[xx * 2] = xmin; bounds[xx * 2 + 1] = xmax;
         }
-    }
-    std::vector<uint8_t> out((size_t) dw * dh * 3);
-    for (int y = 0; y < dh; ++y) {  // vertical pass
-        const double a = y * fy, b = a + fy;
-        for (int x = 0; x < dw; ++x) {
-            double acc[3] = {0, 0, 0};
-            for (int sy = (int) a; sy < std::min(sh, (int) std::ceil(b)); ++sy) {
-                const double wgt = std::min<double>(b, sy + 1) - std::max<double>(a, sy);
-                for (int c = 0; c < 3; ++c) acc[c] += wgt * tmp[((size_t) sy * dw + x) * 3 + c];
+        w.resize((size_t) out * ks);
+        const double sc = std::ldexp(1.0, PB);
+        for (size_t i = 0; i < w.size(); ++i) w[i] = (int32_t) (pre[i] * sc + (pre[i] < 0 ? -0.5 : 0.5));
+        return ks;
+    };
+    std::vector<uint8_t> cur(src, src + (size_t) sw * sh * 3);
+    int cw = sw;
+    if (dw != sw) {
+        std::vector<int> b; std::vector<int32_t> k;
+        const int ks = weights(sw, dw, b, k);
+        std::vector<uint8_t> o((size_t) dw * sh * 3);
+        for (int y = 0; y < sh; ++y)
+            for (int xx = 0; xx < dw; ++xx) {
+                const uint8_t* p = cur.data() + ((size_t) y * sw + b[xx * 2]) * 3;
+                int32_t s0 = 1 << (PB - 1), s1 = s0, s2 = s0;
+                for (int x = 0; x < b[xx * 2 + 1]; ++x, p += 3) { const int32_t kk = k[(size_t) xx * ks + x]; s0 += p[0] * kk; s1 += p[1] * kk; s2 += p[2] * kk; }
+                uint8_t* d = o.data() + ((size_t) y * dw + xx) * 3;
+                d[0] = clip8(s0 >> PB); d[1] = clip8(s1 >> PB); d[2] = clip8(s2 >> PB);
             }
-            for (int c = 0; c < 3; ++c) out[((size_t) y * dw + x) * 3 + c] = (uint8_t) std::lround(std::clamp(acc[c] / fy, 0.0, 255.0));
-        }
+        cur.swap(o); cw = dw;
     }
-    return out;
+    if (dh != sh) {
+        std::vector<int> b; std::vector<int32_t> k;
+        const int ks = weights(sh, dh, b, k);
+        const size_t re = (size_t) cw * 3;
+        std::vector<uint8_t> o(re * dh);
+        std::vector<int32_t> acc(re);
+        for (int yy = 0; yy < dh; ++yy) {
+            std::fill(acc.begin(), acc.end(), 1 << (PB - 1));
+            for (int y = 0; y < b[yy * 2 + 1]; ++y) {
+                const uint8_t* r = cur.data() + (size_t) (b[yy * 2] + y) * re;
+                const int32_t kk = k[(size_t) yy * ks + y];
+                for (size_t i = 0; i < re; ++i) acc[i] += r[i] * kk;
+            }
+            for (size_t i = 0; i < re; ++i) o[(size_t) yy * re + i] = clip8(acc[i] >> PB);
+        }
+        cur.swap(o);
+    }
+    return cur;
 }
 
 bool fail(std::string* err, const std::string& m) { if (err) *err = m; return false; }
 
+// ---------------------------------------------------------------- native backend
+bool encode_native(const uint8_t* data, size_t n, Image& out, std::string* err, int max_tokens) {
+    out = Image();
+    int w, h, nc;
+    uint8_t* px = stbi_load_from_memory(data, (int) n, &w, &h, &nc, 3);
+    if (!px) return fail(err, std::string("cannot decode image: ") + stbi_failure_reason());
+    out.src_w = w; out.src_h = h;
+    const int cap = max_tokens > 0 ? std::min(max_tokens, g_cap) : g_cap;
+    int tw, th; bool rs;
+    target_size(w, h, cap, tw, th, rs);
+    std::vector<uint8_t> scaled;
+    const uint8_t* img = px;
+    if (rs) { scaled = resize_bicubic(px, w, h, tw, th); img = scaled.data(); }
+    if (const char* dp = getenv("ORINFER_VISION_DUMP_RGB")) {  // debug: the pixels the tower sees (PPM)
+        if (FILE* f = fopen(dp, "wb")) { fprintf(f, "P6\n%d %d\n255\n", tw, th); fwrite(img, 1, (size_t) tw * th * 3, f); fclose(f); }
+    }
+    out.grid_x = ceil_al(tw) / ALIGN; out.grid_y = ceil_al(th) / ALIGN;
+    out.rows = out.grid_x * out.grid_y;
+    out.emb.resize((size_t) out.rows * mm::EMB_DIM);
+    const int rows = venc::encode(g_enc, img, tw, th, out.emb.data(), &out.encode_ms);
+    stbi_image_free(px);
+    if (rows != out.rows) return fail(err, "vision encoder failed");
+    return true;
+}
+
+// ---------------------------------------------------------------- mtmd backend
 bool encode_bitmap(mtmd_bitmap* bm, Image& out, std::string* err, int max_tokens) {
     out = Image();
     out.src_w = (int) mtmd_bitmap_get_nx(bm); out.src_h = (int) mtmd_bitmap_get_ny(bm);
     mtmd_bitmap* use = bm;
     mtmd_bitmap* scaled = nullptr;
-    if (max_tokens > 0 && max_tokens < g_cap) {
+    if (max_tokens > 0 && max_tokens < g_cap) {  // per-call cap: pre-scale exactly as mtmd would with that cap
         int tw, th; bool rs;
         target_size(out.src_w, out.src_h, max_tokens, tw, th, rs);
         if (rs) {
-            auto px = box_resize(mtmd_bitmap_get_data(bm), out.src_w, out.src_h, tw, th);
+            auto px = resize_bicubic(mtmd_bitmap_get_data(bm), out.src_w, out.src_h, tw, th);
             scaled = mtmd_bitmap_init((uint32_t) tw, (uint32_t) th, px.data());
             use = scaled;
         }
@@ -112,14 +189,15 @@ bool encode_bitmap(mtmd_bitmap* bm, Image& out, std::string* err, int max_tokens
             ok = true;
             break;
         }
-        if (!ok && out.rows == 0 && err && err->empty()) *err = "no image chunk";
+        if (!ok && err && err->empty()) *err = "no image chunk";
     }
     mtmd_input_chunks_free(chunks);
     if (scaled) mtmd_bitmap_free(scaled);
     return ok;
 }
 
-bool encode_wrapped(mtmd_helper_bitmap_wrapper w, Image& out, std::string* err, int max_tokens) {
+bool encode_mtmd(const uint8_t* data, size_t n, Image& out, std::string* err, int max_tokens) {
+    mtmd_helper_bitmap_wrapper w = mtmd_helper_bitmap_init_from_buf(g_ctx, data, n, false, mtmd_helper_init_opt_default());
     if (!w.bitmap) return fail(err, "cannot decode image");
     if (w.video_ctx || mtmd_bitmap_is_audio(w.bitmap)) { mtmd_bitmap_free(w.bitmap); return fail(err, "not an image"); }
     const bool ok = encode_bitmap(w.bitmap, out, err, max_tokens);
@@ -129,7 +207,13 @@ bool encode_wrapped(mtmd_helper_bitmap_wrapper w, Image& out, std::string* err, 
 }  // namespace
 
 bool init(const char* mmproj_path, const Options& opt) {
-    if (g_ctx) return true;
+    if (g_ctx || g_enc) return true;
+    g_cap = opt.max_tokens > 0 ? std::min(opt.max_tokens, MODEL_MAX) : MODEL_MAX;
+    if (opt.backend == Backend::NATIVE) {
+        g_enc = venc::create(mmproj_path);
+        if (!g_enc) { fprintf(stderr, "vision: cannot load %s\n", mmproj_path); return false; }
+        return true;
+    }
     if (!opt.verbose) mtmd_helper_log_set(quiet_log, nullptr);
     auto cp = mtmd_context_params_default();
     cp.use_gpu = true;
@@ -138,24 +222,29 @@ bool init(const char* mmproj_path, const Options& opt) {
     cp.warmup = opt.warmup;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;  // the ViT attends over up to 16,385 rows
     if (opt.max_tokens > 0) cp.image_max_tokens = opt.max_tokens;
-    g_cap = opt.max_tokens > 0 ? std::min(opt.max_tokens, MODEL_MAX) : MODEL_MAX;
     g_ctx = mtmd_init_from_file(mmproj_path, fe::model(), cp);
     if (!g_ctx || !mtmd_support_vision(g_ctx)) { fprintf(stderr, "vision: cannot load %s\n", mmproj_path); return false; }
     return true;
 }
 
-void shutdown() { if (g_ctx) mtmd_free(g_ctx); g_ctx = nullptr; }
-bool ready() { return g_ctx != nullptr; }
-
-bool encode_file(const std::string& path, Image& out, std::string* err, int max_tokens) {
-    if (!g_ctx) return fail(err, "vision not initialised (no --mmproj)");
-    return encode_wrapped(mtmd_helper_bitmap_init_from_file(g_ctx, path.c_str(), false, mtmd_helper_init_opt_default()), out, err,
-                          max_tokens);
+void shutdown() {
+    if (g_ctx) mtmd_free(g_ctx);
+    if (g_enc) venc::destroy(g_enc);
+    g_ctx = nullptr; g_enc = nullptr;
 }
+bool ready() { return g_ctx != nullptr || g_enc != nullptr; }
 
 bool encode_bytes(const uint8_t* data, size_t n, Image& out, std::string* err, int max_tokens) {
-    if (!g_ctx) return fail(err, "vision not initialised (no --mmproj)");
-    return encode_wrapped(mtmd_helper_bitmap_init_from_buf(g_ctx, data, n, false, mtmd_helper_init_opt_default()), out, err, max_tokens);
+    if (g_enc) return encode_native(data, n, out, err, max_tokens);
+    if (g_ctx) return encode_mtmd(data, n, out, err, max_tokens);
+    return fail(err, "vision not initialised");
+}
+
+bool encode_file(const std::string& path, Image& out, std::string* err, int max_tokens) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return fail(err, "cannot open " + path);
+    const std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return encode_bytes(b.data(), b.size(), out, err, max_tokens);
 }
 
 int tokens_for_size(int w, int h, int max_tokens) {

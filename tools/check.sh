@@ -2,7 +2,7 @@
 # correctness regression: S1 forced-routing per-visit vs llama.cpp and FP64; S2 free-running logits; S3 greedy.
 # run on the Jetson from the repo root; GPU work under the shared lock.
 set -e
-M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf; R=/data/orinfer-ref; O=/data/orinfer-scratch-ref
+M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf; R=/data/orinfer-ref; O=${O:-/data/orinfer-scratch-ref}  # O: output dir (overridable)
 L="flock -s /data/locks/gpu.lock"
 $L ./build/orinfer $M run --tokens $R/s1/tokens.i32 --force $R/s1 --dump $O/s1f --logits $O/s1f/logits.f32 ${EXTRA} | grep -E "tokens in"
 echo "S1 forced, engine vs llama.cpp:  $(python3 tools/ref/cmp_visits.py $R/s1 $O/s1f | tail -1)"

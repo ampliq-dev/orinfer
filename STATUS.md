@@ -3,10 +3,150 @@
 Updated 2026-11-26, leg 5 (front end done; NVFP4 file, few-row graphs and prefill tuning not started).
 Branch `scratch`, local commits only.
 
+**Branch `vision` (worktree `/data/orinfer-vision`): image input added, see the next section.** Everything
+below it is the scratch track's text-only status, unchanged except the build note.
+
+## Vision (image input) — branch `vision`
+
+Tags: **[M]** measured on this box, **[I]** inferred. Reference files: `/data/orinfer-vision-ref/`
+(test images in `img/`, reference runs in `verify/`, `server/`, `chat_*`, FP64 rows in `nat/`).
+
+### How to run
+
+    M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf
+    # one image (or several: repeat --image; all go before the text, each its own message block)
+    ./build/orinfer $M gen --image photo.jpg -p "Describe this image."
+    ./build/orinfer $M gen --image a.png --image b.jpg -p "Compare these two images." --n 512
+    # cap the image size (tokens); a full-size photo costs ~4,000 tokens otherwise
+    ./build/orinfer $M gen --image big.jpg --image-max-tokens 1024 -p "What is in this photo?"
+    # chat: --image attaches to the first turn; a line "/image PATH" attaches an image to the next turn
+    ./build/orinfer $M chat --image chart.png
+    # llama.cpp's own encoder instead of the native one (bit-identical embeddings to llama-server)
+    ./build/orinfer $M gen --image photo.jpg -p "..." --vision-encoder mtmd
+    # encoder only (no language model load): timing, token count, embeddings dump
+    ./build/orinfer $M encode --image photo.jpg --reps 3 [--vision-encoder mtmd] [--out emb.f32]
+
+Each image prints its cost on stderr: `[image F: 3000x3002 px -> 63x64 grid = 4032 tokens, encode 2048 ms]`.
+`--mmproj F` overrides the vision weights (default: `mmproj-Inkling-2-Mini-Q8_0.gguf` next to the model).
+Formats: whatever stb_image decodes (PNG, JPEG, BMP, GIF, TGA, PSD, HDR, PNM); alpha is dropped.
+
+### What the model sees (= llama.cpp beb9d49 with `--mmproj`)
+
+- **Preprocessing** (llama.cpp `mtmd_image_preprocessor_inkling2v`, ported to `engine/vision.cpp`): no resize
+  unless the image padded to the 40-pixel grid exceeds the cap (default 4,096 tokens = 6,553,600 px); then
+  `calc_size_preserved_ratio` (aspect kept, floor to the grid) and a Pillow-compatible bicubic downscale
+  (transcribed from `img_tool::resize_pillow`). Then pad right/bottom with raw −1, `(x − 127.5) / 127.5`, 20-px
+  patches. One image token per 40 × 40 px: 640 × 320 → 128 tokens, 1000 × 600 → 375, 3000 × 3002 → 4,032.
+  [M] The engine's resized pixels give llama.cpp bit-identical embeddings (`nat/earth_rs.png`).
+- **Cap:** `--image-max-tokens N` = llama-server's `--image-max-tokens N` (same policy). The C++ API also
+  takes a per-call cap.
+- **Chat format:** every content part is its own message block, as llama-server renders it (template +
+  `inkling_split_media` in `common/parsers/inkling.cpp`; the publisher's template emits the same):
+  `<|message_user|><|content_image|>[N embedding rows]<|end_message|>` per image, then
+  `<|message_user|><|content_text|>TEXT<|end_message|>`, then `<|message_model|>`.
+  llama-server leaves that last `<|message_model|>` out of the prompt and the model generates it as its
+  first token, so its `prompt_tokens` is ours − 1 and its ids are ours shifted by one [M].
+- **Embedding inputs in the language model:** image rows are used raw, **without** `token_embd_norm`
+  (`src/models/inkling2.cpp`: "do not normalize raw embeddings input"); positions are consecutive, all
+  per-visit KV / conv / loop state is the same as for tokens.
+
+### Design
+
+- **Hook (prefill.cuh, 6 lines):** in the chunk path a token id < 0 means "input embedding row −1−id of
+  `Pre::emb`"; `k_pf_glue_a` loads that row instead of the Q8_0 token row + RMSNorm. Everything after the
+  embedding is unchanged, so chunking, the few-row path and the decode path work as before.
+  `Engine::prefill(..., d_emb)` sets it; `Engine::prefill_seq(mm::Seq)` uploads the rows and calls it.
+  Decode never sees images (generated tokens are ids).
+- **`engine/mm.h`:** `mm::Seq` = token ids + embedding rows (header-only, no dependencies).
+- **`engine/vision.{h,cpp}`:** decode, preprocessing, cap, chat format with image parts, both encoders.
+- **`engine/vision_enc.{h,cu}` (native encoder, default):** the inkling2v tower on the GPU from the mmproj
+  GGUF: f16 tensor-core GEMMs over the exactly decoded Q8_0 blocks (the prefill GEMM's tiling, with fused
+  bias / GELU / layer-scale-residual epilogues), LayerNorm, 2D RoPE, a flash attention for head size 64
+  (cp.async double buffering, f32 online softmax), 2 × 2 merge, projector. ~330 MB of weights, scratch
+  ~600 MB at 4,096 tokens, grown on first use.
+- **mtmd encoder (`--vision-encoder mtmd`):** llama.cpp's libmtmd in-process (unmodified, linked from
+  `/data/llama.cpp/build/bin`), handed the tokenizer's vocab-only model.
+
+**Encoder choice (measured):** libmtmd was built first and gives bit-identical embeddings, but it is slow
+on big images: 7.08 s for a 4,032-token photo against 4.4 s of language-model prefill for the same
+positions. The native tower does it in ~2.0 s and is *more* accurate (below), so it is the default; libmtmd
+stays as the exact-parity option.
+
+### Verified against llama.cpp [M]
+
+`tools/vref/vref` (links libllama + libmtmd) dumps llama.cpp's image embeddings, the mixed prompt, greedy
+continuation and logits; `tools/vision/verify.sh` runs it, the engine on those embeddings (hook alone) and
+the engine end to end; `tools/vision/server_ref.sh` runs llama-server `--mmproj` on the same requests;
+`tools/vision/chat_case.sh` the two-turn chat. 64 greedy tokens per case, effort 0.9.
+
+| Case | Image tokens | Prompt | Hook (llama.cpp embeddings): greedy, KLD | E2E mtmd | E2E native | llama-server vs engine (mtmd) |
+|---|---|---|---|---|---|---|
+| shapes + text, 640×320 PNG | 128 | 154 | 64/64, 4.8e-4 | 64/64 | 64/64 | 53/63 (server vs vref: 53) |
+| photo, 640×488 JPEG | 208 | 234 | 64/64, 3.1e-3 | 64/64 | 60/64 | 63/63 |
+| terminal screenshot, 1000×600 PNG | 375 | 406 | 64/64, 1.3e-3 | 64/64 | 7/64 | 7/63 (server vs vref: 7) |
+| two images (photo + chart) | 316 | 343 | 64/64, 2.3e-3 | 64/64 | 64/64 | 63/63 |
+| Earth, 3000×3002 JPEG (resized) | 4,032 | 4,057 | 24/64, 2.0e-3 | 24/64 | TBD | 24/63 (server vs vref: 48) |
+| chat: chart, then a follow-up | 108 | 136, then 193 | — | both answers whole (47, 51 tokens) | both answers whole | = (context 193 = server 192 + 1) |
+
+- "E2E mtmd" prompts and embeddings are bit-identical to vref's (max |diff| 0). Every divergence seen is a
+  near-tie: Earth step 24 llama.cpp log-probs −0.785 / −0.867; terminal step 7 −0.623 / −0.769, where
+  llama-server and vref (both llama.cpp, different batching) split the same way.
+- Logits along the shared prefix (hook): KLD 4.8e-4 … 3.1e-3, top-1 100 % (96 % on Earth's 25 rows), the
+  same band as the text path's parity.
+- Server divergences vs vref come from llama-server's own numerics (it feeds the last prompt token
+  separately), not from the prompt: `prompt_tokens` match (+1) in all cases.
+
+**Native encoder accuracy** (`tools/vision/cmp_emb.py`; FP64 = ninfer-all's `tools/reference/inkling2_vision.py`
+over the same mmproj, run read-only):
+
+| Image (tokens) | native vs FP64 | llama.cpp vs FP64 | native vs llama.cpp |
+|---|---|---|---|
+| shapes (128) | 0.23 % (worst row cos 0.99997) | 3.85 % | 3.85 % |
+| terminal (375) | 0.33 % | 4.79 % | 4.81 % |
+| Earth at cap 256 (240) | 0.46 % | 5.21 % | 5.23 % |
+| Earth at cap 1024 (992) | 0.57 % (cos 0.9992) | 5.59 % (cos 0.884) | 5.58 % |
+| Earth (4,032) | — (FP64 too large) | — | 8.66 % |
+| photo JPEG (208) | 3.45 %* | 3.95 %* | 3.50 % |
+
+\* the FP64 script decodes JPEG with Pillow, the engine and llama.cpp with stb_image: different pixels.
+llama.cpp's error is its q8_1 activation rounding (ninfer-all measured the same 2.7–5 % class). So the native
+embeddings differ from llama-server's by 3–9 % relative RMS while being ~10× closer to the exact tower;
+greedy text then departs from llama-server's sooner (table above), always at near-ties seen so far.
+
+### Speed [M] (exclusive lock, MAXN)
+
+TBD
+
+### For the serve merge
+
+The server can call these directly (all in the `orinfer` binary today; `Engine` is in `engine/orinfer.cu`):
+
+    #include "vision.h"   // vis::, pulls in mm.h
+    vis::Options o;  o.max_tokens = 0;               // 0 = 4096; o.backend = vis::Backend::MTMD for parity
+    vis::init(mmproj_path, o);                         // once, after fe::init(model)
+    vis::Image img; std::string err;
+    vis::encode_bytes(data, n, img, &err, /*per-call cap*/ 0);   // "these image bytes -> img.rows positions"
+    // img.rows, img.grid_x/grid_y, img.src_w/src_h, img.encode_ms, img.emb ([rows][2304] f32, host)
+    vis::tokens_for_size(w, h, cap);                   // cost of an image without encoding it
+    mm::Seq q;                                         // a mixed prompt
+    vis::append_user_turn(q, {{"", &img}, {"What is this?", nullptr}}, first_turn, system, effort, prefix_tok);
+    eng.prefill_seq(q, pos, std::min(q.size(), ink::PF_TMAX), nullptr);   // instead of eng.prefill(toks, ...)
+    pos += q.size();  // then the decode loop exactly as for text (s.pred / step())
+
+- `vis::Part{text, image}`: an OpenAI `content` array maps 1:1 (`image_url` → decode the data URL or fetch,
+  then `encode_bytes`; `text` → text part), in the request's order.
+- `prefix_tok`: the previous turn's end-of-generation token when continuing a conversation in place (what
+  `chat` does), −1 otherwise. A server that re-renders the whole history each request can build one
+  `mm::Seq` from the messages: system/effort first, then per message its blocks; image rows must be
+  re-encoded or cached by the caller (embeddings are deterministic for the same bytes and cap).
+- `mm::Seq` can also be built by hand: `add_tokens(ids)`, `add_embeddings(rows, n)`.
+- Not thread-safe: one encode at a time, on the caller's thread; the encode is synchronous on its own stream.
+
 ## How to run it by hand
 
 Build on the Jetson: `cd /data/orinfer-scratch && flock -s /data/locks/gpu.lock make -j6`.
-`build/orinfer` links libllama from `/data/llama.cpp/build/bin` for the tokenizer only.
+`build/orinfer` links libllama from `/data/llama.cpp/build/bin` for the tokenizer only (branch `vision`: also
+libmtmd, used only with `--vision-encoder mtmd`, and stb_image from `/data/llama.cpp/vendor/stb`).
 
     M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf
     # one prompt, chat-formatted, greedy, streamed; prefill/decode tok/s printed at the end (stderr)

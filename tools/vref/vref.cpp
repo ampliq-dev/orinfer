@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
     const std::vector<const mtmd_bitmap*> cbm(bm.begin(), bm.end());
     if (int r = mtmd_tokenize(mctx, chunks, &txt, cbm.data(), cbm.size())) { fprintf(stderr, "mtmd_tokenize: %d\n", r); return 1; }
 
-    const int n_embd = llama_model_n_embd_inp(model);
+    const int n_embd = llama_model_n_embd_inp(model) > 0 ? llama_model_n_embd_inp(model) : 2304;  // 0 when vocab-only
     std::vector<int> seq;
     std::vector<float> emb;
     FILE* fi = fopen((out + "/images.txt").c_str(), "w");

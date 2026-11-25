@@ -2,6 +2,9 @@
 """Per-call GPU time budget from an nsys sqlite export of llbench.
 
 usage: nsys_budget.py <file.sqlite> <nvtx-prefix> [--skip K] [--names]
+       nsys_budget.py <file.sqlite> --graph <min_kernels> [--skip K] [--names]
+         (one "call" = one cudaGraphLaunch whose graph has >= min_kernels kernels; for engines
+          without NVTX ranges, e.g. ninfer-all's decode graph)
 
 For every NVTX range whose text starts with <nvtx-prefix> (after skipping the first K), collects the
 kernels that start inside the range and reports: kernel count, summed kernel time, GPU busy time
@@ -18,6 +21,9 @@ GGML_TYPE = {0: "f32", 1: "f16", 2: "q4_0", 3: "q4_1", 6: "q5_0", 7: "q5_1", 8: 
 
 def category(name, grid):
     n = name
+    if "--raw-names" in sys.argv:
+        base = re.sub(r"<.*", "", re.sub(r"\(.*", "", n)).replace("void ", "").strip()
+        return base.split("::")[-1][:52]
     t = [int(x) for x in re.findall(r"\(ggml_type\)(\d+)", n)]
     ty = GGML_TYPE.get(t[0], str(t[0])) if t else ""
     is_id = "has_ids=true" in n.replace(" ", "") or "_id" in n.split("<")[0] or "ids" in n.split("(")[0]
@@ -45,6 +51,9 @@ def category(name, grid):
         return "short-conv"
     if re.search(r"k_bin_bcast|binbcast|add|mul|sub|div|scale|unary|tanh|sigmoid|silu|gelu|clamp|log|fill|sqr|op_", n, re.I):
         return "elementwise (bin/unary/scale)"
+    if "--raw-names" in sys.argv or "ninfer" in n:
+        base = re.sub(r"<.*", "", re.sub(r"\(.*", "", n)).replace("void ", "").strip()
+        return "k: " + base.split("::")[-1][:48]
     return "other"
 
 
@@ -61,10 +70,23 @@ def main():
         txt = text if text is not None else s.get(textid, "")
         if txt and txt.startswith(prefix):
             ranges.append((start, end, txt))
+    kern = list(c.execute("select start, end, demangledName, gridX, gridY, gridZ, correlationId from CUPTI_ACTIVITY_KIND_KERNEL order by start"))
+    if prefix == "--graph":
+        min_k = int(sys.argv[3])
+        launches = {cid: (a, b) for a, b, n, cid in c.execute(
+            "select start, end, nameId, correlationId from CUPTI_ACTIVITY_KIND_RUNTIME") if "GraphLaunch" in s.get(n, "")}
+        groups = defaultdict(list)
+        for k in kern:
+            if k[6] in launches:
+                groups[k[6]].append(k)
+        ranges = []
+        for cid, ks in sorted(groups.items(), key=lambda kv: kv[1][0][0]):
+            if len(ks) >= min_k:
+                ranges.append((launches[cid][0], max(k[1] for k in ks), f"graph {cid}"))
     ranges = ranges[skip:]
     if not ranges:
         print("no ranges"); return
-    kern = list(c.execute("select start, end, demangledName, gridX, gridY, gridZ from CUPTI_ACTIVITY_KIND_KERNEL order by start"))
+    kern = [k[:6] for k in kern]
     kern = [(a, b, s.get(n, str(n)), (gx, gy, gz)) for a, b, n, gx, gy, gz in kern]
     # host-side: runtime API calls inside the range
     rt = list(c.execute("select start, end, nameId from CUPTI_ACTIVITY_KIND_RUNTIME order by start"))

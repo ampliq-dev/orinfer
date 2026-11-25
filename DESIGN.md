@@ -392,46 +392,58 @@ sequences, MXFP8 KV, long-context (>32k) attention kernels, the original-NVFP4 p
 
 ## 8. Correctness plan
 
-### 8.1 Reference dumps (leg 2, first task)
+### 8.1 Reference dumps (done in leg 2)
 
-`tools/llref/lldump` links libllama and uses `cb_eval` (the scheduler eval callback) to copy named
-graph tensors to host. Names include the cache-slot index, which is unique per visit [R].
-- Fixed token sequences:
-  - S1: a 16-token chat prompt;
-  - S2: a 1,100-token English text (crosses the 1024 window);
-  - S3: S2 continued by 8 greedy decode steps, one token per call;
-  - S4: the same 8 tokens as one 8-token call (batched-decode parity);
-  - S5: a 3,000-token text in 2 chunks (chunk boundary, full-attention depth).
-- Per visit, it dumps: `attn_out`, `ffn_inp`, `ffn_out`, `l_out`, plus `Qcur`/`Kcur`/`Vcur`/`kq_b`
-  for 3 chosen visits (0, 5, a looped visit), the router top-k ids/weights, `result_norm` and the
-  logits.
-- Storage: `/data/orinfer-ref/<seq>/<tensor>-<visit>.f32` plus `index.json`. About 9 KB per
-  token per visit per tensor, so S2 ≈ 2 GB.
+`tools/llref/lldump` (libllama, `cb_eval`) wrote `/data/orinfer-ref/s{1..5}/`: per call and per cache
+slot `l_out`, `ffn_inp`, `ffn_out`, `attn_out` (40 of 48 slots are observable), router `ffn_moe_topk` and
+`ffn_moe_weights_scaled`, `result_norm`, logits for every token (`result_output`), `tokens.i32`, `calls.txt`;
+S1 also Q/K/V/R per slot. Cache slot → visit: slot<18 → visit=slot; slot 24..47 → visit 18..41;
+slot 18..23 → visit 42..47.
 
-Run with `swa_full=false`, FA on and F16 KV, the same as the engine's config.
+| Seq | Tokens | Calls | Use |
+|---|---|---|---|
+| S1 | 13 (chat-formatted question) | 1 | Q/K/V/R per slot; FP64 arbiter |
+| S2 | 1,100 of `text.txt` (llama.cpp README + docs/build.md) | 1 | prefill, crosses the 1,024 window |
+| S3 | S2 + 8 greedy tokens | 1 + 8 × 1 | single-token decode |
+| S4 | the same 1,108 tokens | 1,100 + 8 | batched decode (verify-like) |
+| S5 | 3,000 of `text.txt` | 2 × 1,500 | chunk boundary, depth |
 
-### 8.2 Numerical arbiter
+`text.ids` is the whole text (16,397 tokens) as a token-id corpus for benches. The vocab adds no BOS.
 
-llama.cpp itself quantizes activations to q8_1 for every quantized matmul, and FA uses F16 math.
-It is a *reference*, not ground truth. So `tools/ref/inkling2_ref.py` adds:
-- a numpy FP32/FP64 forward over the GGUF's exactly dequantized blocks;
-- slow, only for S1 and the first 64 tokens of S2.
+### 8.2 Numerical arbiter (done in leg 2)
 
-Its job is to settle "who is wrong" when the engine and llama.cpp disagree. (ninfer-all built the
-same FP64 tool and finds llama.cpp within 0.06% NLL [R].)
+`tools/ref/inkling2_ref.py` is an FP64 numpy forward over the exactly dequantized GGUF blocks (one
+prompt call; ~6 min for S1 on the Orin's CPU). Env `REF_FORCE_TOPK=<dump dir>` replays llama.cpp's
+expert choices, `REF_QKV=<dir>` writes Q/K/V/R, `REF_STOP=n` stops after n visits.
 
-### 8.3 Tolerances
+Measured on S1 [M]:
+- Q/K/V/R at slots 0–5 match llama.cpp to 0.2–0.9% relative RMS (llama.cpp's q8_1 activations).
+- **Free-running, the two diverge through router flips:** the top-8 sets differ for 1–7 of 13 tokens at
+  most visits from visit 4 on (the router's scores have near-ties), and per-visit `l_out` drifts to
+  3–8% relative RMS, with single rows at cos 0.83. Logits: KLD mean 5.5e-2, top-1 12/13, NLL 4.437 vs
+  llama.cpp's 4.446.
+- **With llama.cpp's routing replayed**, every visit stays within 0.6–2.1% relative RMS (cos ≥ 0.9994)
+  and the logits within KLD mean 4.7e-4 (max 1.8e-3), top-1 13/13. This validates the reference's
+  semantics (and llama.cpp's) end to end.
+- **llama.cpp against itself** [M]: the same 1,100 tokens as one 1,100-token ubatch or inside a
+  1,500-token ubatch give logits KLD mean 1.46e-3 (max 8.1e-2), top-1 99.27%. Single-token decode vs one
+  8-token call (S3 vs S4): KLD mean 7.8e-5, top-1 8/8. Batch shape alone moves llama.cpp by more than the
+  1e-3 KLD the first version of this plan asked for.
+
+### 8.3 Tolerances (revised in leg 2)
+
+Because routing is discontinuous, per-visit hidden-state tolerances only make sense with routing forced.
+The engine therefore gets a debug switch that reads the expert ids from a dump instead of its router.
 
 | Check | Mode | Threshold |
 |---|---|---|
-| Per-visit `l_out` | `--parity` (q8_1 activations as llama.cpp) | rel. RMS ≤ 2e-3 vs llama.cpp at every visit; the first divergence is localized by visit and tensor |
-| Per-visit `l_out` | default math | rel. RMS ≤ 1e-2 at visit 47, monotone growth, no spikes |
-| Router | parity | top-8 sets identical on ≥ 99.5% of (token, visit); a mismatch only where the 8th/9th scores differ by < 1e-3 |
-| Final logits | any | mean KLD(llama.cpp ‖ orinfer) ≤ 1e-3 over S2 teacher-forced; top-1 agreement ≥ 99% |
-| Perplexity | any | within ±0.3% of llama.cpp on WikiText 40 KB (`llama-perplexity`, same chunking) |
-| vs FP64 arbiter | any | orinfer's error ≤ 1.2 × llama.cpp's error (relative RMS of logits) |
-| Batched == single | any | S4 logits equal S3's to ≤ 1e-4 rel., bit-exact if achievable (fixed reduction order) |
-| Determinism | any | two runs bit-identical |
+| Per-visit `l_out`, S1 and S2[:64] | routing forced from the llama.cpp dump | rel. RMS ≤ 2.5e-2 vs llama.cpp at every visit (llama.cpp vs FP64 reaches 2.1e-2), and ≤ that vs the FP64 arbiter |
+| Router | free-running, S2 | top-8 sets equal on ≥ 90% of (token, visit) pairs at visits 0–4 (before divergence compounds); every mismatch a near-tie (8th/9th selection score within 2e-3) |
+| Final logits | free-running, S2 and S5, teacher-forced tokens | mean KLD(llama.cpp ‖ engine) ≤ 3e-3 (2× llama.cpp's own batch-shape noise), top-1 ≥ 98.5% |
+| Mean NLL | free-running, S2, S5 | within ±0.5% of llama.cpp's (S2 1.248225, S5 1.112237) |
+| Greedy continuation | S3 | the 8 greedy tokens equal llama.cpp's, or the first difference is at a near-tie (logprob gap < 0.05) |
+| Batched == single | engine vs itself | S4-style batch vs single-token decode: KLD ≤ 1e-4, top-1 equal |
+| Determinism | engine vs itself | two runs bit-identical |
 
 Unit tests per kernel compare against a CPU FP64 implementation at the model's shapes: depth-mix,
 controllers, clip, short-conv, rel bias, SiTU, routing.

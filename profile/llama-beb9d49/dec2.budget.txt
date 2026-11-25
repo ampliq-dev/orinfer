@@ -1,0 +1,72 @@
+ranges=10.0 prefix='decode'
+wall/call           67.568 ms
+launch->1st kern     0.914 ms
+GPU span            66.575 ms
+GPU busy (union)    65.543 ms
+sum kernel time     65.682 ms
+idle in span         1.032 ms
+kernels/call        6480.0
+
+category                                              ms/call   share   kernels/call  us/kernel
+matmul: q8_0 (attn proj / head / loop ctrl)             16.598   25.3%      641.0     25.89
+matmul: experts (q4_K)                                  13.980   21.3%       48.0    291.25
+data movement (get_rows/cpy/concat/pad)                  9.439   14.4%     1463.0      6.45
+matmul: experts (q5_0)                                   9.288   14.1%       48.0    193.51
+attention: flash-attn                                    6.186    9.4%       48.0    128.88
+elementwise (bin/unary/scale)                            3.931    6.0%     2110.0      1.86
+matmul: other ()                                         1.517    2.3%      192.0      7.90
+matmul: activation quantize (q8_1)                       1.299    2.0%      737.0      1.76
+norms (rms/l2)                                           1.260    1.9%      544.0      2.32
+matmul: float (f) (router / depth-mix / rel table / attn)     0.787    1.2%      144.0      5.46
+short-conv                                               0.472    0.7%      192.0      2.46
+other                                                    0.422    0.6%      145.0      2.91
+softmax (depth-mix / attn)                               0.261    0.4%      120.0      2.17
+moe: router top-k                                        0.242    0.4%       48.0      5.05
+
+host runtime API per call (count, ms):
+  cudaStreamSynchronize_v3020                        2.0    42.531
+  cudaGraphLaunch_v10000                            22.0    24.393
+  cudaMemcpyAsync_v3020                             13.0     0.156
+
+top kernels:
+    16.598 ms   641.0x     25.89 us  [matmul: q8_0 (attn pro] void mul_mat_vec_q<
+    13.980 ms    48.0x    291.25 us  [matmul: experts (q4_K)] void mul_mat_vec_q_moe<
+     9.288 ms    48.0x    193.51 us  [matmul: experts (q5_0)] void mul_mat_vec_q_moe<
+     6.186 ms    48.0x    128.88 us  [attention: flash-attn] void flash_attn_ext_f16<
+     3.716 ms   192.0x     19.35 us  [data movement (get_row] void concat_non_cont<unsigned int, 
+     1.304 ms    48.0x     27.17 us  [data movement (get_row] void k_get_rows_float_vec<float>
+     1.299 ms   737.0x      1.76 us  [matmul: activation qua] quantize_q8_1
+     1.223 ms   424.0x      2.88 us  [data movement (get_row] void cpy_scalar<&cpy_1_scalar<float, float>>
+     1.036 ms   488.0x      2.12 us  [elementwise (bin/unary] void k_bin_bcast<&op_add, float, float, float, const float *>
+     1.023 ms   627.0x      1.63 us  [elementwise (bin/unary] void scale_f32<float>
+     0.989 ms   400.0x      2.47 us  [norms (rms/l2)] void rms_norm_f32<float, 
+     0.857 ms   416.0x      2.06 us  [elementwise (bin/unary] void k_bin_bcast<&op_mul, float, float, float, const float *>
+     0.787 ms   144.0x      5.46 us  [matmul: float (f) (rou] void mul_mat_vec_f<float, float, 
+     0.781 ms    48.0x     16.27 us  [data movement (get_row] pad_f32
+     0.708 ms   168.0x      4.21 us  [data movement (get_row] void cpy_scalar_transpose<float>
+     0.616 ms   221.0x      2.79 us  [data movement (get_row] void concat_cont<unsigned int, 
+     0.562 ms    48.0x     11.72 us  [matmul: other ()] ampere_sgemm_128x128_tn
+     0.472 ms   192.0x      2.46 us  [short-conv] void ssm_conv_f32<
+     0.402 ms   120.0x      3.35 us  [data movement (get_row] void k_bin_bcast<&op_repeat, float, float, float, >
+     0.385 ms   288.0x      1.34 us  [elementwise (bin/unary] void unary_op_kernel<&op_tanh, float>
+     0.380 ms    32.0x     11.86 us  [matmul: other ()] void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_64x64_16x6_tn_align1>
+     0.325 ms   144.0x      2.26 us  [elementwise (bin/unary] void k_bin_bcast<&op_sub, float, float, float, const float *>
+     0.303 ms    88.0x      3.44 us  [matmul: other ()] std::enable_if<T7, void>::type internal::gemvx::kernel<int, int, float, float, float, float, 
+     0.272 ms    24.0x     11.32 us  [matmul: other ()] void gemmSN_TN_kernel<float, 
+     0.271 ms   144.0x      1.88 us  [norms (rms/l2)] void l2_norm_f32<
+     0.261 ms   120.0x      2.17 us  [softmax (depth-mix / a] void soft_max_f32<
+     0.256 ms    48.0x      5.33 us  [other] moe_weighted_reduction_f32
+     0.251 ms    96.0x      2.61 us  [data movement (get_row] void k_set_rows<float, long, __half>
+     0.242 ms    48.0x      5.05 us  [moe: router top-k] void topk_moe_cuda<
+     0.226 ms    96.0x      2.35 us  [elementwise (bin/unary] void unary_gated_op_kernel<&op_sigmoid, float>
+     0.225 ms    49.0x      4.60 us  [data movement (get_row] void k_get_rows_float<float, float>
+     0.119 ms    48.0x      2.48 us  [data movement (get_row] void cpy_scalar_contiguous<float, __half>
+     0.092 ms    48.0x      1.93 us  [data movement (get_row] void cpy_scalar_contiguous<__half, float>
+     0.081 ms    48.0x      1.68 us  [other] void reduce_rows_f32<
+     0.075 ms    48.0x      1.56 us  [elementwise (bin/unary] void k_bin_bcast<&op_div, float, float, float, const float *>
+     0.071 ms    48.0x      1.48 us  [other] k_compute_batched_ptrs
+     0.014 ms     1.0x     14.06 us  [other] softcap_f32
+     0.002 ms     1.0x      2.19 us  [data movement (get_row] void cpy_scalar_contiguous<int, float>
+     0.001 ms     1.0x      1.32 us  [elementwise (bin/unary] void fill_kernel<float>
+     0.001 ms     1.0x      1.29 us  [elementwise (bin/unary] void op_clamp_kernel<float>
+     0.001 ms     1.0x      1.18 us  [elementwise (bin/unary] void unary_op_kernel<&op_log, float>

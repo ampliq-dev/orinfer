@@ -1,0 +1,5 @@
+tools/llref/llbench
+*.nsys-rep
+*.sqlite
+*.orin
+build/

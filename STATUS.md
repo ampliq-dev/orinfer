@@ -1,6 +1,43 @@
 # STATUS — orinfer-scratch (from-scratch track)
 
-Updated 2026-11-26, end of leg 4 (prefill + few-row). Branch `scratch`, local commits only.
+Updated 2026-11-26, leg 5 (front end done; NVFP4 file, few-row graphs and prefill tuning not started).
+Branch `scratch`, local commits only.
+
+## How to run it by hand
+
+Build on the Jetson: `cd /data/orinfer-scratch && flock -s /data/locks/gpu.lock make -j6`.
+`build/orinfer` links libllama from `/data/llama.cpp/build/bin` for the tokenizer only.
+
+    M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf
+    # one prompt, chat-formatted, greedy, streamed; prefill/decode tok/s printed at the end (stderr)
+    ./build/orinfer $M gen -p "Give three tips for writing clear technical documentation."
+    # sampling
+    ./build/orinfer $M gen -p "Write a haiku about Jetson." --temp 0.8 --top-k 40 --top-p 0.95 --seed 7
+    # interactive chat (one line per turn, empty line quits; state carries over between turns)
+    ./build/orinfer $M chat --effort 0.2
+    # raw text (no chat format), prompt from a file, print generated token ids
+    ./build/orinfer $M gen --raw --prompt-file prompt.txt --n 64 --ids
+
+Options:
+- `--n` max new tokens (default 1024);
+- `--ctx` context (default 8192);
+- `--effort` the template's "Thinking effort level" (default 0.9);
+- `--system TEXT`.
+
+The model always streams its reasoning (`<|content_thinking|>…`) first, then
+`<|message_model|><|content_text|>answer`. That output is shown as produced.
+
+Prompts are prefilled in chunks of min(length, 2048), the measured best. Short prompts (<100 tokens)
+show low prefill tok/s because of ~0.2 s fixed overhead: about 1,060 eagerly launched kernels per chunk.
+
+**Greedy agreement with llama.cpp** (same text, `gen --raw` vs `lldump decode:`, 64 tokens; `/data/orinfer-scratch-ref/greedy/`):
+
+| Prompt | Identical tokens | First divergence |
+|---|---|---|
+| chat-formatted question | 31 of 64 | near-tie: llama.cpp log-probs −0.868 vs −0.898 |
+| English prose | 64 of 64 | — |
+| Python code | 64 of 64 | — |
+
 DESIGN.md §3.5 covers the decode design as built; this file covers the prefill design as built (below).
 
 ## What exists
@@ -143,4 +180,8 @@ launched kernels per call dominate *(inferred, not profiled)*.
    - BN = 128 for chunk 2048, to halve dequant per FLOP.
    - Or an int8 MMA path on the raw codes (no dequant).
 3. Per-token glue at pp2048 (~470 ms): merge router + group, batch the glue over tokens.
-4. Front end (tokenizer via libllama, sampling, text CLI): not started.
+4. **NVFP4-expert GGUF** (`Inkling-2-Mini-UD-IQ4_XS.gguf`): not started. It needs NVFP4, Q5_K, IQ4_XS, IQ4_NL
+   and Q6_K in both paths.
+   - Whether llama.cpp beb9d49 contains PR #32704 is **not established**: `git log` has no commit
+     mentioning 32704 or NVFP4, but the history may be shallow or squashed. Run a sanity generation or
+     perplexity first.

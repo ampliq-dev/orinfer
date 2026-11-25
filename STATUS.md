@@ -85,12 +85,15 @@ the engine end to end; `tools/vision/server_ref.sh` runs llama-server `--mmproj`
 | photo, 640×488 JPEG | 208 | 234 | 64/64, 3.1e-3 | 64/64 | 60/64 | 63/63 |
 | terminal screenshot, 1000×600 PNG | 375 | 406 | 64/64, 1.3e-3 | 64/64 | 7/64 | 7/63 (server vs vref: 7) |
 | two images (photo + chart) | 316 | 343 | 64/64, 2.3e-3 | 64/64 | 64/64 | 63/63 |
-| Earth, 3000×3002 JPEG (resized) | 4,032 | 4,057 | 24/64, 2.0e-3 | 24/64 | TBD | 24/63 (server vs vref: 48) |
+| Earth, 3000×3002 JPEG (resized) | 4,032 | 4,057 | 24/64, 2.0e-3 | 24/64 | 11/64 | 24/63 (server vs vref: 48) |
 | chat: chart, then a follow-up | 108 | 136, then 193 | — | both answers whole (47, 51 tokens) | both answers whole | = (context 193 = server 192 + 1) |
 
 - "E2E mtmd" prompts and embeddings are bit-identical to vref's (max |diff| 0). Every divergence seen is a
   near-tie: Earth step 24 llama.cpp log-probs −0.785 / −0.867; terminal step 7 −0.623 / −0.769, where
-  llama-server and vref (both llama.cpp, different batching) split the same way.
+  llama-server and vref (both llama.cpp, different batching) split the same way. Native Earth step 11:
+  llama.cpp −0.898 / −1.174 (its text: "the famous Blue Marble image of Earth" — same content).
+- Functional check (effort 0.2, 600 tokens, `demo/`): asked to quote the terminal's error, both encoders
+  answer `identifier "tile_k" is undefined`, `engine/vision.cu`, line 212 — exact.
 - Logits along the shared prefix (hook): KLD 4.8e-4 … 3.1e-3, top-1 100 % (96 % on Earth's 25 rows), the
   same band as the text path's parity.
 - Server divergences vs vref come from llama-server's own numerics (it feeds the last prompt token
@@ -115,7 +118,44 @@ greedy text then departs from llama-server's sooner (table above), always at nea
 
 ### Speed [M] (exclusive lock, MAXN)
 
-TBD
+`tools/vision/bench_vision.sh` (one `gpu-run bench` batch per part; logs `bench_vision.log`, `bench_text.log`).
+
+**Encode** (3 reps, warm; GPU, synchronous, incl. upload/download):
+
+| Image | Tokens | native | mtmd (llama.cpp) | language-model prefill of that prompt (native encode, `gen --n 1`) |
+|---|---|---|---|---|
+| shapes 640×320 | 128 | **33 ms** | 57 ms (first call 141) | 152 positions in 0.38 s (fixed ~0.2 s overhead dominates) |
+| photo 640×488 | 208 | **51 ms** | 97 ms | — |
+| terminal 1000×600 | 375 | **90 ms** | 173 ms | 399 positions in 0.65 s = 613 tok/s |
+| Earth 3000×3002 | 4,032 | **2.04 s** | 7.08 s | 4,056 positions in 4.40 s = 921 tok/s |
+| Earth, `--image-max-tokens 1024` | 992 | **0.28 s** | — | ~1.2 s [I, from pp1024 877 tok/s] |
+
+So the native encoder costs 9–14 % of the language-model prefill for small images and 46 % for a full-size
+photo (llama.cpp's would be 160 %). The ViT's full attention over 16,129 patches is quadratic, so the cap is
+the lever for big images: 1,024 tokens cut encode 7× and prefill ~4×. Decode after an image is unchanged
+(36.2 tok/s on the 600-token demo, 34.0 after the 4,056-position prompt, as for text at that depth).
+
+**Text only, A/B against the pre-vision build (a9ff163) in the same session:**
+
+| Test | vision branch | a9ff163 |
+|---|---|---|
+| tg128 | 36.97 tok/s | 36.96 tok/s |
+| pp256 | 596.2 tok/s | 595.8 tok/s |
+| pp2048 | 952.4 tok/s | 957.3 tok/s (−0.5 %, within run-to-run noise seen before) |
+
+`tools/check.sh` (O=/data/orinfer-vision-ref/check): S1 forced 2.029e-2 vs llama.cpp / 1.282e-2 vs FP64,
+S2 KLD 1.732e-3, top-1 99.09 %, NLL +0.244 %, S3 greedy 8/8 — identical to the numbers below. Chunk path
+S2 (1,100 tokens, chunks of 512): KLD 1.251e-3, top-1 99.00 %, NLL +0.155 %, greedy 8/8 — identical.
+
+### Missing / next
+
+- No per-image cache: a server re-rendering history must keep `vis::Image` rows itself (or re-encode).
+- The encoder is not CUDA-graph captured and not overlapped with prefill (encode, then prefill, serially).
+  Overlapping the encode of image k+1 with the prefill of earlier positions is possible [I], not done.
+- Native attention is a straightforward FA2 (64 × 64 tiles, 4 warps); not profiled for its share of the
+  2.04 s. The FP64 check stops at 992 tokens (numpy memory); at 4,032 only the llama.cpp comparison exists.
+- `--raw` does not take images; no WebP (stb_image has none; llama.cpp needs ffmpeg for it).
+- `tools/check.sh` still calls bare `flock -s` internally (pre-existing; run it under `gpu-run model`).
 
 ### For the serve merge
 

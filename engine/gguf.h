@@ -1,0 +1,102 @@
+// gguf.h — minimal GGUF v3 header reader (tensor directory + scalar metadata). Host only.
+#pragma once
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace gguf {
+
+enum Type : uint32_t { F32 = 0, F16 = 1, Q5_0 = 6, Q8_0 = 8, Q4_K = 12 };
+
+struct Tensor {
+    std::string name;
+    std::vector<uint64_t> ne;
+    uint32_t type;
+    uint64_t offset;  // absolute file offset of the data
+    uint64_t bytes;
+};
+
+inline uint64_t type_bytes(uint32_t t, uint64_t n) {
+    switch (t) {
+        case F32: return n * 4;
+        case F16: return n * 2;
+        case Q5_0: return n / 32 * 22;
+        case Q8_0: return n / 32 * 34;
+        case Q4_K: return n / 256 * 144;
+    }
+    throw std::runtime_error("unsupported ggml type " + std::to_string(t));
+}
+
+struct File {
+    std::map<std::string, Tensor> tensors;
+    std::map<std::string, double> num;   // numeric scalars
+    std::map<std::string, std::string> str;
+    uint64_t data_start = 0;
+
+    explicit File(const char* path) {
+        FILE* f = fopen(path, "rb");
+        if (!f) throw std::runtime_error(std::string("cannot open ") + path);
+        auto rd = [&](void* p, size_t n) { if (fread(p, 1, n, f) != n) throw std::runtime_error("gguf: short read"); };
+        auto u32 = [&] { uint32_t v; rd(&v, 4); return v; };
+        auto u64 = [&] { uint64_t v; rd(&v, 8); return v; };
+        auto s = [&] { uint64_t n = u64(); std::string r(n, '\0'); rd(&r[0], n); return r; };
+        if (u32() != 0x46554747u) throw std::runtime_error("not a GGUF file");
+        if (u32() != 3) throw std::runtime_error("GGUF version != 3");
+        const uint64_t nt = u64(), nkv = u64();
+        auto scalar_size = [](uint32_t ty) -> int {
+            switch (ty) { case 0: case 1: case 7: return 1; case 2: case 3: return 2; case 4: case 5: case 6: return 4; case 10: case 11: case 12: return 8; }
+            return -1;
+        };
+        for (uint64_t i = 0; i < nkv; ++i) {
+            const std::string key = s();
+            const uint32_t ty = u32();
+            if (ty == 8) { str[key] = s(); continue; }
+            if (ty == 9) {
+                const uint32_t et = u32(); const uint64_t n = u64();
+                for (uint64_t j = 0; j < n; ++j) {
+                    if (et == 8) s(); else { int sz = scalar_size(et); std::vector<char> b(sz); rd(b.data(), sz); }
+                }
+                continue;
+            }
+            const int sz = scalar_size(ty);
+            if (sz < 0) throw std::runtime_error("gguf: bad kv type");
+            uint8_t b[8]; rd(b, sz);
+            double v = 0;
+            switch (ty) {
+                case 0: v = b[0]; break; case 1: v = (int8_t) b[0]; break; case 7: v = b[0]; break;
+                case 2: v = *(uint16_t*) b; break; case 3: v = *(int16_t*) b; break;
+                case 4: v = *(uint32_t*) b; break; case 5: v = *(int32_t*) b; break; case 6: v = *(float*) b; break;
+                case 10: v = (double) *(uint64_t*) b; break; case 11: v = (double) *(int64_t*) b; break; case 12: v = *(double*) b; break;
+            }
+            num[key] = v;
+        }
+        std::vector<Tensor> list;
+        for (uint64_t i = 0; i < nt; ++i) {
+            Tensor t; t.name = s();
+            const uint32_t nd = u32();
+            uint64_t n = 1;
+            for (uint32_t d = 0; d < nd; ++d) { t.ne.push_back(u64()); n *= t.ne.back(); }
+            t.type = u32(); t.offset = u64(); t.bytes = type_bytes(t.type, n);
+            list.push_back(t);
+        }
+        const uint64_t align = num.count("general.alignment") ? (uint64_t) num["general.alignment"] : 32;
+        const uint64_t pos = (uint64_t) ftell(f);
+        data_start = (pos + align - 1) / align * align;
+        for (auto& t : list) { t.offset += data_start; tensors[t.name] = t; }
+        fclose(f);
+    }
+
+    const Tensor& get(const std::string& name) const {
+        auto it = tensors.find(name);
+        if (it == tensors.end()) throw std::runtime_error("missing tensor " + name);
+        return it->second;
+    }
+    bool has(const std::string& name) const { return tensors.count(name) != 0; }
+};
+
+}  // namespace gguf

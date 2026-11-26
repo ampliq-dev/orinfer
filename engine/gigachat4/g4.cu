@@ -3,6 +3,8 @@
 //   g4 run   --tokens f.i32 [--n N] [--gen K] [--dump DIR] [--force DIR] [--ref DIR] [--logits F] [--eager]
 //            [--max-ctx C] [--model M]
 //   g4 bench --tg N [--ref DIR] [--model M]
+//   g4 gen -p "text" [--think] [--system S] [--raw] [-n N] [--temp T --top-k K --top-p P --min-p M --seed S] [--ctx C]
+//   g4 serve [--model M] [--ctx C]   or   g4 MODEL.gguf serve [--ctx C]     JSON-lines protocol (g4_serve.cuh)
 //   g4 deqcheck --out F [--model M]           hash of every tensor dequantized from the arena
 //   g4 bytes [--model M]                      bytes read per decoded token, by class
 //
@@ -86,6 +88,8 @@ __global__ void k_sel_pick(const int* all, const int* pos, int T, int* out) {
 }
 #endif
 
+__global__ void k_advance(int* pos) { *pos += 1; }
+
 struct Engine {
     Model m;
     Scr s{};
@@ -100,7 +104,8 @@ struct Engine {
     int sel_T = 0;
     int max_ctx = 4096;
     Dumper* D = nullptr;
-    cudaGraphExec_t graph = nullptr;
+    cudaGraphExec_t graph = nullptr;     // full token (logits + argmax), feed = 0
+    cudaGraphExec_t graph_pf = nullptr;  // prompt position without the head (pos += 1 only)
 
     void init(const char* path, int max_ctx_) {
         max_ctx = max_ctx_;
@@ -175,7 +180,7 @@ struct Engine {
     }
 
     // one token: s.tok at s.pos -> s.logits, s.pred; pos += 1 (feed: tok = pred)
-    void enqueue_token(int feed) {
+    void enqueue_token(int feed, bool head = true) {
         k_embed<<<GN_B, GN_T, 0, st>>>(s, m.tok_embd, m.L[0].attn_norm);
         CK(cudaGetLastError());
         dump("embd", -1, s.x, E);
@@ -259,6 +264,7 @@ struct Engine {
             dump("ffn_post_norm", il, ypost, E);
             dump("l_out", il, s.x, E);
         }
+        if (!head) { k_advance<<<1, 1, 0, st>>>(s.pos); CK(cudaGetLastError()); return; }
         pre(m.out_norm, s.hout);
         dump("result_norm", -1, s.hout, E);
         {
@@ -271,16 +277,21 @@ struct Engine {
         CK(cudaGetLastError());
     }
 
-    void capture(int feed) {
+    cudaGraphExec_t capture_one(int feed, bool head) {
         cudaGraph_t g;
+        cudaGraphExec_t ex;
         CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-        enqueue_token(feed);
+        enqueue_token(feed, head);
         CK(cudaStreamEndCapture(st, &g));
-        CK(cudaGraphInstantiate(&graph, g, 0));
+        CK(cudaGraphInstantiate(&ex, g, 0));
         size_t n = 0; CK(cudaGraphGetNodes(g, nullptr, &n));
-        printf("graph: %zu kernels per token\n", n);
+        fprintf(stderr, "graph: %zu kernels per token%s\n", n, head ? "" : " (prompt position, no head)");
         CK(cudaGraphDestroy(g));
+        return ex;
     }
+    void capture(int feed) { graph = capture_one(feed, true); }
+    void capture_all() { graph = capture_one(0, true); graph_pf = capture_one(0, false); }
+    void launch(bool head) { CK(cudaGraphLaunch(head ? graph : graph_pf, st)); }
     void step(int feed) {
         if (graph && !D) CK(cudaGraphLaunch(graph, st));
         else enqueue_token(feed);
@@ -293,9 +304,11 @@ struct Args {
     Args(int argc, char** argv, int from) {
         for (int i = from; i < argc; ++i) {
             std::string a = argv[i];
-            if (a.rfind("--", 0) == 0) {
-                if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) kv[a.substr(2)] = argv[++i];
-                else kv[a.substr(2)] = "1";
+            const bool lng = a.rfind("--", 0) == 0, shrt = !lng && a.size() == 2 && a[0] == '-';
+            if (lng || shrt) {
+                const std::string k = a.substr(lng ? 2 : 1);
+                if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) kv[k] = argv[++i];
+                else kv[k] = "1";
             }
         }
     }
@@ -493,13 +506,22 @@ static int cmd_bytes(const Args& a) {
 
 }  // namespace g4
 
+#include "g4_serve.cuh"
+
 int main(int argc, char** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: g4 {run|bench|deqcheck|bytes} [options]  (see g4.cu)\n");
+        fprintf(stderr, "usage: g4 {run|bench|gen|serve|deqcheck|bytes} [options]  (see g4.cu); g4 MODEL.gguf serve [--ctx N]\n");
         return 1;
     }
-    const std::string c = argv[1];
+    std::string c = argv[1];
+    if (argc >= 3 && std::string(argv[2]) == "serve" && c.size() > 5 && c.substr(c.size() - 5) == ".gguf") {
+        g4::Args a(argc, argv, 3);
+        return g4::cmd_serve(c, a);  // engine command line of the HTTP server: g4 MODEL serve [args]
+    }
     g4::Args a(argc, argv, 2);
+    if (c == "gen") return g4::cmd_gen(a);
+    if (c == "tok") return g4::cmd_tok(a);
+    if (c == "serve") return g4::cmd_serve(a.str("model", g4::DEF_MODEL), a);
     if (c == "run") return g4::cmd_run(a);
     if (c == "bench") return g4::cmd_bench(a);
     if (c == "deqcheck") return g4::cmd_deqcheck(a);

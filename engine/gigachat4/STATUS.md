@@ -67,6 +67,19 @@ Determinism: two graph runs gave bit-identical logits. Eager and graph runs gave
 Bug found by the GatedNorm test: the BF16 relayout worked in 32-value groups per row, so the `gate_down` tensors
 (K = 16) were left empty. Relayout and hash now run over the flat values.
 
+## Notes for later legs
+
+- Prefill (G4): the GDN author measured the T-row scan at 3.66 µs per row per layer. That is about 180 ms of GDN per
+  2,048-token chunk; DESIGN §4.3 assumed about 15 ms. The author's estimate with the per-row inputs built in parallel
+  first is 1.5–2 µs per row. Until then, prefill estimates in the design are optimistic by roughly 100–160 ms per
+  2,048-token chunk.
+- Verify (G5): `mla_enqueue_rows` takes R ≤ 8 rows laid out contiguously (proj [R][6400], out_q8 [R][4608], sel
+  [R][2048]). `gdn_enqueue_spec` / `gdn_commit` use eager replay with a per-layer stash `GdnState::spec`
+  (`gdn_spec_bytes(8)` = 660 KB). The pipeline's projection and scratch buffers must become [R][...] for verify.
+- RoPE convention (from the reference author): the engine default follows the publisher (frequencies and angles in
+  f32, cos/sin rounded to bf16, the reference's `--rope hf32`). `iface.h` carries FP64 frequencies and the MLA block
+  derives its values from them. No RoPE runs in this module's kernels.
+
 ## Shared-header pieces copied into this module
 
 - `k_relayout` and `Loader` (staging reader) from `engine/model.cu` (anonymous namespace there), reduced to the

@@ -24,6 +24,27 @@ S5 top-1 on AD 98.30 / 98.47 %). Speed is unchanged within noise. The service an
 the service is stopped and disabled.
 **Not run:** `e2e_real.py` on the AD file (UD only).
 
+## Speculative decoding on `main` (leg 7, in progress)
+
+`spec` (821cc7b) merged at 24ab7b8 (conflicts: the mode dispatch in `orinfer.cu`, this file). Then (0304729):
+server and CLI generate through `Spec` (`auto` default, `off` = plain steps through the same object), GPU sampler
+everywhere (min_p, logit_bias, penalties added on the GPU), drafter context kept in step with the server's prefix
+reuse, reporting in timings / status / log. Design notes and the per-option table: `serve/README.md`,
+"Speculative decoding". Work dirs: `/data/orinfer-main-ref/spec/` (logs, run scripts), binaries in
+`/data/orinfer-main-ref/bin/` (`orinfer-922c524` = main before this leg).
+
+Verified so far [M]:
+- `tools/check.sh` / `FILE=ud tools/check.sh` on the pure merge (24ab7b8): every number equal to main's STATUS
+  (AD S1 2.029e-2 / 1.282e-2, S2 KLD 1.732e-3 99.09 % +0.244 %, S3 8/8; UD S1 1.966e-2 / **2.513e-2 (known miss)**,
+  S2 1.845e-3 98.73 % +0.038 %, S3 8/8). Later commits do not touch the decode / chunk kernels.
+- `vtest` (verify rows vs decode steps, bit for bit) on the merged binary: UD and AD, depths 40 / 256 / 1,300 random
+  ids and 300 / 1,300 real text: 10 of 10 PASS, 0 differing rows.
+- `serve/tests/spec_engine_check.py --file ud`: 23 of 23 (auto = off token for token on cold / prompt checkpoint /
+  live / decode checkpoint paths, stop_ids at 5 positions, max_tokens at 4, end of turn, image prompt + turn 2,
+  penalties + logit_bias; the state left behind bit-identical between modes (continuation logits max |d| 0);
+  cancel mid-generation then live reuse at the right position (vs cold KLD 3e-9, 16/16); seeded runs repeat).
+- `serve/tests/test_server.py` (mock): 36 of 36.
+
 ## Merge notes (how the conflicts were resolved)
 
 1. **Image rows in graph-captured chunks.**

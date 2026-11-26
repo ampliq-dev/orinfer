@@ -3,9 +3,9 @@
 orinfer is a from-scratch CUDA inference engine for **Inkling-2-Mini**, a 26.4B mixture-of-experts model with
 5.4B active parameters, on one Jetson AGX Orin 64 GB. It has three parts:
 
-- the engine (`engine/`): decode with CUDA graphs, tensor-core prefill and few-row calls, two weights files,
-  speculative decoding with the publisher's DSpark drafter (`engine/spec*.cuh`, `drafter.cuh`) and a GPU sampler;
-- image input (`engine/vision*`): a native CUDA vision tower;
+- the engine (`engine/`: a shared `core/` and the `inkling/` module): decode with CUDA graphs, tensor-core prefill and few-row calls, two weights files,
+  speculative decoding with the publisher's DSpark drafter (`engine/inkling/spec*.cuh`, `drafter.cuh`; DFlash2 drafter and lookup drafting on branch `develop` / `core`) and a GPU sampler;
+- image input (`engine/inkling/vision*`): a native CUDA vision tower;
 - an HTTP server (`serve/`): OpenAI and Anthropic APIs plus a web chat.
 
 Branch `main` (worktree `/data/orinfer-main`) merges the development branches: `scratch` (engine),
@@ -23,8 +23,10 @@ cd /data/orinfer-main
 /data/locks/gpu-run build make vref lltmpl  # optional: llama.cpp reference tools used by the checks
 ```
 
-The engine links `/data/llama.cpp/build/bin` for three things only: the tokenizer, libmtmd (used only with
-`--vision-encoder mtmd`) and stb_image. It does all model math itself.
+The engine links `/data/llama.cpp/build/bin` for three things only: the tokenizer (the `llama` backend of
+`core::Tokenizer`, `make TOKENIZER=llama`, the default for now), libmtmd (used only with `--vision-encoder mtmd`) and
+stb_image. It does all model math itself. The sources are a shared core plus one module per model; the binary picks
+the module from the GGUF's `general.architecture` (`docs/core-layout.md`).
 
 ## Weights
 
@@ -169,11 +171,14 @@ not take a `gpu-run` slot, because the user starts it deliberately.
 
 | Path | What |
 |---|---|
-| `engine/orinfer.cu` | engine (decode graph, chunk graphs, `prefill` / `prefill_seq`), CLI, benches |
-| `engine/kernels.cuh`, `prefill.cuh`, `mv.cuh` | decode kernels, chunk path, weight formats |
-| `engine/model.{h,cu}`, `gguf.h` | GGUF loader (both files) |
-| `engine/vision.{h,cpp}`, `vision_enc.{h,cu}`, `mm.h` | image decode, preprocessing, CUDA vision tower, mixed prompts |
-| `engine/serve.cuh`, `serve_json.h` | `orinfer MODEL serve`: resident engine for the server (prefix reuse, image cache) |
+| `engine/main.cu` | picks the model module from the GGUF architecture (`inkling2_loop` → Inkling) |
+| `engine/core/` | model-independent: GGUF reader, weight formats (`fmt.h`), decode matvec formats (`mv.cuh`), tokenizer interface and its libllama backend, lookup drafting, JSON |
+| `engine/inkling/ink_engine.cu` | Inkling engine (decode graph, chunk graphs, `prefill` / `prefill_seq`), CLI (`ink::cli_main`), benches |
+| `engine/inkling/ink_kernels.cuh`, `ink_prefill.cuh` | decode kernels, chunk path |
+| `engine/inkling/ink_model.{h,cu}` | Inkling constants, weights, GGUF loader (both files) |
+| `engine/inkling/ink_verify*.cuh`, `drafter.cuh`, `dflash2.cuh`, `spec*.cuh`, `spec_*.h` | speculative decoding: verify rows, DSpark and DFlash2 drafters, gate, cost tables |
+| `engine/inkling/vision.{h,cpp}`, `vision_enc.{h,cu}`, `mm.h` | image decode, preprocessing, CUDA vision tower, mixed prompts |
+| `engine/inkling/serve.cuh` | `orinfer MODEL serve`: resident engine for the server (prefix reuse, image cache) |
 | `serve/` | HTTP server, web chat, config, systemd unit, scripts, tests |
 | `tools/` | checks, benches, references (`ref/`, `llref/`, `vref/`, `vision/`) |
 | `DESIGN.md`, `PROFILE.md` | engine design and profiling notes from the scratch track |

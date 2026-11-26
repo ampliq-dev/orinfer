@@ -56,7 +56,54 @@ the time; anything `develop` commits later must be merged in) and `deep` at 58b6
   under heavy CPU load from other jobs gave +2-8 % at single columns; those columns were re-measured too.
 
 ### Merge verification [M]
-(filled in below as the runs finish)
+Binary of 75bacf0, both weights files, logs `/data/orinfer-core-ref/merge/`. A standalone server bundle of this build
+for other workers: `/data/orinfer-core-ref/merged-75bacf0/README.txt`.
+- `tools/check.sh` AD: S1 2.029e-2 / 1.282e-2, logits KLD 3.676e-4, S2 KLD 1.732e-3, top-1 99.09 %, NLL +0.244 %, S3 8/8;
+  UD: S1 1.966e-2 / 2.513e-2 (the known miss), KLD 5.747e-4, S2 1.845e-3, 98.73 %, +0.038 %, S3 8/8 — every number
+  equal to the recorded ones. S5 not re-run (decode and chunk kernels unchanged by either branch).
+- `vtest` (`tools/vtest_deep.sh`): UD and AD at depths 300 (random ids), 1,300 and 40,000 (text), widths 1..8 drawn per
+  call (every width occurs at every depth): 6 / 6 PASS, 0 differing rows, 0 argmax mismatches.
+- `seval` (develop's reduced sizes: 1 seed, 2 reps, 192 tokens; UD code + @edit, AD essay + @quote; greedy and T=1):
+  greedy identity 4 / 4 per file, reproducibility 8 / 8 per file (same tokens and gate decisions).
+- `stest` 1,000 seeds per side: UD DFlash2 story T=1 qflat and AD lookup repetition T=1 — both outputs identical,
+  digit for digit, to develop's (`corr_stest_*` in `/data/orinfer-develop-ref/`); deep's DSpark T=0.8 case skipped
+  (DSpark's sampling path is unchanged by the merge).
+- Server: mock suite `test_server.py` 36 / 36.
+(continued below as runs finish)
+
+### Restructure: shared core + Inkling module (design §7.5, leg G0)
+
+Commit after the merge. Layout, old → new path table, the core's offer to a model module, the tokenizer interface and
+a porting checklist: `docs/core-layout.md`. In short: `engine/core/` (gguf.h, arch.h, fmt.h, mv.cuh, tokenizer.h +
+tok_llama.cpp, frontend, lookup.h, serve_json.h), `engine/inkling/` (everything else, six files renamed `ink_*`),
+`engine/main.cu` (architecture seam: `inkling2_loop` → `ink::cli_main`, any other architecture refused).
+The model seam for the shared CLI / server, `core::IModel` (`engine/core/model_api.h`, documented in
+`docs/core-layout.md`), is committed as a header; Inkling's adapter to it and the move of `serve.cuh`'s request
+handling into the core are the next step (not done).
+
+Changed from the design while moving the code:
+- **Tokenizer**: not the per-model run-time-loaded libraries of §7.4 (built first, then dropped on the owner's
+  decision: a native tokenizer, branch `tokenizer`, removes the need for two libllama builds in one process). Instead
+  one interface, `core::Tokenizer` (`engine/core/tokenizer.h`), chosen at build time (`make TOKENIZER=llama`, the
+  default until the native backend lands); its libllama backend makes exactly the former frontend's calls.
+- The chat format left the frontend for the model module (`inkling/ink_chat.h`, `ink::chat_turn`).
+- `model.h` is split (formats → `core/fmt.h`, namespace `core`, visible in `ink` through `using namespace core`), so
+  `ink::WQ` still compiles for Inkling code and a module can write `core::WQ`.
+- `spec_rows_wide.cuh` stays a separate file (`ink_verify_wide.cuh`) rather than being folded into `ink_verify.cuh`;
+  `serve.cuh`, `spec_sample.cuh`, `spec.cuh`, the CLI stay in `inkling/` until `IModel` / `IVerify` / `IDraft` exist
+  (design §7.5: templating and interfaces are step 2, when the second module needs them).
+- `lookup.h` and `serve_json.h` moved to the core already (model-free today).
+
+Proof of no change [M] (logs `/data/orinfer-core-ref/g0/` and `sass2*.txt`, objects of the merge commit in
+`old_obj/`):
+- Machine code: `tools/sass_cmp.py` over every kernel of `orinfer.o` + `model.o` + `vision_enc.o` (merge) against
+  `inkling/ink_engine.o` + `ink_model.o` + `vision_enc.o`: 368 functions each side, 368 identical instruction for
+  instruction (64-bit encodings, so registers, immediates, constant offsets and branch targets included), 0 different;
+  the same for the two linked binaries (368 / 368) and `mvbench` (22 / 22). The only name differences are nvcc's
+  per-file tags of the anonymous namespace (`..._GLOBAL__N__<hash>_<len>_orinfer_cu_...`), normalised by the tool.
+- Tokenizer: `build/tok_dump` (core interface, llama backend) = `llama-tokenize` of /data/llama.cpp on 20 prompts
+  (specials, code, Cyrillic, CJK, emoji, tabs / newlines, JSON, URLs), UD and AD files: 20 / 20 identical each.
+(continued below as runs finish)
 
 ## Draft sources on `develop`: lookup drafting and the DFlash2 drafter (work in progress)
 

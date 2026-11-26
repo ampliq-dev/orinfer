@@ -4,13 +4,15 @@ Updated 2026-11-26. Branch `main` (worktree `/data/orinfer-main`), local commits
 `README.md` is the newcomer guide. This file holds the state, the measured numbers and what is open.
 Tags: **[M]** measured on this box on `main`, **[I]** inferred, **[B]** measured on a source branch before the merge.
 
-`main` = `scratch` (38dcc29, the engine) + `vision` (47844d1, image input) + `serve` (090ddc1, the server), plus:
+`main` = `scratch` (38dcc29, the engine) + `vision` (47844d1, image input) + `serve` (090ddc1, the server) + `spec`
+(821cc7b, speculative decoding; merged in leg 7), plus:
 - images through the server;
 - either weights file in the server (default UD-IQ4_XS);
+- server and CLI generating through speculative decoding (`auto` default) with a GPU sampler;
 - the service and scripts pointing at this worktree;
 - verification tooling for both files.
 
-The three source worktrees are untouched.
+The source worktrees are untouched.
 
 ## State in one paragraph
 
@@ -22,28 +24,208 @@ Everything from the three branches works on `main` on both weights files [M]:
 The engine numbers equal scratch's, including the two known marginal misses (S1 decode-path vs FP64 on UD 2.513e-2;
 S5 top-1 on AD 98.30 / 98.47 %). Speed is unchanged within noise. The service and scripts point at this worktree;
 the service is stopped and disabled.
-**Not run:** `e2e_real.py` on the AD file (UD only).
 
-## Speculative decoding on `main` (leg 7, in progress)
+Since leg 7 the server and the CLI generate through speculative decoding (`auto`):
+- greedy output is identical to plain decoding on every server path tested, on both files;
+- decode is +12-38 % faster on the eval prompts, and 1.00-1.23 x at 2k-30k context;
+- costs: 1.38 GiB of memory and ~2.5 % prefill speed.
+`e2e_real.py` now passes on AD too. Details in the next section.
 
-`spec` (821cc7b) merged at 24ab7b8 (conflicts: the mode dispatch in `orinfer.cu`, this file). Then (0304729):
-server and CLI generate through `Spec` (`auto` default, `off` = plain steps through the same object), GPU sampler
-everywhere (min_p, logit_bias, penalties added on the GPU), drafter context kept in step with the server's prefix
-reuse, reporting in timings / status / log. Design notes and the per-option table: `serve/README.md`,
-"Speculative decoding". Work dirs: `/data/orinfer-main-ref/spec/` (logs, run scripts), binaries in
-`/data/orinfer-main-ref/bin/` (`orinfer-922c524` = main before this leg).
+## Speculative decoding on `main` (leg 7)
 
-Verified so far [M]:
-- `tools/check.sh` / `FILE=ud tools/check.sh` on the pure merge (24ab7b8): every number equal to main's STATUS
-  (AD S1 2.029e-2 / 1.282e-2, S2 KLD 1.732e-3 99.09 % +0.244 %, S3 8/8; UD S1 1.966e-2 / **2.513e-2 (known miss)**,
-  S2 1.845e-3 98.73 % +0.038 %, S3 8/8). Later commits do not touch the decode / chunk kernels.
-- `vtest` (verify rows vs decode steps, bit for bit) on the merged binary: UD and AD, depths 40 / 256 / 1,300 random
-  ids and 300 / 1,300 real text: 10 of 10 PASS, 0 differing rows.
-- `serve/tests/spec_engine_check.py --file ud`: 23 of 23 (auto = off token for token on cold / prompt checkpoint /
-  live / decode checkpoint paths, stop_ids at 5 positions, max_tokens at 4, end of turn, image prompt + turn 2,
-  penalties + logit_bias; the state left behind bit-identical between modes (continuation logits max |d| 0);
-  cancel mid-generation then live reuse at the right position (vs cold KLD 3e-9, 16/16); seeded runs repeat).
-- `serve/tests/test_server.py` (mock): 36 of 36.
+`spec` (821cc7b) merged at 24ab7b8 (conflicts: the mode dispatch in `orinfer.cu`, this file). On top of it:
+- server and CLI generate through `Spec` (`auto` default, `off` = plain steps through the same object);
+- GPU sampler everywhere, with min_p, logit_bias and presence / frequency penalties added on the GPU;
+- the drafter context kept in step with the server's prefix reuse;
+- speculation reported in timings, `/status`, `/metrics`, the log, the status page and the web chat;
+- the gate cost table extended to 32k, and a deep-context pause threshold.
+
+Design notes and the per-option table are in `serve/README.md`, "Speculative decoding". Logs and run scripts of this
+leg: `/data/orinfer-main-ref/spec/`. Binaries: `/data/orinfer-main-ref/bin/` (`orinfer-922c524` = `main` before
+this leg).
+
+### What changed in the code
+
+- `engine/spec.cuh`:
+  - `generate()` emits the pending token before feeding it, and `emit()` returns `EMIT_CONT`, `EMIT_STOP` (stop after
+    this token, which is fed) or `EMIT_STOP_UNFED` (stop, not fed: end-of-generation tokens and cancels, as in the
+    plain server loop). An `on_fed()` callback runs after every commit. On return, s.logits / s.pred belong to the
+    state (the last committed verify row is copied there).
+  - `SpecCfg::align` caps rounds at multiples of N positions, so decode checkpoints land where plain decoding puts
+    them.
+  - Server support: `rewind` / `fed_chunk` / `sync_ctx` / Markov-state save + load, `prefill_seq` (images),
+    `reset_gate_keep_ctx`, `begin_adjust` / `end_adjust`.
+  - `calibrate()` keeps the deviation. With `scale_unknown = false` (serve mode) a file without a table gets the
+    default table unscaled. All draft graphs are captured at construction.
+  - `scal --depths`. The deep-context pause threshold (`lo_at`).
+- `engine/spec_sample.cuh`: min_p, a "capped" flag, logit adjustments (bias, penalties; verify rows count the drafts
+  in front of them), row argmax.
+- `engine/spec_costs.h`: depth columns 16,384 and 32,768.
+- `engine/serve.cuh`:
+  - host sampler removed; generation through `Spec::generate`;
+  - the drafter context kept in step with `kv`;
+  - prompt checkpoints keep the Markov state;
+  - rejected verify rows invalidate their SWA ring rows;
+  - `--drafter`, `--spec`, `--spec-calibrate`;
+  - speculation report in done / status / ready; device memory accounting.
+- `engine/orinfer.cu`: CLI `gen` / `chat` through `Spec` (`--spec auto|off`, `--min-p`, `--drafter`, `--calib`,
+  `--spec-stats`).
+- `serve/`:
+  - `server.py`: config `speculation` / `drafter`, the request field `speculation`, `logit_bias`, `cache_prompt`,
+    `ignore_eos`, `top_k` at most 1024, 400 for unsupported sampler fields, exact usage when a stop sequence ends the
+    response inside a round, speculation in timings / status / metrics / log;
+  - mock engine with bursts; web chat setting + stats; status page card;
+  - tests: 4 new mock tests, `spec_engine_check.py`, `spec_server_check.py`, `bench_spec_server.py`,
+    `cancel_latency.py`; `e2e_real.py --weights`.
+- `tools/spec_*.sh` etc.: they `cd`'d to the spec worktree and would have run its binary; now their own repo.
+
+### Verified [M]
+
+Binaries: t3 = the merge + server integration (0304729), t4 = + cost-table columns, t6 = + deep threshold and
+min_p fallback, **t7 = final** (+ first-step rule, c86f542). Later changes touch only gate decisions in serve mode
+(beyond 8k positions, and the first decoded token), never the arithmetic. So identity results from earlier binaries
+carry over; the final-binary runs are marked t7.
+
+- **Engine regression** (`tools/check.sh`, `FILE=ud tools/check.sh`), on the merge 24ab7b8: every number equals
+  main's STATUS (AD S1 2.029e-2 / 1.282e-2, logits KLD 3.68e-4, 13/13, S2 KLD 1.732e-3, 99.09 %, +0.244 %, S3 8/8; UD
+  S1 1.966e-2 / **2.513e-2 (the known miss)**, KLD 5.75e-4, S2 1.845e-3, 98.73 %, +0.038 %, S3 8/8). Re-run on the final binary (t7): the same numbers again, digit for digit.
+  No bar loosened.
+- **`vtest`** (verify rows vs decode steps, bit for bit), t1: UD and AD, depths 40 / 256 / 1,300 with random ids and
+  300 / 1,300 with real text: 10 of 10 PASS, 0 differing rows.
+- **`stest`** (t3, 1,000 seeds per side): results equal the spec branch's.
+  - UD T=1 qflat: (1) chi2 222.5 / df 235, p 0.71; (2) p 0.32-0.83; (3) 8 / 8.
+  - UD T=0.8 / k40 / p0.95: (1) p 0.47; (2) 0.48-0.94; (3) 8 / 8.
+  - AD T=1 qflat: (2) all p > 0.3; (3) 8 / 8.
+  - **min_p 0.05** (new, t3 / t4): (1) kernel level p 0.31. (2) with 3 drafts per round: position 5 p 3e-5 (1,000
+    seeds), 0.005 (2,000 seeds), position 3 0.025 then 0.52.
+  - Controls, all fine: plain on both sides (p >= 0.08); min_p with 1 draft per round (p >= 0.10); top-p 0.9 with
+    3 drafts, the same 1,024-token list without min_p (p >= 0.29).
+  - Not explained, so min_p with temperature > 0 runs plain steps (see "Decisions").
+- **`seval`** (t3, greedy + T=1, off / auto, 2 repetitions, both files): greedy identity 6 / 6 and 6 / 6;
+  reproducibility 12 / 12 and 12 / 12. These ran while another job shared the GPU: the startup check reported
+  114 % / 25 % deviation from the cost table, and the outputs were still reproducible. That is the startup decision
+  working as intended.
+  t7, uncontended (startup deviation 1.7 %), UD greedy + T=1 seed 1: greedy identity 3 / 3. Speeds match the spec
+  branch's table: greedy 50.72 / 43.12 / 44.88 tok/s (spec 50.68 / 43.00 / 44.86); T=1 52.29 / 37.91 / 46.39
+  (spec 52.3 / 37.9 / 46.1); off 37.5 / 37.15.
+- **`serve/tests/spec_engine_check.py`** (protocol level, auto vs off):
+  - UD (t2): 23 / 23. AD with `--long` (t2): 24 / 24.
+  - Cases: cold, prompt checkpoint (ring and SWA snapshot), live, decode checkpoint, stop_ids at 5 positions,
+    max_tokens at 4, end of turn, image prompt + turn 2, penalties + logit_bias.
+  - The state left behind by `auto` equals `off`'s bit for bit: the continuation's logits differ by max |d| 0.
+  - Cancel mid-generation: the next turn reuses the live state at the right position; vs cold, KLD 3e-9, 16/16.
+  - Seeded runs repeat.
+  - t7: UD 23 / 23 again.
+- **`serve/tests/spec_server_check.py`** (HTTP, auto vs off at temperature 0):
+  - UD 23 / 23 and AD 23 / 23 (t4). Every case returns the same text, usage and finish: plain prompt, regenerate
+    (checkpoint with logits, no prefill), 3-turn chat (prompt checkpoints), completion resumed from a decode
+    checkpoint, image prompt + turn 2, stop sequence (OpenAI and Anthropic), max_tokens 40 / 77, tool call, stream
+    = non-stream (UTF-8, reasoning split).
+  - A regenerated turn and a turn restored from a prompt checkpoint make **exactly the same gate decisions** as a cold
+    run of the same prompt, so the drafter state is restored correctly.
+  - Seeded T=1 requests sent twice give the same text.
+  - t7: UD 23 / 23 and AD 23 / 23 again.
+- **Existing suites on `main`** (t6 unless noted):
+  - `e2e_real.py` UD 15 / 15 and **AD 15 / 15** (the first AD run); cancel on disconnect 0.16 / 0.11 s, as before.
+  - `engine_reuse_check.py --long` UD and AD: all paths agree. Decode checkpoint KLD 2.92e-3 / 3.61e-3, greedy
+    6/16 and 16/16 (as before); live extension 8.6e-12 / 1.1e-11.
+  - `test_server.py` (mock): 36 / 36. `check_template.py`: 10 / 10.
+  - `engine_vision_check.py` UD and AD: all pass (t6 / t7).
+  - `tools/vision/verify_all.sh` UD and AD: identical to main's table above: AD hook 64 / 64 / 64 / 64 / 24 and
+    e2e 64 / 60 / 7 / 64 / 11; UD hook 64 / 38 / 64 / 64 / 29 and e2e 64 / 38 / 7 / 50 / 11. The KLDs are the same.
+    The CLI `gen` that these use now runs `--spec auto`.
+  - `spec_engine_check.py --file ud --long` (t7): 24 / 24.
+- **Engine-level cancel latency** (`cancel_latency.py`): cancel op to done event 2-58 ms, 0 tokens after the cancel
+  (main: 64 ms, 1 token after it).
+
+### Speed [M]
+
+- **Engine benchmarks** (`gpu-run bench tools/bench_all.sh`, t4 / t6). Unchanged against main within noise:
+
+| | UD now | UD main | AD now | AD main |
+|---|---|---|---|---|
+| tg128 | 37.77 | 37.67 | 36.54 | 36.42 |
+| tg128 @ 8192 | 34.32 | 34.31 | 33.31 | 33.23 |
+| pp39 | 178.2 | 178.4 | 186.0 | 186.3 |
+| pp256 / 1024 / 2048 | 581.0 / 862.1 / 919.9 | 580.4 / 860.6 / 919.6 | 604.3 / 893.6 / 950.8 | 603.6 / 893.5 / 952.4 |
+| pp256 @ 8192 | 571.9 | 572.9 | 592.3 | 592.9 |
+
+  The decode graph still has 530 kernels per token.
+- **Server path**, speculation off -> auto: the eval prompts, depth 2k-30k, TTFT and prefill tables are in
+  `serve/README.md`, "Speculative decoding / Speed". In short:
+  - UD greedy code / essay / facts: 37.4 -> 50.0 / 42.5 / 44.5 tok/s; AD: 36.2 -> 49.8 / 40.7 / 42.7.
+  - T=1: every run faster than off except one essay seed at -0.2 %.
+  - Depth (UD): 8k 1.05-1.23 x, 16k 1.02-1.13 x, 30k 1.00-1.05 x (worst single run 0.995 x).
+  - TTFT: UD 268 ms auto vs 271 off (main 275); AD 259 vs 260 (main 265).
+- **Gate cost table at depth** (`scal --depths 8192,16384,32768`). Today's 8192 column matches the original within
+  0.3 %. UD at 32k: plain 33.9 ms, draft 12.6 ms, verify 2 / 3 / 4 rows 52.5 / 67.8 / 81.5 ms. With the 8k costs held
+  constant beyond 8k, the gate was optimistic at depth: prose at T=1 on a 30k prompt ran at 0.986 x off (worst seed
+  0.963), and T=1.6 at 0.982. The deep threshold fixed both (1.009 / 1.007).
+
+### Memory [M]
+
+- Speculative engine: **1,412-1,418 MiB of device memory** (`spec_mib` in the ready event, from `cudaMemGetInfo`
+  around its construction). Components:
+  - drafter weights ~0.49 GB, including the Markov head;
+  - a 4-bit copy of the output head for drafting, 0.26 GB;
+  - the drafter's context K/V for 32,768 positions, 0.40 GB;
+  - the feature ring, 75 MB;
+  - verify scratch, the adjusted-logit buffers and the graphs, the rest.
+- Whole engine process (`serve/tests/mem_check.py`, UD, ctx 32,768, old binary vs new):
+  - RSS at ready 19,082 -> 20,491 MiB (+1,409);
+  - RSS after a 4,032-token image 19,852 -> 21,231 MiB;
+  - MemAvailable drop 13,339 -> 15,158 MiB.
+- Image cache (512 MiB cap, host) and checkpoints (4 prompt x 166 MiB and 9 decode checkpoints,
+  allocated at startup, so inside the RSS figures) keep their sizes and budgets. A prompt checkpoint grows by 9 KB (the Markov state).
+- Measured on t6. t7 differs only in gate logic, so its memory is the same [I].
+- The ready event's `load_mib` (the free-memory drop while loading, 18.0 GB) is system-wide on Tegra, so it is only
+  indicative.
+
+### Decisions taken on the owner's behalf
+
+1. **Drafter always loaded** (also with `"speculation": "off"`): the GPU sampler and the off path live in the same
+   engine object. Cost about 1.3 GiB of device memory (see Memory).
+2. **`auto` is the default.**
+3. **`top_k` 1025 … 200,057 now gets a 400** (the GPU sampler keeps 1,024 candidates). `top_k` >= vocab means off.
+4. **Unknown sampler extensions now get a 400** when set to a non-neutral value (`repeat_penalty`, `typical_p`,
+   `mirostat`, `grammar`, `json_schema`, ...). They were silently ignored before.
+   - `logit_bias` is implemented; it was silently ignored before.
+   - `cache_prompt` and `ignore_eos` are passed through.
+5. **min_p with temperature > 0 runs plain steps** (`timings.speculation.fallback = "min_p"`) because of the
+   unexplained stest result above. Greedy requests are unaffected.
+6. **Startup check is report-only.** The gate always uses the fixed table. A busy GPU at startup can make the gate's
+   choices less than optimal for that run of the server, but cannot change outputs, and seeded requests stay
+   reproducible. A file without a table uses the default table unscaled. Surfaced in `/status`, the status page and
+   the log.
+7. **Verify rounds never cross a multiple of `--snap-every`**, so decode checkpoints land where plain decoding puts
+   them (like-for-like reuse). Cost: at most one shortened round per 256 tokens.
+8. **Gate at depth:** cost table to 32k, and the pause threshold rises from 0.85 at 8k to 1.0 at 32k. At or below 8k
+   the gate is unchanged from the spec branch.
+9. **The first decoded token of a server request is a plain step** (TTFT of the first visible token).
+10. **Exact usage:** a response cut by a stop sequence counts the tokens up to the one that completed it, and reports
+    finish `stop` even if the engine had already reached max_tokens or end of turn inside the same round.
+11. **End-of-generation tokens are not fed**, as in the plain server and CLI. The live state ends before the EOG
+    token, so the next turn's text starts with it.
+12. **CLI `gen` / `chat` default to `--spec auto`.** Their old CPU sampler is gone (same semantics, GPU).
+
+### Not done / open
+
+- **min_p with speculation**: not explained (see stest above). Such requests run plain steps. Next steps:
+  - a kernel-level test of k_dist with min_p on the verify rows' exact logits;
+  - check whether the min_p cut is applied to q (the drafter's distribution) as it is to p;
+  - more seeds at position 5.
+- **Prefill costs ~2.5 % more through the server** (drafter injection + feature taps: 889 -> 867 tok/s at 2k, 866 ->
+  846 at 8k, two alternating measurements each). It was not optimised: the chunk path belongs to the prefill agent.
+  Injecting lazily (only before a request that speculates) would remove it for `off`, at the price of an injection
+  burst at the first `auto` request.
+- **Speculation at depth** gains less as the context grows (1.05 x at 30k for summaries, ~1.0 x for prose at T=1).
+  The deep threshold keeps it from losing more than ~0.5 % in any measured run, but the gate is still tuned only at
+  ≤ 8k. AD depth was measured to 8k only (1.04-1.21 x).
+- **Not measured**: AD at 16k / 30k; T=1 depth runs on AD.
+- **spec_server_check's cancel line** printed "idle 1.2-1.7 s after close" because it measured after the next request.
+  Fixed in the script. The real figures (`e2e_real.py`) are 0.16 / 0.11 s (UD / AD) and engine-level 2-58 ms.
+- `AGENTS.md` (outside the repo) still says "DSpark on Orin does not pay" for llama.cpp. That is true for
+  llama.cpp, not for this engine. Not edited (outside this task).
 
 ## Merge notes (how the conflicts were resolved)
 

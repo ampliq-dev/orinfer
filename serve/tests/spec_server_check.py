@@ -253,10 +253,11 @@ def main():
             if stt["current"] is None:
                 break
             time.sleep(0.05)
+        idle = time.time() - tc  # measured before the next request
         r0 = stt["recent"][0]
         nxt = chat(u6, "auto", max_tokens=40)
         show("cancel on disconnect (auto)", r0["finish"] == "cancel" and stt["current"] is None and nxt["usage"]["completion_tokens"] == 40,
-             "idle %.2f s after close, %d tokens, %s; next request ok" % (time.time() - tc, r0["gen_tokens"], json.dumps(r0.get("speculation"))))
+             "idle %.2f s after close, %d tokens, %s; next request ok" % (idle, r0["gen_tokens"], json.dumps(r0.get("speculation"))))
 
         st, s = req("GET", "/status.json")
         show("status totals", s["speculation"].get("rounds", 0) > 0, json.dumps(s["speculation"]))

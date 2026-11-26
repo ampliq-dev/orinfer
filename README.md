@@ -3,12 +3,13 @@
 orinfer is a from-scratch CUDA inference engine for **Inkling-2-Mini**, a 26.4B mixture-of-experts model with
 5.4B active parameters, on one Jetson AGX Orin 64 GB. It has three parts:
 
-- the engine (`engine/`): decode with CUDA graphs, tensor-core prefill and few-row calls, two weights files;
+- the engine (`engine/`): decode with CUDA graphs, tensor-core prefill and few-row calls, two weights files,
+  speculative decoding with the publisher's DSpark drafter (`engine/spec*.cuh`, `drafter.cuh`) and a GPU sampler;
 - image input (`engine/vision*`): a native CUDA vision tower;
 - an HTTP server (`serve/`): OpenAI and Anthropic APIs plus a web chat.
 
-Branch `main` (worktree `/data/orinfer-main`) merges the three development branches: `scratch` (engine),
-`vision` (images) and `serve` (server). `STATUS.md` holds the detailed state, with measured numbers and what
+Branch `main` (worktree `/data/orinfer-main`) merges the development branches: `scratch` (engine),
+`vision` (images), `serve` (server) and `spec` (speculative decoding). `STATUS.md` holds the detailed state, with measured numbers and what
 is still open. Everything below was re-verified on `main` on both weights files (see "Verified on `main`" in `STATUS.md`). This file is the short version.
 
 Everything runs on the Jetson (`ssh orin@192.168.0.84`). The box is shared with other agents. Any run that
@@ -50,6 +51,9 @@ $G ./build/orinfer $M gen -p "Write a haiku." --temp 0.8 --top-k 40 --top-p 0.95
 ```
 
 - Common options: `--n` (max new tokens), `--ctx`, `--effort` (thinking effort, default 0.9), `--system TEXT`.
+- Speculative decoding: `--spec auto` (default) or `--spec off`; `--spec-stats` prints rounds, acceptance and timings.
+  Greedy output is the same either way. Sampling (`--temp`, `--top-k` <= 1024, `--top-p`, `--min-p`, `--seed`) runs
+  on the GPU in both modes.
 - Output: the model writes its reasoning first, then `<|message_model|><|content_text|>` and the answer.
   Speeds go to stderr.
 - Image cost: one token per 40 × 40 pixels. Images above 4,096 tokens are downscaled to fit.
@@ -71,6 +75,13 @@ change that, set `"api_key"` or `"host": "127.0.0.1"` in `serve/orinfer.json`.
 - Web chat: <http://192.168.0.84:8080/>. Images attach with the clip button, by pasting, or by dropping them
   onto the page.
 - API base: `http://192.168.0.84:8080/v1`.
+
+### Speculative decoding in the server
+
+The server generates through speculative decoding by default: `"speculation": "auto"` in `serve/orinfer.json`
+(`"off"` = plain decode steps). A request can override it with the extension field `"speculation": "auto" | "off"`.
+At temperature 0 both modes return the same text; `timings.speculation` shows rounds, tokens per round and the accepted
+fraction. `serve/README.md`, "Speculative decoding", has the details, the per-option table and the measured speeds.
 
 ### Which weights the server uses
 

@@ -199,7 +199,9 @@ def main():
                         ta = statistics.mean(r["timings"]["predicted_per_second"] for r in autos)
                         res[key] = {"prompt_tokens": offs[0]["usage"]["prompt_tokens"], "off": [row(r) for r in offs], "auto": [row(r) for r in autos],
                                     "off_tok_s": round(to, 2), "auto_tok_s": round(ta, 2), "speedup": round(ta / to, 4)}
-                        print(key, "off %.2f auto %.2f speedup %.4f" % (to, ta, ta / to), json.dumps([row(r) for r in autos]), flush=True)
+                        print(key, "off %.2f auto %.2f speedup %.4f prefill %.1f tok/s (%d tokens, %s)" % (
+                            to, ta, ta / to, offs[0]["timings"]["prompt_per_second"], offs[0]["timings"]["prompt_n"], offs[0]["timings"]["cache_source"]),
+                            json.dumps([row(r) for r in autos]), flush=True)
             out["depth"] = res
     finally:
         app.shutdown()

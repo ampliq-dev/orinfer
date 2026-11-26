@@ -10,6 +10,11 @@ The orinfer engine runs as one resident process that loads Inkling-2-Mini once. 
 It runs either weights file. The choice is `"weights"` in `serve/orinfer.json`, either `"ud"` (default) or
 `"ad"`. The engine binary is `/data/orinfer-main/build/orinfer` (branch `main`).
 
+Generation runs through **speculative decoding** with the publisher's DSpark drafter by default (`"speculation":
+"auto"`): the drafter proposes up to three tokens, the model checks them in one call, and a gate drafts only when
+that is expected to pay. Greedy output is token-identical to plain decoding; sampled output has the same
+distribution. See "Speculative decoding" below.
+
 Requests run one at a time, in arrival order. The server follows the serving model of the Strata project
 (engine behind a line protocol, mock engine, systemd unit, on/off/status scripts). All the code is new.
 
@@ -126,14 +131,17 @@ Anthropic SDKs use `base_url="http://192.168.0.84:8080"`; the SDK appends `/v1/m
     still writes a short reasoning.
   - `max_tokens` counts reasoning and answer together.
   - History messages may carry `reasoning_content` (Anthropic: `thinking` blocks). The template then renders it.
-- **Sampling.** Supported: `temperature` (0 = greedy), `top_p`, `top_k`, `min_p`, `seed`, `presence_penalty`,
-  `frequency_penalty`, and `max_tokens` / `max_completion_tokens`.
+- **Sampling.** On the GPU (`engine/spec_sample.cuh`), for plain and speculative steps alike. Supported:
+  `temperature` (0 = greedy), `top_p`, `top_k` (at most 1024), `min_p`, `seed`, `presence_penalty`, `frequency_penalty`,
+  `logit_bias`, and `max_tokens` / `max_completion_tokens`. The per-option table is in "Speculative decoding" below.
   - Defaults come from the config: temperature 1.0 (the model's `generation_config.json`), top_p 0.95, top_k 40,
     max_tokens 4096.
   - Only `n=1` is supported.
 - **Stop sequences** (`stop`, `stop_sequences`) apply to the answer text, not the reasoning. Text is held back
   while it could be the start of a stop sequence, so a stream never emits anything past one.
-  On `/v1/completions` they apply to the whole output.
+  On `/v1/completions` they apply to the whole output. `usage.completion_tokens` counts the tokens up to and including
+  the one that completed the stop sequence; tokens the engine produced after it (before the cancel reached it, or the
+  rest of a speculative round) are not counted.
 - **Tools.** OpenAI `tools` / `tool_calls`, `role: "tool"` results, Anthropic `tool_use` / `tool_result`.
   - The template declares the tools. The model emits
     `<|message_model|>NAME<|content_invoke_tool_json|>{"name":..,"args":{..}}<|end_message|>`, and the server
@@ -185,6 +193,174 @@ Anthropic SDKs use `base_url="http://192.168.0.84:8080"`; the SDK appends `/v1/m
   - While the model loads, requests get 503.
 - **Engine crash.** The server answers 500 for the request in flight and restarts the engine after 5 s.
   `/health` reports `loaded: false` until the engine is ready again.
+
+## Speculative decoding
+
+Every generation goes through the engine's speculative path (`engine/spec.cuh`, merged from branch `spec`):
+
+- **`auto`** (default): before a decode step the publisher's DSpark drafter (`dspark-Inkling-2-Mini-Q8_0.gguf`, 3 small
+  layers on top of the model's own features) proposes up to 3 tokens. A gate estimates from the drafter's
+  confidences and a fixed per-file cost table whether verifying them pays, and either runs one verify call over the
+  pending token plus 1-3 drafts, or a plain decode step. Verify rows use the decode arithmetic, so their logits are
+  bit-identical to plain decode steps: **greedy output is token-identical to `off`**, and sampled output is drawn by
+  lossless accept / residual sampling from exactly the distribution plain sampling uses.
+- **`off`**: plain decode steps through the same engine object (same GPU sampler).
+
+Set the default with `"speculation"` in `serve/orinfer.json`; a request overrides it with the extension field
+`"speculation": "auto" | "off"` (OpenAI and Anthropic endpoints; the web chat has it in its settings).
+
+Two things differ from the server before speculation, for both modes:
+- **Sampling moved to the GPU.** Temperature > 0 now uses the GPU sampler in both modes (the old host sampler copied
+  200k logits per token). A seeded request gives the same text on every run and every server start, but not the
+  same text as the old server, and `auto` and `off` consume random numbers differently, so with temperature > 0 they
+  give different (equally distributed) texts. At temperature 0 they are identical.
+- **Tokens arrive in bursts of 1-4** when a verify round commits several tokens. The engine still sends one `tok`
+  event per token, in order; UTF-8 assembly, the reasoning / content split, tool-call parsing and stop sequences work
+  per token as before.
+
+### Request options and speculation
+
+Every sampling and generation option the server accepts, and what it does now:
+
+| Option (endpoint) | With `auto` | Notes |
+|---|---|---|
+| `temperature` | works | 0 = greedy (identical to `off`); > 0: lossless speculative sampling |
+| `top_k` | works | 1-1024; 0 = off; a value >= the vocabulary (200,058) means off. **1025-200,057 is refused (400)**: the GPU sampler keeps at most 1,024 candidates. (Was accepted before.) |
+| `top_p` | works | with `top_k` 0 the nucleus is taken from the 1,024 most likely tokens; when that cut a nucleus that would have been larger, the step is counted in `timings.speculation.capped_steps` |
+| `min_p` | falls back (temperature > 0) | GPU, applied after top-k and top-p, as before. With temperature > 0 the request runs plain steps (`timings.speculation.fallback` = `min_p`): the end-to-end distribution test flagged one position with 3-draft rounds (p 0.005 at 2,000 seeds) while every other setting passes, and that is not explained yet. Greedy requests speculate |
+| `seed` | works | reproducible per mode (see above) |
+| `presence_penalty`, `frequency_penalty` | works | on the GPU; each verify row counts the drafts in front of it |
+| `logit_bias` | works | **new**: before this change the field was silently ignored. Token id -> bias in [-100, 100], at most 1,024 entries |
+| `max_tokens`, `max_completion_tokens` | works | exact, also when the limit falls inside a verify round |
+| `stop` (OpenAI), `stop_sequences` (Anthropic) | works | matched in the server; the response ends at the stop and `usage` counts the tokens up to the one that completed it (tokens the engine produced after it, e.g. the rest of a round, are dropped and not counted) |
+| end of turn | works | the end-of-generation token is not fed back, as before, also when it falls inside a round |
+| `stream`, `stream_options` | works | bursts, see above |
+| `tools`, `tool_choice` | works | parsed from the generated text, as before (no constrained decoding) |
+| `reasoning_effort`, `thinking`, `chat_template_kwargs` | works | template only |
+| `n` | – | only 1 (unchanged) |
+| `logprobs`, `top_logprobs` | unsupported | 400 (unchanged for `logprobs`; `top_logprobs` is now refused instead of ignored) |
+| `response_format` other than text, `echo`, `suffix` | unsupported | 400 (unchanged) |
+| `speculation` (extension) | – | `"auto"` / `"off"` |
+| `cache_prompt` (extension, llama.cpp's name) | works | **new**: `false` = cold prefill, no prefix reuse |
+| `ignore_eos` (extension) | works | **new**: was ignored by the server, now passed to the engine |
+| other servers' sampler fields (`repeat_penalty`, `repetition_penalty`, `typical_p`, `tfs_z`, `mirostat`, `dry_multiplier`, `xtc_probability`, `n_probs`, `top_n_sigma`, `dynatemp_range`, `grammar`, `json_schema`, `guided_*`, `min_tokens`, `best_of`, `use_beam_search`, `length_penalty`) | unsupported | **400 when set to anything but their neutral value** (they were silently ignored) |
+| `logits_out` (engine protocol, debug) | falls back | the request runs plain steps; `timings.speculation.fallback` says `logits_out` |
+
+Only `min_p` with temperature > 0 and the debug dump fall back to plain decoding, and the response says so. Fields that do not affect sampling (`user`,
+`metadata`, `parallel_tool_calls`, `service_tier`, ...) are ignored as before.
+
+### How it fits with the rest of the server
+
+- **Prefix reuse and checkpoints.** The drafter keeps a context cache with one row per position, positional like the
+  model's full-attention KV: a row is valid while the tokens before it are unchanged. The engine keeps the invariant
+  "drafter rows [0, n) belong to the live token sequence" ("`drafter_ctx`" in `/status`): a cold start, a checkpoint
+  restore or a reset rewinds it; every prefill chunk is injected into the drafter as it is written; the end of every
+  request injects the generated tail. So any valid prompt or decode checkpoint finds its drafter rows in place, and
+  nothing is rebuilt or copied on restore. Prompt checkpoints also keep the drafter's 9 KB Markov state for a restore
+  that is followed by no prefill (a regenerated turn). Cost: one injection per prefill chunk (measured below) and
+  9 KB per prompt checkpoint. Checked: a regenerated turn and a turn restored from a prompt checkpoint make exactly the
+  same gate decisions as a cold run of the same prompt.
+- **Decode checkpoints** are taken after a round commits. Rounds are capped so that none crosses a multiple of
+  `--snap-every`, so the checkpoints land on the same positions as with plain decoding (like-for-like reuse).
+- **Rejected verify rows** write K/V beyond the committed position; their sliding-window ring rows are marked as holding
+  no position, so checkpoint validity checks never trust them.
+- **Images.** Image rows go through the same chunk path; their features feed the drafter like text. Image prompts
+  and conversations after an image speculate normally (auto = off, token for token).
+- **Cancel** is checked before every token is emitted, so a cancel inside a round stops at the next token; the state
+  stays consistent (every emitted token is fed, the next turn reuses it).
+- **Long contexts.** The drafter's context cache holds the whole server context (32,768 positions); the feature ring
+  (2,048 positions) never limits it because features are injected as they are produced. The drafter's middle layer attends to the whole context, so a draft gets dearer with depth:
+  4.4 ms at depth 0, 6.8 ms at 8k and 12.6 ms at 32k, against 26.4 / 29.2 / 33.9 ms for a plain step (UD). Two
+  changes keep speculation from slowing deep requests down:
+  1. the gate's cost table now has columns for 16k and 32k (`scal --depths`; it used to stop at 8k and hold those
+     costs constant beyond);
+  2. beyond 8k the gate's pause threshold rises linearly from 0.85 to 1.0 (break-even with plain) at 32k.
+  With the flat threshold, a 30k-token prompt with prose at T=1 ran at 0.986 x plain (worst seed 0.963), and at
+  T=1.6 at 0.982. With the deep threshold, the same cases run at 1.009 and 1.007 (worst seed 0.995). Depth table
+  under "Speed".
+- **Memory.** The speculative engine adds 1.38 GiB of device memory (measured around its construction, ctx 32,768):
+  - drafter weights ~0.49 GB;
+  - a 4-bit copy of the model's output head for drafting, 0.26 GB;
+  - the drafter's context cache, 0.40 GB (3 layers x K/V x 32,768 positions x 1,024 halves);
+  - the feature ring, 75 MB;
+  - verify / sampler scratch and the graphs, the rest.
+  The image-embedding cache (`image_cache_mb`, 512 MiB, host) and the checkpoints (4 prompt checkpoints of 166 MiB,
+  9 decode checkpoints; allocated at startup, so included in the totals below) are unchanged. Measured for the whole engine process (`serve/tests/mem_check.py`, UD,
+  ctx 32,768). Resident memory at ready is 20.0 GiB against 18.6 GiB before (+1.38 GiB). After a 4,032-token image
+  it is 20.7 against 19.4 GiB. The box's MemAvailable drops by 14.8 GiB against 13.0 GiB. On Tegra the GPU and the
+  CPU share the 61 GiB, so this is the whole cost.
+- **Startup.** The engine times the machine against the gate's fixed cost table (`calibrate()`, ~1.5 s). The
+  result is reported (`/status` → `speculation.calibration_deviation`; above 5 % `calibration_warning: true` and a log
+  line), and nothing else changes: the gate always uses the fixed table, so a GPU that is busy at startup (another
+  process) can make the gate's choices less than optimal for that run of the server but never changes any output,
+  and seeded requests stay reproducible across restarts. A weights file without a table uses the default table
+  unscaled for the same reason. `--spec-calibrate 0` skips the check.
+
+### What is reported
+
+- Per request, `timings.speculation`: `mode`, `fallback`, `rounds` (verify calls), `round_tokens`, `tokens_per_round`,
+  `plain_steps`, `drafted`, `accepted`, `accept_rate`, `wasted_drafts` (drafted, then the gate chose a plain step),
+  `drafts_per_round` (rounds by number of drafts verified), `capped_steps`, `draft_ms`, `verify_ms`, `plain_ms`. The
+  engine's `done` event carries the same object as `spec`.
+- The server log line of every request ends with `spec=auto rounds=.. tok/round=.. acc=..% plain=..`.
+- `/status.json` → `speculation`: the default, the drafter, the cost table in use, the startup deviation, the drafter
+  context position, and totals since the engine started (`rounds`, `plain_steps`, `accept_rate`, `tokens_per_round`,
+  `decode_tps_auto`); each entry of `recent` has a short `speculation` summary. `/metrics` has
+  `orinfer_spec_accept_rate`, `orinfer_spec_tokens_per_round` and the last request's values. The status page shows a
+  speculation card and a column per request.
+
+### Speed
+
+Measured under `gpu-run bench` (MAXN + jetson_clocks) through the HTTP server (`serve/tests/bench_spec_server.py`,
+streaming requests on localhost). Decode speed is the server's `predicted_per_second` (fed tokens / decode time).
+"off" is plain decoding through the same engine object, i.e. what the server did before, now with the GPU sampler.
+
+**Eval prompts** (the spec branch's code / essay / facts prompts, 256 tokens, cold prompts, sent as the exact token
+sequence `orinfer M seval` uses). tok/s off -> auto; T = 1 is temperature 1 with top-k 0 / top-p 1, "defaults" is
+the server's temperature 1 / top-k 40 / top-p 0.95, both the mean of seeds 1-3 [min .. max]:
+
+| file | sampling | code | essay | facts |
+|---|---|---|---|---|
+| UD | greedy | 37.4 -> **50.0** (+34 %) | 37.4 -> **42.5** (+14 %) | 37.4 -> **44.5** (+19 %) |
+| UD | T = 1 | 37.0 -> 46.1 [43.5 .. 48.0] | 37.0 -> 39.1 [37.0 .. 40.9] | 37.0 -> 43.0 [41.0 .. 46.2] |
+| UD | defaults | 37.1 -> 48.3 [46.3 .. 50.7] | 37.2 -> 39.9 [39.4 .. 40.5] | 37.2 -> 43.3 [42.6 .. 44.3] |
+| AD | greedy | 36.2 -> **49.8** (+38 %) | 36.2 -> **40.7** (+12 %) | 36.2 -> **42.7** (+18 %) |
+| AD | T = 1 | 35.9 -> 48.6 [47.2 .. 51.3] | 35.8 -> 39.4 [38.3 .. 40.9] | 35.9 -> 41.0 [39.7 .. 41.8] |
+| AD | defaults | 36.0 -> 44.9 [43.8 .. 46.5] | 36.0 -> 39.0 [38.7 .. 39.4] | 36.0 -> 41.7 [40.3 .. 43.9] |
+
+These equal the spec branch's CLI numbers within 1-2 % (UD greedy 50.68 / 43.00 / 44.86, AD 49.83 / 40.98 / 42.76).
+At T > 0 the texts differ from that table's (different random consumption), so only the ranges compare. The lowest
+single run is UD essay T = 1 seed 1, 36.95 against 37.02 for off (-0.2 %); every other run is faster than off. Through the chat template, the same
+three questions with `reasoning_effort` 0.0 render as "Thinking effort level: 0", a different prompt and different
+text: UD greedy 37.4 -> 42.4 / 40.1 / 41.2.
+
+**Depth** (UD; prompt = a long document, then either "summarize it" (drafts copy from the context) or "ignore it,
+write a poem" (unrelated prose); 256 tokens; auto restores the off run's prompt checkpoint, so both decode from the
+same state). auto / off:
+
+| depth | summary greedy | summary T = 1 | poem greedy | poem T = 1 | poem T = 1.6 |
+|---|---|---|---|---|---|
+| 2k | 1.16 | – | – | – | – |
+| 4k | 1.10 | – | – | – | – |
+| 8k | 1.23 | 1.12 | 1.05 | 1.09 | 1.02 |
+| 16k | 1.09 | 1.13 | 1.02 | 1.03 | – |
+| 30k | 1.05 | 1.00 (0.9994) | 1.02 | 1.01 | 1.01 |
+
+T = 1 and T = 1.6 cells are means over 3 seeds. The worst single run at 30k is 0.995 x off. Plain decode itself
+runs 35.6 / 35.1 / 34.2 / 32.4 / 29.9 tok/s at these depths. AD, greedy: summary 1.21 / 1.05 / 1.06 and poem
+1.08 / 1.06 / 1.04 at 2k / 4k / 8k.
+
+**Time to first token** (short chat requests, ~26-token prompts, cold, client side, median of 6): UD off 271 ms, auto
+268 ms (server side 240 / 238); main before this leg: 275 ms (engine 233-247). The first decoded token is always a
+plain step: a chat reply starts with a control marker, and a verify round would deliver the first visible token about
+20 ms later (measured 291 vs 271 ms before this rule). AD: off 260 ms, auto 259 ms (main: 265 ms).
+
+**Prefill** through the server (cold, UD): 864 tok/s for a 1,970-token prompt, 845 for 8,123, 817 for 16,325.
+**This costs about 2.5 %** against the server before this leg (889 / 864 tok/s for the same prompts, measured
+alternately in one session). The cost comes from the drafter: every prefill chunk is also injected into the drafter's
+context cache, and the chunk graphs copy the feature taps. That is about 30 µs per prompt token, or 60 ms for a
+2,000-token prompt. The injection runs in both modes, because the next request may speculate. The engine's own prefill and decode benchmarks are unchanged (`tools/bench_all.sh`, see `STATUS.md`): the chunk graphs only get the feature taps when the speculative engine is constructed, and the decode
+graph is unchanged.
 
 ## Prefix reuse (what is and is not reused)
 
@@ -257,7 +433,9 @@ prefilled.
 | `weights` | `"ud"` (default: `Inkling-2-Mini-UD-IQ4_XS.gguf`, the publisher's NVFP4 experts, faster decode) or `"ad"` (`Inkling-2-Mini-AD-Q4_K.gguf`); a key of `models` |
 | `models` | weights name -> GGUF path |
 | `model` | GGUF path, used only when `weights` is null |
-| `engine_args` | extra engine arguments: `--ctx N` context (default 32768), `--ckpts N` prompt checkpoints (4), `--snap-every N` decode checkpoint interval (256, 0 = off) |
+| `engine_args` | extra engine arguments: `--ctx N` context (default 32768), `--ckpts N` prompt checkpoints (4), `--snap-every N` decode checkpoint interval (256, 0 = off), `--spec-calibrate 0` (skip the startup timing check) |
+| `speculation` | `"auto"` (default: speculative decoding, the gate decides per round) or `"off"` (plain decode steps); the default for requests without a `speculation` field. `server.py --speculation off` overrides it |
+| `drafter` | the DSpark drafter GGUF (`/data/models/dspark-Inkling-2-Mini-Q8_0.gguf`); required, also for `"off"` (the GPU sampler lives in the same engine object) |
 | `mmproj` | vision projector; null = `mmproj-Inkling-2-Mini-Q8_0.gguf` next to the model, `"none"` = images off |
 | `vision_encoder` | `native` (CUDA tower in the engine, default) or `mtmd` (llama.cpp's libmtmd, bit-identical to llama-server, slower) |
 | `image_max_tokens` | per-image token cap (0 = the model's 4096); larger images are downscaled |
@@ -289,7 +467,11 @@ prefilled.
 | `serve/mock_engine.py` | scripted engine with the same protocol (no GPU) |
 | `serve/web/` | web chat (`index.html`: image attach by picker / paste / drag-and-drop, thumbnails, images kept in IndexedDB), status page, icon: no external resources |
 | `serve/orinfer.json`, `serve/orinfer.service`, `serve/bin/`, `serve/install.sh` | config, unit, scripts, installer |
-| `serve/tests/test_server.py` | 32 API tests against the mock engine (6 for images) |
+| `serve/tests/test_server.py` | 36 API tests against the mock engine (6 for images, 4 for speculation: the field, option checks, exact usage with stop sequences while tokens arrive in bursts, streaming in bursts) |
+| `serve/tests/spec_engine_check.py` | speculation in the engine, protocol level: auto vs off on every reuse path, mid-round endings, cancel, images, penalties / bias, seeded runs; the state left behind compared bit for bit |
+| `serve/tests/spec_server_check.py` | speculation through the HTTP server: auto vs off identity for the request kinds above, regenerate / checkpoint drafter state, seeded runs, cancel, streaming |
+| `serve/tests/bench_spec_server.py` | server-path speed with speculation off / auto: eval prompts, TTFT, depth (under `gpu-run bench`) |
+| `serve/tests/cancel_latency.py` | engine-level cancel latency (cancel op to done event) |
 | `serve/tests/engine_vision_check.py` | images on the real engine: layout and greedy parity with the vision CLI, image prefix reuse vs cold, cached vs fresh embeddings, image across a chunk boundary |
 | `serve/tests/e2e_real.py` | end-to-end checks against the real engine |
 | `serve/tests/e2e_lan.py`, `serve/tests/webui_test.py` | live LAN checks incl. images and error paths; the web chat driven in headless Firefox (geckodriver) |
@@ -312,7 +494,7 @@ python3 serve/tests/test_server.py                                         # moc
 ## Engine protocol (`orinfer <model> serve`)
 
 Start it as `orinfer MODEL.gguf serve [--ctx 32768] [--ckpts 4] [--snap-every 256] [--mmproj F|none] [--vision-encoder native|mtmd]
-[--image-max-tokens N] [--image-cache-mb N] [--image-max-mpix N]`.
+[--image-max-tokens N] [--image-cache-mb N] [--image-max-mpix N] [--drafter F] [--spec auto|off] [--spec-calibrate 0|1]`.
 It reads one JSON object per line on stdin and writes one per line on stdout. All logging goes to stderr: fd 1
 is re-pointed at stderr at startup, so stray prints cannot corrupt the protocol.
 
@@ -320,26 +502,29 @@ Requests:
 
 | op | fields | answer |
 |---|---|---|
-| `generate` | `id`, `input`: ordered segments `[{"ids":[..]}, {"text":".."}, {"image":{"data":BASE64,"sha256":HEX,"max_tokens":N}}]`, `max_tokens`, `temperature` (0 = greedy on the GPU), `top_k`, `top_p`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `stop_ids`, `ignore_eos`, `cache` (default true; false = cold prefill), `checkpoint` (default true), `logits_out` + `logits_n` (debug: dump f32 logits of the first n sampled positions) | `prefill`, then `tok`*, then `done` (or `error`) |
+| `generate` | `id`, `input`: ordered segments `[{"ids":[..]}, {"text":".."}, {"image":{"data":BASE64,"sha256":HEX,"max_tokens":N}}]`, `max_tokens`, `temperature` (0 = greedy), `top_k` (0 or >= vocab = off, at most 1024), `top_p`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `logit_bias` (`[[id, bias], ...]`), `speculation` (`auto` / `off`, default `--spec`), `stop_ids`, `ignore_eos`, `cache` (default true; false = cold prefill), `checkpoint` (default true), `logits_out` + `logits_n` (debug: dump f32 logits of the first n sampled positions; runs plain steps) | `prefill`, then `tok`*, then `done` (or `error`) |
 | `cancel` | `id` (empty = the current one) | the generation ends with `done` reason `cancel`. Checked between tokens and between 2048-token prefill chunks; a queued id is dropped |
 | `tokenize` | `rid`, `input` or `text` | `{"ev":"tokens","rid","ids","image_tokens"}`, answered at once even during a generation; image positions come back as negative keys (layout from the image header, no encode) |
 | `detokenize` | `rid`, `ids` | `{"ev":"text","rid","text"}` |
-| `status` | `rid` | `{"ev":"status","busy","current","gen_tokens","pos","ctx","queued","served","gpu_free_mib","gpu_total_mib","vision","image_cache"}` |
+| `status` | `rid` | `{"ev":"status","busy","current","gen_tokens","pos","ctx","queued","served","gpu_free_mib","gpu_total_mib","vision","image_cache","speculation"}` |
 | `reset` | `images` (optional, true = also clear the image-embedding cache) | drops the live state and all checkpoints |
 | `quit` | – | `bye`, exit (EOF on stdin does the same) |
 
 Events:
 
 - `ready`: once loaded. Fields: `ctx`, `vocab`, `load_s`, `eog`, `pid`, `prefill_chunk`, `vision`, `image_max_tokens`,
-  `image_cache_mib`, `image_max_mpix`.
+  `image_cache_mib`, `image_max_mpix`, `speculation` (as in `status`), `spec_mib` (device memory of the speculative
+  engine), `load_mib` (free-memory drop while loading; system-wide on Tegra, so only indicative).
 - `prefill`: fields `id`, `prompt_tokens`, `reused`, `source` (`cold` | `live` | `prompt_ckpt` | `decode_ckpt`),
   `swa_restored`, `prefill_s` (includes image encoding), `vision` (`images`, `image_tokens`, `images_encoded`,
   `images_cached`, `images_in_reused_prefix`, `encode_s`).
-- `tok`: one per sampled token. Fields `id`, `t` (token id), `s` (text completed by this token, always whole
-  UTF-8 characters), `sp` (control token), `final` (the EOG token, not fed back).
+- `tok`: one per sampled token, in order; with speculation several arrive back to back. Fields `id`, `t` (token id),
+  `s` (text completed by this token, always whole UTF-8 characters), `sp` (control token), `final` (the EOG token, not
+  fed back).
 - `done`: fields `id`, `reason` (`stop` = EOG or a `stop_ids` token, `length`, `context`, `cancel`),
   `prompt_tokens`, `reused`, `source`, `prefilled`, `gen_tokens`, `prefill_s`, `decode_s`, `prefill_tps`,
-  `decode_tps`, `pos`, `seed`, `vision`. `prefill_tps` excludes image encoding.
+  `decode_tps` (fed tokens / decode time), `pos`, `seed`, `vision`, `spec` (the speculation report, see "What is
+  reported"). `prefill_tps` excludes image encoding.
 - `error`: fields `id` or `rid`, `code` (`bad_request`, `context_overflow`, `bad_json`), `msg`.
 
 Text segments are tokenized like llama-server tokenizes a rendered chat prompt: special tokens are parsed

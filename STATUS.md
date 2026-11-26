@@ -1,6 +1,6 @@
 # STATUS — orinfer-spec (speculative decoding, branch `spec` from `scratch` 38dcc29)
 
-**Work in progress (2026-11-26).** This top section is the speculative-decoding leg; everything below the line is
+**Feature complete (2026-11-26), not yet wired into the server.** This top section is the speculative-decoding leg; everything below the line is
 the `scratch` STATUS as it was at 38dcc29.
 
 ## Speculative decoding with the DSpark drafter — state
@@ -26,12 +26,18 @@ random width R (1..8) accepting a random n <= R rows (junk tokens after row n), 
 
 ### Verify cost by width (ms per call incl. commit, depth 256, real-text tokens, UD file) [measured]
 
-| R | before (chunk few-row path, random ids) | verify rows v1 | + prepared dots | + 4-warp gate_up |
-|---|---|---|---|---|
-| 1 | 26.8 (decode graph) | 29.8 | 29.9 | — |
-| 2 | 56.5 | 41.3 | 39.8 | 36.7 |
-| 4 | 70.4 | 67.3 | 60.3 | 54.5 |
-| 8 | 111.5 | 143.6 | 118.8 | 111.8 |
+| R | before (chunk few-row path, random ids) | verify rows v1 | + prepared dots | + 4-warp gate_up | final, depth 256 | final, depth ~0 (calibration) | final, depth 2,000 |
+|---|---|---|---|---|---|---|---|
+| 1 | 26.8 (decode graph) | 29.8 | 29.9 | — | — | 27.4 | — |
+| 2 | 56.5 | 41.3 | 39.8 | 36.7 | 35.9 | 35.5 | 38.9 |
+| 3 | — | — | — | — | 44.8 | 43.8 | 50.0 |
+| 4 | 70.4 | 67.3 | 60.3 | 54.5 | 53.1 | 51.5 | 59.5 |
+| 8 | 111.5 | 143.6 | 118.8 | 111.8 | — | 101.9 | — |
+
+Plain decode step for comparison: 26.4-26.7 ms. A round of k drafts costs draft 4.2 ms + verify(k+1). 
+Per-call profile (R = 2, nsys): experts gate_up 10.6 ms + down 5.7 ms (union ~12.9 experts per visit vs 8), attention
+projections 4.6 ms, head 2.2 ms, attention 1.7 ms, the rest (glue, controllers, router, conv) ~11 ms. An optional
+one-block multi-row attention (`ORINFER_VR_ATTN_M=1`) was 1-3 % slower and stays off.
 
 (Byte floor at 160 GB/s with the measured expert union 12.9 / 20.3 / 30.9 experts per visit: ~31 / ~41 / ~54 ms.)
 Why the chunk few-row call was slow (nsys, UD, 2 rows): 160 one-block BF16 GEMMs per call (10.6 ms), a one-block
@@ -65,7 +71,7 @@ Draft graph: 6.9 ms (dp4a) -> 4.2 ms (tensor cores) at k = 7 [measured]. Accepta
 Tuning (UD, greedy, 256 tokens, effort 0.9): decay 0.7 / threshold 0.98 paused too often (essay: 194 of 256 tokens
 plain); 0.85 / 0.95: code 50.2 tok/s, essay 40.0, facts 42.8 vs plain 37.5 [measured].
 
-### Results so far (UD, effort 0.9, greedy, 256 tokens; plain 37.5 tok/s) [measured]
+### Gate tuning runs (UD, effort 0.9, greedy, 256 tokens; plain 37.5 tok/s) [measured]
 
 | prompt | 1 draft | 2 drafts | auto |
 |---|---|---|---|
@@ -74,6 +80,91 @@ plain); 0.85 / 0.95: code 50.2 tok/s, essay 40.0, facts 42.8 vs plain 37.5 [meas
 | facts | 41.5 (1.63) | 40.2 (1.94) | 42.8-43.9 |
 
 Every greedy speculative run so far is token-identical to the plain run (24 of 24 in these tables).
+
+### Results (eval prompts, 256 new tokens, effort 0.0 = ninfer-all CLI default, `gpu-run bench`) [measured]
+
+`tools/spec_bench.sh {ud|ad} {greedy|t1}`; tok/s over the generated tokens (prefill excluded); tok/round = committed
+tokens per verify round; `off` = plain decode steps through the same object (GPU argmax / GPU sampler).
+T=1: temperature 1, top-k 0, top-p 1, seed 1 (as ninfer-all); speculative and plain runs follow different random
+paths, so the T=1 rows compare different texts of the same distribution.
+
+| file | mode | prompt | off | 1 draft | 2 drafts | 3 drafts | **auto** | auto vs off |
+|---|---|---|---|---|---|---|---|---|
+| UD | greedy | code | 37.44 | 45.66 (1.80) | 47.18 (2.29) | 45.91 (2.59) | **51.42** (2.41) | **+37.3 %** |
+| UD | greedy | essay | 37.46 | 38.49 (1.51) | 37.56 (1.82) | 33.86 (1.90) | **42.94** (2.25) | +14.6 % |
+| UD | greedy | facts | 37.46 | 42.12 (1.65) | 41.05 (1.98) | 38.97 (2.19) | **45.05** (2.17) | +20.3 % |
+| UD | T=1 | code | 37.16 | 43.80 (1.74) | 43.19 (2.12) | 41.55 (2.35) | **50.42** (2.51) | +35.7 % |
+| UD | T=1 | essay | 37.14 | 37.16 (1.48) | 34.74 (1.71) | 32.84 (1.87) | **39.69** (1.84) | +6.9 % |
+| UD | T=1 | facts | 37.18 | 38.63 (1.53) | 38.57 (1.88) | 35.12 (2.00) | **43.66** (2.24) | +17.4 % |
+| AD | greedy | code | 36.29 | 43.91 (1.80) | 45.12 (2.25) | 45.21 (2.61) | **51.86** (2.79) | **+42.9 %** |
+| AD | greedy | essay | 36.31 | 37.66 (1.54) | 37.07 (1.83) | 33.31 (1.91) | **40.10** (2.11) | +10.4 % |
+| AD | greedy | facts | 36.29 | 40.77 (1.66) | 40.57 (2.00) | 38.49 (2.21) | **44.52** (2.34) | +22.7 % |
+| AD | T=1 | code | 36.00 | 40.79 (1.70) | 45.46 (2.29) | 46.80 (2.72) | **45.46** (2.38) | +26.3 % |
+| AD | T=1 | essay | 35.97 | 37.38 (1.55) | 37.48 (1.88) | 31.96 (1.87) | **37.07** (1.84) | +3.1 % |
+| AD | T=1 | facts | 35.99 | 36.27 (1.51) | 38.24 (1.92) | 36.83 (2.15) | **39.10** (1.92) | +8.6 % |
+
+Reference points: ninfer-all on this board, code greedy 33.6 -> 45.7 (+36 %) [PROFILE.md]. The existing `orinfer
+gen` path: greedy 37.5 (UD) / 36.3 (AD) tok/s; at T=1 top-k 0 its CPU sampler (full-vocab logits copy + host
+softmax/sort) gives 11.5-11.7 tok/s, so `off` at T=1 (GPU sampler, 26.9 ms/step) is also the faster plain path.
+
+Per-round budget (UD, code, greedy, auto) [measured]: draft graph 4.2 ms (3 layers ~1.9 ms, 4-bit head 1.5 ms, Markov
+candidates/steps ~0.6 ms); verify 35.5 / 43.8 / 51.5 ms for 1 / 2 / 3 drafts; host time inside the launch calls
+0.03 ms (draft) + 0.03 ms (verify, split launch); plain step inside auto 26.7 ms (= `off`, the feature taps cost
+nothing measurable). Why auto beats every fixed width: the gate drafts once (k = 3 positions) and then verifies only
+the prefix the confidences support (widths used on UD code: 48 x 1, 25 x 2, 33 x 3 drafts).
+
+Gate behaviour on prose (UD essay greedy, auto): 72 rounds, 94 plain steps, 55 drafts discarded (drafted, then the
+gate chose a plain step: 55 x 4.2 ms = 0.23 s of 6.0 s, ~4 %). Every auto cell is above `off` (min +3.1 %, AD essay
+T=1). The 1 % prose budget is therefore not consumed; the worst fixed setting (3 drafts on essay) would lose 10-11 %.
+
+### Greedy identity runs [measured]
+
+`seval` compares every speculative greedy run token for token with the plain (`off`) run of the same prompt:
+- bench matrix above, 256 tokens: UD 12 / 12, AD 12 / 12 identical;
+- 64 and 512 tokens, configs auto / 1 / 3, three prompts: UD 9 / 9 + 9 / 9, AD 9 / 9 + 9 / 9;
+- effort 0.9 (long thinking), 256 tokens, auto / 2: UD 6 / 6, AD 6 / 6.
+Total 72 speculative runs, 0 mismatches (plus every earlier tuning run). `vtest` (bit-for-bit logits of verify rows
+vs decode steps): 0 differing rows on both files at depths 40-1,300 after every kernel change.
+
+### Sampling correctness (T > 0) [measured, `orinfer M stest`, UD]
+
+Prompt (raw, broad next-token distribution): "Once upon a time, in a small village by the sea, there lived a".
+(1) kernel level: one real verify call; 200,000 accept/residual draws for row 0 with a fixed draft distribution q;
+Pearson chi-square goodness of fit of the emitted token against the target p (bins with expected count >= 5, rest
+pooled). (2) end to end: generate 6 tokens from the same state with plain steps and with speculative rounds of 3
+drafts, N seeds each; two-sample chi-square homogeneity per position and on the pair (position 0, 1).
+
+| setting | (1) q | acceptance | (1) GOF | (2) N per side | (2) per-position p-values | pair |
+|---|---|---|---|---|---|---|
+| T 1, top-k 0, top-p 1 | uniform over top-64 of p (`--qflat`, forces rejections) | 0.189 (expected 0.188) | chi2 222.5, df 235, p 0.71 | 2,000 | 0.78 0.74 0.64 0.91 0.31 0.81 | p 0.99 |
+| T 0.8, top-k 40, top-p 0.95 | the drafter's own q | 0.150 (expected 0.149) | chi2 2.6, df 3, p 0.47 | 1,000 | 0.71 0.93 0.87 0.48 0.94 0.74 | p 0.55 |
+
+No test rejects at 5 %. Power note: (2) detects only gross errors (a per-position total-variation difference of a few
+percent); (1) is the sharp test of the accept/residual kernel (236 bins, 200k draws). A chat-formatted prompt was
+first tried and is useless for this (the thinking preamble is near-deterministic: 1-4 bins).
+
+### Regression checks [measured]
+
+- `tools/check.sh` (AD) and `FILE=ud tools/check.sh` with the spec binary (output dirs redirected under
+  /data/orinfer-spec-ref/check): every printed number identical to the scratch runs
+  (`orinfer-scratch-ref/tmp/r6_check_{ad,ud}.log`), e.g. S2 KLD 1.732e-03 / 1.845e-03, NLL rel +0.244 % / +0.038 %.
+- `tools/bench_all.sh` (spec binary): UD tg128 37.74, pp256/1024/2048 581.0 / 861.1 / 920.5; AD tg128 36.54,
+  604.2 / 891.7 / 952.9 (scratch today: UD 37.71, 581 / 863 / 921; AD 36.44, 604 / 892 / 952). The decode and chunk
+  graphs are unchanged when the hooks are empty (same node count, 530 kernels per token).
+- UD pp1024 interleaved A/B under one hold (scratch binary, spec binary, x2): 861.7 / 860.6 / 862.0 / 860.2 tok/s,
+  i.e. the spec binary is 0.17 % slower, consistently. The chunk graph is the same by construction (the hook is only
+  tested while capturing); cause not identified (candidates: device buffer placement, module size). Not chased.
+
+### Not checked / open
+
+- Not wired into the HTTP server (by design); multi-turn use (`sp.prefill` with pos0 > 0) is implemented but only
+  exercised through single-prompt runs.
+- Contexts longer than the feature ring (2,048 positions) and the drafter's context cache (`Spec(.., ctx)`, 4,096 in
+  the test modes): proposals would degrade, correctness would not (verification is unconditional). Server must
+  construct `Spec` with its own ctx. Speed at depth 8k with speculation not measured.
+- `stest` ran on UD only; AD shares every sampling kernel (inferred to behave the same).
+- T > 0 speed measured only at T 1 / top-k 0 / top-p 1.
+- AGENTS.md (outside the repo) still says DSpark does not pay off on Orin; with this engine it does (table above).
 
 ### Engine-level interface for the resident server (`engine/spec.cuh`)
 

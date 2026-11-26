@@ -451,6 +451,43 @@ static int cmd_bench() {
     return 0;
 }
 
+#ifdef GDN_PROF
+// phase profile: 24 distinct layers, one decode call each, repeated; marks relative to the earliest block start
+static int cmd_prof() {
+    const int NLY = 24;
+    std::vector<float> wf(32768 + 32 + 32 + 128, 0.1f);
+    for (int i = 0; i < 32; ++i) wf[32768 + i] = -0.5f;
+    std::vector<Layer> Ls(NLY);
+    for (auto& L : Ls) L.init(wf, 8);
+    std::vector<float> proj(GDN_PROJ, 0.3f);
+    float* dproj = dup(proj);
+    int* dpos = positions(16, 100);
+    int8_t* oq = dalloc<int8_t>(q8_bytes(GDN_VD));
+    GdnIO io; io.pos = dpos; io.proj = dproj; io.out_q8 = oq;
+    double acc[8][2] = {};
+    int n = 0;
+    for (int it = 0; it < 20; ++it)
+        for (int i = 0; i < NLY; ++i) {
+            gdn_enqueue(Ls[i].w, Ls[i].st, io, 0);
+            CK(cudaDeviceSynchronize());
+            unsigned long long pr[64][8];
+            CK(cudaMemcpyFromSymbol(pr, gdn::g_gdn_prof, sizeof pr));
+            if (it < 2) continue;
+            unsigned long long t0 = ~0ull;
+            for (int b = 0; b < 32; ++b) t0 = std::min(t0, pr[b][0]);
+            for (int m = 0; m < 6; ++m) {
+                unsigned long long mn = ~0ull, mx = 0;
+                for (int b = 0; b < 32; ++b) { mn = std::min(mn, pr[b][m] - t0); mx = std::max(mx, pr[b][m] - t0); }
+                acc[m][0] += mn; acc[m][1] += mx;
+            }
+            ++n;
+        }
+    const char* nm[6] = {"entry", "phase a done", "after barrier a", "phase b done", "core + S stores", "output done"};
+    for (int m = 0; m < 6; ++m) printf("  %-16s first block %6.2f us  last block %6.2f us\n", nm[m], acc[m][0] / n / 1e3, acc[m][1] / n / 1e3);
+    return 0;
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "usage: see the header of bench/g4_gdn_test.cu\n"); return 2; }
     std::string c = argv[1];
@@ -462,6 +499,26 @@ int main(int argc, char** argv) {
     if (c == "drift" && argc >= 4) return cmd_drift(argv[2], argv[3]);
     if (c == "replay" && argc >= 3) return cmd_replay(argv[2]);
     if (c == "bench") return cmd_bench();
+    if (c == "scan") {  // per-row cost of the T-row scan alone (quick check, not exclusive-timed)
+        std::vector<float> wf(32768 + 32 + 32 + 128, 0.1f);
+        for (int i = 0; i < 32; ++i) wf[32768 + i] = -0.5f;
+        Layer L; L.init(wf, 8);
+        std::vector<float> proj((size_t) 2048 * GDN_PROJ, 0.2f);
+        float* dp = dup(proj); int* dpos = positions(2048);
+        int8_t* oq = dalloc<int8_t>((size_t) 2048 * q8_bytes(GDN_VD));
+        cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+        for (int Tn : {1, 8, 2048}) {
+            for (int i = 0; i < 3; ++i) gdn_enqueue_rows(L.w, L.st, dp, GDN_PROJ, Tn, dpos, oq, nullptr, 0);
+            CK(cudaEventRecord(e0)); const int it = Tn == 2048 ? 5 : 200;
+            for (int i = 0; i < it; ++i) gdn_enqueue_rows(L.w, L.st, dp, GDN_PROJ, Tn, dpos, oq, nullptr, 0);
+            CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1)); float ms; CK(cudaEventElapsedTime(&ms, e0, e1));
+            printf("  T=%4d: %.2f us per launch, %.3f us per row\n", Tn, ms * 1e3 / it, ms * 1e3 / it / Tn);
+        }
+        return 0;
+    }
+#ifdef GDN_PROF
+    if (c == "prof") return cmd_prof();
+#endif
     fprintf(stderr, "bad command\n");
     return 2;
 }

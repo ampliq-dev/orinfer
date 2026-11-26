@@ -1,14 +1,16 @@
 // gdn.cuh — GigaChat4 Gated DeltaNet block, decode path (sm_87). Contract: iface.h (GdnW, GdnState, GdnIO).
 //
 // One launch per call, one block per value head (32 blocks x 512 threads, 2 blocks per SM). A block:
-//   1. issues the loads of its head's 64 KiB of state S_h into registers (32 floats per thread);
-//   2. stages the per-token inputs of up to TILE rows in shared memory (the "row record", below): causal conv
-//      (4 taps, history from the call's own earlier rows or the [4][8192] ring) + SiLU of the head's 384
-//      channels (q and k of key head h/2, v of value head h), L2 norms, q scale 1/sqrt(128), k.q partials,
-//      beta = sigmoid(b), decay = exp(a * softplus(alpha + dt_bias));
+//   1. stages the first tile's inputs (<= TILE rows) in shared memory with cp.async and waits for them, then
+//      issues the loads of its head's 64 KiB of state S_h into registers (32 floats per thread);
+//   2. builds the per-token "row record" in shared memory while the state is in flight: causal conv (4 taps,
+//      history from the ring, then slid along the call's own rows) + SiLU of the head's 384 channels (q and k
+//      of key head h/2, v of value head h), L2 norms, q scale 1/sqrt(128), k.q partials, beta = sigmoid(b),
+//      decay = exp(a * softplus(alpha + dt_bias));
 //   3. runs gdn_core() once per row, in order, with the state in registers (no shared memory, no barrier);
-//   4. output stage per row: per-head RMSNorm x norm x sigmoid(z) x 2 -> f32 (optional) and q8_1;
-//   5. stores S_h back in place (plain calls) or not at all (speculative calls).
+//   4. stores S_h back in place (plain calls; issued right after the last core) or not at all (speculative);
+//   5. output stage per row: per-head RMSNorm x norm x sigmoid(z) x 2 -> f32 (optional) and q8_1.
+// Multi-row calls repeat 1-5 (without the state load / store) per tile of TILE rows.
 //
 // Thread mapping: warp w, lane l; rg = l & 15 (row group), cg = 2w + (l >> 4) (column group). The thread owns
 // S[i][j] for i = rg + 16m (m = 0..7), j = 4cg .. 4cg+3: eight float4 of the iface layout (h, i, j) row-major.
@@ -55,9 +57,6 @@ __host__ __device__ constexpr size_t spec_raw_off(int rmax) { return SPEC_HDR + 
 
 // state memory policy: the state is touched once per token, nothing reuses it before ~2.3 GB of weights
 // have streamed past, so it is loaded evict-first and bypasses L1.
-#ifndef GDN_ST_HINT
-#define GDN_ST_HINT 0  // 0: plain store, 1: L2 evict_first, 2: L2 evict_last
-#endif
 __device__ __forceinline__ float4 ld_state(const float4* p) {
     float4 r;
     uint64_t pol;
@@ -66,19 +65,22 @@ __device__ __forceinline__ float4 ld_state(const float4* p) {
                  : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(p), "l"(pol));
     return r;
 }
-__device__ __forceinline__ void st_state(float4* p, float4 v) {
-#if GDN_ST_HINT == 0
-    *p = v;
+__device__ __forceinline__ void st_state(float4* p, float4 v) { *p = v; }  // an L2 evict_first hint measured slower
+
+// phase timing (debug): -DGDN_PROF records %globaltimer at marks, per block, into g_gdn_prof[block][mark]
+#ifdef GDN_PROF
+__device__ unsigned long long g_gdn_prof[64][8];
+#define GMARK(i) do { if (threadIdx.x == 0) { unsigned long long t_; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t_)); g_gdn_prof[blockIdx.x][i] = t_; } } while (0)
 #else
-    uint64_t pol;
-#if GDN_ST_HINT == 1
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-#else
-    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
+#define GMARK(i) do {} while (0)
 #endif
-    asm volatile("st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;" ::"l"(p), "f"(v.x), "f"(v.y), "f"(v.z),
-                 "f"(v.w), "l"(pol) : "memory");
-#endif
+
+// asynchronous global -> shared copies (no registers held while the state loads are in flight)
+__device__ __forceinline__ void cp4(void* sdst, const void* g) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"((unsigned) __cvta_generic_to_shared(sdst)), "l"(g));
+}
+__device__ __forceinline__ void cp16(void* sdst, const void* g) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((unsigned) __cvta_generic_to_shared(sdst)), "l"(g));
 }
 
 __device__ __forceinline__ float wsum(float v) {
@@ -158,6 +160,14 @@ struct Smem {
     float o[TILE][GDN_D];
     float red[TILE][8];                // q/k sum-of-squares warp partials
     float red3[TILE][4];               // output RMS warp partials
+    // per-tile inputs, staged with cp.async (for the first tile before the state loads are issued)
+    float4 cw[3 * GDN_D];              // conv taps of the 384 channels
+    float xt[TILE][3 * GDN_D];         // the tile's pre-conv inputs of the 384 channels
+    float ring[4][3 * GDN_D];          // the four ring rows
+    float z[TILE][GDN_D];              // the tile's z of this head
+    float nrm[GDN_D];
+    float b[TILE], al[TILE], dtb, a;
+    int pos;
 };
 
 __device__ __forceinline__ void load_S(float4 (&S)[8], const float* base, int rg, int j0) {
@@ -169,42 +179,79 @@ __device__ __forceinline__ void store_S(const float4 (&S)[8], float* base, int r
     for (int m = 0; m < 8; ++m) st_state(reinterpret_cast<float4*>(base + (rg + 16 * m) * GDN_D + j0), S[m]);
 }
 
+// cp.async of the inputs of rows [r0, r0 + nr): this block's 384 pre-conv channels, its z, beta and alpha
+__device__ __forceinline__ void stage(const Call& c, Smem& sm, int r0, int nr, int h, int ch, int tid) {
+    for (int rr = 0; rr < nr; ++rr) {
+        const float* pr = c.proj + (size_t) (r0 + rr) * c.stride;
+        if (tid < 3 * GDN_D) cp4(&sm.xt[rr][tid], pr + ch);
+        else cp4(&sm.z[rr][tid - 3 * GDN_D], pr + GDN_P_Z + h * GDN_D + (tid - 3 * GDN_D));
+    }
+    if (tid < nr) cp4(&sm.b[tid], c.proj + (size_t) (r0 + tid) * c.stride + GDN_P_BETA + h);
+    else if (tid >= 32 && tid - 32 < nr) cp4(&sm.al[tid - 32], c.proj + (size_t) (r0 + tid - 32) * c.stride + GDN_P_ALPHA + h);
+}
+
 template <int MODE>
 __global__ void __launch_bounds__(NT, 2) k_gdn(Call c) {
     __shared__ __align__(16) Smem sm;
     const int h = blockIdx.x, kh = h >> 1, tid = threadIdx.x, w = tid >> 5, l = tid & 31;
     const int rg = l & 15, j0 = 4 * (2 * w + (l >> 4));
     float* Sh = c.S + (size_t) h * GDN_D * GDN_D;
-    float4 S[8];
-    load_S(S, Sh, rg, j0);
-    const int pos = *c.pos, R = c.R;
-
+    GMARK(0);
+    const int R = c.R, nr0 = min(TILE, R);
     // channel of this thread in the prologue (tid < 384): q / k of key head kh, v of value head h
     const int part = tid >> 7, e = tid & 127;
     const int ch = part == 0 ? kh * GDN_D + e : part == 1 ? GDN_NK * GDN_D + kh * GDN_D + e : 2 * GDN_NK * GDN_D + h * GDN_D + e;
     const bool owner = part == 2 || (h & 1) == 0;   // the one block that writes this channel's ring / raw entries
-    float4 cw = make_float4(0.f, 0.f, 0.f, 0.f);
-    if (tid < 3 * GDN_D) cw = *reinterpret_cast<const float4*>(c.w.conv + ch * 4);
+    // The first tile's inputs (and all four ring rows, so that no address depends on *pos) are staged in shared
+    // memory and waited for BEFORE the 64 KiB of state is requested: under the saturating 2 MiB state read every
+    // other request waits for most of it, so issued together they would hold the prologue until the state is in.
+    // Arriving first (~1-2 us on an idle memory system), the prologue's arithmetic overlaps the state read.
+    if (tid < 3 * GDN_D) {
+        cp16(&sm.cw[tid], c.w.conv + ch * 4);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) cp4(&sm.ring[k][tid], c.ring + k * GDN_QKV + ch);
+    } else if (tid == NT - 1) {
+        cp4(&sm.dtb, c.w.dt_bias + h);
+        cp4(&sm.a, c.w.a + h);
+        cp4(&sm.pos, c.pos);
+    }
+    if (tid < GDN_D) cp4(&sm.nrm[tid], c.w.norm + tid);
+    stage(c, sm, 0, nr0, h, ch, tid);
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    asm volatile("cp.async.wait_all;" ::: "memory");
+    __syncthreads();
+    float4 S[8];
+    load_S(S, Sh, rg, j0);
+    const int pos = sm.pos;
+    const float4 cw = tid < 3 * GDN_D ? sm.cw[tid] : make_float4(0.f, 0.f, 0.f, 0.f);
+
+    // conv history of the next row to stage: inputs at p-1, p-2, p-3 (zero before the sequence start). Loaded
+    // from the ring once, then slid along the call's own rows in registers (no reloads of earlier rows).
+    float h1 = 0.f, h2 = 0.f, h3 = 0.f;
+    if (tid < 3 * GDN_D) {
+        if (pos >= 1) h1 = sm.ring[(pos - 1) & 3][tid];
+        if (pos >= 2) h2 = sm.ring[(pos - 2) & 3][tid];
+        if (pos >= 3) h3 = sm.ring[(pos - 3) & 3][tid];
+    }
 
     for (int r0 = 0; r0 < R; r0 += TILE) {
         const int nr = min(TILE, R - r0);
+        if (r0 > 0) {  // the previous tile's readers of xt / z / b / al are all behind a barrier
+            stage(c, sm, r0, nr, h, ch, tid);
+            asm volatile("cp.async.commit_group;" ::: "memory");
+            asm volatile("cp.async.wait_all;" ::: "memory");
+            __syncthreads();
+        }
         // ---- phase a: conv + SiLU, q/k sums of squares, gates
         if (tid < 3 * GDN_D) {
             for (int rr = 0; rr < nr; ++rr) {
                 const int r = r0 + rr, p = pos + r;
-                const float x = c.proj[(size_t) r * c.stride + ch];
-                float hv[3];  // hv[l-1] = input at p - l
-#pragma unroll
-                for (int lg = 1; lg <= 3; ++lg) {
-                    float v = 0.f;
-                    if (r - lg >= 0) v = c.proj[(size_t) (r - lg) * c.stride + ch];
-                    else if (p - lg >= 0) v = c.ring[((p - lg) & 3) * GDN_QKV + ch];
-                    hv[lg - 1] = v;
-                }
-                float acc = __fmul_rn(cw.x, hv[2]);
-                acc = __fmaf_rn(cw.y, hv[1], acc);
-                acc = __fmaf_rn(cw.z, hv[0], acc);
+                const float x = sm.xt[rr][tid];
+                float acc = __fmul_rn(cw.x, h3);
+                acc = __fmaf_rn(cw.y, h2, acc);
+                acc = __fmaf_rn(cw.z, h1, acc);
                 acc = __fmaf_rn(cw.w, x, acc);
+                h3 = h2; h2 = h1; h1 = x;
                 const float y = __fdiv_rn(acc, __fadd_rn(1.f, expf(-acc)));
                 sm.rec[rr][tid] = y;    // RQ/RK/RV are 0/128/256: tid indexes the record directly
                 if (part < 2) {
@@ -221,28 +268,32 @@ __global__ void __launch_bounds__(NT, 2) k_gdn(Call c) {
                 }
             }
         } else if (tid - 3 * GDN_D < nr) {
-            const int rr = tid - 3 * GDN_D, r = r0 + rr;
-            const float* pr = c.proj + (size_t) r * c.stride;
-            const float b = pr[GDN_P_BETA + h], al = __fadd_rn(pr[GDN_P_ALPHA + h], c.w.dt_bias[h]);
+            const int rr = tid - 3 * GDN_D;
+            const float b = sm.b[rr];
+            const float al = __fadd_rn(sm.al[rr], sm.dtb);
             const float sp = al > 20.f ? al : log1pf(expf(al));
             sm.rec[rr][RBETA] = sigm(b);
-            sm.rec[rr][RDEC] = expf(__fmul_rn(c.w.a[h], sp));
+            sm.rec[rr][RDEC] = expf(__fmul_rn(sm.a, sp));
         }
+        GMARK(1);
         __syncthreads();
-        // ---- phase b: L2 norms (thread e < 128 owns q_e and k_e), k.q partials
-        if (tid < GDN_D) {
-            for (int rr = 0; rr < nr; ++rr) {
+        GMARK(2);
+        // ---- phase b: L2 norms, k.q partials. Thread group g = tid / 128 takes rows g, g+4; within a group
+        // thread e owns q_e and k_e and warp (e / 32) writes k.q partial slot e / 32
+        {
+            const int g = tid >> 7, e = tid & 127, wg = (tid >> 5) & 3;
+            for (int rr = g; rr < nr; rr += 4) {
                 const float* rd = sm.red[rr];
                 const float sq = __fadd_rn(__fadd_rn(rd[0], rd[1]), __fadd_rn(rd[2], rd[3]));
                 const float sk = __fadd_rn(__fadd_rn(rd[4], rd[5]), __fadd_rn(rd[6], rd[7]));
                 const float iq = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(sq, EPS)));
                 const float ik = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(sk, EPS)));
-                const float q = __fmul_rn(__fmul_rn(sm.rec[rr][RQ + tid], iq), INV_SQRT_D);
-                const float k = __fmul_rn(sm.rec[rr][RK + tid], ik);
-                sm.rec[rr][RQ + tid] = q;
-                sm.rec[rr][RK + tid] = k;
+                const float q = __fmul_rn(__fmul_rn(sm.rec[rr][RQ + e], iq), INV_SQRT_D);
+                const float k = __fmul_rn(sm.rec[rr][RK + e], ik);
+                sm.rec[rr][RQ + e] = q;
+                sm.rec[rr][RK + e] = k;
                 const float kq = wsum(__fmul_rn(k, q));
-                if (l == 0) sm.rec[rr][RKQ + w] = kq;
+                if (l == 0) sm.rec[rr][RKQ + wg] = kq;
             }
         }
         __syncthreads();
@@ -254,23 +305,34 @@ __global__ void __launch_bounds__(NT, 2) k_gdn(Call c) {
             }
         }
         // ---- the recurrence, row after row, state in registers
+        GMARK(3);
         for (int rr = 0; rr < nr; ++rr) gdn_core(S, sm.rec[rr], rg, j0, sm.o[rr]);
+        // the state is final after the last tile's core: start its stores before the output stage
+        if (MODE == M_PLAIN && r0 + TILE >= R) store_S(S, Sh, rg, j0);
         __syncthreads();
+        GMARK(4);
         // ---- output: per-head RMSNorm x norm x sigmoid(z) x 2; warps 4q..4q+3 take rows q, q+4
         const int ww = w & 3, j = 32 * ww + l;
+        float zr[2] = {0.f, 0.f};   // z of this warp's rows (w >> 2) and (w >> 2) + 4, requested first
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int rr = (w >> 2) + 4 * k;
+            if (rr < nr) zr[k] = sm.z[rr][j];
+        }
         for (int rr = w >> 2; rr < nr; rr += 4) {
             const float o = sm.o[rr][j];
             const float ss = wsum(__fmul_rn(o, o));
             if (l == 0) sm.red3[rr][ww] = ss;
         }
         __syncthreads();
-        for (int rr = w >> 2; rr < nr; rr += 4) {
-            const int r = r0 + rr;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int rr = (w >> 2) + 4 * k, r = r0 + rr;
+            if (rr >= nr) break;
             const float* rd = sm.red3[rr];
             const float ss = __fadd_rn(__fadd_rn(rd[0], rd[1]), __fadd_rn(rd[2], rd[3]));
             const float rs = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(__fmul_rn(ss, 1.f / GDN_D), EPS)));
-            const float z = c.proj[(size_t) r * c.stride + GDN_P_Z + h * GDN_D + j];
-            const float y = __fmul_rn(__fmul_rn(__fmul_rn(__fmul_rn(sm.o[rr][j], rs), c.w.norm[j]), sigm(z)), 2.f);
+            const float y = __fmul_rn(__fmul_rn(__fmul_rn(__fmul_rn(sm.o[rr][j], rs), sm.nrm[j]), sigm(zr[k])), 2.f);
             if (c.out_f32) c.out_f32[(size_t) r * GDN_VD + h * GDN_D + j] = y;
             // q8_1 (llama.cpp quantize_q8_1 semantics), group h*4 + ww of the 4096-vector
             int8_t* q8 = c.out_q8 + (size_t) r * Q8_VD;
@@ -283,7 +345,7 @@ __global__ void __launch_bounds__(NT, 2) k_gdn(Call c) {
         }
         // the next tile's phase a/b barriers separate these reads of sm.o / sm.red3 from their next writes
     }
-    if (MODE == M_PLAIN) store_S(S, Sh, rg, j0);
+    GMARK(5);
     if (MODE == M_SPEC && h == 0 && tid == 0) {
         int* hdr = reinterpret_cast<int*>(c.spec);
         hdr[0] = pos; hdr[1] = R;

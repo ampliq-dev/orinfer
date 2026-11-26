@@ -37,9 +37,83 @@ random width R (1..8) accepting a random n <= R rows (junk tokens after row n), 
 Why the chunk few-row call was slow (nsys, UD, 2 rows): 160 one-block BF16 GEMMs per call (10.6 ms), a one-block
 router (4.9 ms), plus the expert union.
 
-### First end-to-end numbers (UD, code prompt, greedy, 128 tokens) [measured, early]
-plain 37.5 tok/s; fixed 1 draft: 36.5 (1.71 tok/round); fixed 3 drafts: 37.8 -> 41.4 after the gate_up change
-(2.51 tok/round). Output identical to plain in every run. Draft ~7.5 ms per round is the next target.
+### Drafter (`drafter.cuh`, `Drafter` in spec.cuh)
+
+Model as in llama.cpp `src/models/dflash.cpp` + `dspark.cpp` (header comment of drafter.cuh): target features =
+inputs of visits 5, 23, 41 + final-norm output (taps: `Engine::tok_hook` in the decode graph, `chunk_hook` in the
+chunk path, written by the verify glue for verify rows) into a feature ring [2048 positions][4][E]; per drafter layer
+a context K/V per committed position (injected lazily before each draft); a block of 8 rows (anchor + 7 masks) through
+3 layers; target-head logits of the draft rows; the rnn Markov head chained per draft position. Choices that change
+proposals only (never the verified output):
+- drafter matvecs on int8 tensor cores (`k_ds_mma`, mma.m16n8k32.s8, weights re-laid out at load so a thread's
+  fragments of 2 blocks are one 16-byte load, K split + ordered partial sums); head = a 4-bit copy of the target head
+  (`k_ds_q40`, Q4_0-style, made at load); `ORINFER_DRAFT_HEAD8=1` uses the target head instead;
+- Markov bias evaluated on the top `ORINFER_DRAFT_NC` (default 2048) base-logit candidates per position, not all 200k;
+- one draft graph per number of draft positions k (only k Markov steps).
+Draft graph: 6.9 ms (dp4a) -> 4.2 ms (tensor cores) at k = 7 [measured]. Acceptance unchanged within noise
+(code, greedy, 3 drafts, 128 tokens: 8-bit head + 4096 cand. 2.51 tok/round; 4-bit head + 2048: 2.37-2.42).
+
+### Gate (`Spec::pick_width`, macro gate in `Spec::generate`)
+
+- per round, after drafting: expected committed tokens E_k = 1 + sum_i prod_j a_j for k <= cfg.k drafts, a_j = an
+  online calibration of the drafter's confidence of draft j (10 bins, prior = confidence; separate tables for greedy
+  and sampled drafts); pick the k maximizing E_k / cost(verify k+1), cost table = EMA of measured round times
+  (seeded by `calibrate()`); a plain step if no k beats 1 / cost(plain);
+- macro: EMA (decay 0.85) of realized (tokens per ms of a round) / (tokens per ms of plain); below 0.95 drafting pauses
+  for 8 plain steps, doubling (max 256) while the probes keep losing; plain steps run the decode graph with the
+  feature taps (`graph_tap`), their features are injected when drafting resumes.
+Tuning (UD, greedy, 256 tokens, effort 0.9): decay 0.7 / threshold 0.98 paused too often (essay: 194 of 256 tokens
+plain); 0.85 / 0.95: code 50.2 tok/s, essay 40.0, facts 42.8 vs plain 37.5 [measured].
+
+### Results so far (UD, effort 0.9, greedy, 256 tokens; plain 37.5 tok/s) [measured]
+
+| prompt | 1 draft | 2 drafts | auto |
+|---|---|---|---|
+| code | 43.7 (1.72 tok/round) | 47.5 (2.29) | 50.2 |
+| essay | 40.0 (1.58) | 38.2 (1.86) | 40.0 |
+| facts | 41.5 (1.63) | 40.2 (1.94) | 42.8-43.9 |
+
+Every greedy speculative run so far is token-identical to the plain run (24 of 24 in these tables).
+
+### Engine-level interface for the resident server (`engine/spec.cuh`)
+
+```cpp
+Engine eng(model_gguf, ctx, false);
+eng.alloc_prefill(ink::PF_TMAX, 1, false); eng.reset(); eng.capture();      // as today
+Spec sp(eng, "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf", ctx);        // once: drafter (~0.5 GB + 4-bit head
+                                                                             // copy 0.26 GB), feature ring 75 MB, graphs
+sp.calibrate();                       // optional: measures plain / verify / draft costs for the gate (~1.5 s, resets state)
+// per request (or per turn: positions continue, sp.prefill(toks, n, pos0) with pos0 = current position)
+eng.reset(); sp.reset_gate(); sp.seed(seed);
+sp.prefill(toks.data(), n, 0);        // instead of eng.prefill(): same chunk graphs + feature taps, drafter context fed
+SpecCfg c;                            // c.mode = SPEC_OFF | SPEC_FIXED | SPEC_AUTO (default); c.k = max drafts (3)
+c.temp = 0;                           // or temp > 0 with top_k / top_p (GPU sampler, see spec_sample.cuh)
+int pos = n, tok = sp.first_token(c); // greedy argmax or a sample of the prompt's last logits
+SpecStats st;
+sp.generate(tok, pos, max_new, c, [&](int t) { stream(t); return !is_eog(t); }, st);
+// on return: every emitted token has been fed except the last pending one (`tok`), pos = next position
+```
+- `emit` is called once per committed token, in order, as soon as a round commits (a round commits 1..k+1 tokens);
+  returning false stops after that token.
+- SPEC_OFF runs plain decode steps (the decode graph with feature taps), so the same object serves both modes; greedy
+  output is identical in all modes. Temperature > 0: plain and speculative modes sample from the same distribution
+  (`smp::k_dist`), speculative rounds use lossless accept/residual sampling (`smp::k_accept`).
+- Positions/conv/KV state are the Engine's; `Spec` keeps `inj_upto` (drafter context) in step with `prefill` /
+  `generate`. A server that changes the position by other means must call `sp.reset_gate()` (re-injects lazily only
+  from the ring: keep jumps within 2,048 positions or re-prefill through `sp.prefill`).
+- CLI: `orinfer M sgen -p TEXT [--spec auto|off|N] [--temp ..]`, `seval` (eval table), `vtest`, `stest`,
+  `bench --vrows 1,2,4 [--text f.i32]`.
+
+### Touched existing files (for the merge onto `main`)
+
+- `engine/orinfer.cu`: includes (`spec_rows.cuh`, `drafter.cuh`, `spec_sample.cuh`, `<functional>`, `<random>`); two
+  `std::function` members on `Engine` (`tok_hook`, `chunk_hook`) and four one-line hook calls (after `k_glue_a` and
+  `k_glue_final` in `enqueue_token`, after `k_pf_glue_a` and `k_pf_final` in `enqueue_chunk`); `#include "spec.cuh"`
+  before the anonymous namespace closes; four mode dispatch lines in `main` (`vtest`, `sgen`, `stest`, `seval`,
+  `bench --vrows`). Empty hooks = the decode and chunk graphs are exactly as before.
+- `tools/prof_budget.py`: optional `--marker` argument.
+- New tools: `tools/{bench_vrows,prof_rows,prof_vrows,spec_bench,spec_gate}.sh`, `tools/{prof_sum,prof_seq}.py`.
+- `kernels.cuh`, `prefill.cuh`, `mv.cuh`, `model.*`, `frontend.*`: untouched.
 
 ---
 

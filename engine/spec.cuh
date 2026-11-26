@@ -19,6 +19,7 @@ struct Verify {
     cudaGraphExec_t g[vr::RMAX + 1] = {};
     size_t nodes[vr::RMAX + 1] = {};
     int vr_gu_minb = getenv("ORINFER_VR_GU_MINB") ? atoi(getenv("ORINFER_VR_GU_MINB")) : 1;
+    bool vr_attn_m = getenv("ORINFER_VR_ATTN_M") != nullptr;  // all rows in one block per (kv head, split)
     int vr_gu_nw = getenv("ORINFER_VR_GU_NW") ? atoi(getenv("ORINFER_VR_GU_NW")) : 4;  // 4 / 8: small-block gate_up; 16: the decode block shape
 
     explicit Verify(Engine& eng, float* feat = nullptr) : e(eng) {
@@ -61,9 +62,11 @@ struct Verify {
     int* pred(int r) const { return (int*) ((char*) V.b.pred + (long) r * V.rs); }
     static int tap_of(size_t vi) { return vi == 5 ? 0 : vi == 23 ? 1 : vi == 41 ? 2 : -1; }
 
-    void enqueue(int R) { with_nr(R, [&](auto nr) { enqueue_nr<decltype(nr)::value>(R); }); }
+    // part -1: the whole call; 0: visit 0 only; 1: the rest (split launch: the GPU starts on part 0 while the CPU
+    // launches the large part 1)
+    void enqueue(int R, int part = -1) { with_nr(R, [&](auto nr) { enqueue_nr<decltype(nr)::value>(R, part); }); }
     template <int NR>
-    void enqueue_nr(int R) {
+    void enqueue_nr(int R, int part) {
         using namespace mv;
         V.R = R;
         cudaStream_t st = e.st;
@@ -71,6 +74,7 @@ struct Verify {
         const Scr& s = V.b;
         const auto& visits = e.visits;
         for (size_t vi = 0; vi < visits.size(); ++vi) {
+            if ((part == 0 && vi > 0) || (part == 1 && vi == 0)) continue;
             const Visit& v = visits[vi];
             const Layer& L = e.m.L[v.il];
             const bool swa = is_swa(v.il), looped = v.pass > 0;
@@ -96,7 +100,7 @@ struct Verify {
                 with_fmt<2 * E, M_CTRL>(L.ctrl_down, [&](auto f, auto) {
                     using F = decltype(f); constexpr int RP = mv::rpw_for(F::CPR);
                     if constexpr (mv::F32Act<F>::value)
-                        vr::k_vr_mvf<F, 2 * E, RP, 1, NR><<<192 / RP, 32, 0, st>>>(f, 192, 64, 128, s.ctlf, s.ctlf + 2 * E, s.ctlf + 4 * E, s.cd, rs, R);
+                        vr::k_vr_mvf_w<F, 2 * E, RP><<<192 / RP, 32 * R, 0, st>>>(f, 192, 64, 128, s.ctlf, s.ctlf + 2 * E, s.ctlf + 4 * E, s.cd, rs);
                     else vr::k_vr_mv<F, 2 * E, RP, 8, NR><<<192 / RP / 8, 256, 0, st>>>(f, 192, 64, 128, s.actC, s.actC + ACT_C, s.actC + 2 * ACT_C, s.cd, rs, R);
                 });
                 with_fmt<CTRL_R, M_CTRL>(L.ctrl_gf, [&](auto f, auto) {
@@ -132,7 +136,8 @@ struct Verify {
             }
             AttnL al{e.K[v.slot], e.V[v.slot], L.rel_bias, L.q_clip, L.rel_clip, L.k_conv, L.v_conv, swa, v.slot, cl.kconv, cl.vconv, cl.v};
             vr::k_vr_kv<<<dim3(HKV, R), 32, 0, st>>>(V, al);
-            vr::k_vr_attn<<<dim3(HKV, NSPLIT, R), 128, 0, st>>>(V, al);
+            if (vr_attn_m) vr::k_vr_attn_m<<<dim3(HKV, NSPLIT), 128, 0, st>>>(V, al);
+            else vr::k_vr_attn<<<dim3(HKV, NSPLIT, R), 128, 0, st>>>(V, al);
             {
                 FQ8<QD> f{L.o.codes, L.o.scales};
                 vr::k_vr_mv<FQ8<QD>, QD, 1, 8, NR><<<E / 8, 256, 0, st>>>(f, E, E, E, s.actO, s.actO, s.actO, s.oout, rs, R);
@@ -149,7 +154,7 @@ struct Verify {
                     using F = decltype(f); constexpr int RP = mv::rpw_for(F::CPR);
                     if constexpr (mv::F32Act<F>::value) {
                         const float* a = s.ctlf + 6 * E;
-                        vr::k_vr_mvf<F, 2 * E, RP, 1, NR><<<64 / RP, 32, 0, st>>>(f, 64, 64, 64, a, a, a, s.cd + 192, rs, R);
+                        vr::k_vr_mvf_w<F, 2 * E, RP><<<64 / RP, 32 * R, 0, st>>>(f, 64, 64, 64, a, a, a, s.cd + 192, rs);
                     } else vr::k_vr_mv<F, 2 * E, RP, 8, NR><<<64 / RP / 8, 256, 0, st>>>(f, 64, 64, 64, s.actC + 3 * ACT_C, s.actC + 3 * ACT_C, s.actC + 3 * ACT_C, s.cd + 192, rs, R);
                 });
                 with_fmt<CTRL_R, M_CTRL>(L.ctrl_gf, [&](auto f, auto) {
@@ -174,6 +179,7 @@ struct Verify {
                 vr::k_vr_dn<decltype(f), 4, NR><<<dim3(E / 8 / 4, R * TOPK), 128, 0, st>>>(f, s.actD, s.dn, rs, V.uexp, V.ucnt, V.upair, V.nu, L.dn.es);
             });
         }
+        if (part == 0) { CK(cudaGetLastError()); return; }
         vr::k_vr_combine<<<R, GT, 0, st>>>(V, visits.back().slot);
         GlueF gf{};
         gf.prev_conv_w = e.m.L[visits.back().il].ffn_post_conv; gf.prev_slot = visits.back().slot;
@@ -188,18 +194,22 @@ struct Verify {
         CK(cudaGetLastError());
     }
 
+    cudaGraphExec_t g0[vr::RMAX + 1] = {};
+    bool split = getenv("ORINFER_VR_NOSPLIT") == nullptr;
     void capture(int R) {
         if (g[R]) return;
-        cudaGraph_t gr;
-        CK(cudaStreamBeginCapture(e.st, cudaStreamCaptureModeThreadLocal));
-        enqueue(R);
-        CK(cudaStreamEndCapture(e.st, &gr));
-        CK(cudaGraphInstantiate(&g[R], gr, 0));
-        CK(cudaGraphGetNodes(gr, nullptr, &nodes[R]));
-        CK(cudaGraphDestroy(gr));
+        for (int part = split ? 0 : -1; part <= (split ? 1 : -1); ++part) {
+            cudaGraph_t gr;
+            CK(cudaStreamBeginCapture(e.st, cudaStreamCaptureModeThreadLocal));
+            enqueue(R, part);
+            CK(cudaStreamEndCapture(e.st, &gr));
+            CK(cudaGraphInstantiate(part == 0 ? &g0[R] : &g[R], gr, 0));
+            size_t nn = 0; CK(cudaGraphGetNodes(gr, nullptr, &nn)); nodes[R] += nn;
+            CK(cudaGraphDestroy(gr));
+        }
     }
     // tokens already in d_tok
-    void run(int R) { capture(R); CK(cudaGraphLaunch(g[R], e.st)); }
+    void run(int R) { capture(R); if (g0[R]) CK(cudaGraphLaunch(g0[R], e.st)); CK(cudaGraphLaunch(g[R], e.st)); }
     // rows 0..n-1 accepted: their conv inputs into the ring (the last 3), s.pos += n
     void commit(int n) {
         vr::k_vr_commit<<<dim3(8, 3, NSLOT), 256, 0, e.st>>>(V, n);
@@ -566,7 +576,7 @@ struct Drafter {
 enum { SPEC_OFF = 0, SPEC_FIXED = 1, SPEC_AUTO = 2 };
 struct SpecCfg {
     int mode = SPEC_AUTO;
-    int k = ds::KMAX;          // fixed: drafts per round; auto: the most drafts the gate may verify
+    int k = 3;                 // fixed: drafts per round; auto: the most drafts the gate may verify (and the drafter computes)
     float temp = 0.f; int top_k = 0; float top_p = 1.f;
     uint64_t seed = 1;
     bool verbose = false;
@@ -576,6 +586,7 @@ struct SpecStats {
     long drafted = 0, accepted = 0, emitted = 0;
     int width[vr::RMAX + 1] = {};                   // verify calls per width
     double ms_draft = 0, ms_verify = 0, ms_plain = 0, ms_inject = 0, ms_total = 0;
+    double ms_launch_v = 0, ms_launch_d = 0;        // host time inside the verify / draft graph launch calls
     void print(FILE* f) const {
         fprintf(f, "spec: %ld tokens, %d verify rounds (%.2f tokens/round), %d plain steps, %d drafts discarded by the gate\n", emitted, rounds,
                 rounds ? (double) (emitted - plain) / rounds : 0.0, plain, wasted_drafts);
@@ -599,6 +610,12 @@ struct Spec {
     static constexpr int NBIN = 10;
     double cal_n[NBIN], cal_a[NBIN];
     double ratio_ema = 1.0;
+    // gate tuning (env for A/B): EMA decay of the realized round/plain throughput ratio, the ratio below which drafting
+    // pauses, the first pause length (doubles while probes fail), the margin a width must beat plain steps by
+    double g_decay = getenv("ORINFER_GATE_DECAY") ? atof(getenv("ORINFER_GATE_DECAY")) : 0.85;
+    double g_lo = getenv("ORINFER_GATE_LO") ? atof(getenv("ORINFER_GATE_LO")) : 0.95;
+    int g_backoff = getenv("ORINFER_GATE_BACKOFF") ? atoi(getenv("ORINFER_GATE_BACKOFF")) : 8;
+    double g_margin = getenv("ORINFER_GATE_MARGIN") ? atof(getenv("ORINFER_GATE_MARGIN")) : 1.0;
     double cal_ns[NBIN], cal_as[NBIN];   // the same for sampled drafts (acceptance min(1, p/q))
     int plain_left = 0, backoff = 8;
     // sampling
@@ -621,7 +638,7 @@ struct Spec {
     }
 
     void reset_gate() {
-        inj_upto = 0; plain_left = 0; backoff = 8; ratio_ema = 1.0;
+        inj_upto = 0; plain_left = 0; backoff = g_backoff; ratio_ema = 1.0;
     }
     static float* ring_alloc() { return dalloc<float>((size_t) vr::NRING * vr::NTAP * E); }
     Spec(Engine& eng, const char* drafter_path, int ctx) : e(eng), feat(ring_alloc()), ver(eng, feat), dr(eng, drafter_path, feat, ctx) {
@@ -732,7 +749,7 @@ struct Spec {
             run *= ca[b] / cn[b];
             ek += run;
             const double v = ek / cv[k + 1];
-            if (v > best_val * 1.02) { best_val = v; best = k; }
+            if (v > best_val * (best == 0 ? g_margin : 1.0)) { best_val = v; best = k; }
         }
         return best;
     }
@@ -755,7 +772,9 @@ struct Spec {
                 const auto t0 = clk::now();
                 if (inj_upto < pos) { dr.inject(inj_upto, pos - inj_upto); inj_upto = pos; }
                 if (samp) for (int j = 0; j < ds::KMAX; ++j) du[j] = uni();
+                const auto tl0 = clk::now();
                 dr.draft(tok, pos, h_io + 32, samp ? du : nullptr, std::min(c.k, ds::KMAX));
+                S.ms_launch_d += ms(tl0, clk::now());
                 CK(cudaStreamSynchronize(e.st));
                 const auto t1 = clk::now();
                 t_draft = ms(t0, t1);
@@ -780,7 +799,7 @@ struct Spec {
                 S.ms_plain += tp; ++S.plain;
                 cplain = 0.9 * cplain + 0.1 * tp;
                 if (drafted && c.mode == SPEC_AUTO) {  // the probe did not pay
-                    ratio_ema = 0.7 * ratio_ema + 0.3 * (cplain / (t_draft + tp));
+                    ratio_ema = g_decay * ratio_ema + (1 - g_decay) * (cplain / (t_draft + tp));
                 }
                 ++emitted; ++pos;
                 if (!emit(tok)) stop = true;
@@ -792,7 +811,9 @@ struct Spec {
                 h_io[0] = tok;
                 for (int j = 0; j < k; ++j) h_io[1 + j] = dr.drafts()[j];
                 CK(cudaMemcpyAsync(ver.d_tok, h_io, R * 4, cudaMemcpyHostToDevice, e.st));
+                const auto tl0 = clk::now();
                 ver.run(R);
+                S.ms_launch_v += ms(tl0, clk::now());
                 int a = 0;
                 if (samp) {
                     sample_rows(c, ver.logits(0), ver.V.rs / 4, k, h_io + 30);
@@ -821,12 +842,12 @@ struct Spec {
                 const double tv = ms(t0, clk::now());
                 S.ms_verify += tv; ++S.rounds; ++S.width[R]; S.drafted += k; S.accepted += a;
                 cv[R] = 0.8 * cv[R] + 0.2 * tv;
-                if (c.mode == SPEC_AUTO) ratio_ema = 0.7 * ratio_ema + 0.3 * (kept * cplain / (t_draft + tv));
+                if (c.mode == SPEC_AUTO) ratio_ema = g_decay * ratio_ema + (1 - g_decay) * (kept * cplain / (t_draft + tv));
                 if (c.verbose) fprintf(stderr, "[R=%d a=%d %.1f+%.1f ms]", R, a, t_draft, tv);
             }
             if (c.mode == SPEC_AUTO && drafted) {  // macro gate: stop drafting when rounds do not beat plain steps
-                if (ratio_ema < 0.98) { plain_left = backoff; backoff = std::min(backoff * 2, 256); ratio_ema = 1.0; }
-                else if (ratio_ema > 1.05) backoff = 8;
+                if (ratio_ema < g_lo) { plain_left = backoff; backoff = std::min(backoff * 2, 256); ratio_ema = 1.0; }
+                else if (ratio_ema > 1.05) backoff = g_backoff;
             }
         }
         S.emitted += emitted;
@@ -1024,7 +1045,7 @@ int stest_main(const char* model, int argc, char** argv) {
 
 // ================================================================================================ evaluation
 // seval: the ninfer-all DSpark eval prompts (orinfer/tools/ninfer_all/spec_eval.sh) through one loaded engine.
-//   orinfer M seval [--prompts essay,code,facts] [--modes greedy,t1] [--configs off,auto,1,3] [--n 256] [--effort 0.9]
+//   orinfer M seval [--prompts essay,code,facts] [--modes greedy,t1] [--configs off,auto,1,3] [--n 256] [--effort 0.0]
 // t1 = temperature 1, top-k 0, top-p 1, seed 1 (as the ninfer-all table). Greedy runs are compared token for token
 // with the `off` run of the same prompt (plain decode steps).
 static std::vector<std::string> split(const std::string& l) { std::vector<std::string> v; size_t p = 0; while (p <= l.size()) { size_t q = l.find(',', p); if (q == std::string::npos) q = l.size(); if (q > p) v.push_back(l.substr(p, q - p)); p = q + 1; } return v; }
@@ -1040,7 +1061,8 @@ int seval_main(const char* model, int argc, char** argv) {
     const auto modes = split(arg(argc, argv, "--modes", "greedy,t1"));
     const auto cfgs = split(arg(argc, argv, "--configs", "off,auto,1,3"));
     const int n_gen = atoi(arg(argc, argv, "--n", "256"));
-    const std::string effort = arg(argc, argv, "--effort", "0.9");
+    // effort 0.0 = what ninfer-all's CLI renders for its default (reasoning_effort "none"), as in its DSpark table
+    const std::string effort = arg(argc, argv, "--effort", "0.0");
     const char* dpath = arg(argc, argv, "--drafter", "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf");
     const char* tag = arg(argc, argv, "--tag", "");
     const bool show = flag(argc, argv, "--show");
@@ -1081,8 +1103,10 @@ int seval_main(const char* model, int argc, char** argv) {
                        ids.size() / s, ids.size(), st.rounds, st.rounds ? (double) verified / st.rounds : 0.0,
                        st.drafted ? (double) st.accepted / st.drafted : 0.0, st.plain, st.wasted_drafts);
                 for (int r = 2; r <= vr::RMAX; ++r) printf(" %d", st.width[r]);
-                printf("  ms/round draft %.1f verify %.1f | plain %.1f ms/step  %s\n", st.rounds + st.wasted_drafts ? st.ms_draft / (st.rounds + st.wasted_drafts) : 0.0,
-                       st.rounds ? st.ms_verify / st.rounds : 0.0, st.plain ? st.ms_plain / st.plain : 0.0, same.c_str());
+                const int nd = st.rounds + st.wasted_drafts;
+                printf("  ms/round draft %.1f verify %.1f (launch cpu %.2f + %.2f) | plain %.1f ms/step  %s\n", nd ? st.ms_draft / nd : 0.0,
+                       st.rounds ? st.ms_verify / st.rounds : 0.0, nd ? st.ms_launch_d / nd : 0.0, st.rounds ? st.ms_launch_v / st.rounds : 0.0,
+                       st.plain ? st.ms_plain / st.plain : 0.0, same.c_str());
                 fflush(stdout);
                 if (show) { std::string t; for (int x : ids) t += fe::piece(x); fprintf(stderr, "---- %s %s %s\n%s\n", pid.c_str(), md.c_str(), cf.c_str(), t.c_str()); }
             }

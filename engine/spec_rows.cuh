@@ -552,6 +552,24 @@ __global__ void __launch_bounds__(NW * 32) k_vr_mvf(F f, int rows, int seg1, int
     }
 }
 
+// k_mvf with one warp per row of the call (block = R warps, same weight tile per warp, decode's tile_dotf)
+template <class F, int K, int RPW>
+__global__ void __launch_bounds__(RMAX * 32) k_vr_mvf_w(F f, int rows, int seg1, int seg2, const float* a0, const float* a1,
+                                                       const float* a2, float* y, long rs) {
+    const int r = threadIdx.x >> 5;
+    const int row0 = blockIdx.x * RPW;
+    if (row0 >= rows) return;
+    const float* a = rsh(row0 < seg1 ? a0 : (row0 < seg2 ? a1 : a2), (long) r * rs);
+    mv::Tile<F, RPW> t;
+    mv::tile_load<F, K, RPW>(f, row0, t);
+    float out[RPW];
+    mv::tile_dotf<F, K, RPW>(f, t, a, out);
+    const int lane = threadIdx.x & 31;
+    float* yr = rsh(y, (long) r * rs);
+#pragma unroll
+    for (int i = 0; i < RPW; ++i) if (lane == i) yr[row0 + i] = out[i];
+}
+
 // attention input projection (k_mv_seg) for R rows
 template <class F, int NW, int NR>
 __device__ __forceinline__ void vr_seg_rows(const F& f, int lb, int rows, const int8_t* a, float* __restrict__ y, long rs, int R) {
@@ -934,9 +952,42 @@ __global__ void __launch_bounds__(32) k_vr_kv(VP V, AttnL a) {
     }
 }
 
-// decode k_attn per row (grid (HKV, NSPLIT, R)); the current key / value come from the cache (k_vr_kv)
-__global__ void __launch_bounds__(128) k_vr_attn(VP V, AttnL a) {
-    const int kvh = blockIdx.x, sp = blockIdx.y, r = blockIdx.z;
+// the last split of kv head kvh for one row: merge the splits with the zero sink, gate, quantize
+__device__ __forceinline__ void vr_attn_merge(const Scr& s, int kvh) {
+    const int lane = threadIdx.x & 31, d = threadIdx.x;
+#pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        const int hh = kvh * 3 + h, i = hh * HD + d;
+        float M = 0.f;
+        float mp[NSPLIT];
+#pragma unroll
+        for (int p = 0; p < NSPLIT; ++p) { mp[p] = __ldcg(s.part + ((size_t) p * H + hh) * PART); M = fmaxf(M, mp[p]); }
+        float L = __expf(-M), A = 0.f;
+#pragma unroll
+        for (int p = 0; p < NSPLIT; ++p) {
+            if (mp[p] > -INFINITY) {
+                const float* pp = s.part + ((size_t) p * H + hh) * PART;
+                const float f = __expf(mp[p] - M);
+                L += __ldcg(pp + 1) * f; A += __ldcg(pp + 2 + d) * f;
+            }
+        }
+        const float g = s.proj[CAT_G + i];
+        const float o = A / L / (1.f + __expf(-g));
+        const float amax = warp_max(fabsf(o));
+        const float dq = amax / 127.f;
+        const int q = amax == 0.f ? 0 : (int) roundf(o / dq);
+        const float sum = warp_sum((float) q);
+        s.actO[i] = (int8_t) q;
+        if (lane == 0) reinterpret_cast<half2*>(s.actO + QD)[i / 32] = __floats2half2_rn(dq, dq * sum);
+    }
+}
+
+
+// decode k_attn for row r of the call; the current key / value come from the cache (k_vr_kv). MERGE: the last split
+// merges here (one row per block); else the caller merges (all rows in one block)
+template <bool MERGE>
+__device__ __forceinline__ void vr_attn_row(const VP& V, const AttnL& a, int r) {
+    const int kvh = blockIdx.x, sp = blockIdx.y;
     const Scr s = rowS(V, r);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int pos = *V.b.pos + r;
@@ -1035,6 +1086,7 @@ __global__ void __launch_bounds__(128) k_vr_attn(VP V, AttnL a) {
         if (d == 0) { out[0] = M; out[1] = L; }
         out[2 + d] = A;
     }
+    if constexpr (!MERGE) { __syncthreads(); return; }
     __shared__ int last;
     __threadfence();
     __syncthreads();
@@ -1042,32 +1094,23 @@ __global__ void __launch_bounds__(128) k_vr_attn(VP V, AttnL a) {
     __syncthreads();
     if (!last) return;
     __threadfence();
-#pragma unroll
-    for (int h = 0; h < 3; ++h) {
-        const int hh = kvh * 3 + h, i = hh * HD + d;
-        float M = 0.f;
-        float mp[NSPLIT];
-#pragma unroll
-        for (int p = 0; p < NSPLIT; ++p) { mp[p] = __ldcg(s.part + ((size_t) p * H + hh) * PART); M = fmaxf(M, mp[p]); }
-        float L = __expf(-M), A = 0.f;
-#pragma unroll
-        for (int p = 0; p < NSPLIT; ++p) {
-            if (mp[p] > -INFINITY) {
-                const float* pp = s.part + ((size_t) p * H + hh) * PART;
-                const float f = __expf(mp[p] - M);
-                L += __ldcg(pp + 1) * f; A += __ldcg(pp + 2 + d) * f;
-            }
-        }
-        const float g = s.proj[CAT_G + i];
-        const float o = A / L / (1.f + __expf(-g));
-        const float amax = warp_max(fabsf(o));
-        const float dq = amax / 127.f;
-        const int q = amax == 0.f ? 0 : (int) roundf(o / dq);
-        const float sum = warp_sum((float) q);
-        s.actO[i] = (int8_t) q;
-        if (lane == 0) reinterpret_cast<half2*>(s.actO + QD)[i / 32] = __floats2half2_rn(dq, dq * sum);
-    }
+    vr_attn_merge(s, kvh);
     if (threadIdx.x == 0) s.ticket[4 + kvh] = 0;
+}
+
+__global__ void __launch_bounds__(128) k_vr_attn(VP V, AttnL a) { vr_attn_row<true>(V, a, blockIdx.z); }  // grid (HKV, NSPLIT, R)
+// all rows of the call in one block per (kv head, split): later rows find the keys in L1. grid (HKV, NSPLIT)
+__global__ void __launch_bounds__(128) k_vr_attn_m(VP V, AttnL a) {
+    for (int r = 0; r < V.R; ++r) vr_attn_row<false>(V, a, r);
+    __shared__ int lastm;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) lastm = atomicAdd(V.b.ticket + 4 + blockIdx.x, 1) == NSPLIT - 1;
+    __syncthreads();
+    if (!lastm) return;
+    __threadfence();
+    for (int r = 0; r < V.R; ++r) vr_attn_merge(rowS(V, r), blockIdx.x);
+    if (threadIdx.x == 0) V.b.ticket[4 + blockIdx.x] = 0;
 }
 
 // ------------------------------------------------------------------------------------------ head, argmax, commit

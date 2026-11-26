@@ -700,9 +700,32 @@ struct Server {
     }
 
     // ------------------------------------------------------------------------- stdin reader
+    // one protocol line from fd 0, read in large blocks: std::getline on a stdio-synced std::cin goes through
+    // getc() per character, ~0.6 s for one 8 MB base64 image
+    static bool read_line(std::string& line) {
+        static std::string buf;
+        static size_t pos = 0;
+        line.clear();
+        while (true) {
+            const size_t nl = buf.find('\n', pos);
+            if (nl != std::string::npos) {
+                line.append(buf, pos, nl - pos);
+                pos = nl + 1;
+                return true;
+            }
+            line.append(buf, pos, std::string::npos);
+            buf.clear(); pos = 0;
+            char tmp[1 << 16];
+            ssize_t n = read(0, tmp, sizeof tmp);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return !line.empty();
+            buf.assign(tmp, (size_t) n);
+        }
+    }
+
     void reader() {
         std::string line;
-        while (std::getline(std::cin, line)) {
+        while (read_line(line)) {
             if (line.empty()) continue;
             Value v;
             std::string err;

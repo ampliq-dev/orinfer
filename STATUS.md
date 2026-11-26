@@ -1,15 +1,144 @@
-# STATUS — orinfer-scratch (from-scratch track)
+# STATUS — orinfer `main`
 
-Updated 2026-11-26, leg 6. Branch `scratch`, local commits only.
+Updated 2026-11-26. Branch `main` (worktree `/data/orinfer-main`), local commits only, no remotes.
+`README.md` is the newcomer guide. This file holds the state, the measured numbers and what is open.
+Tags: **[M]** measured on this box on `main`, **[I]** inferred, **[B]** measured on a source branch before the merge.
 
-This leg:
-1. Second weights file `Inkling-2-Mini-UD-IQ4_XS.gguf` (NVFP4 experts): works in decode, few-row and prefill. It is
-   verified against llama.cpp and the FP64 reference.
-2. Prefill chunks and few-row calls run as cached CUDA graphs, with the position read from device memory.
-   Few-row calls (≤ 8 rows) use the decode arithmetic: q8_1 activations and dp4a.
-3. Prefill tuning (deeper expert-GEMM pipeline, batched glue): **not started**.
+`main` = `scratch` (38dcc29, the engine) + `vision` (47844d1, image input) + `serve` (090ddc1, the server), plus:
+- images through the server;
+- either weights file in the server (default UD-IQ4_XS);
+- the service and scripts pointing at this worktree;
+- verification tooling for both files.
 
-## Vision (image input) — merged from branch `vision`
+The three source worktrees are untouched.
+
+## State in one paragraph
+
+Everything from the three branches works on both weights files:
+- the text CLI, the image CLI and the engine regression checks;
+- the server, including images through the OpenAI and Anthropic endpoints and the web chat.
+
+Status of this section's checks:
+- **Done:** the merge, image serving, the web UI and the LAN tests.
+- **In progress:** the merge verification batch (check.sh, S5, vision verify, engine serve checks) and the speed
+  runs. Results are filled in below as they land.
+
+## Merge notes (how the conflicts were resolved)
+
+1. **Image rows in graph-captured chunks.**
+   - The problem:
+     - `vision` passed the image embeddings through `Pre::emb`, a pointer set per `prefill()` call and indexed by
+       prompt-global row (`-1-id`);
+     - on `scratch`, a chunk is a cached CUDA graph that bakes `Pre P` (a kernel argument) at capture time;
+     - merged naively, a graph captured on a text chunk would hold `emb = nullptr`, and one captured on an image
+       chunk would hold a pointer that is later freed or grown.
+   - The fix:
+     - `P.emb` is now one fixed device buffer of `tmax × E` floats, allocated once in `alloc_prefill`;
+     - `prefill()` takes **host** embeddings. Per chunk, it gathers that chunk's image rows into the buffer and
+       renumbers the chunk's ids to index it (`-1-j`, j = image row within the chunk);
+     - whether a position is an image row is decided on the device from the ids (the unchanged 4-line branch in
+       `k_pf_glue_a`). One cached graph per (T, logit rows) therefore serves text, image and mixed chunks;
+     - `prefill_seq(mm::Seq)` wraps it.
+   - Checked with the new mode `orinfer M graphcheck` (below).
+2. **`prefill()` signature.** It combines scratch's device-side position (`k_setpos` at the start) with vision's
+   optional embeddings argument. Callers that pass only ids are unchanged. The `serve` branch's
+   `eng.prefill(ids, T, c0, T, nullptr)` works as is: `prefill_chunk` now sets `s.pos` itself, and the server
+   always passes the absolute start position.
+3. **`Pre` struct.** Scratch's `dpos` / `pos0()` plus vision's `emb`.
+4. **`tools/check.sh`.**
+   - Scratch's version (FILE=ud, `gpu-run model`) is kept.
+   - Vision's overridable output dir is folded in. The default output moved to `/data/orinfer-main-ref/{ad,ud}`,
+     so runs on `main` do not overwrite scratch's outputs.
+   - The reference dirs are unchanged.
+5. **`tools/bench_all.sh`, `tools/prof_dec.sh`.** They had `cd /data/orinfer-scratch` hard-coded. As copied to
+   `main`, they would have benchmarked **scratch's binary**. They now `cd` to their own repo.
+6. **`.gitignore`, `Makefile`.** Both changes were kept. New Makefile targets: `make vref`, `make lltmpl`.
+7. **STATUS.** This file is new. The scratch status and the vision status follow below, lightly edited.
+   `serve/README.md` stays the serve handoff, updated.
+
+**Engine bugs found during the merge:** none beyond item 1. That one is a merge hazard, not a bug in either branch.
+
+## Images through the server (new on `main`)
+
+- **Engine (`engine/serve.cuh`).**
+  - Segment format: `{"image": {"data": base64, "sha256": hex, "max_tokens": n}}`.
+  - Layout: computed from the image header (`vis::probe_bytes`, stb_image's info call) and the size policy. Nothing
+    is decoded until the image is needed.
+  - Keys: every image row gets a key in the engine's position record `kv`: `-1 - (iid*8192 + row)`, with `iid`
+    assigned per (hash, token cap, encoder). The existing prefix-reuse code (live state, prompt checkpoints,
+    decode checkpoints) therefore compares image spans by hash without any change.
+  - Embedding cache: LRU in host memory, bounded by `--image-cache-mb` (default 512), same key. An image is encoded
+    only when some of its rows lie after the reuse point **and** it is not cached.
+  - Encoding happens before the state is touched, so a bad image leaves the live state and checkpoints intact.
+  - Mixed chunks go through `prefill_seq`.
+  - `--image-max-mpix` (50) refuses huge images from the header, before decoding.
+  - Events carry a `vision` object; `status` reports the cache; `reset {"images": true}` clears it.
+- **Server (`serve/chat.py`, `serve/server.py`).**
+  - Input: OpenAI `image_url` / `input_image` parts with `data:` URLs, and Anthropic `image` blocks with base64
+    sources, also inside `tool_result`.
+  - Rendering: the real chat template renders an image part as `<|content_image|><|unused_200054|><|end_message|>`,
+    and the prompt is split at the placeholder. This is llama-server's `--mmproj` layout.
+  - The server computes the SHA-256.
+  - Remote `http(s)` URLs get **400 `remote_image_url_disabled`**. Fetching can be enabled with
+    `"allow_remote_images": true` (implemented; not exercised against the internet).
+  - Clear 400s for:
+    - bad base64;
+    - bytes that are not an image;
+    - more than 20 MB or more than 50 MP;
+    - a placeholder injected in the text;
+    - images in assistant messages;
+    - context overflow (the message counts the image tokens).
+  - Usage and timings:
+    - `usage.prompt_tokens` includes image tokens; `prompt_tokens_details.image_tokens` gives them separately;
+    - `timings` adds `images`, `image_tokens`, `images_encoded`, `images_cached`, `images_in_reused_prefix` and
+      `encode_ms`.
+  - Body limit: 64 MB (was 32).
+- **Weights.** `serve/orinfer.json` has `"weights": "ud" | "ad"`, plus a `models` map and the `--weights` flag. The
+  default `ud` was chosen by the merging agent, not the owner: faster decode, and the publisher's own expert
+  weights. The README says so.
+- **Web chat (`serve/web/index.html`).**
+  - Images attach by file picker, paste or drag-and-drop, with a drop overlay. Pending images show as removable
+    chips with the estimated token cost.
+  - Messages show thumbnails, and a lightbox opens the full image.
+  - Full images live in IndexedDB (localStorage holds only 256-px thumbnails; it is too small for photos).
+  - Edit restores a message's images. Deleting a chat deletes its images.
+  - The stats line shows the image tokens and the encode time, or "(cached)".
+  - No external assets.
+- **Service.** `serve/orinfer.service` and `serve/bin/*` point at `/data/orinfer-main`. They are installed to
+  `/etc/systemd/system/` and `/home/user/tools/`. Port 8080, all interfaces, no API key.
+
+## Verified on `main`
+
+### Images inside graph-captured chunks [M]
+
+Command: `orinfer M graphcheck --tokens two/seq.i32 --emb two/emb.f32 --prefill 64`. The prompt is the vision "two
+images" case: 343 positions, 316 image rows, chunks of 64 (3 mixed, 3 all-image). Logits were compared over all
+343 rows.
+
+| Run | UD | AD |
+|---|---|---|
+| image prompt, graphs captured on it, vs eager | identical (max diff 0) | identical |
+| image prompt again on cached graphs | identical | identical |
+| text prompt (same length), fresh graphs, vs eager | identical | identical |
+| image prompt on graphs **captured by the text prompt** | identical | identical |
+| text prompt on graphs **captured by the image prompt** | identical | identical |
+
+Within one prompt, the T = 64 graph captured on the first (mixed) chunk is also reused by the all-image chunks.
+
+### Server API tests, mock engine [M]
+
+`serve/tests/test_server.py`: **32/32 pass**, both locally and on the Jetson. That is 27 before, minus the old
+image-rejection test, plus one image-overflow test and 5 image tests. The image tests cover data URLs, string URLs,
+`input_image`, Anthropic blocks and tool results, the cache and reuse counters, streaming usage, and every error
+path. `check_template.py`: 10/10 conversations token-identical to llama.cpp.
+
+# Handover: branch `vision` (image input)
+
+The text below is the vision branch's status as handed over. Its numbers were measured on that branch with the
+AD file (**[B]**). Re-verification on `main`, on both files, is in "Verified on `main`" above. Its subsection
+"For the serve merge" is done: see "Images through the server" above.
+
+## Vision (image input)
 
 Tags: **[M]** measured on this box, **[I]** inferred. Reference files: `/data/orinfer-vision-ref/`
 (test images in `img/`, reference runs in `verify/`, `server/`, `chat_*`, FP64 rows in `nat/`).
@@ -152,13 +281,13 @@ S2 (1,100 tokens, chunks of 512): KLD 1.251e-3, top-1 99.00 %, NLL +0.155 %, gre
 
 ### Missing / next
 
-- No per-image cache: a server re-rendering history must keep `vis::Image` rows itself (or re-encode).
+- ~~No per-image cache~~: done on `main` in the server engine (embedding cache keyed by image hash; see the top).
 - The encoder is not CUDA-graph captured and not overlapped with prefill (encode, then prefill, serially).
   Overlapping the encode of image k+1 with the prefill of earlier positions is possible [I], not done.
 - Native attention is a straightforward FA2 (64 × 64 tiles, 4 warps); not profiled for its share of the
   2.04 s. The FP64 check stops at 992 tokens (numpy memory); at 4,032 only the llama.cpp comparison exists.
 - `--raw` does not take images; no WebP (stb_image has none; llama.cpp needs ffmpeg for it).
-- `tools/check.sh` still calls bare `flock -s` internally (pre-existing; run it under `gpu-run model`).
+- ~~`tools/check.sh` calls bare `flock`~~: on `main` it uses `gpu-run model` (scratch's version).
 
 ### For the serve merge
 
@@ -185,6 +314,16 @@ The server can call these directly (all in the `orinfer` binary today; `Engine` 
 - `mm::Seq` can also be built by hand: `add_tokens(ids)`, `add_embeddings(rows, n)`.
 - Not thread-safe: one encode at a time, on the caller's thread; the encode is synchronous on its own stream.
 
+
+# Handover: branch `scratch` (engine), leg 6
+
+The text below is the scratch track's status as handed over (2026-11-26, leg 6), lightly edited. Its numbers were
+measured on `scratch` (**[B]**). The leg-6 work was:
+1. the second weights file `Inkling-2-Mini-UD-IQ4_XS.gguf` (NVFP4 experts) in decode, few-row and prefill, verified
+   against llama.cpp and the FP64 reference;
+2. prefill chunks and few-row calls as cached CUDA graphs, with the position read from device memory; few-row
+   calls (≤ 8 rows) use the decode arithmetic, q8_1 activations and dp4a;
+3. prefill tuning: **not started**.
 
 ## Shared-machine rules (changed this leg)
 
@@ -434,19 +573,10 @@ Lowering it needs faster expert GEMMs for small T (item 3 below), not launch wor
     path's f16 copies, so a 1-row result is close to, but not bit-identical with, the same row inside a multi-row
     call. That matters for speculative verify. Fixing it means having the chunk path quantize from f32.
 
-## For the serve merge
+## For the serve merge (done)
 
-Function signatures the CLI and front end use are unchanged:
-- `Engine(path, ctx, dump)`, `load_model`, `prefill(toks, n, pos0, chunk, lg)`, `step(eager)`, `reset()`, `capture()`;
-- `frontend.cpp` untouched.
-
-Behaviour changes:
-- **`prefill_chunk(T, pos0, tl_first)`** still exists. It now writes `pos0` into `s.pos` (`k_setpos`) and runs the
-  chunk as a graph, so `s.pos == pos0 + T` afterwards. Previously only `prefill()` updated `s.pos`.
-- **New:** `run_chunk(T, tl_first)` (position from `s.pos`), `rows_call(R)`, `enqueue_chunk()`.
-- **`Model::head`** and `Layer::{gu, dn, ctrl_down, ctrl_gf}` are now `WQ` (format-tagged). `Layer::cat` is still the
-  Q8_0 plane block, but projections go through `Layer::seg[]`.
-- **Locks:** `bench --lock` must no longer be used (see the rules above).
+`main` merged it; see "Merge notes" at the top. The behaviour change that mattered: `prefill_chunk(T, pos0,
+tl_first)` writes `pos0` into `s.pos` itself, and chunks are graphs keyed by (T, logit rows).
 
 ## Next
 

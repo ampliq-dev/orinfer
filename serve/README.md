@@ -3,9 +3,12 @@
 The orinfer engine runs as one resident process that loads Inkling-2-Mini once. A small Python server
 (standard library plus jinja2) sits in front of it and exposes:
 
-- the OpenAI API: chat completions and completions;
-- the Anthropic Messages API;
-- a web chat at `/` and a status page at `/status`.
+- the OpenAI API: chat completions (with image input) and completions;
+- the Anthropic Messages API (with image input);
+- a web chat at `/` (with image attach) and a status page at `/status`.
+
+It runs either weights file. The choice is `"weights"` in `serve/orinfer.json`, either `"ud"` (default) or
+`"ad"`. The engine binary is `/data/orinfer-main/build/orinfer` (branch `main`).
 
 Requests run one at a time, in arrival order. The server follows the serving model of the Strata project
 (engine behind a line protocol, mock engine, systemd unit, on/off/status scripts). All the code is new.
@@ -38,8 +41,8 @@ sudo systemctl enable --now orinfer     # undo: sudo systemctl disable --now ori
 You can also run it in the foreground without systemd:
 
 ```bash
-/data/venv/bin/python /data/orinfer-serve/serve/server.py --config /data/orinfer-serve/serve/orinfer.json
-#   options: --port N  --host ADDR  --api-key KEY
+/data/venv/bin/python /data/orinfer-main/serve/server.py --config /data/orinfer-main/serve/orinfer.json
+#   options: --port N  --host ADDR  --api-key KEY  --weights ud|ad
 ```
 
 To reinstall the unit and scripts after changing them, run `serve/install.sh`. It leaves the service stopped and
@@ -141,20 +144,44 @@ Anthropic SDKs use `base_url="http://192.168.0.84:8080"`; the SDK appends `/v1/m
   - Streaming sends each call as one complete delta, not argument fragments.
 - **Context overflow.** If the prompt does not fit the context (`--ctx`, 32768 by default), the server returns
   **400** with `code: "context_length_exceeded"`; it never truncates. `max_tokens` is capped at the space left.
-- **Images.** Image parts (`image_url`, Anthropic `image`) get a 400 with a clear message: this engine build
-  has no vision path. The engine protocol already carries the prompt as an ordered list of segments, so an
-  image segment can be added later.
+- **Images.** OpenAI accepts `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` parts, the URL
+  as a plain string, and `input_image` parts. Anthropic accepts `{"type": "image", "source": {"type": "base64",
+  "media_type": ..., "data": ...}}` blocks, also inside `tool_result`. Images are allowed in user and tool messages;
+  anywhere else the template refuses them (400).
+  - Formats: whatever stb_image decodes (PNG, JPEG, BMP, GIF first frame, TGA, PSD, HDR, PNM); no WebP. Alpha is dropped.
+  - Cost: one token per 40 × 40 pixels. An image above 4,096 tokens (`image_max_tokens`) is downscaled, keeping its
+    aspect ratio, with the same policy as llama-server. OpenAI `"detail": "low"` caps the image at 256 tokens
+    (`low_detail_tokens`).
+  - Remote `http(s)` image URLs get **400 `remote_image_url_disabled`**, with a message that says to send a `data:`
+    URL. `"allow_remote_images": true` makes the server fetch them (15 s timeout, size limit applies).
+  - Other errors are 400 with a message:
+    - invalid base64 (`invalid_image`);
+    - bytes that are not an image (`cannot decode image`);
+    - more than `max_image_mb` (20 MB, `image_too_large`);
+    - more than `image_max_mpix` megapixels (50; checked from the header, before decoding);
+    - a prompt over the context (`context_length_exceeded`; the message counts the image tokens).
+  - The request body limit is `max_body_mb` (64 MB, 413 above). Every turn re-sends the images of earlier turns.
+  - **Embedding cache.** The engine keeps image embeddings in host memory: LRU, `image_cache_mb` (512 MB), keyed by
+    the image's SHA-256 plus the encoding settings (token cap, encoder). An image that is cached is not encoded again.
+  - **Prefix reuse across image turns.** Each image position has a key derived from the image hash, so a reused
+    prefix that covers an image needs neither embeddings nor an encode: turn 2 of a chat about an image prefills
+    only the new text.
+  - Usage and timings:
+    - `usage.prompt_tokens` includes image tokens; `usage.prompt_tokens_details.image_tokens` gives them separately;
+    - `timings` adds `images`, `image_tokens`, `images_encoded`, `images_cached`, `images_in_reused_prefix` and
+      `encode_ms`;
+    - `prompt_ms` includes the encode time; `prompt_per_second` excludes it.
 - **Queue and cancel.** One generation at a time, FIFO, at most `max_queue` waiting (above that: 429).
   - A client that disconnects, streaming or not, cancels its generation within about 0.3 s.
   - A client that leaves while queued is removed from the queue.
   - Streaming responses send SSE comments (or Anthropic `ping` events) while queued.
-- **Usage.** `usage` with `prompt_tokens_details.cached_tokens` (prefix reuse) and
+- **Usage.** `usage` with `prompt_tokens_details.cached_tokens` (prefix reuse), `prompt_tokens_details.image_tokens` and
   `completion_tokens_details.reasoning_tokens`, plus a llama.cpp-style `timings` object: `prompt_n`,
   `prompt_ms`, `prompt_per_second`, `predicted_n`, `predicted_per_second`, `cache_n`, `cache_source`, `ttft_ms`.
 - **Errors** use OpenAI shape (`{"error": {"message", "type", "code", "param"}}`) or Anthropic shape
   (`{"type": "error", "error": {...}}`) by endpoint.
   - Malformed JSON, wrong types, unknown roles and bad parameters get 400.
-  - An unknown path gets 404, a missing key 401, an oversized body (>32 MB) 413.
+  - An unknown path gets 404, a missing key 401, an oversized body (> `max_body_mb`, 64 MB) 413.
   - While the model loads, requests get 503.
 - **Engine crash.** The server answers 500 for the request in flight and restarts the engine after 5 s.
   `/health` reports `loaded: false` until the engine is ready again.
@@ -226,9 +253,20 @@ prefilled.
 
 | Field | Meaning |
 |---|---|
-| `engine` | engine binary (`build/orinfer`) |
-| `model` | GGUF path |
+| `engine` | engine binary (`/data/orinfer-main/build/orinfer`) |
+| `weights` | `"ud"` (default: `Inkling-2-Mini-UD-IQ4_XS.gguf`, the publisher's NVFP4 experts, faster decode) or `"ad"` (`Inkling-2-Mini-AD-Q4_K.gguf`); a key of `models` |
+| `models` | weights name -> GGUF path |
+| `model` | GGUF path, used only when `weights` is null |
 | `engine_args` | extra engine arguments: `--ctx N` context (default 32768), `--ckpts N` prompt checkpoints (4), `--snap-every N` decode checkpoint interval (256, 0 = off) |
+| `mmproj` | vision projector; null = `mmproj-Inkling-2-Mini-Q8_0.gguf` next to the model, `"none"` = images off |
+| `vision_encoder` | `native` (CUDA tower in the engine, default) or `mtmd` (llama.cpp's libmtmd, bit-identical to llama-server, slower) |
+| `image_max_tokens` | per-image token cap (0 = the model's 4096); larger images are downscaled |
+| `image_cache_mb` | engine image-embedding cache (512) |
+| `image_max_mpix` | refuse images above this many megapixels (50) |
+| `max_image_mb` | per image after base64 decoding (20) |
+| `allow_remote_images` | fetch `http(s)` image URLs (false: 400) |
+| `low_detail_tokens` | token cap for OpenAI `"detail": "low"` (256) |
+| `max_body_mb` | request body limit (64) |
 | `engine_cmd` | full argv override (the tests use it to run `mock_engine.py`) |
 | `chat_template` | Jinja template file |
 | `model_name` | id reported by `/v1/models` and in responses |
@@ -249,9 +287,10 @@ prefilled.
 | `serve/engine.py` | engine process client |
 | `serve/chat.py` | template rendering, request normalization, output parser (reasoning / content / tool calls / stop sequences) |
 | `serve/mock_engine.py` | scripted engine with the same protocol (no GPU) |
-| `serve/web/` | web chat (`index.html`), status page, icon: no external resources |
+| `serve/web/` | web chat (`index.html`: image attach by picker / paste / drag-and-drop, thumbnails, images kept in IndexedDB), status page, icon: no external resources |
 | `serve/orinfer.json`, `serve/orinfer.service`, `serve/bin/`, `serve/install.sh` | config, unit, scripts, installer |
-| `serve/tests/test_server.py` | 27 API tests against the mock engine |
+| `serve/tests/test_server.py` | 32 API tests against the mock engine (6 for images) |
+| `serve/tests/engine_vision_check.py` | images on the real engine: layout and greedy parity with the vision CLI, image prefix reuse vs cold, cached vs fresh embeddings, image across a chunk boundary |
 | `serve/tests/e2e_real.py` | end-to-end checks against the real engine |
 | `serve/tests/engine_reuse_check.py` | prefix-reuse correctness vs cold runs |
 | `serve/tests/bench_ttft.py` | time to first token, reused vs cold |
@@ -263,13 +302,15 @@ Tests:
 python3 serve/tests/test_server.py                                         # mock engine, anywhere (~20 s)
 /data/venv/bin/python serve/tests/check_template.py                     # needs build/lltmpl, see the header
 /data/locks/gpu-run model /data/venv/bin/python serve/tests/e2e_real.py
-/data/locks/gpu-run model /data/venv/bin/python serve/tests/engine_reuse_check.py --long
+/data/locks/gpu-run model /data/venv/bin/python serve/tests/engine_reuse_check.py --long [--file ud|ad]
+/data/locks/gpu-run model /data/venv/bin/python serve/tests/engine_vision_check.py [--file ud|ad]   # after tools/vision/verify_all.sh
 /data/locks/gpu-run bench /data/venv/bin/python serve/tests/bench_ttft.py
 ```
 
 ## Engine protocol (`orinfer <model> serve`)
 
-Start it as `orinfer MODEL.gguf serve [--ctx 32768] [--ckpts 4] [--snap-every 256]`.
+Start it as `orinfer MODEL.gguf serve [--ctx 32768] [--ckpts 4] [--snap-every 256] [--mmproj F|none] [--vision-encoder native|mtmd]
+[--image-max-tokens N] [--image-cache-mb N] [--image-max-mpix N]`.
 It reads one JSON object per line on stdin and writes one per line on stdout. All logging goes to stderr: fd 1
 is re-pointed at stderr at startup, so stray prints cannot corrupt the protocol.
 
@@ -277,25 +318,37 @@ Requests:
 
 | op | fields | answer |
 |---|---|---|
-| `generate` | `id`, `input`: ordered segments `[{"ids":[..]}, {"text":".."}]` (image segments are rejected for now), `max_tokens`, `temperature` (0 = greedy on the GPU), `top_k`, `top_p`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `stop_ids`, `ignore_eos`, `cache` (default true; false = cold prefill), `checkpoint` (default true), `logits_out` + `logits_n` (debug: dump f32 logits of the first n sampled positions) | `prefill`, then `tok`*, then `done` (or `error`) |
+| `generate` | `id`, `input`: ordered segments `[{"ids":[..]}, {"text":".."}, {"image":{"data":BASE64,"sha256":HEX,"max_tokens":N}}]`, `max_tokens`, `temperature` (0 = greedy on the GPU), `top_k`, `top_p`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `stop_ids`, `ignore_eos`, `cache` (default true; false = cold prefill), `checkpoint` (default true), `logits_out` + `logits_n` (debug: dump f32 logits of the first n sampled positions) | `prefill`, then `tok`*, then `done` (or `error`) |
 | `cancel` | `id` (empty = the current one) | the generation ends with `done` reason `cancel`. Checked between tokens and between 2048-token prefill chunks; a queued id is dropped |
-| `tokenize` | `rid`, `input` or `text` | `{"ev":"tokens","rid","ids"}`, answered at once even during a generation |
+| `tokenize` | `rid`, `input` or `text` | `{"ev":"tokens","rid","ids","image_tokens"}`, answered at once even during a generation; image positions come back as negative keys (layout from the image header, no encode) |
 | `detokenize` | `rid`, `ids` | `{"ev":"text","rid","text"}` |
-| `status` | `rid` | `{"ev":"status","busy","current","gen_tokens","pos","ctx","queued","served","gpu_free_mib","gpu_total_mib"}` |
-| `reset` | – | drops the live state and all checkpoints |
+| `status` | `rid` | `{"ev":"status","busy","current","gen_tokens","pos","ctx","queued","served","gpu_free_mib","gpu_total_mib","vision","image_cache"}` |
+| `reset` | `images` (optional, true = also clear the image-embedding cache) | drops the live state and all checkpoints |
 | `quit` | – | `bye`, exit (EOF on stdin does the same) |
 
 Events:
 
-- `ready`: once loaded. Fields: `ctx`, `vocab`, `load_s`, `eog`, `pid`, `prefill_chunk`.
+- `ready`: once loaded. Fields: `ctx`, `vocab`, `load_s`, `eog`, `pid`, `prefill_chunk`, `vision`, `image_max_tokens`,
+  `image_cache_mib`, `image_max_mpix`.
 - `prefill`: fields `id`, `prompt_tokens`, `reused`, `source` (`cold` | `live` | `prompt_ckpt` | `decode_ckpt`),
-  `swa_restored`, `prefill_s`.
+  `swa_restored`, `prefill_s` (includes image encoding), `vision` (`images`, `image_tokens`, `images_encoded`,
+  `images_cached`, `images_in_reused_prefix`, `encode_s`).
 - `tok`: one per sampled token. Fields `id`, `t` (token id), `s` (text completed by this token, always whole
   UTF-8 characters), `sp` (control token), `final` (the EOG token, not fed back).
 - `done`: fields `id`, `reason` (`stop` = EOG or a `stop_ids` token, `length`, `context`, `cancel`),
   `prompt_tokens`, `reused`, `source`, `prefilled`, `gen_tokens`, `prefill_s`, `decode_s`, `prefill_tps`,
-  `decode_tps`, `pos`, `seed`.
+  `decode_tps`, `pos`, `seed`, `vision`. `prefill_tps` excludes image encoding.
 - `error`: fields `id` or `rid`, `code` (`bad_request`, `context_overflow`, `bad_json`), `msg`.
 
 Text segments are tokenized like llama-server tokenizes a rendered chat prompt: special tokens are parsed
 (`add_special` is on; this vocab adds no BOS). Stop strings are handled in the server, so a stop can span tokens.
+
+**Image segments.** An image becomes `rows` consecutive positions; their input embeddings come from the vision
+tower and are used raw, without the token-embedding norm. The server renders the chat template with each image
+part as `<|content_image|><|unused_200054|><|end_message|>`, then splits the prompt at the placeholder.
+`chat.prompt_segments` does this, and it matches llama-server's `--mmproj` layout. For prefix reuse, row `r` of an
+image is recorded as the key `-1 - (iid * 8192 + r)`, where `iid` is assigned once per (SHA-256, token cap,
+encoder). Two prompts that agree up to and through an image therefore share that prefix. The engine computes the
+layout from the image header only. It encodes only when some rows of the image lie after the reuse point and the
+embeddings are not in the cache. The encode happens before the engine state is touched, so a bad image leaves
+the state intact.

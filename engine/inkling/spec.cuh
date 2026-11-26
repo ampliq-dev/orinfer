@@ -1,8 +1,8 @@
-// spec.cuh — speculative decoding, host side. Included by orinfer.cu inside its anonymous namespace, after
-// struct Engine (uses Engine, Visit, with_fmt, the format masks). Kernels: spec_rows.cuh (verify), drafter.cuh.
+// spec.cuh — speculative decoding, host side. Included by ink_engine.cu inside its anonymous namespace, after
+// struct Engine (uses Engine, Visit, with_fmt, the format masks). Kernels: ink_verify.cuh (verify), drafter.cuh.
 // Draft sources: the DSpark drafter (drafter.cuh, Drafter below) and lookup drafting from the context (lookup.h).
 #pragma once
-#include "lookup.h"   // (orinfer.cu includes it first, at global scope)
+#include "../core/lookup.h"   // (ink_engine.cu includes it first, at global scope)
 
 // ================================================================================================ verify rows
 // fn(integral_constant<int, NR>) with NR >= R rows compiled in (2, 4 or 8)
@@ -30,7 +30,7 @@ struct Verify {
     int vr_xmin = getenv("ORINFER_VR_XMIN") ? atoi(getenv("ORINFER_VR_XMIN")) : 1536;
     int vr_gu_nw = getenv("ORINFER_VR_GU_NW") ? atoi(getenv("ORINFER_VR_GU_NW")) : 4;  // 4 / 8: small-block gate_up; 16: the decode block shape
     // calls of at least this many rows use the expert kernels that loop over each expert's rows PR at a time
-    // (spec_rows_wide.cuh) instead of NR-wide register tiles; ORINFER_VR_LOOP_PR = 2 or 4
+    // (ink_verify_wide.cuh) instead of NR-wide register tiles; ORINFER_VR_LOOP_PR = 2 or 4
     int vr_loop = getenv("ORINFER_VR_LOOP") ? atoi(getenv("ORINFER_VR_LOOP")) : 5;
     int vr_loop_pr = getenv("ORINFER_VR_LOOP_PR") ? atoi(getenv("ORINFER_VR_LOOP_PR")) : 2;
 
@@ -1515,7 +1515,7 @@ int sgen_main(const char* model, int argc, char** argv) {
     eng.capture();
     Spec sp(eng, dpath, gctx, model, drafter2_arg(argc, argv));
     if (!flag(argc, argv, "--no-calib")) sp.calibrate();
-    auto toks = fe::tokenize(raw ? prompt : fe::chat_turn(prompt, true, system, effort), true);
+    auto toks = fe::tokenize(raw ? prompt : ink::chat_turn(prompt, true, system, effort), true);
     const int n = (int) toks.size();
     auto t0 = std::chrono::steady_clock::now();
     sp.prefill(toks.data(), n, 0);
@@ -1615,7 +1615,7 @@ int stest_main(const char* model, int argc, char** argv) {
     const bool raw = flag(argc, argv, "--raw"), qflat = flag(argc, argv, "--qflat");
     const bool slk = std::string(arg(argc, argv, "--src", "dspark")) == "lookup";
     const int lrank = atoi(arg(argc, argv, "--rank", "2"));
-    auto toks = fe::tokenize(raw ? prompt : fe::chat_turn(prompt, true, "", "0.9"), true);
+    auto toks = fe::tokenize(raw ? prompt : ink::chat_turn(prompt, true, "", "0.9"), true);
     const int n = (int) toks.size();
     sp.prefill(toks.data(), n, 0);
     // snapshot of the state after the prompt
@@ -1778,7 +1778,7 @@ int seval_main(const char* model, int argc, char** argv) {
     if (!flag(argc, argv, "--no-calib")) sp.calibrate();
     int fails = 0, runs = 0, rfails = 0, rruns = 0;
     for (const auto& pid : prompts) {
-        const auto toks = fe::tokenize(fe::chat_turn(eval_text(pid), true, "", effort), true);
+        const auto toks = fe::tokenize(ink::chat_turn(eval_text(pid), true, "", effort), true);
         const int n = (int) toks.size();
         for (const auto& md : modes) {
             std::vector<int> ref;

@@ -1,4 +1,4 @@
-// spec_log.cuh — per-position drafter log for offline gate design (tools/spec_sim.py). Included by orinfer.cu after
+// spec_log.cuh — per-position drafter log for offline gate design (tools/spec_sim.py). Included by ink_engine.cu after
 // spec.cuh, inside the same namespace.
 //
 //   orinfer M slog [--prompts code,essay,@edit,...] [--n 256] [--effort 0.0] [--ctx 4096] [--out DIR] [--tag T]
@@ -64,7 +64,7 @@ int slog_main(const char* model, int argc, char** argv) {
     int* d2 = dalloc<int>(ds::KMAX); float* c2 = dalloc<float>(ds::KMAX);
     int mism = 0;
     for (const auto& pid : prompts) {
-        const auto toks = fe::tokenize(fe::chat_turn(eval_text(pid), true, "", effort), true);
+        const auto toks = fe::tokenize(ink::chat_turn(eval_text(pid), true, "", effort), true);
         const int n = (int) toks.size();
         eng.reset(); sp.reset_gate();
         sp.prefill(toks.data(), n, 0);

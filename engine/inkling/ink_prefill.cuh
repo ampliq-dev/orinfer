@@ -1,4 +1,4 @@
-// prefill.cuh — multi-token (chunk) path for Inkling-2-Mini on sm_87.
+// ink_prefill.cuh — multi-token (chunk) path for Inkling-2-Mini on sm_87.
 //
 // Weight GEMMs run on the f16 tensor cores (mma.m16n8k16, f32 accumulate): each block dequantizes a
 // 128-row x 64-k tile of GGUF blocks (Q8_0 / Q4_K / Q5_0, bit-exact codes, f16 products) into shared
@@ -6,11 +6,11 @@
 // Experts: tokens are grouped per expert on the device (deterministic order), the grouped GEMMs gather
 // their activation rows; gate_up applies SiTU in the epilogue, down writes per-(token, slot) rows that a
 // combine kernel sums in fixed slot order.
-// Per-token glue runs one 768-thread block per token (helpers from kernels.cuh). Short convolutions read
+// Per-token glue runs one 768-thread block per token (helpers from ink_kernels.cuh). Short convolutions read
 // earlier tokens of the chunk from the raw-input buffers and older ones from the conv ring; the ring is
 // updated (last 3 positions) by k_ring after every reader of that part has run.
 #pragma once
-#include "kernels.cuh"
+#include "ink_kernels.cuh"
 
 namespace ink {
 namespace pf {
@@ -20,7 +20,7 @@ constexpr int GT_ = 256;                                 // GEMM threads (8 warp
 // token-tile width of a GEMM launch (template BN_ of k_gemm: 16, 32, 64 or 128); BN above is the default
 constexpr size_t gemm_smem(int bn) { return 2 * (BM + bn) * LDS * sizeof(half); }
 constexpr size_t GEMM_SMEM = gemm_smem(BN);
-enum { FMT_Q8 = F_Q8_0, FMT_Q4K = F_Q4_K, FMT_Q50 = F_Q5_0 };  // GEMM formats are the device formats (model.h Fmt)
+enum { FMT_Q8 = F_Q8_0, FMT_Q4K = F_Q4_K, FMT_Q50 = F_Q5_0 };  // GEMM formats are the device formats (ink_model.h Fmt)
 enum { EPI_F32 = 0, EPI_SITU = 1, EPI_SOFTCAP = 2 };
 
 struct GemmP {

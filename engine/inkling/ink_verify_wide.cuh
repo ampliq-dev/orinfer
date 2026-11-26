@@ -1,4 +1,4 @@
-// spec_rows_wide.cuh — expert kernels of the verify rows for wide calls (5..8 rows). Included after spec_rows.cuh.
+// ink_verify_wide.cuh — expert kernels of the verify rows for wide calls (5..8 rows). Included after ink_verify.cuh.
 //
 // k_vr_gu2 / k_vr_dn keep NR accumulators per union entry (NR = the call's row template: 2, 4 or 8), so an 8-row call
 // pays 8-wide register tiles and predicated dots for every expert, although most experts of the union are used by

@@ -4,7 +4,7 @@
 A slog file holds the prompt and, for every generated position, the pending token, the DSpark drafter's 7 drafts with
 their confidences and second choices. Greedy output does not depend on the gate, so any gate policy can be replayed
 exactly from one log: accepted drafts = drafts equal to the logged continuation. Round costs come from the fixed cost
-table (engine/spec_costs.h). Prints simulated tok/s, tokens per round and source shares per policy, and the
+table (engine/inkling/spec_costs.h). Prints simulated tok/s, tokens per round and source shares per policy, and the
 candidate-tree statistics (second choice at the first rejected position).
 
   python3 tools/spec_sim.py LOGDIR [--file UD|AD] [--policy dspark,lookup,both,...] [--tree]
@@ -17,7 +17,7 @@ DEPTHS = [0, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768]
 
 
 def load_costs(fname):
-    src = open(os.path.join(REPO, "engine/spec_costs.h")).read()
+    src = open(os.path.join(REPO, "engine/inkling/spec_costs.h")).read()
     i = src.index('"%s"' % fname)
     nums = re.findall(r"\{([\d., ]+)\}", src[i:i + 4000])
     rows = [[float(x) for x in n.split(",")] for n in nums if n.strip() and n.strip() != "0"]
@@ -33,7 +33,7 @@ def at(y, pos):
 
 
 def load_calib():
-    src = open(os.path.join(REPO, "engine/spec_calib.h")).read()
+    src = open(os.path.join(REPO, "engine/inkling/spec_calib.h")).read()
     body = src[src.index("kCalPrior"):]
     pairs = [(float(a), float(b)) for a, b in re.findall(r"\{(\d+), (\d+)\}", body)]
     return [pairs[0:10], pairs[10:20]]
@@ -65,7 +65,7 @@ def read_slog(path, df2=False):
 
 # ------------------------------------------------------------------------------------------------ lookup proposer
 class Lookup:
-    """Latest earlier occurrence of the sequence's suffix; continuation as the draft (mirrors engine/lookup.h)."""
+    """Latest earlier occurrence of the sequence's suffix; continuation as the draft (mirrors engine/core/lookup.h)."""
     def __init__(self, ng=3, maxcand=16, mcap=64):
         self.ng, self.maxcand, self.mcap = ng, maxcand, mcap
         self.h = []; self.idx = defaultdict(list)

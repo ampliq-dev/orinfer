@@ -16,9 +16,9 @@
 //   Here the bias is evaluated only on the top NC candidates of base_i (the w2 rows of the whole vocabulary are
 //   102 MB per step); that changes which tokens are proposed, never the verified output.
 #pragma once
-#include "kernels.cuh"
-#include "spec_rows.cuh"
-#include "gguf.h"
+#include "ink_kernels.cuh"
+#include "ink_verify.cuh"
+#include "../core/gguf.h"
 #include <type_traits>
 
 namespace ink {

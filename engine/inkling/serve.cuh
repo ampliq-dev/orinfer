@@ -4,7 +4,7 @@
 // as JSON lines on stdout. All logging goes to stderr (fd 1 is re-pointed at stderr at startup, so stray
 // printf()s from the engine cannot corrupt the protocol). The protocol is documented in serve/README.md.
 //
-// Included by orinfer.cu after the Engine definition (same translation unit, so Engine stays internal), and after
+// Included by ink_engine.cu after the Engine definition (same translation unit, so Engine stays internal), and after
 // vision.h / mm.h.
 //
 // Prefix reuse. The engine records the token at every position whose state is valid (`kv`). The model's
@@ -37,7 +37,7 @@
 // Embeddings live in a bounded LRU cache in host memory with the same key; an image is encoded only when some
 // of its rows lie after the reuse point and it is not in the cache.
 #pragma once
-#include "serve_json.h"
+#include "../core/serve_json.h"
 
 #include <atomic>
 #include <cerrno>

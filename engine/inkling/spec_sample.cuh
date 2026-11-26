@@ -14,7 +14,7 @@
 // rejection draw from the residual max(0, p_i - q_i) / (1 - sum min(p_i, q_i)); after k acceptances draw the bonus
 // token from p_k. The committed tokens are then distributed exactly as sampling p step by step.
 #pragma once
-#include "kernels.cuh"
+#include "ink_kernels.cuh"
 
 namespace ink {
 namespace smp {

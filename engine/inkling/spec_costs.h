@@ -8,7 +8,7 @@
 // after a real prefill; 65536 and 131072 by Spec::fill_depth (a 32768-position prefill replicated: same bytes read; the
 // 131072 column from a separate run, `tools/scal_deep.sh` with DEPTHS=131072).
 // Branch core (merge of develop and deep, 2026-11-27): verify R = 5..8 re-measured, because the merged binary runs
-// develop's row-loop expert kernels for calls of >= 5 rows (spec_rows_wide.cuh) with deep's attention; columns 0 ... 65536
+// develop's row-loop expert kernels for calls of >= 5 rows (ink_verify_wide.cuh) with deep's attention; columns 0 ... 65536
 // by `tools/scal_deep.sh` (DFlash2 attached; logs /data/orinfer-core-ref/scal_*), 131072 = deep's 131072 value plus
 // the mean change at 16384 / 32768 / 65536 (the expert kernels do not depend on depth; inferred, not measured). The other
 // rows (plain, draft, verify 1..4: kernels the merge did not change) are deep's; the merged binary reproduces them

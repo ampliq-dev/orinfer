@@ -1,6 +1,6 @@
-// spec_rows.cuh — multi-row verify path (R <= 8 consecutive tokens of one sequence) for speculative decoding.
+// ink_verify.cuh — multi-row verify path (R <= 8 consecutive tokens of one sequence) for speculative decoding.
 //
-// Every row is computed with exactly the decode kernels' arithmetic (kernels.cuh): the same q8_1 activations
+// Every row is computed with exactly the decode kernels' arithmetic (ink_kernels.cuh): the same q8_1 activations
 // quantized from f32, the same mv.cuh tile loads and dp4a dots, the same reduction trees, the same glue code,
 // the same split attention. A weight tile is loaded once per call and dotted against each row's activation, so
 // a row's result is bit-identical to the decode step of the same token at the same position (tested by
@@ -15,7 +15,7 @@
 //   loaded once and dotted against every (row, slot) that picked it;
 // - s.pos is not advanced by the call (commit advances it by the number of accepted rows).
 #pragma once
-#include "kernels.cuh"
+#include "ink_kernels.cuh"
 
 namespace ink {
 namespace vr {

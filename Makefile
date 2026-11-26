@@ -1,26 +1,55 @@
-# build on the Jetson: make -j6   (under: flock -s /data/locks/gpu.lock make -j6)
+# build on the Jetson: /data/locks/gpu-run build make -j6
+# Layout (docs/core-layout.md): engine/core = model-independent, engine/inkling = the Inkling-2-Mini module,
+# engine/main.cu = the architecture seam. TOKENIZER selects the core::Tokenizer backend (engine/core/tokenizer.h):
+# llama = libllama of /data/llama.cpp (today's default; the native backend of branch `tokenizer` is to replace it).
 NVCC = /usr/local/cuda/bin/nvcc
 NVFLAGS = -O3 -arch=sm_87 -std=c++17 -lineinfo
 B = build
+TOKENIZER ?= llama
+CORE_H = engine/core/*.h engine/core/*.cuh
+INK_H = engine/inkling/*.h engine/inkling/*.cuh
 
 all: $(B)/orinfer $(B)/mvbench
 
-$(B)/%.o: engine/%.cu engine/*.cuh engine/*.h | $(B)
+# ---------------------------------------------------------------- Inkling-2-Mini module (CUDA translation units)
+$(B)/inkling/%.o: engine/inkling/%.cu $(INK_H) $(CORE_H) | $(B)/inkling
+	$(NVCC) $(NVFLAGS) -c $< -o $@
+
+$(B)/main.o: engine/main.cu engine/core/arch.h | $(B)
 	$(NVCC) $(NVFLAGS) -c $< -o $@
 
 LLAMA = /data/llama.cpp
 LLINC = -I$(LLAMA)/include -I$(LLAMA)/ggml/include
-LLLIB = -L$(LLAMA)/build/bin -lmtmd -lllama -lggml -lggml-base -Xlinker -rpath -Xlinker $(LLAMA)/build/bin
+LLLIB = -L$(LLAMA)/build/bin -lllama -lggml -lggml-base -Xlinker -rpath -Xlinker $(LLAMA)/build/bin
 
-$(B)/frontend.o: engine/frontend.cpp engine/frontend.h | $(B)
+# ---------------------------------------------------------------- core host objects
+$(B)/core/frontend.o: engine/core/frontend.cpp engine/core/frontend.h engine/core/tokenizer.h | $(B)/core
+	g++ -O2 -std=c++17 -c $< -o $@
+
+ifeq ($(TOKENIZER),llama)
+TOK_O = $(B)/core/tok_llama.o
+TOK_LIB = $(LLLIB)
+$(B)/core/tok_llama.o: engine/core/tok_llama.cpp engine/core/tokenizer.h | $(B)/core
 	g++ -O2 -std=c++17 $(LLINC) -c $< -o $@
+else
+$(error TOKENIZER=$(TOKENIZER): only "llama" exists so far)
+endif
 
-# vision input: native tower (vision_enc.cu) or libmtmd (llama.cpp tools/mtmd, unmodified); stb_image from llama.cpp/vendor
-$(B)/vision.o: engine/vision.cpp engine/vision.h engine/vision_enc.h engine/mm.h engine/frontend.h | $(B)
+# vision input (Inkling): native tower (vision_enc.cu) or libmtmd (llama.cpp tools/mtmd, unmodified; it reuses the
+# llama tokenizer backend's vocab-only model); stb_image from llama.cpp/vendor
+$(B)/inkling/vision.o: engine/inkling/vision.cpp engine/inkling/vision.h engine/inkling/vision_enc.h engine/inkling/mm.h engine/core/frontend.h | $(B)/inkling
 	g++ -O2 -std=c++17 $(LLINC) -I$(LLAMA)/tools/mtmd -I$(LLAMA)/vendor/stb -c $< -o $@
 
-$(B)/orinfer: $(B)/orinfer.o $(B)/model.o $(B)/frontend.o $(B)/vision.o $(B)/vision_enc.o
-	$(NVCC) $(NVFLAGS) $^ -o $@ $(LLLIB)
+INK_O = $(B)/inkling/ink_engine.o $(B)/inkling/ink_model.o $(B)/inkling/vision.o $(B)/inkling/vision_enc.o
+INK_LIB = -L$(LLAMA)/build/bin -lmtmd
+
+$(B)/orinfer: $(B)/main.o $(INK_O) $(B)/core/frontend.o $(TOK_O)
+	$(NVCC) $(NVFLAGS) $^ -o $@ $(INK_LIB) $(TOK_LIB)
+
+# tokenizer check tool: the build's backend alone (build/tok_dump MODEL.gguf --file prompts.txt)
+$(B)/tok_dump: tools/tok_dump.cpp $(TOK_O)
+	g++ -O2 -std=c++17 -Iengine/core $^ -o $@ $(subst -Xlinker -rpath -Xlinker ,-Wl$(comma)-rpath$(comma),$(TOK_LIB))
+comma := ,
 
 # llama.cpp + libmtmd vision reference (tools/vision/verify.sh): make vref
 vref: tools/vref/vref
@@ -32,11 +61,13 @@ lltmpl: $(B)/lltmpl
 $(B)/lltmpl: serve/tools/lltmpl.cpp | $(B)
 	g++ -O2 -std=c++17 $(LLINC) -I$(LLAMA)/common -I$(LLAMA)/vendor $< -o $@ -L$(LLAMA)/build/bin -lllama-common -lllama -lggml -lggml-base -Wl,-rpath,$(LLAMA)/build/bin
 
-$(B)/mvbench: bench/mvbench.cu engine/mv.cuh | $(B)
-	$(NVCC) $(NVFLAGS) -Iengine $< -o $@
+$(B)/mvbench: bench/mvbench.cu engine/core/mv.cuh | $(B)
+	$(NVCC) $(NVFLAGS) -Iengine/core $< -o $@
 
-$(B):
-	mkdir -p $(B)
+$(B) $(B)/core $(B)/inkling:
+	mkdir -p $@
 
 clean:
 	rm -rf $(B)
+
+.PHONY: all clean vref lltmpl

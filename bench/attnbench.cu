@@ -3,8 +3,8 @@
 // the same bits as the per-row kernel (partials and the quantized output of every row) and times them.
 //   nvcc -O3 -arch=sm_87 -std=c++17 -Iengine bench/attnbench.cu -o build/attnbench
 //   build/attnbench DEPTH [swa 0|1] [reps]
-#include "kernels.cuh"
-#include "spec_rows.cuh"
+#include "inkling/ink_kernels.cuh"
+#include "inkling/ink_verify.cuh"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

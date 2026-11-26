@@ -1,4 +1,4 @@
-// model.h — Inkling-2-Mini constants, device weight structs, loader interface.
+// ink_model.h — Inkling-2-Mini constants, device weight structs, loader interface.
 #pragma once
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -6,9 +6,11 @@
 #include <cstdio>
 #include <cstdlib>
 
-#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "CUDA %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); exit(1); } } while (0)
+#include "../core/fmt.h"   // CK(), Fmt / F_*, WQ, plane_bytes, wq_rows, fmt_name (namespace core)
+
 
 namespace ink {
+using namespace core;   // the shared format names as ink::WQ, ink::F_Q8_0, ... (unchanged for the Inkling code)
 
 constexpr int E = 2304, H = 24, HKV = 8, HD = 128, QD = H * HD /*3072*/, KVD = HKV * HD /*1024*/;
 constexpr int NREL = 16, EXT = 1024, NSWA = 1024, NCONV = 4;
@@ -46,42 +48,6 @@ struct Q8M { int8_t* codes; half* scales; int rows; };           // Q8_0 planes
 struct Q4KM { uint8_t* qs; uint8_t* meta; };                      // Q4_K planes (expert bank)
 struct Q50M { uint8_t* qs; uint32_t* qh; half* d; };              // Q5_0 planes (expert bank)
 
-// device weight formats (planes: see mv.cuh). The GGUF type of each tensor picks one; blocks are moved, never
-// re-quantized. BF16 also holds F32 tensors whose values are exactly bf16 (checked at load).
-enum Fmt { F_NONE = -1, F_Q8_0 = 0, F_Q4_K, F_Q5_0, F_NVFP4, F_Q5_K, F_Q6_K, F_IQ4_XS, F_IQ4_NL, F_BF16 };
-const char* fmt_name(int f);
-// a matrix (or a row range of one) in some format: up to 4 plane pointers, already offset to its first row
-struct WQ {
-    int fmt = F_NONE;
-    const void* p[4] = {nullptr, nullptr, nullptr, nullptr};
-    int rows = 0;
-    const float* es = nullptr;  // per-expert output scale (NVFP4 experts) or nullptr
-};
-// plane sizes of an R x K matrix in a device format
-inline void plane_bytes(int fmt, size_t R, size_t K, size_t (&b)[4]) {
-    b[0] = b[1] = b[2] = b[3] = 0;
-    switch (fmt) {
-        case F_Q8_0: b[0] = R * K; b[1] = R * K / 32 * 2; break;
-        case F_Q4_K: b[0] = R * K / 2; b[1] = R * K / 256 * 16; break;
-        case F_Q5_0: b[0] = R * K / 2; b[1] = R * K / 32 * 4; b[2] = R * K / 32 * 2; break;
-        case F_NVFP4: b[0] = R * K / 2; b[1] = R * K / 16; break;
-        case F_Q5_K: b[0] = R * K / 2; b[1] = R * K / 32 * 4; b[2] = R * K / 256 * 16; break;
-        case F_Q6_K: b[0] = R * K / 2; b[1] = R * K / 4; b[2] = R * K / 16; b[3] = R * K / 256 * 2; break;
-        case F_IQ4_XS: b[0] = R * K / 2; b[1] = R * K / 256 * 8; break;
-        case F_IQ4_NL: b[0] = R * K / 2; b[1] = R * K / 32 * 2; break;
-        case F_BF16: b[0] = R * K * 2; break;
-        default: fprintf(stderr, "plane_bytes: bad format %d\n", fmt); exit(1);
-    }
-}
-
-// the same matrix starting at row r0 (all planes are row-major)
-inline WQ wq_rows(const WQ& w, size_t K, long r0) {
-    WQ o = w;
-    size_t b[4]; plane_bytes(w.fmt, 1, K, b);
-    for (int i = 0; i < 4; ++i) if (o.p[i]) o.p[i] = (const uint8_t*) o.p[i] + r0 * b[i];
-    o.rows = w.rows - (int) r0;
-    return o;
-}
 // one row segment of the concatenated attention input projection (cat_layout row space)
 struct CatSeg { int row0, rows, act; WQ w; };
 constexpr int MAX_SEG = 8;

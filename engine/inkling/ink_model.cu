@@ -1,11 +1,11 @@
-// model.cu — GGUF -> one cudaMalloc arena in the engine's layout.
+// ink_model.cu — GGUF -> one cudaMalloc arena in the engine's layout.
 //
 // The file is read with O_DIRECT (no page-cache copy) tensor by tensor into a pinned staging buffer,
 // copied to a device staging buffer and re-laid-out on the GPU into the arena. Both staging buffers are
 // freed after load, so the only resident copy of the weights is the arena. Quantized blocks are only
 // moved (planes / row order), never re-quantized.
-#include "gguf.h"
-#include "model.h"
+#include "../core/gguf.h"
+#include "ink_model.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -230,10 +230,6 @@ struct Arena {
 
 }  // namespace
 
-const char* fmt_name(int f) {
-    static const char* n[] = {"Q8_0", "Q4_K", "Q5_0", "NVFP4", "Q5_K", "Q6_K", "IQ4_XS", "IQ4_NL", "BF16"};
-    return f >= 0 && f <= F_BF16 ? n[f] : "none";
-}
 
 namespace {
 struct CatT { const char* name; int row0, rows, act; };

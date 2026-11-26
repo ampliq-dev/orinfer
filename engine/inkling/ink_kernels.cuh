@@ -1,12 +1,12 @@
-// kernels.cuh — decode (T=1) kernels for Inkling-2-Mini on sm_87.
+// ink_kernels.cuh — decode (T=1) kernels for Inkling-2-Mini on sm_87.
 //
 // "Glue" kernels are a single block of GT = 768 threads (24 warps); thread t owns elements t, t+768, t+1536
 // of a 2304-vector, so a warp owns whole 32-element q8_1 groups. Everything per-token that is not a weight
 // stream (depth mixing, norms, clips, short convolutions, loop controllers' elementwise part, quantization)
 // runs in these, chained by the matvec / attention / router kernels.
 #pragma once
-#include "model.h"
-#include "mv.cuh"
+#include "ink_model.h"
+#include "../core/mv.cuh"
 
 namespace ink {
 

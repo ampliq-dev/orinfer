@@ -4,7 +4,7 @@
 //   mtmd:             llama.cpp's libmtmd (beb9d49, unmodified) does decode, preprocessing and the tower.
 #include "vision.h"
 #include "vision_enc.h"
-#include "frontend.h"
+#include "../core/frontend.h"
 
 #include "llama.h"
 #include "mtmd.h"
@@ -222,7 +222,7 @@ bool init(const char* mmproj_path, const Options& opt) {
     cp.warmup = opt.warmup;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;  // the ViT attends over up to 16,385 rows
     if (opt.max_tokens > 0) cp.image_max_tokens = opt.max_tokens;
-    g_ctx = mtmd_init_from_file(mmproj_path, fe::model(), cp);
+    g_ctx = mtmd_init_from_file(mmproj_path, (const llama_model*) fe::model(), cp);   // the llama tokenizer backend's vocab-only model
     if (!g_ctx || !mtmd_support_vision(g_ctx)) { fprintf(stderr, "vision: cannot load %s\n", mmproj_path); return false; }
     return true;
 }

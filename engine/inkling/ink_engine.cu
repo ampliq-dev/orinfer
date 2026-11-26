@@ -1,20 +1,21 @@
-// orinfer.cu — Inkling-2-Mini decode engine for Jetson AGX Orin (sm_87). Token ids in, logits out.
+// ink_engine.cu — Inkling-2-Mini decode engine for Jetson AGX Orin (sm_87). Token ids in, logits out.
 //
 //   orinfer <model.gguf> run   --tokens f.i32 --n N [--dump dir] [--force dumpdir] [--logits out.f32] [--gen G] [--eager]
 //   orinfer <model.gguf> bench [--tg 128] [--depth D] [--reps 3] [--eager]
-#include "kernels.cuh"
-#include "prefill.cuh"
-#include "spec_rows.cuh"
-#include "spec_rows_wide.cuh"
+#include "ink_kernels.cuh"
+#include "ink_prefill.cuh"
+#include "ink_verify.cuh"
+#include "ink_verify_wide.cuh"
 #include "drafter.cuh"
 #include "spec_sample.cuh"
-#include "lookup.h"
+#include "../core/lookup.h"
 #include "dflash2.cuh"
-#include "frontend.h"
+#include "../core/frontend.h"
+#include "ink_chat.h"
 #include "mm.h"
 #include "vision.h"
 #include <iostream>
-#include "model.h"
+#include "ink_model.h"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -822,7 +823,9 @@ bool flag(int argc, char** argv, const char* k) {
 
 #include "serve.cuh"  // `serve` mode: resident engine behind serve/server.py
 
-int main(int argc, char** argv) {
+// the Inkling module's command line; engine/main.cu calls it for general.architecture "inkling2_loop"
+namespace ink {
+int cli_main(int argc, char** argv) {
     if (argc < 3) { fprintf(stderr, "usage: orinfer model.gguf run|bench ...\n"); return 1; }
     const char* model = argv[1];
     const std::string mode = argv[2];
@@ -975,7 +978,7 @@ int main(int argc, char** argv) {
         };
         if (mode == "gen") {
             if (raw && !pend_imgs.empty()) { fprintf(stderr, "--raw does not take --image\n"); return 1; }
-            turn(raw ? text_seq(prompt, true) : pend_imgs.empty() ? text_seq(fe::chat_turn(prompt, true, system, effort), true)
+            turn(raw ? text_seq(prompt, true) : pend_imgs.empty() ? text_seq(ink::chat_turn(prompt, true, system, effort), true)
                                                                   : image_turn(prompt, true, -1));
             return 0;
         }
@@ -990,7 +993,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (pend_imgs.empty()) {
-                std::string text = (pending >= 0 ? fe::piece(pending) : std::string()) + fe::chat_turn(line, first, system, effort);
+                std::string text = (pending >= 0 ? fe::piece(pending) : std::string()) + ink::chat_turn(line, first, system, effort);
                 pending = turn(text_seq(text, first));
             } else {
                 pending = turn(image_turn(line, first, pending));
@@ -1350,3 +1353,4 @@ int main(int argc, char** argv) {
     fprintf(stderr, "unknown mode\n");
     return 1;
 }
+}  // namespace ink

@@ -1,6 +1,6 @@
 // vision_enc.cu — see vision_enc.h. Own translation unit (nvcc), no dependency on llama.cpp.
 #include "vision_enc.h"
-#include "gguf.h"
+#include "../core/gguf.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

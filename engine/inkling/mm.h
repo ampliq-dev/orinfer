@@ -1,5 +1,5 @@
 // mm.h — a mixed prompt: token ids plus spans of precomputed input embeddings (image positions).
-// Header-only, no dependencies, so the engine (orinfer.cu) and the front ends can share it.
+// Header-only, no dependencies, so the engine (ink_engine.cu) and the front ends can share it.
 #pragma once
 #include <cstddef>
 #include <vector>

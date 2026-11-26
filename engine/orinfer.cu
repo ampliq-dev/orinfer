@@ -9,6 +9,7 @@
 #include "drafter.cuh"
 #include "spec_sample.cuh"
 #include "lookup.h"
+#include "dflash2.cuh"
 #include "frontend.h"
 #include "mm.h"
 #include "vision.h"

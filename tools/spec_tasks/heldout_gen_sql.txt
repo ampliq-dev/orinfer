@@ -1,0 +1,1 @@
+Write a SQL query that returns the five best-selling products of each month from a table sales(product_id, sold_at, quantity), and explain it.

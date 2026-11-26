@@ -59,7 +59,7 @@ int slog_main(const char* model, int argc, char** argv) {
     eng.alloc_prefill(ink::PF_TMAX, 1, false);
     eng.reset();
     eng.capture();
-    Spec sp(eng, dpath, ctx, model);
+    Spec sp(eng, dpath, ctx, model, drafter2_arg(argc, argv));   // --drafter2: log the DFlash2 drafts (no second choices)
     Drafter& dr = sp.dr;
     int* d2 = dalloc<int>(ds::KMAX); float* c2 = dalloc<float>(ds::KMAX);
     int mism = 0;
@@ -84,6 +84,9 @@ int slog_main(const char* model, int argc, char** argv) {
             CK(cudaStreamSynchronize(eng.st));
             int d[ds::KMAX]; float cf[ds::KMAX];
             for (int i = 0; i < ds::KMAX; ++i) { d[i] = dr.drafts()[i]; cf[i] = dr.conf(i); }
+            int dd[ds::KMAX], s2[ds::KMAX]; float sc[ds::KMAX];
+            if (sp.d2) { for (int i = 0; i < ds::KMAX; ++i) { dd[i] = d[i]; s2[i] = -1; sc[i] = 0.f; } }
+            else {
             // the Markov chain again, eagerly, with the second choice after every step (same kernels, same inputs)
             const ds::BP p = dr.bp(nullptr);
             ds::k_ds_jst<<<ds::NJ / 8, 256, 0, eng.st>>>(p, dr.jp, dr.jb, dr.frnn, dr.js);
@@ -94,11 +97,11 @@ int slog_main(const char* model, int argc, char** argv) {
                 ds::k_ds_step_b<<<64, 256, 0, eng.st>>>(mp, i);
                 slg::k_top2<<<1, 256, 0, eng.st>>>(mp, i, d2, c2);
             }
-            int dd[ds::KMAX], s2[ds::KMAX]; float sc[ds::KMAX];
             CK(cudaMemcpyAsync(dd, dr.d_draft, sizeof dd, cudaMemcpyDeviceToHost, eng.st));
             CK(cudaMemcpyAsync(s2, d2, sizeof s2, cudaMemcpyDeviceToHost, eng.st));
             CK(cudaMemcpyAsync(sc, c2, sizeof sc, cudaMemcpyDeviceToHost, eng.st));
             CK(cudaStreamSynchronize(eng.st));
+            }
             for (int i = 0; i < ds::KMAX; ++i) mism += dd[i] != d[i];
             fprintf(f, "S %d %d", pos, tok);
             for (int i = 0; i < ds::KMAX; ++i) fprintf(f, " %d", d[i]);

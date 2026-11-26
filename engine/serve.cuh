@@ -886,7 +886,7 @@ int serve_main(int argc, char** argv) {
     const std::string dpath = arg(argc, argv, "--drafter", "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf");
     if (access(dpath.c_str(), R_OK) != 0) { emit_error("", "load_failed", "drafter not found: " + dpath); return 1; }
     cudaMemGetInfo(&fr1, &frt);
-    Spec spec(eng, dpath.c_str(), ctx, model);
+    Spec spec(eng, dpath.c_str(), ctx, model, drafter2_arg(argc, argv));   // --drafter2 PATH: the DFlash2 drafter
     cudaMemGetInfo(&fr2, &frt);
     fprintf(stderr, "serve: speculative engine (drafter, its context cache for %d positions, feature ring, verify scratch, graphs) %.0f MiB\n",
             ctx, (fr1 - fr2) / 1048576.0);

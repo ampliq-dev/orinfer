@@ -349,6 +349,7 @@ int vbench_main(const char* model, int argc, char** argv) {
 // ================================================================================================ drafter
 // DSpark drafter (drafter.cuh): weights from the dspark GGUF (Q8_0 matrices split into code / scale planes, as
 // mv::FQ8), the target's token embedding and output head shared. One CUDA graph drafts KMAX tokens per round.
+#include "spec_dflash2.cuh"   // Drafter2: the DFlash2 drafter (attached to Drafter below)
 struct Drafter {
     Engine& e;
     ds::DLayer L[ds::NL];
@@ -492,7 +493,12 @@ struct Drafter {
     }
 
     // features of positions [b, b + n) (in the ring) into the drafter context; f_rnn = the last one's
+    // DFlash2 (spec_dflash2.cuh): when attached, drafting and context injection go to it; d_draft / qid / qp / h_out
+    // / cap point at its buffers, so Spec and the server use it unchanged
+    Drafter2* alt = nullptr;
+    void attach(Drafter2* a) { alt = a; a->use_head(hq, hd); d_draft = a->d_draft; qid = a->qid; qp = a->qp; h_out = a->h_out; cap = a->cap; }
     void inject(int b, int n) {
+        if (alt) { alt->inject(b, n); return; }
         cudaStream_t st = e.st;
         for (int c0 = 0; c0 < n; c0 += imax) {
             const int m = std::min(imax, n - c0);
@@ -561,6 +567,7 @@ struct Drafter {
         CK(cudaGetLastError());
     }
     void capture(int nk = ds::KMAX) {
+        if (alt) { alt->capture(nk); return; }
         if (g[nk]) return;
         cudaGraph_t gr;
         CK(cudaStreamBeginCapture(e.st, cudaStreamCaptureModeThreadLocal));
@@ -571,10 +578,11 @@ struct Drafter {
         CK(cudaGraphDestroy(gr));
     }
     // drafting temperature (0 = greedy argmax drafts)
-    void set_temp(float t) { const float it = t > 0.f ? 1.f / t : 0.f; CK(cudaMemcpy(d_itemp, &it, 4, cudaMemcpyHostToDevice)); }
+    void set_temp(float t) { if (alt) alt->set_temp(t); const float it = t > 0.f ? 1.f / t : 0.f; CK(cudaMemcpy(d_itemp, &it, 4, cudaMemcpyHostToDevice)); }
     // KMAX drafts for the block anchored at (anchor, pos0); results in h_out after the stream syncs.
     // h_in: pinned scratch [2 + KMAX]; u: KMAX uniforms for sampled drafting or nullptr
     void draft(int anchor, int pos0, int* h_in, const float* u = nullptr, int nk = ds::KMAX) {
+        if (alt) { alt->draft(anchor, pos0, h_in, u, nk); return; }
         h_in[0] = anchor; h_in[1] = pos0;
         if (u) memcpy(h_in + 2, u, ds::KMAX * 4);
         CK(cudaMemcpyAsync(d_anchor, h_in, 4, cudaMemcpyHostToDevice, e.st));
@@ -642,6 +650,7 @@ struct CostModel {
 };
 #include "spec_calib.h"
 #include "spec_lookup_calib.h"
+#include "spec_calib_df2.h"
 static const CostModel kCostTables[] = {
 #include "spec_costs.h"
 };
@@ -893,7 +902,7 @@ struct Spec {
         for (int i = 0; i < NBIN; ++i) {
             cal_n[i] = cal_ns[i] = 4.0; cal_a[i] = cal_as[i] = 4.0 * (i + 0.5) / NBIN;
             for (int t = 0; t < 2 && cal_w > 0; ++t) {
-                const double n = kCalPrior[t][i][0], a = kCalPrior[t][i][1];
+                const double n = (d2 ? kCalPriorDf2 : kCalPrior)[t][i][0], a = (d2 ? kCalPriorDf2 : kCalPrior)[t][i][1];
                 if (n < 4) continue;
                 const double w = std::min(n, cal_w);
                 (t ? cal_ns : cal_n)[i] = w; (t ? cal_as : cal_a)[i] = w * a / n;
@@ -903,11 +912,20 @@ struct Spec {
     // the fixed cost table of this weights file, if there is one
     void costs_for(const char* model_path) {
         const char* b = strrchr(model_path, '/'); b = b ? b + 1 : model_path;
+        if (d2) {  // the table measured with the DFlash2 drafter ("<file>+dflash2"), else the file's (DSpark draft costs)
+            const std::string n2 = std::string(b) + "+dflash2";
+            for (const auto& t : kCostTables) if (n2 == t.file) { cm = t; cm_fixed = true; return; }
+        }
         for (const auto& t : kCostTables) if (!strcmp(t.file, b)) { cm = t; cm_fixed = true; return; }
     }
     static float* ring_alloc() { return dalloc<float>((size_t) vr::NRING * vr::NTAP * E); }
-    Spec(Engine& eng, const char* drafter_path, int ctx, const char* model_path = nullptr)
-        : e(eng), feat(ring_alloc()), ver(eng, feat), dr(eng, drafter_path, feat, ctx) {
+    // drafter2_path: a DFlash2 GGUF (spec_dflash2.cuh) that drafts instead of DSpark (the DSpark drafter is still loaded
+    // for its 4-bit head copy, with a minimal context cache)
+    Drafter2* d2 = nullptr;
+    static int dspark_cap(int ctx, const char* d2p) { return d2p ? 2 * ds::B : ctx; }
+    Spec(Engine& eng, const char* drafter_path, int ctx, const char* model_path = nullptr, const char* drafter2_path = nullptr)
+        : e(eng), feat(ring_alloc()), ver(eng, feat), dr(eng, drafter_path, feat, dspark_cap(ctx, drafter2_path)) {
+        if (drafter2_path) { d2 = new Drafter2(eng, drafter2_path, feat, ctx); dr.attach(d2); }
         stage_f = dalloc<float>((size_t) PF_TMAX * E); stage_h = dalloc<half>((size_t) PF_TMAX * E);
         CK(cudaMallocHost(&h_io, 64 * 4));
         CK(cudaMallocHost(&h_u, 64 * 4));
@@ -1301,6 +1319,11 @@ struct Spec {
     }
 };
 
+// --drafter2 PATH | none: the DFlash2 drafter (spec_dflash2.cuh), default none
+static const char* drafter2_arg(int argc, char** argv) {
+    const char* p = arg(argc, argv, "--drafter2");
+    return p && strcmp(p, "none") ? p : nullptr;
+}
 // scal: the gate's cost table for this weights file (paste the printed line into spec_costs.inc). Under gpu-run bench.
 //   orinfer M scal [--text tokens.i32] [--depths D1,D2,...]   (default: the CM_DEPTH columns)
 int scal_main(const char* model, int argc, char** argv) {
@@ -1315,9 +1338,9 @@ int scal_main(const char* model, int argc, char** argv) {
     eng.alloc_prefill(ink::PF_TMAX, 1, false);
     eng.reset();
     eng.capture();
-    Spec sp(eng, arg(argc, argv, "--drafter", "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf"), dmax + 256, model);
+    Spec sp(eng, arg(argc, argv, "--drafter", "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf"), dmax + 256, model, drafter2_arg(argc, argv));
     const char* b = strrchr(model, '/');
-    sp.measure_costs(b ? b + 1 : model, text, depths);
+    sp.measure_costs((std::string(b ? b + 1 : model) + (sp.d2 ? "+dflash2" : "")).c_str(), text, depths);
     return 0;
 }
 
@@ -1345,7 +1368,7 @@ int sgen_main(const char* model, int argc, char** argv) {
     eng.alloc_prefill(ink::PF_TMAX, 1, false);
     eng.reset();
     eng.capture();
-    Spec sp(eng, dpath, gctx, model);
+    Spec sp(eng, dpath, gctx, model, drafter2_arg(argc, argv));
     if (!flag(argc, argv, "--no-calib")) sp.calibrate();
     auto toks = fe::tokenize(raw ? prompt : fe::chat_turn(prompt, true, system, effort), true);
     const int n = (int) toks.size();
@@ -1443,7 +1466,7 @@ int stest_main(const char* model, int argc, char** argv) {
     eng.alloc_prefill(ink::PF_TMAX, 1, false);
     eng.reset();
     eng.capture();
-    Spec sp(eng, dpath, 4096, model);
+    Spec sp(eng, dpath, 4096, model, drafter2_arg(argc, argv));
     const bool raw = flag(argc, argv, "--raw"), qflat = flag(argc, argv, "--qflat");
     const bool slk = std::string(arg(argc, argv, "--src", "dspark")) == "lookup";
     const int lrank = atoi(arg(argc, argv, "--rank", "2"));
@@ -1606,7 +1629,7 @@ int seval_main(const char* model, int argc, char** argv) {
     eng.alloc_prefill(ink::PF_TMAX, 1, false);
     eng.reset();
     eng.capture();
-    Spec sp(eng, dpath, sctx, model);
+    Spec sp(eng, dpath, sctx, model, drafter2_arg(argc, argv));
     if (!flag(argc, argv, "--no-calib")) sp.calibrate();
     int fails = 0, runs = 0, rfails = 0, rruns = 0;
     for (const auto& pid : prompts) {

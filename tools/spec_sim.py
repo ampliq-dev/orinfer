@@ -39,7 +39,13 @@ def load_calib():
     return [pairs[0:10], pairs[10:20]]
 
 
-def read_slog(path):
+def read_slog(path, df2=False):
+    """df2: the DSpark drafts / confidences replaced by the DFlash2 drafts of <path>.df2 (tools/dflash2_offline.py)"""
+    alt = {}
+    if df2:
+        for line in open(path + ".df2"):
+            f = line.split()
+            alt[int(f[1])] = ([int(x) for x in f[2:9]], [float(x) for x in f[9:16]])
     prompt, steps = [], []
     for line in open(path):
         f = line.split()
@@ -50,6 +56,9 @@ def read_slog(path):
             pos, tok = int(v[0]), int(v[1])
             d = [int(x) for x in v[2:9]]; c = [float(x) for x in v[9:16]]
             s2 = [int(x) for x in v[16:23]]; c2 = [float(x) for x in v[23:30]]
+            if df2:
+                if pos not in alt: break
+                d, c = alt[pos]
             steps.append((pos, tok, d, c, s2, c2))
     return prompt, steps
 
@@ -257,13 +266,35 @@ def main():
     ap.add_argument("--lstats", action="store_true", help="lookup acceptance by match-length bin (for the prior)")
     ap.add_argument("--lprior", default="", help="lookup prior JSON (--lstats output on held-out logs)")
     ap.add_argument("--wide-slope", type=float, default=0.0)
+    ap.add_argument("--df2", action="store_true", help="DFlash2 drafts (<slog>.df2) in place of DSpark's")
+    ap.add_argument("--calib-glob", default="", help="confidence calibration prior from these logs' drafts (with --df2: DFlash2's)")
+    ap.add_argument("--draft-add", type=float, default=0.0, help="ms added to the draft cost (another drafter)")
+    ap.add_argument("--ver", default="", help="verify costs R=1..8 at depth 0 (comma list), scaled with depth like the table")
     ap.add_argument("--set", default="", help="policy overrides k=v,k=v")
     a = ap.parse_args()
     costs = load_costs("Inkling-2-Mini-%s.gguf" % ("UD-IQ4_XS" if a.file == "UD" else "AD-Q4_K"))
     if a.wide_slope > 0:   # hypothetical verify costs beyond 4 rows: ver[4] + (R - 4) * slope (scaled with depth)
         for R in range(5, 9):
             costs["ver"][R] = [v4 + (R - 4) * a.wide_slope * v4 / costs["ver"][4][0] for v4 in costs["ver"][4]]
+    if a.draft_add: costs["draft"] = [x + a.draft_add for x in costs["draft"]]
+    if a.ver:
+        v = [float(x) for x in a.ver.split(",")]
+        for R in range(1, 9): costs["ver"][R] = [y * v[R - 1] / costs["ver"][R][0] for y in costs["ver"][R]]
     calib = load_calib()
+    if a.calib_glob:   # {observations, accepted} per confidence bin over every position (drafts up to the first rejection)
+        tot = [[0, 0] for _ in range(10)]
+        for fpath in sorted(glob.glob(os.path.join(a.logdir, a.calib_glob))):
+            _, st_ = read_slog(fpath, a.df2)
+            gen_ = [x[1] for x in st_]
+            for g_ in range(len(st_)):
+                d_, c_ = st_[g_][2], st_[g_][3]
+                for j in range(7):
+                    if g_ + 1 + j >= len(gen_): break
+                    b = min(9, max(0, int(c_[j] * 10))); ok = d_[j] == gen_[g_ + 1 + j]
+                    tot[b][0] += 1; tot[b][1] += ok
+                    if not ok: break
+        calib = [[tuple(x) for x in tot], calib[1]]
+        print("calibration prior", tot)
     pols = {
         "dspark": {"dspark": True},
         "lookup": {"dspark": False, "lookup": True},
@@ -301,7 +332,7 @@ def main():
             k, v = kv.split("="); pol[k] = float(v)
         sim = Sim(costs, calib, pol, lprior=lprior, ng=a.ng)
         for fpath in files:
-            prompt, steps = read_slog(fpath)
+            prompt, steps = read_slog(fpath, a.df2)
             col = [] if a.tree else None
             st = sim.run(prompt, steps, a.n, col)
             rounds = st["rounds_D"] + st["rounds_L"]

@@ -1,4 +1,4 @@
-# STATUS — orinfer `main`
+# STATUS — orinfer `main` / `develop`
 
 Updated 2026-11-26. Branch `main` (worktree `/data/orinfer-main`), local commits only, no remotes.
 `README.md` is the newcomer guide. This file holds the state, the measured numbers and what is open.
@@ -13,6 +13,54 @@ Tags: **[M]** measured on this box on `main`, **[I]** inferred, **[B]** measured
 - verification tooling for both files.
 
 The source worktrees are untouched.
+
+## Draft sources on `develop`: lookup drafting and the DFlash2 drafter (work in progress)
+
+Branch `develop` (worktree `/data/orinfer-develop`) = `main` + the work below. Logs, scripts and binaries of this
+work: `/data/orinfer-develop-ref/`. **[M]** = measured on `develop`, **[I]** = inferred.
+
+### What exists
+- **Lookup drafting** (`engine/lookup.h`, gate in `Spec::generate`): the draft is what followed the best earlier
+  occurrence of the sequence tail (prompt + generated tokens; image rows never match). Per round: verified without a
+  drafter pass when the first lookup token is near certain (match-length table M >= 0.95), otherwise the drafter drafts
+  and the gate picks drafter or lookup by expected tokens per ms (agreement tables A / D: the drafter's draft agrees
+  with the lookup draft up to that position / not). Tables per match-length bin, greedy and sampled, prior from
+  held-out prompts (`engine/spec_lookup_calib.h`), learned from every round's committed tokens, reset per request.
+  Sampling: a lookup draft is a point-mass proposal through the same accept / residual kernel (accept with p(d),
+  residual = p without d).
+- **DFlash2 drafter** (`engine/dflash2.cuh` kernels, `engine/spec_dflash2.cuh` host, `--drafter2 PATH`):
+  incoai/Inkling-2-Mini-DFlash2 (Apache-2.0, 990 MB BF16 safetensors, commit 4f9088e, SHA-256 of model.safetensors
+  217980ab…ee = the hub's LFS oid), converted to `/data/models/dflash2-Inkling-2-Mini-Q8_0.gguf` (538 MB) by
+  `/data/orinfer-develop-ref/conv_dflash2.sh` (llama.cpp's converter, unmodified files, three runtime patches in
+  `conv_wrap.py`: skip null token-id keys, target_layers unshifted [5, 23, 41, 48], vocabulary cut to the 200,058 real
+  tokens). Attached to the DSpark `Drafter` (which keeps its 4-bit head copy and a 16-position cache).
+- **Verify kernels for 5..8 rows** (`engine/spec_rows_wide.cuh`): expert kernels that loop over each expert's rows.
+- Tools: `orinfer M slog` (per-position drafter log), `tools/spec_sim.py` (gate replay on logs),
+  `tools/dflash2_offline.py` (float32 DFlash2 reference), `tools/llama_spec_acc.py`, task prompts `tools/spec_tasks/`
+  (edit, quote, json, summary + held-out set), `seval` configs `dspark` (drafter only) / `lookup` / `auto`, `@task`
+  prompts, `--drafter2`, `--k`; `stest --src lookup`.
+
+### Findings so far
+- llama.cpp beb9d49 cannot measure DFlash2 on Inkling: 0 of 375 drafts accepted [M], because its DFlash path feeds
+  the raw token-embedding rows; Inkling's input embedding includes its RMS norm (`model.llm.embed_norm`). With the norm
+  the float32 reference accepts 90 % of first drafts [M]; without it 0 % [M] (`DF2_RAW_EMBED=1`).
+- Offline acceptance, same positions (greedy continuation, every position, 7 drafts), DSpark (the engine's) vs DFlash2
+  (float32 reference) [M]: tokens per round at k = 3: code 3.03 / 3.53, essay 1.85 / 2.44, facts 2.58 / 2.98,
+  edit 3.58 / 3.84, quote 3.70 / 3.84, json 3.22 / 3.61, summary 2.52 / 3.08; conditional acceptance per position
+  over all seven prompts 0.83 0.77 0.75 0.75 0.67 0.67 0.66 / 0.90 0.87 0.86 0.87 0.87 0.86 0.87.
+- The engine's DFlash2 matches the reference: code 3.57 tokens/round at k = 3 (reference 3.53), essay 2.41 (2.44);
+  the same draft as the reference at position 1 in 98 % / 93 % of positions [M].
+- Wide verify does not pay: 5..8-row calls cost 72.6 / 83.0 / 94.4 / 104.2 ms [M] (were 78.2 / 88.4 / 99.3 / 108.7)
+  vs 53.2 for 4 rows, so even at 100 % acceptance 5 rows deliver fewer tokens per ms than 4. Expert gate_up costs
+  ~13-14 µs per (row, expert) pair and visit for 2, 4 and 8 rows alike (10.6 / 19.6 / 44 ms per call for 16 / 32 / 64
+  pairs) [M]: sharing a weight tile between rows buys little; the dp4a dot work per pair is the limit [I]. Shared-
+  memory staging (112 ms) and wider blocks did not help [M].
+- Lookup drafting on top of DSpark (UD, greedy, 512 tokens) [M]: edit 57.1 -> 60.1 tok/s, quote 59.9 -> 59.7,
+  json 54.3 -> 54.2, summary 46.1 -> 46.3. DSpark already copies from the context (95 % acceptance on edit / quote),
+  and rounds cannot be longer than 4 rows profitably, so lookup mostly saves drafter passes.
+- Candidate tree: the target's token at the first rejected position is the drafter's second choice in 20-28 % of
+  rejections (DSpark, every position, chains of 1-3 drafts) [M]; one extra row at the least confident position hits
+  in 5-7 % of rounds (+0.05-0.07 tokens per round) at +8.6..19 ms per round [M/I]: not worth building.
 
 ## State in one paragraph
 

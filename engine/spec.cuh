@@ -955,7 +955,9 @@ static void homog(const std::map<int, long>& a, long na, const std::map<int, lon
 }
 
 // stest: (1) kernel level, (2) end to end. See STATUS.md, "Sampling correctness".
-//   orinfer M stest -p PROMPT [--temp 1 --top-k 0 --top-p 1] [--n1 200000] [--seeds 1000] [--m 6] [--k 3]
+//   orinfer M stest -p PROMPT [--raw] [--temp 1 --top-k 0 --top-p 1] [--n1 200000] [--seeds 1000] [--m 6] [--k 3] [--qflat]
+// --raw: the prompt without chat format (a broad next-token distribution); --qflat: in (1) replace the drafter's q by
+// the uniform distribution over the 64 most likely tokens of p, so that rejections and residual draws dominate.
 int stest_main(const char* model, int argc, char** argv) {
     if (!fe::init(model)) { fprintf(stderr, "tokenizer load failed\n"); return 1; }
     SpecCfg c;
@@ -971,7 +973,8 @@ int stest_main(const char* model, int argc, char** argv) {
     eng.reset();
     eng.capture();
     Spec sp(eng, dpath, 4096);
-    auto toks = fe::tokenize(fe::chat_turn(prompt, true, "", "0.9"), true);
+    const bool raw = flag(argc, argv, "--raw"), qflat = flag(argc, argv, "--qflat");
+    auto toks = fe::tokenize(raw ? prompt : fe::chat_turn(prompt, true, "", "0.9"), true);
     const int n = (int) toks.size();
     sp.prefill(toks.data(), n, 0);
     // snapshot of the state after the prompt
@@ -1008,6 +1011,13 @@ int stest_main(const char* model, int argc, char** argv) {
         std::vector<float> l(VOCAB);
         CK(cudaMemcpy(l.data(), sp.ver.logits(0), VOCAB * 4, cudaMemcpyDeviceToHost));
         const auto p = host_dist(l.data(), c);
+        if (qflat) {
+            std::vector<int> ix(VOCAB); for (int i = 0; i < VOCAB; ++i) ix[i] = i;
+            std::partial_sort(ix.begin(), ix.begin() + 64, ix.end(), [&](int a, int b) { return p[a] > p[b]; });
+            for (int j = 0; j < 64; ++j) { qid[j] = ix[j]; qp[j] = 1.f / 64; }
+            CK(cudaMemcpy(sp.dr.qid, qid.data(), 64 * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(sp.dr.qp, qp.data(), 64 * 4, cudaMemcpyHostToDevice));
+        }
         double overlap = 0; for (int j = 0; j < 64; ++j) if (qid[j] >= 0) overlap += std::min((double) qp[j], p[qid[j]]);
         printf("(1) row-0 target vs draft distribution: sum min(p, q) = %.3f (the expected acceptance)\n", overlap);
         std::mt19937_64 g(11);
@@ -1028,6 +1038,8 @@ int stest_main(const char* model, int argc, char** argv) {
     }
     // (2) end to end: M tokens after the prompt, plain vs speculative (k drafts every round), `seeds` runs each
     std::vector<std::map<int, long>> hp(M), hs(M);
+    std::map<int, long> jp, js;   // joint of the first two tokens (hashed)
+    std::vector<int> seq(M);
     for (int mode = 0; mode < 2; ++mode) {
         SpecCfg cc = c; cc.mode = mode == 0 ? SPEC_OFF : SPEC_FIXED; cc.k = K;
         SpecStats st;
@@ -1035,11 +1047,13 @@ int stest_main(const char* model, int argc, char** argv) {
             restore();
             sp.seed(1000003ull * sd + 17 + mode * 7919ull);
             int pos = n, tok = sp.first_token(cc), j = 0;
-            sp.generate(tok, pos, M, cc, [&](int t) { (mode ? hs : hp)[j++][t]++; return true; }, st);
+            sp.generate(tok, pos, M, cc, [&](int t) { seq[j] = t; (mode ? hs : hp)[j++][t]++; return true; }, st);
+            if (M >= 2) (mode ? js : jp)[(int) (((unsigned) seq[0] * 2654435761u) ^ (unsigned) seq[1])]++;
         }
         if (mode) printf("(2) speculative: %d rounds, acceptance %.3f\n", st.rounds, st.drafted ? st.accepted / (double) st.drafted : 0.0);
     }
     for (int j = 0; j < M; ++j) { char w[64]; snprintf(w, sizeof w, "(2) position %d, plain vs speculative", j); homog(hp[j], seeds, hs[j], seeds, w); }
+    if (M >= 2) homog(jp, seeds, js, seeds, "(2) pair (position 0, 1), plain vs speculative");
     return 0;
 }
 

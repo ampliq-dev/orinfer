@@ -41,8 +41,11 @@ __global__ void k_relayout(const uint8_t* __restrict__ src, RelP P) {
         case F_Q6_K: bvals = 256; bbytes = 210; break;
         default: bvals = 32; bbytes = 128; break;  // BF16 from F32
     }
-    const int nb = K / bvals;
-    const long tot = P.nrows * nb;
+    // BF16 <- F32 is row-major in both: done over the flat values (K = 16 rows of GatedNorm gate_down are
+    // shorter than one 32-value group)
+    const bool flat = P.fmt == F_BF16;
+    const int nb = flat ? 1 : K / bvals;
+    const long tot = flat ? P.nrows * K / 32 : P.nrows * nb;
     for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < tot; i += (long) gridDim.x * blockDim.x) {
         const long dr = i / nb; const int b = (int) (i % nb);
         const uint8_t* s = src + i * bbytes;
@@ -80,7 +83,7 @@ __global__ void k_relayout(const uint8_t* __restrict__ src, RelP P) {
                 reinterpret_cast<uint16_t*>(P.p[3])[dr * nb + b] = rd16(s + 208);
             } break;
             default: {  // BF16 from F32, exactness counted
-                uint16_t* d = reinterpret_cast<uint16_t*>(P.p[0]) + dr * K + b * 32;
+                uint16_t* d = reinterpret_cast<uint16_t*>(P.p[0]) + i * 32;
                 int nbad = 0;
                 for (int j = 0; j < 32; ++j) {
                     const uint32_t u = (uint32_t) s[4 * j] | ((uint32_t) s[4 * j + 1] << 8) | ((uint32_t) s[4 * j + 2] << 16) | ((uint32_t) s[4 * j + 3] << 24);
@@ -377,7 +380,10 @@ void load_model(const char* path, Model& m, uint64_t mask, bool globals, int ver
         }
         CK(cudaMemset(d_bad, 0, 4));
         const size_t rowb = gguf::type_bytes(t.type, r.K);
-        const long slice = (long) std::max<size_t>(1, ld.cap / rowb);
+        const long slice = (long) std::max<size_t>(32, ld.cap / rowb / 32 * 32);
+        if ((r.w.fmt == F_BF16 ? (r.rows * r.K) % 32 : r.K % (r.w.fmt == F_Q5_0 ? 32 : 256)) != 0) {
+            fprintf(stderr, "%s: K %d does not fit the block size of %s\n", r.name.c_str(), r.K, fmt_name(r.w.fmt)); exit(1);
+        }
         RelP R{};
         R.fmt = r.w.fmt; R.src_type = (int) t.type; R.K = r.K; R.bad = d_bad;
         size_t pb[4]; plane_bytes(r.w.fmt, 1, r.K, pb);
@@ -478,11 +484,19 @@ __global__ void k_f32_hash(const float* p, long n, unsigned long long* out) {
     atomicAdd(out, h);
 }
 
+__global__ void k_bf16_hash(const uint16_t* p, long n, unsigned long long* out) {
+    unsigned long long h = 0;
+    for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x)
+        h += hterm(__uint_as_float((uint32_t) p[i] << 16), i);
+    atomicAdd(out, h);
+}
+
 uint64_t deq_hash(const TensorRec& r) {
     static unsigned long long* d = nullptr;
     if (!d) CK(cudaMalloc(&d, 8));
     CK(cudaMemset(d, 0, 8));
     if (r.store == 1) k_f32_hash<<<64, 256>>>(r.f32, (long) r.K * r.rows, d);
+    else if (r.w.fmt == F_BF16) k_bf16_hash<<<64, 256>>>((const uint16_t*) r.w.p[0], (long) r.K * r.rows, d);
     else k_deq_hash<<<512, 256>>>(r.w, r.K, r.rows, d);
     CK(cudaGetLastError());
     unsigned long long h = 0;

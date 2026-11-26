@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-using namespace g4;
+namespace g4 {
 
 static std::string REF;
 static int T = 0;
@@ -98,8 +98,30 @@ static void with_fmt(const WQ& w, Fn&& fn) {
     else { fprintf(stderr, "format\n"); exit(1); }
 }
 
+// host FP64 GatedNorm with the arena's weights (checks layout vs the kernel)
+static std::vector<double> host_gn(const GNW& g, const double* x) {
+    const int d = g.d;
+    std::vector<float> w(d); std::vector<uint16_t> up(16 * d), dn(16 * d);
+    CK(cudaMemcpy(w.data(), g.w, d * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(up.data(), g.up, 16 * d * 2, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(dn.data(), g.down, 16 * d * 2, cudaMemcpyDeviceToHost));
+    auto bf = [](uint16_t b) { uint32_t u = (uint32_t) b << 16; float f; memcpy(&f, &u, 4); return (double) f; };
+    double ss = 0; for (int i = 0; i < d; ++i) ss += x[i] * x[i];
+    const double rs = 1.0 / std::sqrt(ss / d + 1e-6);
+    std::vector<double> y(d), u(16, 0.0), out(d);
+    for (int i = 0; i < d; ++i) y[i] = x[i] * rs * w[i];
+    for (int r = 0; r < 16; ++r) { double a = 0; for (int i = 0; i < d; ++i) a += bf(up[r * d + i]) * y[i]; u[r] = a / (1 + std::exp(-a)); }
+    for (int i = 0; i < d; ++i) { double a = 0; for (int r = 0; r < 16; ++r) a += bf(dn[i * 16 + r]) * u[r]; out[i] = 2 * y[i] / (1 + std::exp(-a)); }
+    return out;
+}
+
 static void test_layer(const Model& m, int il, Bufs& b) {
     const Layer& L = m.L[il];
+    {
+        auto li = rd("l_in", il, E), an = rd("attn_norm", il, E);
+        auto h = host_gn(L.attn_norm, li.data());
+        Err e{"host FP64 GatedNorm (arena weights)"}; std::vector<float> hf(h.begin(), h.end()); e.add(hf.data(), an.data(), E); e.print();
+    }
     printf("layer %d (%s, %s), T = %d\n", il, L.mla ? "MLA" : "GDN", L.dense ? "dense FFN" : "MoE", T);
     auto l_in = rd("l_in", il, E), attn_norm = rd("attn_norm", il, E), attn_out = rd("attn_out", il, E);
     auto attn_res = rd("attn_residual", il, E), ffn_norm = rd("ffn_norm", il, E), ffn_out = rd("ffn_out", il, E);
@@ -288,7 +310,7 @@ static void test_head(const Model& m, Bufs& b) {
     printf("  top-1 agreement %d / %d, mean KLD(ref || engine) %.3e\n", top1, T, kld / T);
 }
 
-int main(int argc, char** argv) {
+int test_main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "usage: g4test {layer|head} --ref DIR [--il N ...] [--T n] [--model M]\n"); return 1; }
     std::string cmd = argv[1], model = "/data/models/gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf";
     std::vector<int> layers;
@@ -310,3 +332,7 @@ int main(int argc, char** argv) {
     else if (cmd == "head") test_head(m, b);
     return 0;
 }
+
+}  // namespace g4
+
+int main(int argc, char** argv) { return g4::test_main(argc, argv); }

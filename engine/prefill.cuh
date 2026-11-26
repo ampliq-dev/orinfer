@@ -48,6 +48,33 @@ __device__ __forceinline__ unsigned pack2(float a, float b) {
     return *reinterpret_cast<unsigned*>(&h);
 }
 
+// ---- f16 dequantization without int -> float conversions (I2F runs at 1/8 of the FP32 rate on sm_87; it was the
+// limiter of the weight-tile dequant). Exact integer codes are built as f16 bit patterns (0x6400 | byte = 1024 + byte)
+// and scaled with one f16 multiply: for scale and code exact in f16, HMUL2 rounds the exact product once, which is
+// bit-identical to the f32 product (exact) rounded to f16 that the generic path does.
+__device__ __forceinline__ unsigned h2u(half2 h) { return *reinterpret_cast<unsigned*>(&h); }
+__device__ __forceinline__ half2 u2h(unsigned u) { return *reinterpret_cast<half2*>(&u); }
+// unsigned bytes of u -> f16 pairs (1024 + byte0, 1024 + byte1), (1024 + byte2, 1024 + byte3), minus off, times d
+__device__ __forceinline__ void u8x4_h(unsigned u, half2 off, half2 d, unsigned& o0, unsigned& o1) {
+    o0 = h2u(__hmul2(__hsub2(u2h(__byte_perm(u, 0x64646464u, 0x4140)), off), d));
+    o1 = h2u(__hmul2(__hsub2(u2h(__byte_perm(u, 0x64646464u, 0x4342)), off), d));
+}
+// signed bytes (int8 codes) of v times d
+__device__ __forceinline__ void s8x4_h(unsigned v, half2 d, unsigned& o0, unsigned& o1) {
+    u8x4_h(v ^ 0x80808080u, __float2half2_rn(1152.f), d, o0, o1);
+}
+// NVFP4: a half-word of 4 codes (sign bit 3 of each nibble) -> f16 of the doubled E2M1 values {0,1,2,3,4,6,8,12}
+// (low byte always 0; high byte from a prmt table) with the sign from a sign-replicating prmt, times s
+__device__ __forceinline__ void fp4x4_h(unsigned sel, half2 s, unsigned& o0, unsigned& o1) {
+    const unsigned mag = __byte_perm(0x42403C00u, 0x4A484644u, sel);                 // selector masked to 3 bits
+    const unsigned sg = (mv::prmt(0x80808080u, 0x80808080u, sel) << 1) & 0x80808080u;  // 0xFF for negative -> bit 7
+    const unsigned hb = mag | sg;
+    o0 = h2u(__hmul2(u2h(__byte_perm(hb, 0u, 0x1404)), s));
+    o1 = h2u(__hmul2(u2h(__byte_perm(hb, 0u, 0x3424)), s));
+}
+
+#define PF_LUT_NL mv::pk4(-127, -104, -83, -65), mv::pk4(-49, -35, -22, -10), mv::pk4(1, 13, 25, 38), mv::pk4(53, 69, 89, 113)
+
 // raw weight data one thread stages for its (row, 32-value half) of a k-tile
 struct WRaw { int4 a, b; int4 m; unsigned h; half d; };
 
@@ -75,14 +102,11 @@ template <int FMT>
 __device__ __forceinline__ void w_store(const WRaw& r, int kt, int part, half* dst) {
     unsigned o[16];
     if (FMT == FMT_Q8) {
-        const float d = __half2float(r.d);
-        const int w[8] = {r.a.x, r.a.y, r.a.z, r.a.w, r.b.x, r.b.y, r.b.z, r.b.w};
+        const half2 d = __half2half2(r.d);
+        const unsigned w[8] = {(unsigned) r.a.x, (unsigned) r.a.y, (unsigned) r.a.z, (unsigned) r.a.w,
+                               (unsigned) r.b.x, (unsigned) r.b.y, (unsigned) r.b.z, (unsigned) r.b.w};
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int v = w[i];
-            o[2 * i] = pack2(d * (float) (int8_t) (v & 0xFF), d * (float) (int8_t) ((v >> 8) & 0xFF));
-            o[2 * i + 1] = pack2(d * (float) (int8_t) ((v >> 16) & 0xFF), d * (float) (int8_t) (v >> 24));
-        }
+        for (int i = 0; i < 8; ++i) s8x4_h(w[i], d, o[2 * i], o[2 * i + 1]);
     } else if (FMT == FMT_Q4K) {
         const int g = kt & 3, j = 2 * g + part;  // sub-block
         const unsigned A = (unsigned) r.m.y, B = (unsigned) r.m.z, C = (unsigned) r.m.w;
@@ -101,20 +125,15 @@ __device__ __forceinline__ void w_store(const WRaw& r, int kt, int part, half* d
             o[2 * i + 1] = pack2(d * (float) ((v >> 16) & 0xFF) - m, d * (float) (v >> 24) - m);
         }
     } else {
-        const float d = __half2float(r.d);
-        const int w[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
+        const half2 d = __half2half2(r.d), off = __float2half2_rn(1040.f);  // (1024 + q) - 1040 = q - 16
+        const unsigned w[4] = {(unsigned) r.a.x, (unsigned) r.a.y, (unsigned) r.a.z, (unsigned) r.a.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {  // values 4i..4i+3 (low nibbles) and 16+4i.. (high nibbles)
-            const unsigned v = (unsigned) w[i];
-            float lo[4], hi[4];
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const int j = 4 * i + k;
-                lo[k] = d * (float) ((int) (((v >> (8 * k)) & 0xF) | (((r.h >> j) & 1) << 4)) - 16);
-                hi[k] = d * (float) ((int) (((v >> (8 * k + 4)) & 0xF) | (((r.h >> (j + 16)) & 1) << 4)) - 16);
-            }
-            o[2 * i] = pack2(lo[0], lo[1]); o[2 * i + 1] = pack2(lo[2], lo[3]);
-            o[8 + 2 * i] = pack2(hi[0], hi[1]); o[8 + 2 * i + 1] = pack2(hi[2], hi[3]);
+            // 5th bits of 4 values (bits 4i.. of qh) to bit 4 of each byte: the 4 shifted copies do not overlap
+            const unsigned hl = (((r.h >> (4 * i)) & 0xFu) * 0x02040810u) & 0x10101010u;
+            const unsigned hh = (((r.h >> (16 + 4 * i)) & 0xFu) * 0x02040810u) & 0x10101010u;
+            u8x4_h((w[i] & 0x0F0F0F0Fu) | hl, off, d, o[2 * i], o[2 * i + 1]);
+            u8x4_h(((w[i] >> 4) & 0x0F0F0F0Fu) | hh, off, d, o[8 + 2 * i], o[8 + 2 * i + 1]);
         }
     }
     int4* d4 = reinterpret_cast<int4*>(dst);
@@ -135,7 +154,31 @@ __device__ __forceinline__ void w_load2(const GemmP& p, long row, int kt, int pa
 }
 template <int FMT, int K>
 __device__ __forceinline__ void w_store2(const typename GW<FMT, K>::R& r, int kt, int part, half* dst) {
-    if constexpr (GW<FMT, K>::generic) {
+    if constexpr (FMT == F_NVFP4) {
+        const half2 s0 = __float2half2_rn(mv::ue4m3(r.s & 0xFF)), s1 = __float2half2_rn(mv::ue4m3(r.s >> 8));
+        const unsigned c[4] = {(unsigned) r.c.x, (unsigned) r.c.y, (unsigned) r.c.z, (unsigned) r.c.w};
+        unsigned o[16];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {  // word i: values 4i.. (low half-word), 16+4i.. (high half-word)
+            fp4x4_h(c[i], s0, o[2 * i], o[2 * i + 1]);
+            fp4x4_h(c[i] >> 16, s1, o[8 + 2 * i], o[8 + 2 * i + 1]);
+        }
+        int4* d4 = reinterpret_cast<int4*>(dst);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) d4[i] = make_int4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]);
+    } else if constexpr (FMT == F_IQ4_NL) {
+        const half2 d = __half2half2(r.d);
+        const unsigned c[4] = {(unsigned) r.c.x, (unsigned) r.c.y, (unsigned) r.c.z, (unsigned) r.c.w};
+        unsigned o[16];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            s8x4_h((unsigned) mv::lut16(c[i] & 0x0F0F0F0Fu, PF_LUT_NL), d, o[2 * i], o[2 * i + 1]);
+            s8x4_h((unsigned) mv::lut16((c[i] >> 4) & 0x0F0F0F0Fu, PF_LUT_NL), d, o[8 + 2 * i], o[8 + 2 * i + 1]);
+        }
+        int4* d4 = reinterpret_cast<int4*>(dst);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) d4[i] = make_int4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]);
+    } else if constexpr (GW<FMT, K>::generic) {
         float w[32];
         GW<FMT, K>::F::deq32(r, kt * 2 + part, w);
         int4* d4 = reinterpret_cast<int4*>(dst);

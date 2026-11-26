@@ -439,6 +439,20 @@ struct Engine {
         for (auto& kv : chunk_graphs) CK(cudaGraphExecDestroy(kv.second));
         chunk_graphs.clear(); chunk_order.clear();
     }
+    // diagnostic (ORINFER_PF_STATS=1 with ORINFER_PF_EAGER=1): distinct experts per visit, summed over chunks
+    bool pf_stats = getenv("ORINFER_PF_STATS") != nullptr;
+    std::vector<double> st_union = std::vector<double>(NVISIT, 0.0); int st_chunks = 0;
+    void count_experts(size_t vi) {
+        int nj = 0;
+        CK(cudaMemcpyAsync(&nj, P.njobs, 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        std::vector<int4> j(nj);
+        if (nj) CK(cudaMemcpy(j.data(), P.jobs, nj * sizeof(int4), cudaMemcpyDeviceToHost));
+        int u = 0, last = -1;
+        for (auto& x : j) if (x.x != last) { ++u; last = x.x; }
+        st_union[vi] += u;
+        if (vi == 0) ++st_chunks;
+    }
     void run_chunk(int T, int tl_first) {
         if (!pf_graphs) { enqueue_chunk(T, tl_first); return; }
         const int key = T * 2 + (tl_first == 0 ? 1 : 0);
@@ -543,6 +557,7 @@ struct Engine {
             }
             k_pf_router<<<(T + RT - 1) / RT, 256, 0, st>>>(P, L.router, L.exp_b, v.slot);
             k_pf_group<<<1, NEXP, 0, st>>>(P);
+            if (pf_stats && !pf_graphs) count_experts(vi);
             const int maxjobs = T * TOPK / BN + NEXP;
             if (T <= SR && fewq8) {
                 k_q8rows<<<dim3(T, E / 32), 32, 0, st>>>(P.xhf, E, E, q8x);
@@ -1066,6 +1081,12 @@ int main(int argc, char** argv) {
             const double sec = std::chrono::duration<double>(t1 - t0).count();
             printf("%spp%d @ depth %d (chunk %d): %.1f ms = %.1f tok/s (%s; graph captures so far %d, %.1f ms)\n", rep == 0 ? "warmup " : "", pp, depth,
                    chunk, sec * 1e3, pp / sec, eng.pf_graphs ? "graphs" : "eager", eng.captures, eng.capture_ms);
+        }
+        if (eng.pf_stats && eng.st_chunks) {
+            printf("experts per visit (mean over %d chunks):", eng.st_chunks);
+            double tot = 0;
+            for (int v = 0; v < NVISIT; ++v) { printf(" %.1f", eng.st_union[v] / eng.st_chunks); tot += eng.st_union[v] / eng.st_chunks; }
+            printf("\nexperts per chunk (sum over visits): %.1f\n", tot);
         }
         return 0;
     }

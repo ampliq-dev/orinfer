@@ -330,6 +330,239 @@ __global__ void __launch_bounds__(GT_) k_gemm(GemmP p) {
     }
 }
 
+// ------------------------------------------------------------------------------------------ fragment-direct GEMM
+// For Q8_0 and NVFP4 weights (the attention / o-proj projections and the NVFP4 experts). The profile of k_gemm
+// showed the L1/shared-memory pipe as the limiter (dequantized f16 tile stored and re-read with ldmatrix, 16-line
+// weight requests, a 2-byte scale load per thread per k-tile). Here: raw weight bytes go global -> shared with
+// coalesced cp.async (4 lanes per 64-byte row piece), an NS-stage ring; each warp owns 32 weight rows and
+// dequantizes its mma A fragments straight from the raw bytes into registers (no f16 A tile); activations go
+// through a cp.async ring and ldmatrix as before. Block = 4 warps = 128 weight rows x BN_ tokens.
+// The f16 weight values and the mma sequence per output are the same as k_gemm's, so results are identical.
+constexpr int FD_T = 256;  // threads (8 warps x 16 weight rows)
+__device__ __forceinline__ void cp_async16(void* dst, const void* src, bool ok) {
+    const unsigned a = (unsigned) __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(src), "r"(ok ? 16 : 0));
+}
+__device__ __forceinline__ void cp_async8(void* dst, const void* src) {
+    const unsigned a = (unsigned) __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(a), "l"(src));
+}
+__device__ __forceinline__ void cp_async4(void* dst, const void* src) {
+    const unsigned a = (unsigned) __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(a), "l"(src));
+}
+// per format: KS k values per stage (always 64 code bytes per row), raw row stride RS, code bytes per weight row
+// (QROW(K)), and up to two auxiliary pieces per row per stage (scales / 5th bits / super-block meta) copied to
+// offsets 64 and 64 + A1B: plane, bytes per weight row, bytes per stage (or per 2 stages: Q4_K meta), copy size.
+template <int FMT> struct FD;
+template <> struct FD<F_Q8_0> { static constexpr int KS = 64, RS = 80, A1 = 1, A1B = 4, A1R = 2 * 1 /*x K/32*/, A2B = 0; __host__ __device__ static constexpr long qrow(int K) { return K; }
+    __host__ __device__ static constexpr long a1row(int K) { return K / 16; } __host__ __device__ static constexpr long a1st(int s) { return 4L * s; } };
+template <> struct FD<F_NVFP4> { static constexpr int KS = 128, RS = 80, A1 = 1, A1B = 8, A2B = 0; __host__ __device__ static constexpr long qrow(int K) { return K / 2; }
+    __host__ __device__ static constexpr long a1row(int K) { return K / 16; } __host__ __device__ static constexpr long a1st(int s) { return 8L * s; } };
+template <> struct FD<F_IQ4_NL> { static constexpr int KS = 128, RS = 80, A1 = 1, A1B = 8, A2B = 0; __host__ __device__ static constexpr long qrow(int K) { return K / 2; }
+    __host__ __device__ static constexpr long a1row(int K) { return K / 16; } __host__ __device__ static constexpr long a1st(int s) { return 8L * s; } };
+template <> struct FD<F_Q5_0> { static constexpr int KS = 128, RS = 112, A1 = 1, A1B = 16, A2B = 8; __host__ __device__ static constexpr long qrow(int K) { return K / 2; }
+    __host__ __device__ static constexpr long a1row(int K) { return K / 8; } __host__ __device__ static constexpr long a1st(int s) { return 16L * s; }     // qh u32 per 32
+    __host__ __device__ static constexpr long a2row(int K) { return K / 16; } __host__ __device__ static constexpr long a2st(int s) { return 8L * s; } };   // d half per 32
+template <> struct FD<F_Q4_K> { static constexpr int KS = 128, RS = 80, A1 = 1, A1B = 16, A2B = 0; __host__ __device__ static constexpr long qrow(int K) { return K / 2; }
+    __host__ __device__ static constexpr long a1row(int K) { return K / 16; } __host__ __device__ static constexpr long a1st(int s) { return 16L * (s >> 1); } };  // meta 16 B per 256
+template <int FMT> struct HasFD { static constexpr bool value = false; };
+template <> struct HasFD<F_Q8_0> { static constexpr bool value = true; };
+template <> struct HasFD<F_NVFP4> { static constexpr bool value = true; };
+template <> struct HasFD<F_IQ4_NL> { static constexpr bool value = true; };
+template <> struct HasFD<F_Q5_0> { static constexpr bool value = true; };
+template <> struct HasFD<F_Q4_K> { static constexpr bool value = true; };
+
+// A fragments of k16 step q of a stage for one weight row: f[0] = values (2 tig, 2 tig + 1), f[1] = (2 tig + 8, 2 tig + 9)
+// 4 bytes of a 16-byte nibble block (byte j: value j low nibble, value j + 16 high nibble): bytes 2 tig, 2 tig + 1,
+// 2 tig + 8, 2 tig + 9 -> their nibble h (values 16 h + 2 tig, +1, +8, +9), one per byte
+__device__ __forceinline__ unsigned nib4(const uint8_t* blk, int h, int tig) {
+    const int w0 = tig >> 1, p = (tig & 1) * 2;
+    const unsigned W0 = *reinterpret_cast<const unsigned*>(blk + w0 * 4), W1 = *reinterpret_cast<const unsigned*>(blk + w0 * 4 + 8);
+    return (__byte_perm(W0, W1, p | ((p + 1) << 4) | ((p + 4) << 8) | ((p + 5) << 12)) >> (4 * h)) & 0x0F0F0F0Fu;
+}
+template <int FMT>
+__device__ __forceinline__ void fd_frag(const uint8_t* row, int q, int tig, unsigned (&f)[2], int st = 0) {
+    if constexpr (FMT == F_IQ4_NL) {
+        const int c = q >> 1, h = q & 1;
+        const unsigned v = (unsigned) mv::lut16(nib4(row + c * 16, h, tig), PF_LUT_NL);
+        s8x4_h(v, __half2half2(*reinterpret_cast<const half*>(row + 64 + 2 * c)), f[0], f[1]);
+    } else if constexpr (FMT == F_Q5_0) {
+        const int c = q >> 1, h = q & 1;
+        const unsigned qh = *reinterpret_cast<const unsigned*>(row + 64 + 4 * c) >> (16 * h + 2 * tig);
+        const unsigned b4 = (qh & 3u) | ((qh >> 6) & 0xCu);                          // 5th bits of 2 tig, +1, +8, +9
+        const unsigned v = nib4(row + c * 16, h, tig) | ((b4 * 0x02040810u) & 0x10101010u);
+        u8x4_h(v, __float2half2_rn(1040.f), __half2half2(*reinterpret_cast<const half*>(row + 80 + 2 * c)), f[0], f[1]);
+    } else if constexpr (FMT == F_Q4_K) {
+        // stage = 2 k-tiles of 64 values = 32 code bytes each (low nibbles: values 0..31 of the tile, high: 32..63)
+        const int g = q >> 2, qq = q & 3, nh = qq >> 1, j = 2 * (2 * (st & 1) + g) + nh;  // sub-block in the super-block
+        const unsigned u = nib4(row + g * 32 + 16 * (qq & 1), nh, tig);
+        const unsigned A = *reinterpret_cast<const unsigned*>(row + 64 + 4), B = *reinterpret_cast<const unsigned*>(row + 64 + 8),
+                       C = *reinterpret_cast<const unsigned*>(row + 64 + 12);
+        const int sh = 8 * (j & 3);
+        const unsigned a = (A >> sh) & 0xFF, b = (B >> sh) & 0xFF, cc = (C >> sh) & 0xFF;
+        const int sc = j < 4 ? (a & 63) : ((cc & 0xF) | ((a >> 6) << 4));
+        const int mn = j < 4 ? (b & 63) : ((cc >> 4) | ((b >> 6) << 4));
+        const float2 dm = __half22float2(*reinterpret_cast<const half2*>(row + 64));
+        const float d = dm.x * sc, m = dm.y * mn;
+        f[0] = pack2(d * (float) (u & 0xFF) - m, d * (float) ((u >> 8) & 0xFF) - m);
+        f[1] = pack2(d * (float) ((u >> 16) & 0xFF) - m, d * (float) (u >> 24) - m);
+    } else if constexpr (FMT == F_NVFP4) {
+        // chunk c = q / 2 (16 code bytes, word i: values 4i.. low half-word, 16 + 4i.. high), half h = q & 1
+        const int c = q >> 1, h = q & 1, w0 = tig >> 1, idx = 2 * h + (tig & 1);
+        const unsigned W0 = *reinterpret_cast<const unsigned*>(row + c * 16 + w0 * 4);
+        const unsigned W1 = *reinterpret_cast<const unsigned*>(row + c * 16 + w0 * 4 + 8);
+        const unsigned sel = __byte_perm(W0, W1, idx | ((idx + 4) << 4));   // codes of 2 tig, +1 | 2 tig + 8, +9
+        // f16 high bytes of 128 x {0,1,2,3,4,6,8,12}; the scale enters as f16 bits (ue4m3 << 7) = ue4m3 / 128
+        const unsigned mag = __byte_perm(0x5E5C5800u, 0x66646260u, sel);
+        const unsigned sg = (mv::prmt(0x80808080u, 0x80808080u, sel) << 1) & 0x80808080u;
+        const unsigned hb = mag | sg;
+        const unsigned sx = row[64 + 2 * c + h] & 0x7Fu;
+        const unsigned sh = sx == 0x7Fu ? 0u : (sx << 7);
+        const half2 s2 = u2h(sh * 0x10001u);
+        f[0] = h2u(__hmul2(u2h(__byte_perm(hb, 0u, 0x1404)), s2));
+        f[1] = h2u(__hmul2(u2h(__byte_perm(hb, 0u, 0x3424)), s2));
+    } else {
+        // Q8_0 block c = q / 2 (32 codes), half h = q & 1: words 4h + tig/2 and +2, bytes (tig & 1) * 2, +1
+        const int c = q >> 1, h = q & 1, w0 = 4 * h + (tig >> 1), p = (tig & 1) * 2;
+        const unsigned W0 = *reinterpret_cast<const unsigned*>(row + c * 32 + w0 * 4) ^ 0x80808080u;
+        const unsigned W1 = *reinterpret_cast<const unsigned*>(row + c * 32 + w0 * 4 + 8) ^ 0x80808080u;
+        const unsigned ps = p | (4 << 4) | ((p + 1) << 8) | (4 << 12);
+        const half2 d = __half2half2(*reinterpret_cast<const half*>(row + 64 + 2 * c));
+        const half2 off = __float2half2_rn(1152.f);
+        f[0] = h2u(__hmul2(__hsub2(u2h(__byte_perm(W0, 0x64646464u, ps)), off), d));
+        f[1] = h2u(__hmul2(__hsub2(u2h(__byte_perm(W1, 0x64646464u, ps)), off), d));
+    }
+}
+
+template <int FMT, int K, int BN_, int NS = 4>
+__global__ void __launch_bounds__(FD_T) k_gemm_fd(GemmP p) {
+    using Fd = FD<FMT>;
+    constexpr int KS = Fd::KS, RS = Fd::RS, NST = K / KS, NQ = KS / 16;
+    constexpr int LDB = KS + 8;                       // activation row stride (halves): 16 B * odd -> ldmatrix conflict-free
+    constexpr int RAW = BM * RS, ACT = BN_ * LDB * 2;
+    constexpr int NT = BN_ / 8;  // n8 tiles at most; tiles beyond the job's token count are skipped (warp-uniform)
+    extern __shared__ __align__(16) unsigned char fsm_[];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
+    long wrow0 = p.row0; int n0, cnt, outp0;
+    float esc = 1.f;
+    if (p.jobs) {
+        if ((int) blockIdx.x >= *p.njobs) return;
+        const int4 j = p.jobs[blockIdx.x];
+        wrow0 += (long) j.x * p.rows_per_exp; n0 = j.y; cnt = j.z; outp0 = j.y;
+        if (p.es) esc = p.es[j.x];
+    } else {
+        n0 = blockIdx.x * BN_; cnt = min(BN_, p.T - n0); outp0 = n0;
+    }
+    const int m0 = blockIdx.y * BM;
+    // staging assignment: code pieces (row tid/4 + 32 j, 16 B piece tid & 3), scales (row tid), activations
+    constexpr long QROW = Fd::qrow(K);  // code bytes per weight row
+    const uint8_t* qsrc = (const uint8_t*) p.p0 + (tid & 3) * 16;
+    const int qr0 = m0 + (tid >> 2);
+    const long srow = wrow0 + min(m0 + (tid & (BM - 1)), p.M - 1);
+    const uint8_t* ssrc = (const uint8_t*) p.p1 + srow * Fd::a1row(K);
+    const uint8_t* s2src = nullptr;
+    if constexpr (Fd::A2B > 0) s2src = (const uint8_t*) p.p2 + srow * Fd::a2row(K);  // copied by threads BM.. (row tid - BM)
+    constexpr int APR = KS / 8;                       // 16-byte pieces per activation row per stage
+    constexpr int ACH = BN_ * APR / FD_T > 0 ? BN_ * APR / FD_T : 1;
+    int arow[ACH];  // source activation row of each staged piece, -1 = zero fill
+#pragma unroll
+    for (int j = 0; j < ACH; ++j) {
+        const int r = (tid + FD_T * j) / APR;
+        arow[j] = r < cnt && tid + FD_T * j < BN_ * APR ? (p.gather ? p.gather[n0 + r] : n0 + r) : -1;
+    }
+    auto issue = [&](int st, int buf) {
+        if (st < NST) {
+            unsigned char* raw = fsm_ + buf * (RAW + ACT);
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+                cp_async16(raw + ((tid >> 2) + 64 * j) * RS + (tid & 3) * 16, qsrc + (wrow0 + min(qr0 + 64 * j, p.M - 1)) * QROW + st * 64, true);
+            if (tid < BM) {
+                if constexpr (Fd::A1B == 16) cp_async16(raw + tid * RS + 64, ssrc + Fd::a1st(st), true);
+                else if constexpr (Fd::A1B == 8) cp_async8(raw + tid * RS + 64, ssrc + Fd::a1st(st));
+                else cp_async4(raw + tid * RS + 64, ssrc + Fd::a1st(st));
+            } else if constexpr (Fd::A2B == 8) cp_async8(raw + (tid - BM) * RS + 64 + Fd::A1B, s2src + Fd::a2st(st));
+            unsigned char* act = raw + RAW;
+#pragma unroll
+            for (int j = 0; j < ACH; ++j) {
+                const int id = tid + FD_T * j, r = id / APR, pc = id % APR;
+                if (id < BN_ * APR)
+                    cp_async16(act + (r * LDB + pc * 8) * 2, p.X + (long) max(arow[j], 0) * p.ldx + pc * 8 + st * KS, arow[j] >= 0);
+            }
+        }
+        asm volatile("cp.async.commit_group;");
+    };
+    float acc[NT][4];
+#pragma unroll
+    for (int b = 0; b < NT; ++b)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[b][c] = 0.f;
+    const int nact = (cnt + 15) >> 4;  // active 16-token column pairs
+#pragma unroll
+    for (int s = 0; s < NS - 1; ++s) issue(s, s);
+    for (int st = 0; st < NST; ++st) {
+        asm volatile("cp.async.wait_group %0;" ::"n"(NS - 2));
+        __syncthreads();
+        issue(st + NS - 1, (st + NS - 1) % NS);
+        const unsigned char* raw = fsm_ + (st % NS) * (RAW + ACT);
+        const half* B = reinterpret_cast<const half*>(raw + RAW);
+        const uint8_t* r0 = raw + (warp * 16 + gid) * RS;
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            unsigned a[4], f0[2], f1[2];
+            fd_frag<FMT>(r0, q, tig, f0, st);
+            fd_frag<FMT>(r0 + 8 * RS, q, tig, f1, st);
+            a[0] = f0[0]; a[1] = f1[0]; a[2] = f0[1]; a[3] = f1[1];
+#pragma unroll
+            for (int np = 0; np < NT / 2; ++np) {
+                if (np < nact) {
+                    unsigned r[4];
+                    ldsm_x4(r, B + (np * 16 + (lane & 7) + (lane >> 4) * 8) * LDB + q * 16 + ((lane >> 3) & 1) * 8);
+                    mma16816(acc[2 * np], a, r[0], r[1]); mma16816(acc[2 * np + 1], a, r[2], r[3]);
+                }
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;");
+    // epilogue (as k_gemm)
+    {
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            if ((nt >> 1) >= nact) continue;
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                const int m = m0 + warp * 16 + gid + hf * 8;
+                const float v0 = esc * acc[nt][2 * hf], v1 = esc * acc[nt][2 * hf + 1];
+                const int n = nt * 8 + tig * 2;
+                if (p.epi == EPI_SITU) {
+                    const float u0 = __shfl_down_sync(0xffffffffu, v0, 8), u1 = __shfl_down_sync(0xffffffffu, v1, 8);
+                    if ((m & 3) < 2) {
+                        const int i = (m >> 2) * 2 + (m & 3);
+                        const float g[2] = {v0, v1}, u[2] = {u0, u1};
+#pragma unroll
+                        for (int c = 0; c < 2; ++c) {
+                            if (n + c < cnt) {
+                                const float a = SITU_B * tanhf(g[c] / SITU_B) / (1.f + __expf(-g[c])) * SITU_LB * tanhf(u[c] / SITU_LB);
+                                p.act[(long) (outp0 + n + c) * FF + i] = __float2half(a);
+                            }
+                        }
+                    }
+                } else if (m < p.M) {
+                    const float vv[2] = {v0, v1};
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        if (n + c >= cnt) continue;
+                        if (p.epi == EPI_SOFTCAP) { if (m < VOCAB) p.Y[(long) (outp0 + n + c) * p.ldy + m] = SOFTCAP * tanhf(vv[c] / SOFTCAP); }
+                        else p.Y[(long) (outp0 + n + c) * p.ldy + m] = vv[c];
+                    }
+                }
+            }
+        }
+    }
+}
+template <int FMT, int K, int BN_, int NS = 4>
+constexpr size_t fd_smem() { return (size_t) NS * (BM * FD<FMT>::RS + BN_ * (FD<FMT>::KS + 8) * 2); }
+
 // ------------------------------------------------------------------------------------------ chunk scratch
 struct Pre {
     int T;

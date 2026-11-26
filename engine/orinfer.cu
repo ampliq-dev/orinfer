@@ -418,10 +418,37 @@ struct Engine {
         gemm_attr<F_Q8_0, QD>();
         with_fmt<E, M_HEAD>(m.head, e);
     }
+    // fragment-direct GEMM (Q8_0 / NVFP4): ORINFER_PF_FD = 0 off, 1 experts + dense (default), 2 experts only, 3 dense only
+    int pf_fd = getenv("ORINFER_PF_FD") ? atoi(getenv("ORINFER_PF_FD")) : 1;
+    static constexpr int fd_ns(int bn) { return bn == 64 ? 3 : 4; }  // pipeline stages of k_gemm_fd per token tile
+    template <int FMT, int K, int BN_>
+    static void fd_attr() {
+        static bool attr = false;
+        if (!attr) { CK(cudaFuncSetAttribute(pf::k_gemm_fd<FMT, K, BN_, fd_ns(BN_)>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::fd_smem<FMT, K, BN_, fd_ns(BN_)>())); attr = true; }
+    }
+    template <int FMT, int K, int BN_>
+    void fd_launch(const pf::GemmP& g, dim3 grid) {
+        fd_attr<FMT, K, BN_>();
+        pf::k_gemm_fd<FMT, K, BN_, fd_ns(BN_)><<<grid, pf::FD_T, pf::fd_smem<FMT, K, BN_, fd_ns(BN_)>(), ls()>>>(g);
+    }
+    template <int FMT, int K>
+    bool gemm_fd(const pf::GemmP& g, dim3 grid, int bn) {
+        if constexpr (pf::HasFD<FMT>::value) {
+            if constexpr (K % pf::FD<FMT>::KS == 0) {
+                const bool exp = g.jobs != nullptr;
+                if (!(pf_fd == 1 || (pf_fd == 2 && exp) || (pf_fd == 3 && !exp))) return false;
+                if (bn == 16) { fd_launch<FMT, K, 16>(g, grid); return true; }
+                if (bn == 32) { fd_launch<FMT, K, 32>(g, grid); return true; }
+                if (bn == 64) { fd_launch<FMT, K, 64>(g, grid); return true; }
+            }
+        }
+        return false;
+    }
     template <int FMT, int K>
     void gemm(pf::GemmP g, int gx, int bn) {
         gemm_attr<FMT, K>();
         dim3 grid(gx, (g.M + pf::BM - 1) / pf::BM);
+        if (gemm_fd<FMT, K>(g, grid, bn)) return;
         if (bn == 16) pf::k_gemm<FMT, K, 16><<<grid, pf::GT_, pf::gemm_smem(16), ls()>>>(g);
         else if (bn == 32) pf::k_gemm<FMT, K, 32><<<grid, pf::GT_, pf::gemm_smem(32), ls()>>>(g);
         else if (bn == 128) pf::k_gemm<FMT, K, 128><<<grid, pf::GT_, pf::gemm_smem(128), ls()>>>(g);

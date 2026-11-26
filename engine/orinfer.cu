@@ -320,8 +320,25 @@ struct Engine {
     float* d_pfemb = nullptr;  // [vision] = P.emb
     bool simt_attn = getenv("ORINFER_SIMT_ATTN") != nullptr;
 
+    // concurrent GEMMs inside a chunk (independent launches of different shapes/formats on side streams, joined
+    // before their consumer; captured into the chunk graph as parallel branches). Launch order and arithmetic per
+    // launch are unchanged, so results are identical. ORINFER_PF_NOCONC=1 disables it (A/B).
+    bool pf_conc = getenv("ORINFER_PF_NOCONC") == nullptr;
+    bool pf_router1 = getenv("ORINFER_PF_ROUTER1") != nullptr;  // the one-kernel router (A/B)
+    cudaStream_t cs = nullptr;      // stream of dense()/gemm() launches; nullptr = st
+    cudaStream_t pfs[3] = {};
+    cudaEvent_t pfev[96] = {}; int pfevi = 0;
+    cudaStream_t ls() const { return cs ? cs : st; }
+    cudaEvent_t pf_event() { cudaEvent_t e = pfev[pfevi]; pfevi = (pfevi + 1) % 96; return e; }
+    void pf_fork(int n) { cudaEvent_t e = pf_event(); CK(cudaEventRecord(e, st)); for (int i = 0; i < n; ++i) CK(cudaStreamWaitEvent(pfs[i], e, 0)); }
+    void pf_join(int n) { for (int i = 0; i < n; ++i) { cudaEvent_t e = pf_event(); CK(cudaEventRecord(e, pfs[i])); CK(cudaStreamWaitEvent(st, e, 0)); } }
+
     void alloc_prefill(int tmax, int tlog, bool dump) {
         using namespace pf;
+        if (!pfs[0]) {
+            for (auto& x : pfs) CK(cudaStreamCreateWithFlags(&x, cudaStreamNonBlocking));
+            for (auto& e : pfev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+        }
         pf_tmax = tmax; pf_tlog = tlog;
         const size_t T = tmax, TE = T * E;
         P.cur = dalloc<float>(TE); P.inpsa = dalloc<float>(TE); P.ffn_inp = dalloc<float>(TE); P.prelude = dalloc<float>(TE);
@@ -331,8 +348,8 @@ struct Engine {
         P.cd = dalloc<float>(T * 256); P.cdh = dalloc<half>(T * 256); P.gf = dalloc<float>(T * 4 * 2 * E);
         P.Y = dalloc<float>(T * YLD); P.q = dalloc<float>(T * QD); P.r = dalloc<float>(T * H * NREL); P.sk = dalloc<float>(T * H);
         P.oh = dalloc<half>(T * QD); P.oo = dalloc<float>(TE); P.xf = dalloc<float>(TE); P.xhf = dalloc<half>(TE);
-        P.ids = dalloc<int>(T * TOPK); P.wts = dalloc<float>(T * TOPK);
-        P.perm = dalloc<int>(T * TOPK); P.pidx = dalloc<int>(T * TOPK); P.jobs = dalloc<int4>(T * TOPK / BN + NEXP + 1); P.njobs = dalloc<int>(1);
+        P.ids = dalloc<int>(T * TOPK); P.wts = dalloc<float>(T * TOPK); P.rp = dalloc<float>(T * NEXP);
+        P.perm = dalloc<int>(T * TOPK); P.pidx = dalloc<int>(T * TOPK); P.jobs = dalloc<int4>(T * TOPK / 16 + NEXP + 1); P.njobs = dalloc<int>(1);
         P.act = dalloc<half>(T * TOPK * FF); P.dout = dalloc<float>(T * TOPK * E); P.yraw = dalloc<float>(TE);
         P.rh = dalloc<half>((size_t) tlog * E); P.resnorm = dalloc<float>((size_t) tlog * E);
         P.logits = dalloc<float>((size_t) tlog * VOCAB);
@@ -365,7 +382,25 @@ struct Engine {
     template <int FMT, int K>
     static void gemm_attr() {
         static bool attr = false;  // per instantiation: > 48 KiB dynamic shared memory
-        if (!attr) { CK(cudaFuncSetAttribute(pf::k_gemm<FMT, K>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::GEMM_SMEM)); attr = true; }
+        if (!attr) {
+            CK(cudaFuncSetAttribute(pf::k_gemm<FMT, K, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::gemm_smem(16)));
+            CK(cudaFuncSetAttribute(pf::k_gemm<FMT, K, 32>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::gemm_smem(32)));
+            CK(cudaFuncSetAttribute(pf::k_gemm<FMT, K, 64>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::gemm_smem(64)));
+            CK(cudaFuncSetAttribute(pf::k_gemm<FMT, K, 128>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::gemm_smem(128)));
+            attr = true;
+        }
+    }
+    // token tile of the chunk GEMMs for a chunk of T tokens (dense: per launch; experts: also the job size of
+    // k_pf_group). ORINFER_PF_BN / ORINFER_PF_BNX override (tuning).
+    int bn_dense(int T) const {
+        static const int o = getenv("ORINFER_PF_BN") ? atoi(getenv("ORINFER_PF_BN")) : 0;
+        if (o) return o;
+        return T <= 32 ? 16 : T <= 128 ? 32 : 64;
+    }
+    int bn_exp(int T) const {
+        static const int o = getenv("ORINFER_PF_BNX") ? atoi(getenv("ORINFER_PF_BNX")) : 0;
+        if (o) return o;
+        return T <= 256 ? 16 : T <= 1024 ? 32 : 64;
     }
     // set the attribute of every GEMM this model uses before any capture
     void prep_gemms() {
@@ -384,10 +419,13 @@ struct Engine {
         with_fmt<E, M_HEAD>(m.head, e);
     }
     template <int FMT, int K>
-    void gemm(pf::GemmP g, int gx) {
+    void gemm(pf::GemmP g, int gx, int bn) {
         gemm_attr<FMT, K>();
         dim3 grid(gx, (g.M + pf::BM - 1) / pf::BM);
-        pf::k_gemm<FMT, K><<<grid, pf::GT_, pf::GEMM_SMEM, st>>>(g);
+        if (bn == 16) pf::k_gemm<FMT, K, 16><<<grid, pf::GT_, pf::gemm_smem(16), ls()>>>(g);
+        else if (bn == 32) pf::k_gemm<FMT, K, 32><<<grid, pf::GT_, pf::gemm_smem(32), ls()>>>(g);
+        else if (bn == 128) pf::k_gemm<FMT, K, 128><<<grid, pf::GT_, pf::gemm_smem(128), ls()>>>(g);
+        else pf::k_gemm<FMT, K, 64><<<grid, pf::GT_, pf::gemm_smem(64), ls()>>>(g);
     }
     // dense weight product Y[t][m] = W[row0 + m] . X[t] for t < T, any supported format; few rows -> skinny kernels
     template <int K, unsigned MASK>
@@ -415,7 +453,8 @@ struct Engine {
             pf::GemmP g{};
             g.p0 = w.p[0]; g.p1 = w.p[1]; g.p2 = w.p[2]; g.p3 = w.p[3];
             g.row0 = 0; g.M = M; g.X = X; g.ldx = ldx; g.T = T; g.Y = Y; g.ldy = ldy; g.epi = epi;
-            gemm<FMT, K>(g, (T + pf::BN - 1) / pf::BN);
+            const int bn = bn_dense(T);
+            gemm<FMT, K>(g, (T + bn - 1) / bn, bn);
         });
     }
     void dense(const WQ& w0, int K, long row0, int M, const half* X, int ldx, int T, float* Y, int ldy, int epi = pf::EPI_F32) {
@@ -521,11 +560,22 @@ struct Engine {
             k_pf_glue_a<<<T, GT, 0, st>>>(P, s.conv, ga);
             if (vi > 0) k_ring<<<dim3(8, 3), 256, 0, st>>>(s.conv, visits[vi - 1].slot, pos0, T, 2 * KVD + E, E, P.yraw, E, 0, 0, nullptr, 0);
             if (looped) {
-                for (int j = 0; j < 3; ++j)
+                const bool conc = pf_conc && T > SR;  // the 3 controllers' GEMMs are independent
+                if (conc) pf_fork(2);
+                for (int j = 0; j < 3; ++j) {
+                    if (conc && j) cs = pfs[j - 1];
                     dense(L.ctrl_down, 2 * E, j * CTRL_R, CTRL_R, P.ch + (long) j * T * 2 * E, 2 * E, T, P.cd + j * CTRL_R, 256);
+                    cs = nullptr;
+                }
+                if (conc) pf_join(2);
                 k_pf_cvt<<<64, 256, 0, st>>>(P.cd, P.cdh, T * 256);
-                for (int j = 0; j < 3; ++j)
+                if (conc) pf_fork(2);
+                for (int j = 0; j < 3; ++j) {
+                    if (conc && j) cs = pfs[j - 1];
                     dense(L.ctrl_gf, CTRL_R, (long) j * 2 * E, 2 * E, P.cdh + j * CTRL_R, 256, T, P.gf + (long) j * 2 * E, 4 * 2 * E);
+                    cs = nullptr;
+                }
+                if (conc) pf_join(2);
                 k_pf_ctrl<<<T, GT, 0, st>>>(P, 0, 3, ga.norm_w[0], ga.norm_w[1], ga.norm_w[2]);
             }
             const CatLayout cl = cat_layout(v.il);
@@ -533,7 +583,17 @@ struct Engine {
             const half* x0 = P.xh; const half* x1 = same ? P.xh : P.xh + TE; const half* x2 = same ? P.xh : P.xh + 2 * TE;
             {
                 const half* xs[3] = {x0, x1, x2};
-                for (int i = 0; i < L.nseg; ++i) dense(L.seg[i].w, E, 0, L.seg[i].rows, xs[L.seg[i].act], E, T, P.Y + L.seg[i].row0, YLD);
+                const bool conc = pf_conc && T > SR && L.nseg > 1;
+                int big = 0;  // the largest segment stays on st, the others go to side streams
+                for (int i = 1; i < L.nseg; ++i) if (L.seg[i].rows > L.seg[big].rows) big = i;
+                const int nside = std::min(L.nseg - 1, 3);
+                if (conc) pf_fork(nside);
+                for (int i = 0, k = 0; i < L.nseg; ++i) {
+                    if (conc && i != big) cs = pfs[k++ % nside];
+                    dense(L.seg[i].w, E, 0, L.seg[i].rows, xs[L.seg[i].act], E, T, P.Y + L.seg[i].row0, YLD);
+                    cs = nullptr;
+                }
+                if (conc) pf_join(nside);
             }
             PAttnL al{K[v.slot], V[v.slot], L.q_clip, L.rel_clip, L.k_conv, L.v_conv, swa, v.slot, cl.kconv, cl.vconv, cl.v};
             k_pf_qkv<<<T, GT, 0, st>>>(P, s.conv, al);
@@ -555,10 +615,15 @@ struct Engine {
                 dense(L.ctrl_gf, CTRL_R, 3L * 2 * E, 2 * E, P.cdh + 3 * CTRL_R, 256, T, P.gf, 4 * 2 * E);
                 k_pf_ctrl<<<T, GT, 0, st>>>(P, 3, 1, L.ffn_norm, nullptr, nullptr);
             }
-            k_pf_router<<<(T + RT - 1) / RT, 256, 0, st>>>(P, L.router, L.exp_b, v.slot);
-            k_pf_group<<<1, NEXP, 0, st>>>(P);
+            if (pf_router1) k_pf_router<<<(T + RT - 1) / RT, 256, 0, st>>>(P, L.router, L.exp_b, v.slot);
+            else {
+                k_pf_router_p<<<dim3((T + RPT - 1) / RPT, NEXP / RPE), 128, 0, st>>>(P, L.router);
+                k_pf_topk<<<(T + 7) / 8, 256, 0, st>>>(P, L.exp_b, v.slot);
+            }
+            const int bnx = T <= SR ? BN : bn_exp(T);
+            k_pf_group<<<1, GRP_T, 0, st>>>(P, bnx);
             if (pf_stats && !pf_graphs) count_experts(vi);
-            const int maxjobs = T * TOPK / BN + NEXP;
+            const int maxjobs = T * TOPK / bnx + NEXP;
             if (T <= SR && fewq8) {
                 k_q8rows<<<dim3(T, E / 32), 32, 0, st>>>(P.xhf, E, E, q8x);
                 RowP g{};
@@ -584,12 +649,12 @@ struct Engine {
                 g.p0 = L.gu.p[0]; g.p1 = L.gu.p[1]; g.p2 = L.gu.p[2]; g.p3 = L.gu.p[3]; g.es = L.gu.es;
                 g.M = 2 * FF; g.X = P.xhf; g.ldx = E; g.gather = P.perm;
                 g.act = P.act; g.jobs = P.jobs; g.njobs = P.njobs; g.rows_per_exp = 2 * FF; g.epi = EPI_SITU;
-                with_fmt<E, M_GU>(L.gu, [&](auto, auto tag) { gemm<decltype(tag)::value, E>(g, maxjobs); });
+                with_fmt<E, M_GU>(L.gu, [&](auto, auto tag) { gemm<decltype(tag)::value, E>(g, maxjobs, bnx); });
                 GemmP d{};
                 d.p0 = L.dn.p[0]; d.p1 = L.dn.p[1]; d.p2 = L.dn.p[2]; d.p3 = L.dn.p[3]; d.es = L.dn.es;
                 d.M = E; d.X = P.act; d.ldx = FF;
                 d.Y = P.dout; d.ldy = E; d.jobs = P.jobs; d.njobs = P.njobs; d.rows_per_exp = E; d.epi = EPI_F32;
-                with_fmt<FF, M_DN>(L.dn, [&](auto, auto tag) { gemm<decltype(tag)::value, FF>(d, maxjobs); });
+                with_fmt<FF, M_DN>(L.dn, [&](auto, auto tag) { gemm<decltype(tag)::value, FF>(d, maxjobs, bnx); });
             }
             k_pf_combine<<<T, GT, 0, st>>>(P);
         }
@@ -1048,6 +1113,38 @@ int main(int argc, char** argv) {
             const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / calls;
             printf("%srows %d @ depth %d: %.2f ms/call = %.2f ms/row (%s; %d captures, %.1f ms)\n", rep ? "" : "warmup ", R, depth, ms, ms / R,
                    eng.pf_graphs ? "graph" : "eager", eng.captures, eng.capture_ms);
+        }
+        return 0;
+    }
+    if (mode == "bench" && arg(argc, argv, "--pp") && strchr(arg(argc, argv, "--pp"), ',')) {
+        // --pp N1,N2,...: one process, each size as one chunk (chunk = N), 1 warm-up + --reps timed runs each
+        std::vector<int> sizes;
+        for (const char* q = arg(argc, argv, "--pp"); *q; ) { sizes.push_back(atoi(q)); while (*q && *q != ',') ++q; if (*q) ++q; }
+        const int depth = atoi(arg(argc, argv, "--depth", "0"));
+        const int reps = atoi(arg(argc, argv, "--reps", "3"));
+        int mx = 0; for (int n : sizes) mx = std::max(mx, n);
+        Engine eng(model, std::max(ctx, depth + mx + 16), false);
+        eng.alloc_prefill(std::min(mx, ink::PF_TMAX), 1, false);
+        std::vector<int> toks(depth + mx);
+        uint32_t r = 12345u;
+        for (auto& t : toks) { r = r * 1664525u + 1013904223u; t = (int) (r % VOCAB); }
+        if (const char* tf = arg(argc, argv, "--text")) {
+            const auto tt = read_i32(tf);
+            for (size_t i = 0; i < toks.size(); ++i) toks[i] = tt[i % tt.size()];
+        }
+        for (int pp : sizes) {
+            const int chunk = std::min(pp, ink::PF_TMAX);
+            double best = 1e30, sum = 0;
+            for (int rep = 0; rep <= reps; ++rep) {
+                eng.reset();
+                if (depth > 0) eng.prefill(toks.data(), depth, 0, std::min(depth, ink::PF_TMAX), nullptr);
+                CK(cudaStreamSynchronize(eng.st));
+                auto t0 = std::chrono::steady_clock::now();
+                eng.prefill(toks.data() + depth, pp, depth, chunk, nullptr);
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (rep) { best = std::min(best, sec); sum += sec; }
+            }
+            printf("pp%d @ depth %d (chunk %d): mean %.1f ms = %.1f tok/s (best %.1f ms)\n", pp, depth, chunk, sum / reps * 1e3, pp * reps / sum, best * 1e3);
         }
         return 0;
     }

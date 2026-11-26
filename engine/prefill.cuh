@@ -16,8 +16,10 @@ namespace ink {
 namespace pf {
 
 constexpr int BM = 128, BN = 64, BK = 64, LDS = BK + 8;  // smem row stride in halves (144 B: ldmatrix conflict-free)
-constexpr int GT_ = 256;                                 // GEMM threads (8 warps: 4 along M x 2 along N)
-constexpr size_t GEMM_SMEM = 2 * (BM + BN) * LDS * sizeof(half);
+constexpr int GT_ = 256;                                 // GEMM threads (8 warps)
+// token-tile width of a GEMM launch (template BN_ of k_gemm: 16, 32, 64 or 128); BN above is the default
+constexpr size_t gemm_smem(int bn) { return 2 * (BM + bn) * LDS * sizeof(half); }
+constexpr size_t GEMM_SMEM = gemm_smem(BN);
 enum { FMT_Q8 = F_Q8_0, FMT_Q4K = F_Q4_K, FMT_Q50 = F_Q5_0 };  // GEMM formats are the device formats (model.h Fmt)
 enum { EPI_F32 = 0, EPI_SITU = 1, EPI_SOFTCAP = 2 };
 
@@ -188,13 +190,19 @@ __device__ __forceinline__ void w_store2(const typename GW<FMT, K>::R& r, int kt
     } else w_store<FMT>(r, kt, part, dst);
 }
 
-template <int FMT, int K>
+// Block = BM weight rows x BN_ tokens; 8 warps as WARPS_M x WARPS_N, warp tile (16 MT) x (8 NT).
+template <int FMT, int K, int BN_ = BN>
 __global__ void __launch_bounds__(GT_) k_gemm(GemmP p) {
+    constexpr int WARPS_M = BN_ == 16 ? 8 : 4, WARPS_N = 8 / WARPS_M;
+    constexpr int MT = BM / WARPS_M / 16, NT = BN_ / WARPS_N / 8;
+    static_assert(NT % 2 == 0, "B fragments are loaded 16 tokens at a time");
+    constexpr int APT = BN_ * 8 / GT_ > 0 ? BN_ * 8 / GT_ : 1;  // int4 (8 halves) of activations per staging thread
+    constexpr int ATH = 8 / APT;                                // staging threads per activation row
     extern __shared__ __align__(16) half sm[];
     half* As = sm;                      // [2][BM][LDS]
-    half* Bs = sm + 2 * BM * LDS;       // [2][BN][LDS]
+    half* Bs = sm + 2 * BM * LDS;       // [2][BN_][LDS]
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int wm = warp & 3, wn = warp >> 2;
+    const int wm = warp % WARPS_M, wn = warp / WARPS_M;
     // job
     long wrow0 = p.row0; int n0, cnt, outp0;
     float esc = 1.f;
@@ -204,57 +212,66 @@ __global__ void __launch_bounds__(GT_) k_gemm(GemmP p) {
         wrow0 += (long) j.x * p.rows_per_exp; n0 = j.y; cnt = j.z; outp0 = j.y;
         if (p.es) esc = p.es[j.x];
     } else {
-        n0 = blockIdx.x * BN; cnt = min(BN, p.T - n0); outp0 = n0;
+        n0 = blockIdx.x * BN_; cnt = min(BN_, p.T - n0); outp0 = n0;
     }
     const int m0 = blockIdx.y * BM;
     // weight staging: row tid>>1, half tid&1
     const int wr = tid >> 1, wpart = tid & 1;
     const long wrow = wrow0 + min(m0 + wr, p.M - 1);
-    // activation staging: row tid>>2, 16 halves at (tid&3)*16
-    const int ar = tid >> 2, aq = tid & 3;
+    // activation staging: row tid / ATH, APT int4 at (tid % ATH) * APT * 8 halves
+    const int ar = tid / ATH, aq = tid % ATH;
+    const bool astage = ar < BN_;
     const half* arow = nullptr;
-    if (ar < cnt) {
+    if (astage && ar < cnt) {
         const int src = p.gather ? p.gather[n0 + ar] : n0 + ar;
-        arow = p.X + (long) src * p.ldx + aq * 16;
+        arow = p.X + (long) src * p.ldx + aq * APT * 8;
     }
     constexpr int KT = K / BK;
     // two register stages: the loads for k-tile kt+2 are in flight while kt is multiplied
-    typename GW<FMT, K>::R w[2]; int4 x0[2], x1[2];
-    x0[0] = x0[1] = x1[0] = x1[1] = make_int4(0, 0, 0, 0);
+    typename GW<FMT, K>::R w[2]; int4 x[2][APT];
+#pragma unroll
+    for (int a = 0; a < APT; ++a) x[0][a] = x[1][a] = make_int4(0, 0, 0, 0);
     auto load = [&](int kt, int sidx) {
         w_load2<FMT, K>(p, wrow, kt, wpart, w[sidx]);
-        if (arow) { const int4* s4 = reinterpret_cast<const int4*>(arow + kt * BK); x0[sidx] = __ldg(s4); x1[sidx] = __ldg(s4 + 1); }
+        if (arow) {
+            const int4* s4 = reinterpret_cast<const int4*>(arow + kt * BK);
+#pragma unroll
+            for (int a = 0; a < APT; ++a) x[sidx][a] = __ldg(s4 + a);
+        }
     };
     auto store = [&](int kt, int buf, int sidx) {
         w_store2<FMT, K>(w[sidx], kt, wpart, As + (buf * BM + wr) * LDS + wpart * 32);
-        int4* d = reinterpret_cast<int4*>(Bs + (buf * BN + ar) * LDS + aq * 16);
-        d[0] = x0[sidx]; d[1] = x1[sidx];
+        if (astage) {
+            int4* d = reinterpret_cast<int4*>(Bs + (buf * BN_ + ar) * LDS + aq * APT * 8);
+#pragma unroll
+            for (int a = 0; a < APT; ++a) d[a] = x[sidx][a];
+        }
     };
-    float acc[2][4][4];
+    float acc[MT][NT][4];
 #pragma unroll
-    for (int a = 0; a < 2; ++a)
+    for (int a = 0; a < MT; ++a)
 #pragma unroll
-        for (int b = 0; b < 4; ++b)
+        for (int b = 0; b < NT; ++b)
 #pragma unroll
             for (int c = 0; c < 4; ++c) acc[a][b][c] = 0.f;
     auto compute = [&](int buf) {
         const half* A = As + buf * BM * LDS;
-        const half* B = Bs + buf * BN * LDS;
+        const half* B = Bs + buf * BN_ * LDS;
 #pragma unroll
         for (int k16 = 0; k16 < BK / 16; ++k16) {
-            unsigned a[2][4], b[4][2];
+            unsigned a[MT][4], b[NT][2];
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) ldsm_x4(a[mt], A + (wm * 32 + mt * 16 + (lane & 15)) * LDS + k16 * 16 + (lane >> 4) * 8);
+            for (int mt = 0; mt < MT; ++mt) ldsm_x4(a[mt], A + (wm * MT * 16 + mt * 16 + (lane & 15)) * LDS + k16 * 16 + (lane >> 4) * 8);
 #pragma unroll
-            for (int np = 0; np < 2; ++np) {
+            for (int np = 0; np < NT / 2; ++np) {
                 unsigned r[4];
-                ldsm_x4(r, B + (wn * 32 + np * 16 + (lane & 7) + (lane >> 4) * 8) * LDS + k16 * 16 + ((lane >> 3) & 1) * 8);
+                ldsm_x4(r, B + (wn * NT * 8 + np * 16 + (lane & 7) + (lane >> 4) * 8) * LDS + k16 * 16 + ((lane >> 3) & 1) * 8);
                 b[2 * np][0] = r[0]; b[2 * np][1] = r[1]; b[2 * np + 1][0] = r[2]; b[2 * np + 1][1] = r[3];
             }
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt)
+            for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-                for (int nt = 0; nt < 4; ++nt) mma16816(acc[mt][nt], a[mt], b[nt][0], b[nt][1]);
+                for (int nt = 0; nt < NT; ++nt) mma16816(acc[mt][nt], a[mt], b[nt][0], b[nt][1]);
         }
     };
     load(0, 0);
@@ -277,14 +294,14 @@ __global__ void __launch_bounds__(GT_) k_gemm(GemmP p) {
     // epilogue
     const int gid = lane >> 2, tig = lane & 3;
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
+    for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+        for (int nt = 0; nt < NT; ++nt) {
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
-                const int m = m0 + wm * 32 + mt * 16 + gid + hf * 8;
+                const int m = m0 + wm * MT * 16 + mt * 16 + gid + hf * 8;
                 const float v0 = esc * acc[mt][nt][2 * hf], v1 = esc * acc[mt][nt][2 * hf + 1];
-                const int n = wn * 32 + nt * 8 + tig * 2;
+                const int n = wn * NT * 8 + nt * 8 + tig * 2;
                 if (p.epi == EPI_SITU) {
                     // rows [g g u u] per 4: gate rows (m%4 < 2) take the up value from lane + 8 (row m + 2)
                     const float u0 = __shfl_down_sync(0xffffffffu, v0, 8), u1 = __shfl_down_sync(0xffffffffu, v1, 8);
@@ -341,6 +358,7 @@ struct Pre {
     float *logits;                            // [Tl][VOCAB]
     float *dump;                              // [NSLOT][T][E] or nullptr
     int *forced;                              // [NSLOT][T][8] or nullptr
+    float *rp;                                // [T][NEXP] router probabilities (k_pf_router_p -> k_pf_topk)
 };
 constexpr int YLD = 8672;
 
@@ -981,38 +999,113 @@ __global__ void __launch_bounds__(256) k_pf_router(Pre P, const float* __restric
     }
 }
 
-// deterministic grouping of (token, slot) pairs by expert, in token order within an expert; job list of
-// <= BN pairs per job. One block of 128 threads (thread = expert); ids staged in shared memory chunks.
-__global__ void __launch_bounds__(NEXP) k_pf_group(Pre P) {
-    __shared__ int sid[1024];
-    __shared__ int cnt[NEXP], off[NEXP], joff[NEXP];
-    const int e = threadIdx.x, n = P.T * TOPK;
-    int c = 0;
-    for (int b = 0; b < n; b += 1024) {
-        __syncthreads();
-        for (int i = threadIdx.x; i < 1024 && b + i < n; i += NEXP) sid[i] = P.ids[b + i];
-        __syncthreads();
-        const int lim = min(1024, n - b);
-        for (int i = 0; i < lim; ++i) c += sid[i] == e;
+// router in two kernels (same arithmetic per (token, expert) dot as k_pf_router: lane l sums the float4 pairs
+// l + 32 i in order, then a butterfly). k_pf_router_p: block = 8 tokens x 16 experts, 4 warps x (4 experts x 8
+// tokens) register tiles, so each weight float4 is used for 8 tokens and each activation float4 for 4 experts.
+constexpr int RPT = 8, RPE = 16;
+__global__ void __launch_bounds__(128) k_pf_router_p(Pre P, const float* __restrict__ W) {
+    const int t0 = blockIdx.x * RPT, e0 = blockIdx.y * RPE + (threadIdx.x >> 5) * 4, lane = threadIdx.x & 31;
+    const int nt = min(RPT, P.T - t0);
+    const float4* x[RPT];
+#pragma unroll
+    for (int k = 0; k < RPT; ++k) x[k] = reinterpret_cast<const float4*>(P.xf + (long) (t0 + min(k, nt - 1)) * E);
+    const float4* w[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) w[j] = reinterpret_cast<const float4*>(W + (size_t) (e0 + j) * E);
+    float a[4][RPT] = {};
+#pragma unroll 2
+    for (int i = 0; i < E / 4 / 32; ++i) {
+        float4 wv[4], xv[RPT];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) wv[j] = __ldg(w[j] + lane + 32 * i);
+#pragma unroll
+        for (int k = 0; k < RPT; ++k) xv[k] = __ldg(x[k] + lane + 32 * i);
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int k = 0; k < RPT; ++k) a[j][k] += wv[j].x * xv[k].x + wv[j].y * xv[k].y + wv[j].z * xv[k].z + wv[j].w * xv[k].w;
     }
-    cnt[e] = c;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int k = 0; k < RPT; ++k) {
+            const float v = warp_sum(a[j][k]);
+            if (lane == 0 && k < nt) P.rp[(long) (t0 + k) * NEXP + e0 + j] = 1.f / (1.f + __expf(-v));
+        }
+}
+// top-8 by prob + bias, normalized weights (forced ids optional); one warp per token
+__global__ void __launch_bounds__(256) k_pf_topk(Pre P, const float* __restrict__ bias, int slot) {
+    const int t = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (t >= P.T) return;
+    const float* pr = P.rp + (long) t * NEXP;
+    float sel[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) sel[j] = pr[lane * 4 + j] + bias[lane * 4 + j];
+    int ids[TOPK];
+    for (int k = 0; k < TOPK; ++k) {
+        float bv = -INFINITY; int bi = 1 << 30;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) if (sel[j] > bv) { bv = sel[j]; bi = lane * 4 + j; }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o); const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        ids[k] = bi;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) if (lane * 4 + j == bi) sel[j] = -INFINITY;
+    }
+    if (P.forced) {
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k) ids[k] = P.forced[((long) slot * P.T + t) * TOPK + k];
+    }
+    if (lane == 0) {
+        float w8[TOPK], sum = 0.f;
+        for (int k = 0; k < TOPK; ++k) { w8[k] = pr[ids[k]]; sum += w8[k]; }
+        for (int k = 0; k < TOPK; ++k) { P.ids[t * TOPK + k] = ids[k]; P.wts[t * TOPK + k] = w8[k] / (sum + 1e-20f) * W_SCALE; }
+    }
+}
+
+// deterministic grouping of (token, slot) pairs by expert, in pair order (token, then slot) within an expert;
+// job list of <= jb pairs per job (jb = the expert GEMMs' token tile). One block of 1024 threads: counts by
+// shared-memory atomics, then rounds of 1024 pairs, each pair's rank among the equal ids of its warp from
+// __match_any_sync, the warps of a round ordered by a per-expert scan. Same perm / pidx / jobs as a serial pass.
+constexpr int GRP_T = 1024;
+__global__ void __launch_bounds__(GRP_T) k_pf_group(Pre P, int jb) {
+    __shared__ int cnt[NEXP], run[NEXP];
+    __shared__ int wc[GRP_T / 32][NEXP];
+    const int n = P.T * TOPK, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (tid < NEXP) cnt[tid] = 0;
     __syncthreads();
-    if (e == 0) {
+    for (int i = tid; i < n; i += GRP_T) atomicAdd(&cnt[P.ids[i]], 1);
+    __syncthreads();
+    if (tid == 0) {
         int a = 0, j = 0;
-        for (int x = 0; x < NEXP; ++x) { off[x] = a; joff[x] = j; a += cnt[x]; j += (cnt[x] + BN - 1) / BN; }
+        for (int x = 0; x < NEXP; ++x) {
+            const int c = cnt[x];
+            for (int q = 0; q * jb < c; ++q) P.jobs[j + q] = make_int4(x, a + q * jb, min(jb, c - q * jb), 0);
+            run[x] = a; a += c; j += (c + jb - 1) / jb;
+        }
         *P.njobs = j;
     }
-    __syncthreads();
-    int pos = off[e];
-    for (int b = 0; b < n; b += 1024) {
+    for (int b = 0; b < n; b += GRP_T) {
+        for (int x = tid; x < GRP_T / 32 * NEXP; x += GRP_T) (&wc[0][0])[x] = 0;
         __syncthreads();
-        for (int i = threadIdx.x; i < 1024 && b + i < n; i += NEXP) sid[i] = P.ids[b + i];
+        const int i = b + tid;
+        const int e = i < n ? P.ids[i] : -1;
+        const unsigned peers = __match_any_sync(0xffffffffu, e);
+        const int rank = __popc(peers & ((1u << lane) - 1u));
+        if (e >= 0 && rank == 0) wc[warp][e] = __popc(peers);
         __syncthreads();
-        const int lim = min(1024, n - b);
-        for (int i = 0; i < lim; ++i)
-            if (sid[i] == e) { P.perm[pos] = (b + i) / TOPK; P.pidx[b + i] = pos; ++pos; }
+        if (tid < NEXP) {
+            int base = run[tid];
+            for (int w = 0; w < GRP_T / 32; ++w) { const int c = wc[w][tid]; wc[w][tid] = base; base += c; }
+            run[tid] = base;
+        }
+        __syncthreads();
+        if (e >= 0) { const int pos = wc[warp][e] + rank; P.perm[pos] = i / TOPK; P.pidx[i] = pos; }
+        __syncthreads();
     }
-    for (int j = 0; j * BN < c; ++j) P.jobs[joff[e] + j] = make_int4(e, off[e] + j * BN, min(BN, c - j * BN), 0);
 }
 
 // raw FFN-out conv input per token: sum over slots in fixed order of weight * down row

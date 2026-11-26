@@ -331,8 +331,25 @@ struct Engine {
     float* d_pfemb = nullptr;  // [vision] = P.emb
     bool simt_attn = getenv("ORINFER_SIMT_ATTN") != nullptr;
 
+    // concurrent GEMMs inside a chunk (independent launches of different shapes/formats on side streams, joined
+    // before their consumer; captured into the chunk graph as parallel branches). Launch order and arithmetic per
+    // launch are unchanged, so results are identical. ORINFER_PF_NOCONC=1 disables it (A/B).
+    bool pf_conc = getenv("ORINFER_PF_NOCONC") == nullptr;
+    bool pf_router1 = getenv("ORINFER_PF_ROUTER1") != nullptr;  // the one-kernel router (A/B)
+    cudaStream_t cs = nullptr;      // stream of dense()/gemm() launches; nullptr = st
+    cudaStream_t pfs[3] = {};
+    cudaEvent_t pfev[96] = {}; int pfevi = 0;
+    cudaStream_t ls() const { return cs ? cs : st; }
+    cudaEvent_t pf_event() { cudaEvent_t e = pfev[pfevi]; pfevi = (pfevi + 1) % 96; return e; }
+    void pf_fork(int n) { cudaEvent_t e = pf_event(); CK(cudaEventRecord(e, st)); for (int i = 0; i < n; ++i) CK(cudaStreamWaitEvent(pfs[i], e, 0)); }
+    void pf_join(int n) { for (int i = 0; i < n; ++i) { cudaEvent_t e = pf_event(); CK(cudaEventRecord(e, pfs[i])); CK(cudaStreamWaitEvent(st, e, 0)); } }
+
     void alloc_prefill(int tmax, int tlog, bool dump) {
         using namespace pf;
+        if (!pfs[0]) {
+            for (auto& x : pfs) CK(cudaStreamCreateWithFlags(&x, cudaStreamNonBlocking));
+            for (auto& e : pfev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+        }
         pf_tmax = tmax; pf_tlog = tlog;
         const size_t T = tmax, TE = T * E;
         P.cur = dalloc<float>(TE); P.inpsa = dalloc<float>(TE); P.ffn_inp = dalloc<float>(TE); P.prelude = dalloc<float>(TE);
@@ -342,8 +359,8 @@ struct Engine {
         P.cd = dalloc<float>(T * 256); P.cdh = dalloc<half>(T * 256); P.gf = dalloc<float>(T * 4 * 2 * E);
         P.Y = dalloc<float>(T * YLD); P.q = dalloc<float>(T * QD); P.r = dalloc<float>(T * H * NREL); P.sk = dalloc<float>(T * H);
         P.oh = dalloc<half>(T * QD); P.oo = dalloc<float>(TE); P.xf = dalloc<float>(TE); P.xhf = dalloc<half>(TE);
-        P.ids = dalloc<int>(T * TOPK); P.wts = dalloc<float>(T * TOPK);
-        P.perm = dalloc<int>(T * TOPK); P.pidx = dalloc<int>(T * TOPK); P.jobs = dalloc<int4>(T * TOPK / BN + NEXP + 1); P.njobs = dalloc<int>(1);
+        P.ids = dalloc<int>(T * TOPK); P.wts = dalloc<float>(T * TOPK); P.rp = dalloc<float>(T * NEXP);
+        P.perm = dalloc<int>(T * TOPK); P.pidx = dalloc<int>(T * TOPK); P.jobs = dalloc<int4>(T * TOPK / 16 + NEXP + 1); P.njobs = dalloc<int>(1);
         P.act = dalloc<half>(T * TOPK * FF); P.dout = dalloc<float>(T * TOPK * E); P.yraw = dalloc<float>(TE);
         P.rh = dalloc<half>((size_t) tlog * E); P.resnorm = dalloc<float>((size_t) tlog * E);
         P.logits = dalloc<float>((size_t) tlog * VOCAB);
@@ -361,6 +378,7 @@ struct Engine {
         q8x = dalloc<int8_t>((size_t) pf::SR * pf::act_bytes(2 * E));
         q8act = dalloc<int8_t>((size_t) pf::SR * TOPK * pf::act_bytes(FF));
         prep_gemms();
+        CK(cudaDeviceSynchronize());  // dalloc zeroes on the legacy stream; the chunk kernels run on the non-blocking st
         printf("prefill scratch for chunks of %d tokens (%d logit rows)\n", tmax, tlog);
     }
 
@@ -376,7 +394,26 @@ struct Engine {
     template <int FMT, int K>
     static void gemm_attr() {
         static bool attr = false;  // per instantiation: > 48 KiB dynamic shared memory
-        if (!attr) { CK(cudaFuncSetAttribute(pf::k_gemm<FMT, K>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::GEMM_SMEM)); attr = true; }
+        if (!attr) {
+            CK(cudaFuncSetAttribute(pf::k_gemm<FMT, K, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::gemm_smem(16)));
+            CK(cudaFuncSetAttribute(pf::k_gemm32<FMT, K>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::gemm_smem(32)));
+            CK(cudaFuncSetAttribute(pf::k_gemm<FMT, K, 64>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::gemm_smem(64)));
+            CK(cudaFuncSetAttribute(pf::k_gemm<FMT, K, 128>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::gemm_smem(128)));
+            attr = true;
+        }
+    }
+    // token tile of the chunk GEMMs for a chunk of T tokens (dense: per launch; experts: also the job size of
+    // k_pf_group). ORINFER_PF_BN / ORINFER_PF_BNX override (tuning).
+    // (measured, tools/pp_sweep.sh, UD file, random ids and text; /data/orinfer-prefill-ref/sweep_*.log)
+    int bn_dense(int T) const {
+        static const int o = getenv("ORINFER_PF_BN") ? atoi(getenv("ORINFER_PF_BN")) : 0;
+        if (o) return o;
+        return T < 64 ? 16 : 64;
+    }
+    int bn_exp(int T) const {
+        static const int o = getenv("ORINFER_PF_BNX") ? atoi(getenv("ORINFER_PF_BNX")) : 0;
+        if (o) return o;
+        return T <= 160 ? 16 : T <= 320 ? 32 : 64;
     }
     // set the attribute of every GEMM this model uses before any capture
     void prep_gemms() {
@@ -394,11 +431,42 @@ struct Engine {
         gemm_attr<F_Q8_0, QD>();
         with_fmt<E, M_HEAD>(m.head, e);
     }
+    // fragment-direct GEMM (k_gemm_fd): ORINFER_PF_FD = 0 off, 1 every token tile it has, 2 experts only, 3 dense only,
+    // 4 (default) only for 16-token tiles (measured: it wins there; the A-tile kernel wins at 32 and 64 tokens)
+    int pf_fd = getenv("ORINFER_PF_FD") ? atoi(getenv("ORINFER_PF_FD")) : 4;
+    static constexpr int fd_ns(int bn) { return bn == 64 ? 2 : 4; }  // pipeline stages of k_gemm_fd per token tile
+    template <int FMT, int K, int BN_>
+    static void fd_attr() {
+        static bool attr = false;
+        if (!attr) { CK(cudaFuncSetAttribute(pf::k_gemm_fd<FMT, K, BN_, fd_ns(BN_)>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::fd_smem<FMT, K, BN_, fd_ns(BN_)>())); attr = true; }
+    }
+    template <int FMT, int K, int BN_>
+    void fd_launch(const pf::GemmP& g, dim3 grid) {
+        fd_attr<FMT, K, BN_>();
+        pf::k_gemm_fd<FMT, K, BN_, fd_ns(BN_)><<<grid, pf::FD_T, pf::fd_smem<FMT, K, BN_, fd_ns(BN_)>(), ls()>>>(g);
+    }
     template <int FMT, int K>
-    void gemm(pf::GemmP g, int gx) {
+    bool gemm_fd(const pf::GemmP& g, dim3 grid, int bn) {
+        if constexpr (pf::HasFD<FMT>::value) {
+            if constexpr (K % pf::FD<FMT>::KS == 0) {
+                const bool exp = g.jobs != nullptr;
+                if (!(pf_fd == 1 || (pf_fd == 2 && exp) || (pf_fd == 3 && !exp) || (pf_fd == 4 && bn == 16))) return false;
+                if (bn == 16) { fd_launch<FMT, K, 16>(g, grid); return true; }
+                if (bn == 32) { fd_launch<FMT, K, 32>(g, grid); return true; }
+                if (bn == 64) { fd_launch<FMT, K, 64>(g, grid); return true; }
+            }
+        }
+        return false;
+    }
+    template <int FMT, int K>
+    void gemm(pf::GemmP g, int gx, int bn) {
         gemm_attr<FMT, K>();
         dim3 grid(gx, (g.M + pf::BM - 1) / pf::BM);
-        pf::k_gemm<FMT, K><<<grid, pf::GT_, pf::GEMM_SMEM, st>>>(g);
+        if (gemm_fd<FMT, K>(g, grid, bn)) return;
+        if (bn == 16) pf::k_gemm<FMT, K, 16><<<grid, pf::GT_, pf::gemm_smem(16), ls()>>>(g);
+        else if (bn == 32) pf::k_gemm32<FMT, K><<<grid, pf::GT_, pf::gemm_smem(32), ls()>>>(g);
+        else if (bn == 128) pf::k_gemm<FMT, K, 128><<<grid, pf::GT_, pf::gemm_smem(128), ls()>>>(g);
+        else pf::k_gemm<FMT, K, 64><<<grid, pf::GT_, pf::gemm_smem(64), ls()>>>(g);
     }
     // dense weight product Y[t][m] = W[row0 + m] . X[t] for t < T, any supported format; few rows -> skinny kernels
     template <int K, unsigned MASK>
@@ -426,7 +494,8 @@ struct Engine {
             pf::GemmP g{};
             g.p0 = w.p[0]; g.p1 = w.p[1]; g.p2 = w.p[2]; g.p3 = w.p[3];
             g.row0 = 0; g.M = M; g.X = X; g.ldx = ldx; g.T = T; g.Y = Y; g.ldy = ldy; g.epi = epi;
-            gemm<FMT, K>(g, (T + pf::BN - 1) / pf::BN);
+            const int bn = bn_dense(T);
+            gemm<FMT, K>(g, (T + bn - 1) / bn, bn);
         });
     }
     void dense(const WQ& w0, int K, long row0, int M, const half* X, int ldx, int T, float* Y, int ldy, int epi = pf::EPI_F32) {
@@ -445,30 +514,78 @@ struct Engine {
     std::vector<int> chunk_order;
     double capture_ms = 0; int captures = 0;
     static constexpr size_t MAX_CHUNK_GRAPHS = 48;
+    size_t max_chunk_graphs = getenv("ORINFER_PF_GCACHE") ? (size_t) atoi(getenv("ORINFER_PF_GCACHE")) : MAX_CHUNK_GRAPHS;
+    static constexpr int PER_CLASS = 8;
     void clear_chunk_graphs() {
         CK(cudaStreamSynchronize(st));
         for (auto& kv : chunk_graphs) CK(cudaGraphExecDestroy(kv.second));
-        chunk_graphs.clear(); chunk_order.clear();
+        chunk_graphs.clear(); chunk_order.clear(); chunk_cls.clear();
     }
+    // diagnostic (ORINFER_PF_STATS=1 with ORINFER_PF_EAGER=1): distinct experts per visit, summed over chunks
+    bool pf_stats = getenv("ORINFER_PF_STATS") != nullptr;
+    std::vector<double> st_union = std::vector<double>(NVISIT, 0.0); int st_chunks = 0;
+    void count_experts(size_t vi) {
+        int nj = 0;
+        CK(cudaMemcpyAsync(&nj, P.njobs, 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        std::vector<int4> j(nj);
+        if (nj) CK(cudaMemcpy(j.data(), P.jobs, nj * sizeof(int4), cudaMemcpyDeviceToHost));
+        int u = 0, last = -1;
+        for (auto& x : j) if (x.x != last) { ++u; last = x.x; }
+        st_union[vi] += u;
+        if (vi == 0) ++st_chunks;
+    }
+    // graph-cache cost split (host ms): capture, instantiate, exec update; updates = misses served by updating an evicted
+    // graph of the same kernel sequence instead of instantiating (ORINFER_PF_NOGUPD=1 disables)
+    double cap_only_ms = 0, inst_ms = 0, upd_ms = 0; int updates = 0;
+    bool pf_gupd = getenv("ORINFER_PF_NOGUPD") == nullptr;
+    // chunks of the same class run the same kernel sequence (token tiles and kernel choice depend on T only through
+    // these thresholds, rows path below SR), so a cached executable graph of the class can be updated in place
+    int chunk_class(int T, int tl_first) const {
+        return T <= pf::SR ? T : (bn_dense(T) * 1000 + bn_exp(T) * 10 + (T - tl_first > pf::SR ? 2 : 0) + (tl_first == 0 ? 1 : 0));
+    }
+    std::map<int, int> chunk_cls;  // key -> class
     void run_chunk(int T, int tl_first) {
         if (!pf_graphs) { enqueue_chunk(T, tl_first); return; }
         const int key = T * 2 + (tl_first == 0 ? 1 : 0);
         auto it = chunk_graphs.find(key);
         if (it == chunk_graphs.end()) {
             auto t0 = std::chrono::steady_clock::now();
-            if (chunk_graphs.size() >= MAX_CHUNK_GRAPHS) {  // evict the oldest
-                CK(cudaStreamSynchronize(st));
-                CK(cudaGraphExecDestroy(chunk_graphs[chunk_order.front()]));
-                chunk_graphs.erase(chunk_order.front()); chunk_order.erase(chunk_order.begin());
-            }
+            const int cls = chunk_class(T, tl_first);
             cudaGraph_t g;
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
             enqueue_chunk(T, tl_first);
             CK(cudaStreamEndCapture(st, &g));
-            cudaGraphExec_t ex;
-            CK(cudaGraphInstantiate(&ex, g, 0));
+            auto t1 = std::chrono::steady_clock::now();
+            cap_only_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            cudaGraphExec_t ex = nullptr;
+            // measured per miss: capture 2.1 ms, instantiate 6.3 ms, update 1.6 ms. A class keeps at most
+            // PER_CLASS graphs; a miss beyond that (or with the cache full) updates the class's oldest graph in place.
+            int ncls = 0; size_t oldest_cls = chunk_order.size();
+            for (size_t i = 0; i < chunk_order.size(); ++i)
+                if (chunk_cls[chunk_order[i]] == cls) { if (!ncls) oldest_cls = i; ++ncls; }
+            if (chunk_graphs.size() >= max_chunk_graphs || (pf_gupd && ncls >= PER_CLASS)) {  // evict (and reuse if same class)
+                size_t vi = 0;
+                if (pf_gupd && oldest_cls < chunk_order.size()) vi = oldest_cls;
+                const int vk = chunk_order[vi], vcls = chunk_cls[vk];
+                cudaGraphExec_t old = chunk_graphs[vk];
+                chunk_graphs.erase(vk); chunk_cls.erase(vk); chunk_order.erase(chunk_order.begin() + vi);
+                bool done = false;
+                if (pf_gupd && vcls == cls) {
+                    cudaGraphExecUpdateResultInfo info;
+                    if (cudaGraphExecUpdate(old, g, &info) == cudaSuccess) { ex = old; done = true; ++updates; }
+                    else (void) cudaGetLastError();
+                }
+                if (!done) { CK(cudaStreamSynchronize(st)); CK(cudaGraphExecDestroy(old)); }
+                upd_ms += done ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() : 0.0;
+            }
+            if (!ex) {
+                auto t2 = std::chrono::steady_clock::now();
+                CK(cudaGraphInstantiate(&ex, g, 0));
+                inst_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count();
+            }
             CK(cudaGraphDestroy(g));
-            it = chunk_graphs.emplace(key, ex).first; chunk_order.push_back(key);
+            it = chunk_graphs.emplace(key, ex).first; chunk_order.push_back(key); chunk_cls[key] = cls;
             capture_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); ++captures;
         }
         CK(cudaGraphLaunch(it->second, st));
@@ -519,11 +636,22 @@ struct Engine {
             if (chunk_hook) chunk_hook((int) vi, T, nullptr);
             if (vi > 0) k_ring<<<dim3(8, 3), 256, 0, st>>>(s.conv, visits[vi - 1].slot, pos0, T, 2 * KVD + E, E, P.yraw, E, 0, 0, nullptr, 0);
             if (looped) {
-                for (int j = 0; j < 3; ++j)
+                const bool conc = pf_conc && T > SR;  // the 3 controllers' GEMMs are independent
+                if (conc) pf_fork(2);
+                for (int j = 0; j < 3; ++j) {
+                    if (conc && j) cs = pfs[j - 1];
                     dense(L.ctrl_down, 2 * E, j * CTRL_R, CTRL_R, P.ch + (long) j * T * 2 * E, 2 * E, T, P.cd + j * CTRL_R, 256);
+                    cs = nullptr;
+                }
+                if (conc) pf_join(2);
                 k_pf_cvt<<<64, 256, 0, st>>>(P.cd, P.cdh, T * 256);
-                for (int j = 0; j < 3; ++j)
+                if (conc) pf_fork(2);
+                for (int j = 0; j < 3; ++j) {
+                    if (conc && j) cs = pfs[j - 1];
                     dense(L.ctrl_gf, CTRL_R, (long) j * 2 * E, 2 * E, P.cdh + j * CTRL_R, 256, T, P.gf + (long) j * 2 * E, 4 * 2 * E);
+                    cs = nullptr;
+                }
+                if (conc) pf_join(2);
                 k_pf_ctrl<<<T, GT, 0, st>>>(P, 0, 3, ga.norm_w[0], ga.norm_w[1], ga.norm_w[2]);
             }
             const CatLayout cl = cat_layout(v.il);
@@ -531,7 +659,17 @@ struct Engine {
             const half* x0 = P.xh; const half* x1 = same ? P.xh : P.xh + TE; const half* x2 = same ? P.xh : P.xh + 2 * TE;
             {
                 const half* xs[3] = {x0, x1, x2};
-                for (int i = 0; i < L.nseg; ++i) dense(L.seg[i].w, E, 0, L.seg[i].rows, xs[L.seg[i].act], E, T, P.Y + L.seg[i].row0, YLD);
+                const bool conc = pf_conc && T > SR && L.nseg > 1;
+                int big = 0;  // the largest segment stays on st, the others go to side streams
+                for (int i = 1; i < L.nseg; ++i) if (L.seg[i].rows > L.seg[big].rows) big = i;
+                const int nside = std::min(L.nseg - 1, 3);
+                if (conc) pf_fork(nside);
+                for (int i = 0, k = 0; i < L.nseg; ++i) {
+                    if (conc && i != big) cs = pfs[k++ % nside];
+                    dense(L.seg[i].w, E, 0, L.seg[i].rows, xs[L.seg[i].act], E, T, P.Y + L.seg[i].row0, YLD);
+                    cs = nullptr;
+                }
+                if (conc) pf_join(nside);
             }
             PAttnL al{K[v.slot], V[v.slot], L.q_clip, L.rel_clip, L.k_conv, L.v_conv, swa, v.slot, cl.kconv, cl.vconv, cl.v};
             k_pf_qkv<<<T, GT, 0, st>>>(P, s.conv, al);
@@ -553,9 +691,15 @@ struct Engine {
                 dense(L.ctrl_gf, CTRL_R, 3L * 2 * E, 2 * E, P.cdh + 3 * CTRL_R, 256, T, P.gf, 4 * 2 * E);
                 k_pf_ctrl<<<T, GT, 0, st>>>(P, 3, 1, L.ffn_norm, nullptr, nullptr);
             }
-            k_pf_router<<<(T + RT - 1) / RT, 256, 0, st>>>(P, L.router, L.exp_b, v.slot);
-            k_pf_group<<<1, NEXP, 0, st>>>(P);
-            const int maxjobs = T * TOPK / BN + NEXP;
+            if (pf_router1) k_pf_router<<<(T + RT - 1) / RT, 256, 0, st>>>(P, L.router, L.exp_b, v.slot);
+            else {
+                k_pf_router_p<<<dim3((T + RPT - 1) / RPT, NEXP / RPE), 128, 0, st>>>(P, L.router);
+                k_pf_topk<<<(T + 7) / 8, 256, 0, st>>>(P, L.exp_b, v.slot);
+            }
+            const int bnx = T <= SR ? BN : bn_exp(T);
+            k_pf_group<<<1, GRP_T, 0, st>>>(P, bnx);
+            if (pf_stats && !pf_graphs) count_experts(vi);
+            const int maxjobs = T * TOPK / bnx + NEXP;
             if (T <= SR && fewq8) {
                 k_q8rows<<<dim3(T, E / 32), 32, 0, st>>>(P.xhf, E, E, q8x);
                 RowP g{};
@@ -581,12 +725,12 @@ struct Engine {
                 g.p0 = L.gu.p[0]; g.p1 = L.gu.p[1]; g.p2 = L.gu.p[2]; g.p3 = L.gu.p[3]; g.es = L.gu.es;
                 g.M = 2 * FF; g.X = P.xhf; g.ldx = E; g.gather = P.perm;
                 g.act = P.act; g.jobs = P.jobs; g.njobs = P.njobs; g.rows_per_exp = 2 * FF; g.epi = EPI_SITU;
-                with_fmt<E, M_GU>(L.gu, [&](auto, auto tag) { gemm<decltype(tag)::value, E>(g, maxjobs); });
+                with_fmt<E, M_GU>(L.gu, [&](auto, auto tag) { gemm<decltype(tag)::value, E>(g, maxjobs, bnx); });
                 GemmP d{};
                 d.p0 = L.dn.p[0]; d.p1 = L.dn.p[1]; d.p2 = L.dn.p[2]; d.p3 = L.dn.p[3]; d.es = L.dn.es;
                 d.M = E; d.X = P.act; d.ldx = FF;
                 d.Y = P.dout; d.ldy = E; d.jobs = P.jobs; d.njobs = P.njobs; d.rows_per_exp = E; d.epi = EPI_F32;
-                with_fmt<FF, M_DN>(L.dn, [&](auto, auto tag) { gemm<decltype(tag)::value, FF>(d, maxjobs); });
+                with_fmt<FF, M_DN>(L.dn, [&](auto, auto tag) { gemm<decltype(tag)::value, FF>(d, maxjobs, bnx); });
             }
             k_pf_combine<<<T, GT, 0, st>>>(P);
         }
@@ -1069,6 +1213,40 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+    if (mode == "bench" && arg(argc, argv, "--pp") && strchr(arg(argc, argv, "--pp"), ',')) {
+        // --pp N1,N2,...: one process, each size as one chunk (chunk = N), 1 warm-up + --reps timed runs each
+        std::vector<int> sizes;
+        for (const char* q = arg(argc, argv, "--pp"); *q; ) { sizes.push_back(atoi(q)); while (*q && *q != ',') ++q; if (*q) ++q; }
+        const int depth = atoi(arg(argc, argv, "--depth", "0"));
+        const int reps = atoi(arg(argc, argv, "--reps", "3"));
+        int mx = 0; for (int n : sizes) mx = std::max(mx, n);
+        Engine eng(model, std::max(ctx, depth + mx + 16), false);
+        eng.alloc_prefill(std::min(mx, ink::PF_TMAX), 1, false);
+        std::vector<int> toks(depth + mx);
+        uint32_t r = 12345u;
+        for (auto& t : toks) { r = r * 1664525u + 1013904223u; t = (int) (r % VOCAB); }
+        if (const char* tf = arg(argc, argv, "--text")) {
+            const auto tt = read_i32(tf);
+            for (size_t i = 0; i < toks.size(); ++i) toks[i] = tt[i % tt.size()];
+        }
+        for (int pp : sizes) {
+            const int chunk = std::min(pp, ink::PF_TMAX);
+            double best = 1e30, sum = 0;
+            for (int rep = 0; rep <= reps; ++rep) {
+                eng.reset();
+                if (depth > 0) eng.prefill(toks.data(), depth, 0, std::min(depth, ink::PF_TMAX), nullptr);
+                CK(cudaStreamSynchronize(eng.st));
+                auto t0 = std::chrono::steady_clock::now();
+                eng.prefill(toks.data() + depth, pp, depth, chunk, nullptr);
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (rep) { best = std::min(best, sec); sum += sec; }
+            }
+            printf("pp%d @ depth %d (chunk %d): mean %.1f ms = %.1f tok/s (best %.1f ms)\n", pp, depth, chunk, sum / reps * 1e3, pp * reps / sum, best * 1e3);
+        }
+        printf("graph cache: %d misses, %.1f ms total = capture %.1f + instantiate %.1f + update %.1f (%d updates)\n", eng.captures, eng.capture_ms,
+               eng.cap_only_ms, eng.inst_ms, eng.upd_ms, eng.updates);
+        return 0;
+    }
     if (mode == "bench" && arg(argc, argv, "--pp")) {
         const int pp = atoi(arg(argc, argv, "--pp"));
         // default chunk: the whole prompt up to PF_TMAX (measured: the largest chunk is fastest)
@@ -1088,17 +1266,36 @@ int main(int argc, char** argv) {
             const auto tt = read_i32(tf);
             for (size_t i = 0; i < toks.size(); ++i) toks[i] = tt[i % tt.size()];
         }
+        // --seq F --emb F: a mixed prompt (vision: ids < 0 are rows of the embeddings file) as the timed part;
+        // --pp must equal its length
+        std::vector<float> emb;
+        if (const char* sf = arg(argc, argv, "--seq")) {
+            const auto sq = read_i32(sf);
+            if ((int) sq.size() != pp) { fprintf(stderr, "--pp must be the --seq length (%zu)\n", sq.size()); return 1; }
+            std::copy(sq.begin(), sq.end(), toks.begin() + depth);
+            FILE* f = fopen(arg(argc, argv, "--emb"), "rb");
+            if (!f) { fprintf(stderr, "--seq needs --emb\n"); return 1; }
+            fseek(f, 0, SEEK_END); emb.resize(ftell(f) / 4); fseek(f, 0, SEEK_SET);
+            if (fread(emb.data(), 4, emb.size(), f) != emb.size()) return 1;
+            fclose(f);
+        }
         for (int rep = 0; rep <= reps; ++rep) {
             eng.reset();
             if (depth > 0) eng.prefill(toks.data(), depth, 0, chunk, nullptr);
             lock(LOCK_EX);
             auto t0 = std::chrono::steady_clock::now();
-            eng.prefill(toks.data() + depth, pp, depth, chunk, nullptr);
+            eng.prefill(toks.data() + depth, pp, depth, chunk, nullptr, emb.empty() ? nullptr : emb.data());
             auto t1 = std::chrono::steady_clock::now();
             lock(LOCK_SH);
             const double sec = std::chrono::duration<double>(t1 - t0).count();
             printf("%spp%d @ depth %d (chunk %d): %.1f ms = %.1f tok/s (%s; graph captures so far %d, %.1f ms)\n", rep == 0 ? "warmup " : "", pp, depth,
                    chunk, sec * 1e3, pp / sec, eng.pf_graphs ? "graphs" : "eager", eng.captures, eng.capture_ms);
+        }
+        if (eng.pf_stats && eng.st_chunks) {
+            printf("experts per visit (mean over %d chunks):", eng.st_chunks);
+            double tot = 0;
+            for (int v = 0; v < NVISIT; ++v) { printf(" %.1f", eng.st_union[v] / eng.st_chunks); tot += eng.st_union[v] / eng.st_chunks; }
+            printf("\nexperts per chunk (sum over visits): %.1f\n", tot);
         }
         return 0;
     }

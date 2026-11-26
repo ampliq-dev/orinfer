@@ -16,8 +16,10 @@ namespace ink {
 namespace pf {
 
 constexpr int BM = 128, BN = 64, BK = 64, LDS = BK + 8;  // smem row stride in halves (144 B: ldmatrix conflict-free)
-constexpr int GT_ = 256;                                 // GEMM threads (8 warps: 4 along M x 2 along N)
-constexpr size_t GEMM_SMEM = 2 * (BM + BN) * LDS * sizeof(half);
+constexpr int GT_ = 256;                                 // GEMM threads (8 warps)
+// token-tile width of a GEMM launch (template BN_ of k_gemm: 16, 32, 64 or 128); BN above is the default
+constexpr size_t gemm_smem(int bn) { return 2 * (BM + bn) * LDS * sizeof(half); }
+constexpr size_t GEMM_SMEM = gemm_smem(BN);
 enum { FMT_Q8 = F_Q8_0, FMT_Q4K = F_Q4_K, FMT_Q50 = F_Q5_0 };  // GEMM formats are the device formats (model.h Fmt)
 enum { EPI_F32 = 0, EPI_SITU = 1, EPI_SOFTCAP = 2 };
 
@@ -48,6 +50,33 @@ __device__ __forceinline__ unsigned pack2(float a, float b) {
     return *reinterpret_cast<unsigned*>(&h);
 }
 
+// ---- f16 dequantization without int -> float conversions (I2F runs at 1/8 of the FP32 rate on sm_87; it was the
+// limiter of the weight-tile dequant). Exact integer codes are built as f16 bit patterns (0x6400 | byte = 1024 + byte)
+// and scaled with one f16 multiply: for scale and code exact in f16, HMUL2 rounds the exact product once, which is
+// bit-identical to the f32 product (exact) rounded to f16 that the generic path does.
+__device__ __forceinline__ unsigned h2u(half2 h) { return *reinterpret_cast<unsigned*>(&h); }
+__device__ __forceinline__ half2 u2h(unsigned u) { return *reinterpret_cast<half2*>(&u); }
+// unsigned bytes of u -> f16 pairs (1024 + byte0, 1024 + byte1), (1024 + byte2, 1024 + byte3), minus off, times d
+__device__ __forceinline__ void u8x4_h(unsigned u, half2 off, half2 d, unsigned& o0, unsigned& o1) {
+    o0 = h2u(__hmul2(__hsub2(u2h(__byte_perm(u, 0x64646464u, 0x4140)), off), d));
+    o1 = h2u(__hmul2(__hsub2(u2h(__byte_perm(u, 0x64646464u, 0x4342)), off), d));
+}
+// signed bytes (int8 codes) of v times d
+__device__ __forceinline__ void s8x4_h(unsigned v, half2 d, unsigned& o0, unsigned& o1) {
+    u8x4_h(v ^ 0x80808080u, __float2half2_rn(1152.f), d, o0, o1);
+}
+// NVFP4: a half-word of 4 codes (sign bit 3 of each nibble) -> f16 of the doubled E2M1 values {0,1,2,3,4,6,8,12}
+// (low byte always 0; high byte from a prmt table) with the sign from a sign-replicating prmt, times s
+__device__ __forceinline__ void fp4x4_h(unsigned sel, half2 s, unsigned& o0, unsigned& o1) {
+    const unsigned mag = __byte_perm(0x42403C00u, 0x4A484644u, sel);                 // selector masked to 3 bits
+    const unsigned sg = (mv::prmt(0x80808080u, 0x80808080u, sel) << 1) & 0x80808080u;  // 0xFF for negative -> bit 7
+    const unsigned hb = mag | sg;
+    o0 = h2u(__hmul2(u2h(__byte_perm(hb, 0u, 0x1404)), s));
+    o1 = h2u(__hmul2(u2h(__byte_perm(hb, 0u, 0x3424)), s));
+}
+
+#define PF_LUT_NL mv::pk4(-127, -104, -83, -65), mv::pk4(-49, -35, -22, -10), mv::pk4(1, 13, 25, 38), mv::pk4(53, 69, 89, 113)
+
 // raw weight data one thread stages for its (row, 32-value half) of a k-tile
 struct WRaw { int4 a, b; int4 m; unsigned h; half d; };
 
@@ -75,14 +104,11 @@ template <int FMT>
 __device__ __forceinline__ void w_store(const WRaw& r, int kt, int part, half* dst) {
     unsigned o[16];
     if (FMT == FMT_Q8) {
-        const float d = __half2float(r.d);
-        const int w[8] = {r.a.x, r.a.y, r.a.z, r.a.w, r.b.x, r.b.y, r.b.z, r.b.w};
+        const half2 d = __half2half2(r.d);
+        const unsigned w[8] = {(unsigned) r.a.x, (unsigned) r.a.y, (unsigned) r.a.z, (unsigned) r.a.w,
+                               (unsigned) r.b.x, (unsigned) r.b.y, (unsigned) r.b.z, (unsigned) r.b.w};
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int v = w[i];
-            o[2 * i] = pack2(d * (float) (int8_t) (v & 0xFF), d * (float) (int8_t) ((v >> 8) & 0xFF));
-            o[2 * i + 1] = pack2(d * (float) (int8_t) ((v >> 16) & 0xFF), d * (float) (int8_t) (v >> 24));
-        }
+        for (int i = 0; i < 8; ++i) s8x4_h(w[i], d, o[2 * i], o[2 * i + 1]);
     } else if (FMT == FMT_Q4K) {
         const int g = kt & 3, j = 2 * g + part;  // sub-block
         const unsigned A = (unsigned) r.m.y, B = (unsigned) r.m.z, C = (unsigned) r.m.w;
@@ -101,20 +127,15 @@ __device__ __forceinline__ void w_store(const WRaw& r, int kt, int part, half* d
             o[2 * i + 1] = pack2(d * (float) ((v >> 16) & 0xFF) - m, d * (float) (v >> 24) - m);
         }
     } else {
-        const float d = __half2float(r.d);
-        const int w[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
+        const half2 d = __half2half2(r.d), off = __float2half2_rn(1040.f);  // (1024 + q) - 1040 = q - 16
+        const unsigned w[4] = {(unsigned) r.a.x, (unsigned) r.a.y, (unsigned) r.a.z, (unsigned) r.a.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {  // values 4i..4i+3 (low nibbles) and 16+4i.. (high nibbles)
-            const unsigned v = (unsigned) w[i];
-            float lo[4], hi[4];
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const int j = 4 * i + k;
-                lo[k] = d * (float) ((int) (((v >> (8 * k)) & 0xF) | (((r.h >> j) & 1) << 4)) - 16);
-                hi[k] = d * (float) ((int) (((v >> (8 * k + 4)) & 0xF) | (((r.h >> (j + 16)) & 1) << 4)) - 16);
-            }
-            o[2 * i] = pack2(lo[0], lo[1]); o[2 * i + 1] = pack2(lo[2], lo[3]);
-            o[8 + 2 * i] = pack2(hi[0], hi[1]); o[8 + 2 * i + 1] = pack2(hi[2], hi[3]);
+            // 5th bits of 4 values (bits 4i.. of qh) to bit 4 of each byte: the 4 shifted copies do not overlap
+            const unsigned hl = (((r.h >> (4 * i)) & 0xFu) * 0x02040810u) & 0x10101010u;
+            const unsigned hh = (((r.h >> (16 + 4 * i)) & 0xFu) * 0x02040810u) & 0x10101010u;
+            u8x4_h((w[i] & 0x0F0F0F0Fu) | hl, off, d, o[2 * i], o[2 * i + 1]);
+            u8x4_h(((w[i] >> 4) & 0x0F0F0F0Fu) | hh, off, d, o[8 + 2 * i], o[8 + 2 * i + 1]);
         }
     }
     int4* d4 = reinterpret_cast<int4*>(dst);
@@ -135,7 +156,31 @@ __device__ __forceinline__ void w_load2(const GemmP& p, long row, int kt, int pa
 }
 template <int FMT, int K>
 __device__ __forceinline__ void w_store2(const typename GW<FMT, K>::R& r, int kt, int part, half* dst) {
-    if constexpr (GW<FMT, K>::generic) {
+    if constexpr (FMT == F_NVFP4) {
+        const half2 s0 = __float2half2_rn(mv::ue4m3(r.s & 0xFF)), s1 = __float2half2_rn(mv::ue4m3(r.s >> 8));
+        const unsigned c[4] = {(unsigned) r.c.x, (unsigned) r.c.y, (unsigned) r.c.z, (unsigned) r.c.w};
+        unsigned o[16];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {  // word i: values 4i.. (low half-word), 16+4i.. (high half-word)
+            fp4x4_h(c[i], s0, o[2 * i], o[2 * i + 1]);
+            fp4x4_h(c[i] >> 16, s1, o[8 + 2 * i], o[8 + 2 * i + 1]);
+        }
+        int4* d4 = reinterpret_cast<int4*>(dst);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) d4[i] = make_int4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]);
+    } else if constexpr (FMT == F_IQ4_NL) {
+        const half2 d = __half2half2(r.d);
+        const unsigned c[4] = {(unsigned) r.c.x, (unsigned) r.c.y, (unsigned) r.c.z, (unsigned) r.c.w};
+        unsigned o[16];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            s8x4_h((unsigned) mv::lut16(c[i] & 0x0F0F0F0Fu, PF_LUT_NL), d, o[2 * i], o[2 * i + 1]);
+            s8x4_h((unsigned) mv::lut16((c[i] >> 4) & 0x0F0F0F0Fu, PF_LUT_NL), d, o[8 + 2 * i], o[8 + 2 * i + 1]);
+        }
+        int4* d4 = reinterpret_cast<int4*>(dst);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) d4[i] = make_int4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]);
+    } else if constexpr (GW<FMT, K>::generic) {
         float w[32];
         GW<FMT, K>::F::deq32(r, kt * 2 + part, w);
         int4* d4 = reinterpret_cast<int4*>(dst);
@@ -145,13 +190,28 @@ __device__ __forceinline__ void w_store2(const typename GW<FMT, K>::R& r, int kt
     } else w_store<FMT>(r, kt, part, dst);
 }
 
+// Block = BM weight rows x BN_ tokens; 8 warps as WARPS_M x WARPS_N, warp tile (16 MT) x (8 NT).
+template <int FMT, int K, int BN_>
+__device__ __forceinline__ void gemm_body(const GemmP& p);
+// Two entry points only for the register allocation (measured): 32-token tiles are fastest with an explicit
+// min-blocks of 1, the others without launch-bound hints (with them Q5_0 / NVFP4 64-token tiles take 120 registers
+// instead of 96 and Q4_K up to 163).
+template <int FMT, int K, int BN_ = BN>
+__global__ void __launch_bounds__(GT_) k_gemm(GemmP p) { gemm_body<FMT, K, BN_>(p); }
 template <int FMT, int K>
-__global__ void __launch_bounds__(GT_) k_gemm(GemmP p) {
+__global__ void __launch_bounds__(GT_, 1) k_gemm32(GemmP p) { gemm_body<FMT, K, 32>(p); }
+template <int FMT, int K, int BN_>
+__device__ __forceinline__ void gemm_body(const GemmP& p) {
+    constexpr int WARPS_M = BN_ == 16 ? 8 : 4, WARPS_N = 8 / WARPS_M;
+    constexpr int MT = BM / WARPS_M / 16, NT = BN_ / WARPS_N / 8;
+    static_assert(NT % 2 == 0, "B fragments are loaded 16 tokens at a time");
+    constexpr int APT = BN_ * 8 / GT_ > 0 ? BN_ * 8 / GT_ : 1;  // int4 (8 halves) of activations per staging thread
+    constexpr int ATH = 8 / APT;                                // staging threads per activation row
     extern __shared__ __align__(16) half sm[];
     half* As = sm;                      // [2][BM][LDS]
-    half* Bs = sm + 2 * BM * LDS;       // [2][BN][LDS]
+    half* Bs = sm + 2 * BM * LDS;       // [2][BN_][LDS]
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int wm = warp & 3, wn = warp >> 2;
+    const int wm = warp % WARPS_M, wn = warp / WARPS_M;
     // job
     long wrow0 = p.row0; int n0, cnt, outp0;
     float esc = 1.f;
@@ -161,57 +221,66 @@ __global__ void __launch_bounds__(GT_) k_gemm(GemmP p) {
         wrow0 += (long) j.x * p.rows_per_exp; n0 = j.y; cnt = j.z; outp0 = j.y;
         if (p.es) esc = p.es[j.x];
     } else {
-        n0 = blockIdx.x * BN; cnt = min(BN, p.T - n0); outp0 = n0;
+        n0 = blockIdx.x * BN_; cnt = min(BN_, p.T - n0); outp0 = n0;
     }
     const int m0 = blockIdx.y * BM;
     // weight staging: row tid>>1, half tid&1
     const int wr = tid >> 1, wpart = tid & 1;
     const long wrow = wrow0 + min(m0 + wr, p.M - 1);
-    // activation staging: row tid>>2, 16 halves at (tid&3)*16
-    const int ar = tid >> 2, aq = tid & 3;
+    // activation staging: row tid / ATH, APT int4 at (tid % ATH) * APT * 8 halves
+    const int ar = tid / ATH, aq = tid % ATH;
+    const bool astage = ar < BN_;
     const half* arow = nullptr;
-    if (ar < cnt) {
+    if (astage && ar < cnt) {
         const int src = p.gather ? p.gather[n0 + ar] : n0 + ar;
-        arow = p.X + (long) src * p.ldx + aq * 16;
+        arow = p.X + (long) src * p.ldx + aq * APT * 8;
     }
     constexpr int KT = K / BK;
     // two register stages: the loads for k-tile kt+2 are in flight while kt is multiplied
-    typename GW<FMT, K>::R w[2]; int4 x0[2], x1[2];
-    x0[0] = x0[1] = x1[0] = x1[1] = make_int4(0, 0, 0, 0);
+    typename GW<FMT, K>::R w[2]; int4 x[2][APT];
+#pragma unroll
+    for (int a = 0; a < APT; ++a) x[0][a] = x[1][a] = make_int4(0, 0, 0, 0);
     auto load = [&](int kt, int sidx) {
         w_load2<FMT, K>(p, wrow, kt, wpart, w[sidx]);
-        if (arow) { const int4* s4 = reinterpret_cast<const int4*>(arow + kt * BK); x0[sidx] = __ldg(s4); x1[sidx] = __ldg(s4 + 1); }
+        if (arow) {
+            const int4* s4 = reinterpret_cast<const int4*>(arow + kt * BK);
+#pragma unroll
+            for (int a = 0; a < APT; ++a) x[sidx][a] = __ldg(s4 + a);
+        }
     };
     auto store = [&](int kt, int buf, int sidx) {
         w_store2<FMT, K>(w[sidx], kt, wpart, As + (buf * BM + wr) * LDS + wpart * 32);
-        int4* d = reinterpret_cast<int4*>(Bs + (buf * BN + ar) * LDS + aq * 16);
-        d[0] = x0[sidx]; d[1] = x1[sidx];
+        if (astage) {
+            int4* d = reinterpret_cast<int4*>(Bs + (buf * BN_ + ar) * LDS + aq * APT * 8);
+#pragma unroll
+            for (int a = 0; a < APT; ++a) d[a] = x[sidx][a];
+        }
     };
-    float acc[2][4][4];
+    float acc[MT][NT][4];
 #pragma unroll
-    for (int a = 0; a < 2; ++a)
+    for (int a = 0; a < MT; ++a)
 #pragma unroll
-        for (int b = 0; b < 4; ++b)
+        for (int b = 0; b < NT; ++b)
 #pragma unroll
             for (int c = 0; c < 4; ++c) acc[a][b][c] = 0.f;
     auto compute = [&](int buf) {
         const half* A = As + buf * BM * LDS;
-        const half* B = Bs + buf * BN * LDS;
+        const half* B = Bs + buf * BN_ * LDS;
 #pragma unroll
         for (int k16 = 0; k16 < BK / 16; ++k16) {
-            unsigned a[2][4], b[4][2];
+            unsigned a[MT][4], b[NT][2];
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) ldsm_x4(a[mt], A + (wm * 32 + mt * 16 + (lane & 15)) * LDS + k16 * 16 + (lane >> 4) * 8);
+            for (int mt = 0; mt < MT; ++mt) ldsm_x4(a[mt], A + (wm * MT * 16 + mt * 16 + (lane & 15)) * LDS + k16 * 16 + (lane >> 4) * 8);
 #pragma unroll
-            for (int np = 0; np < 2; ++np) {
+            for (int np = 0; np < NT / 2; ++np) {
                 unsigned r[4];
-                ldsm_x4(r, B + (wn * 32 + np * 16 + (lane & 7) + (lane >> 4) * 8) * LDS + k16 * 16 + ((lane >> 3) & 1) * 8);
+                ldsm_x4(r, B + (wn * NT * 8 + np * 16 + (lane & 7) + (lane >> 4) * 8) * LDS + k16 * 16 + ((lane >> 3) & 1) * 8);
                 b[2 * np][0] = r[0]; b[2 * np][1] = r[1]; b[2 * np + 1][0] = r[2]; b[2 * np + 1][1] = r[3];
             }
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt)
+            for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-                for (int nt = 0; nt < 4; ++nt) mma16816(acc[mt][nt], a[mt], b[nt][0], b[nt][1]);
+                for (int nt = 0; nt < NT; ++nt) mma16816(acc[mt][nt], a[mt], b[nt][0], b[nt][1]);
         }
     };
     load(0, 0);
@@ -234,14 +303,14 @@ __global__ void __launch_bounds__(GT_) k_gemm(GemmP p) {
     // epilogue
     const int gid = lane >> 2, tig = lane & 3;
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
+    for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+        for (int nt = 0; nt < NT; ++nt) {
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
-                const int m = m0 + wm * 32 + mt * 16 + gid + hf * 8;
+                const int m = m0 + wm * MT * 16 + mt * 16 + gid + hf * 8;
                 const float v0 = esc * acc[mt][nt][2 * hf], v1 = esc * acc[mt][nt][2 * hf + 1];
-                const int n = wn * 32 + nt * 8 + tig * 2;
+                const int n = wn * NT * 8 + nt * 8 + tig * 2;
                 if (p.epi == EPI_SITU) {
                     // rows [g g u u] per 4: gate rows (m%4 < 2) take the up value from lane + 8 (row m + 2)
                     const float u0 = __shfl_down_sync(0xffffffffu, v0, 8), u1 = __shfl_down_sync(0xffffffffu, v1, 8);
@@ -269,6 +338,239 @@ __global__ void __launch_bounds__(GT_) k_gemm(GemmP p) {
         }
     }
 }
+
+// ------------------------------------------------------------------------------------------ fragment-direct GEMM
+// For Q8_0 and NVFP4 weights (the attention / o-proj projections and the NVFP4 experts). The profile of k_gemm
+// showed the L1/shared-memory pipe as the limiter (dequantized f16 tile stored and re-read with ldmatrix, 16-line
+// weight requests, a 2-byte scale load per thread per k-tile). Here: raw weight bytes go global -> shared with
+// coalesced cp.async (4 lanes per 64-byte row piece), an NS-stage ring; each warp owns 32 weight rows and
+// dequantizes its mma A fragments straight from the raw bytes into registers (no f16 A tile); activations go
+// through a cp.async ring and ldmatrix as before. Block = 4 warps = 128 weight rows x BN_ tokens.
+// The f16 weight values and the mma sequence per output are the same as k_gemm's, so results are identical.
+constexpr int FD_T = 256;  // threads (8 warps x 16 weight rows)
+__device__ __forceinline__ void cp_async16(void* dst, const void* src, bool ok) {
+    const unsigned a = (unsigned) __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(src), "r"(ok ? 16 : 0));
+}
+__device__ __forceinline__ void cp_async8(void* dst, const void* src) {
+    const unsigned a = (unsigned) __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(a), "l"(src));
+}
+__device__ __forceinline__ void cp_async4(void* dst, const void* src) {
+    const unsigned a = (unsigned) __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(a), "l"(src));
+}
+// per format: KS k values per stage (always 64 code bytes per row), raw row stride RS, code bytes per weight row
+// (QROW(K)), and up to two auxiliary pieces per row per stage (scales / 5th bits / super-block meta) copied to
+// offsets 64 and 64 + A1B: plane, bytes per weight row, bytes per stage (or per 2 stages: Q4_K meta), copy size.
+template <int FMT> struct FD;
+template <> struct FD<F_Q8_0> { static constexpr int KS = 64, RS = 80, A1 = 1, A1B = 4, A1R = 2 * 1 /*x K/32*/, A2B = 0; __host__ __device__ static constexpr long qrow(int K) { return K; }
+    __host__ __device__ static constexpr long a1row(int K) { return K / 16; } __host__ __device__ static constexpr long a1st(int s) { return 4L * s; } };
+template <> struct FD<F_NVFP4> { static constexpr int KS = 128, RS = 80, A1 = 1, A1B = 8, A2B = 0; __host__ __device__ static constexpr long qrow(int K) { return K / 2; }
+    __host__ __device__ static constexpr long a1row(int K) { return K / 16; } __host__ __device__ static constexpr long a1st(int s) { return 8L * s; } };
+template <> struct FD<F_IQ4_NL> { static constexpr int KS = 128, RS = 80, A1 = 1, A1B = 8, A2B = 0; __host__ __device__ static constexpr long qrow(int K) { return K / 2; }
+    __host__ __device__ static constexpr long a1row(int K) { return K / 16; } __host__ __device__ static constexpr long a1st(int s) { return 8L * s; } };
+template <> struct FD<F_Q5_0> { static constexpr int KS = 128, RS = 112, A1 = 1, A1B = 16, A2B = 8; __host__ __device__ static constexpr long qrow(int K) { return K / 2; }
+    __host__ __device__ static constexpr long a1row(int K) { return K / 8; } __host__ __device__ static constexpr long a1st(int s) { return 16L * s; }     // qh u32 per 32
+    __host__ __device__ static constexpr long a2row(int K) { return K / 16; } __host__ __device__ static constexpr long a2st(int s) { return 8L * s; } };   // d half per 32
+template <> struct FD<F_Q4_K> { static constexpr int KS = 128, RS = 80, A1 = 1, A1B = 16, A2B = 0; __host__ __device__ static constexpr long qrow(int K) { return K / 2; }
+    __host__ __device__ static constexpr long a1row(int K) { return K / 16; } __host__ __device__ static constexpr long a1st(int s) { return 16L * (s >> 1); } };  // meta 16 B per 256
+template <int FMT> struct HasFD { static constexpr bool value = false; };
+template <> struct HasFD<F_Q8_0> { static constexpr bool value = true; };
+template <> struct HasFD<F_NVFP4> { static constexpr bool value = true; };
+template <> struct HasFD<F_IQ4_NL> { static constexpr bool value = true; };
+template <> struct HasFD<F_Q5_0> { static constexpr bool value = true; };
+template <> struct HasFD<F_Q4_K> { static constexpr bool value = true; };
+
+// A fragments of k16 step q of a stage for one weight row: f[0] = values (2 tig, 2 tig + 1), f[1] = (2 tig + 8, 2 tig + 9)
+// 4 bytes of a 16-byte nibble block (byte j: value j low nibble, value j + 16 high nibble): bytes 2 tig, 2 tig + 1,
+// 2 tig + 8, 2 tig + 9 -> their nibble h (values 16 h + 2 tig, +1, +8, +9), one per byte
+__device__ __forceinline__ unsigned nib4(const uint8_t* blk, int h, int tig) {
+    const int w0 = tig >> 1, p = (tig & 1) * 2;
+    const unsigned W0 = *reinterpret_cast<const unsigned*>(blk + w0 * 4), W1 = *reinterpret_cast<const unsigned*>(blk + w0 * 4 + 8);
+    return (__byte_perm(W0, W1, p | ((p + 1) << 4) | ((p + 4) << 8) | ((p + 5) << 12)) >> (4 * h)) & 0x0F0F0F0Fu;
+}
+template <int FMT>
+__device__ __forceinline__ void fd_frag(const uint8_t* row, int q, int tig, unsigned (&f)[2], int st = 0) {
+    if constexpr (FMT == F_IQ4_NL) {
+        const int c = q >> 1, h = q & 1;
+        const unsigned v = (unsigned) mv::lut16(nib4(row + c * 16, h, tig), PF_LUT_NL);
+        s8x4_h(v, __half2half2(*reinterpret_cast<const half*>(row + 64 + 2 * c)), f[0], f[1]);
+    } else if constexpr (FMT == F_Q5_0) {
+        const int c = q >> 1, h = q & 1;
+        const unsigned qh = *reinterpret_cast<const unsigned*>(row + 64 + 4 * c) >> (16 * h + 2 * tig);
+        const unsigned b4 = (qh & 3u) | ((qh >> 6) & 0xCu);                          // 5th bits of 2 tig, +1, +8, +9
+        const unsigned v = nib4(row + c * 16, h, tig) | ((b4 * 0x02040810u) & 0x10101010u);
+        u8x4_h(v, __float2half2_rn(1040.f), __half2half2(*reinterpret_cast<const half*>(row + 80 + 2 * c)), f[0], f[1]);
+    } else if constexpr (FMT == F_Q4_K) {
+        // stage = 2 k-tiles of 64 values = 32 code bytes each (low nibbles: values 0..31 of the tile, high: 32..63)
+        const int g = q >> 2, qq = q & 3, nh = qq >> 1, j = 2 * (2 * (st & 1) + g) + nh;  // sub-block in the super-block
+        const unsigned u = nib4(row + g * 32 + 16 * (qq & 1), nh, tig);
+        const unsigned A = *reinterpret_cast<const unsigned*>(row + 64 + 4), B = *reinterpret_cast<const unsigned*>(row + 64 + 8),
+                       C = *reinterpret_cast<const unsigned*>(row + 64 + 12);
+        const int sh = 8 * (j & 3);
+        const unsigned a = (A >> sh) & 0xFF, b = (B >> sh) & 0xFF, cc = (C >> sh) & 0xFF;
+        const int sc = j < 4 ? (a & 63) : ((cc & 0xF) | ((a >> 6) << 4));
+        const int mn = j < 4 ? (b & 63) : ((cc >> 4) | ((b >> 6) << 4));
+        const float2 dm = __half22float2(*reinterpret_cast<const half2*>(row + 64));
+        const float d = dm.x * sc, m = dm.y * mn;
+        f[0] = pack2(d * (float) (u & 0xFF) - m, d * (float) ((u >> 8) & 0xFF) - m);
+        f[1] = pack2(d * (float) ((u >> 16) & 0xFF) - m, d * (float) (u >> 24) - m);
+    } else if constexpr (FMT == F_NVFP4) {
+        // chunk c = q / 2 (16 code bytes, word i: values 4i.. low half-word, 16 + 4i.. high), half h = q & 1
+        const int c = q >> 1, h = q & 1, w0 = tig >> 1, idx = 2 * h + (tig & 1);
+        const unsigned W0 = *reinterpret_cast<const unsigned*>(row + c * 16 + w0 * 4);
+        const unsigned W1 = *reinterpret_cast<const unsigned*>(row + c * 16 + w0 * 4 + 8);
+        const unsigned sel = __byte_perm(W0, W1, idx | ((idx + 4) << 4));   // codes of 2 tig, +1 | 2 tig + 8, +9
+        // f16 high bytes of 128 x {0,1,2,3,4,6,8,12}; the scale enters as f16 bits (ue4m3 << 7) = ue4m3 / 128
+        const unsigned mag = __byte_perm(0x5E5C5800u, 0x66646260u, sel);
+        const unsigned sg = (mv::prmt(0x80808080u, 0x80808080u, sel) << 1) & 0x80808080u;
+        const unsigned hb = mag | sg;
+        const unsigned sx = row[64 + 2 * c + h] & 0x7Fu;
+        const unsigned sh = sx == 0x7Fu ? 0u : (sx << 7);
+        const half2 s2 = u2h(sh * 0x10001u);
+        f[0] = h2u(__hmul2(u2h(__byte_perm(hb, 0u, 0x1404)), s2));
+        f[1] = h2u(__hmul2(u2h(__byte_perm(hb, 0u, 0x3424)), s2));
+    } else {
+        // Q8_0 block c = q / 2 (32 codes), half h = q & 1: words 4h + tig/2 and +2, bytes (tig & 1) * 2, +1
+        const int c = q >> 1, h = q & 1, w0 = 4 * h + (tig >> 1), p = (tig & 1) * 2;
+        const unsigned W0 = *reinterpret_cast<const unsigned*>(row + c * 32 + w0 * 4) ^ 0x80808080u;
+        const unsigned W1 = *reinterpret_cast<const unsigned*>(row + c * 32 + w0 * 4 + 8) ^ 0x80808080u;
+        const unsigned ps = p | (4 << 4) | ((p + 1) << 8) | (4 << 12);
+        const half2 d = __half2half2(*reinterpret_cast<const half*>(row + 64 + 2 * c));
+        const half2 off = __float2half2_rn(1152.f);
+        f[0] = h2u(__hmul2(__hsub2(u2h(__byte_perm(W0, 0x64646464u, ps)), off), d));
+        f[1] = h2u(__hmul2(__hsub2(u2h(__byte_perm(W1, 0x64646464u, ps)), off), d));
+    }
+}
+
+template <int FMT, int K, int BN_, int NS = 4>
+__global__ void __launch_bounds__(FD_T) k_gemm_fd(GemmP p) {
+    using Fd = FD<FMT>;
+    constexpr int KS = Fd::KS, RS = Fd::RS, NST = K / KS, NQ = KS / 16;
+    constexpr int LDB = KS + 8;                       // activation row stride (halves): 16 B * odd -> ldmatrix conflict-free
+    constexpr int RAW = BM * RS, ACT = BN_ * LDB * 2;
+    constexpr int NT = BN_ / 8;  // n8 tiles at most; tiles beyond the job's token count are skipped (warp-uniform)
+    extern __shared__ __align__(16) unsigned char fsm_[];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
+    long wrow0 = p.row0; int n0, cnt, outp0;
+    float esc = 1.f;
+    if (p.jobs) {
+        if ((int) blockIdx.x >= *p.njobs) return;
+        const int4 j = p.jobs[blockIdx.x];
+        wrow0 += (long) j.x * p.rows_per_exp; n0 = j.y; cnt = j.z; outp0 = j.y;
+        if (p.es) esc = p.es[j.x];
+    } else {
+        n0 = blockIdx.x * BN_; cnt = min(BN_, p.T - n0); outp0 = n0;
+    }
+    const int m0 = blockIdx.y * BM;
+    // staging assignment: code pieces (row tid/4 + 32 j, 16 B piece tid & 3), scales (row tid), activations
+    constexpr long QROW = Fd::qrow(K);  // code bytes per weight row
+    const uint8_t* qsrc = (const uint8_t*) p.p0 + (tid & 3) * 16;
+    const int qr0 = m0 + (tid >> 2);
+    const long srow = wrow0 + min(m0 + (tid & (BM - 1)), p.M - 1);
+    const uint8_t* ssrc = (const uint8_t*) p.p1 + srow * Fd::a1row(K);
+    const uint8_t* s2src = nullptr;
+    if constexpr (Fd::A2B > 0) s2src = (const uint8_t*) p.p2 + srow * Fd::a2row(K);  // copied by threads BM.. (row tid - BM)
+    constexpr int APR = KS / 8;                       // 16-byte pieces per activation row per stage
+    constexpr int ACH = BN_ * APR / FD_T > 0 ? BN_ * APR / FD_T : 1;
+    int arow[ACH];  // source activation row of each staged piece, -1 = zero fill
+#pragma unroll
+    for (int j = 0; j < ACH; ++j) {
+        const int r = (tid + FD_T * j) / APR;
+        arow[j] = r < cnt && tid + FD_T * j < BN_ * APR ? (p.gather ? p.gather[n0 + r] : n0 + r) : -1;
+    }
+    auto issue = [&](int st, int buf) {
+        if (st < NST) {
+            unsigned char* raw = fsm_ + buf * (RAW + ACT);
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+                cp_async16(raw + ((tid >> 2) + 64 * j) * RS + (tid & 3) * 16, qsrc + (wrow0 + min(qr0 + 64 * j, p.M - 1)) * QROW + st * 64, true);
+            if (tid < BM) {
+                if constexpr (Fd::A1B == 16) cp_async16(raw + tid * RS + 64, ssrc + Fd::a1st(st), true);
+                else if constexpr (Fd::A1B == 8) cp_async8(raw + tid * RS + 64, ssrc + Fd::a1st(st));
+                else cp_async4(raw + tid * RS + 64, ssrc + Fd::a1st(st));
+            } else if constexpr (Fd::A2B == 8) cp_async8(raw + (tid - BM) * RS + 64 + Fd::A1B, s2src + Fd::a2st(st));
+            unsigned char* act = raw + RAW;
+#pragma unroll
+            for (int j = 0; j < ACH; ++j) {
+                const int id = tid + FD_T * j, r = id / APR, pc = id % APR;
+                if (id < BN_ * APR)
+                    cp_async16(act + (r * LDB + pc * 8) * 2, p.X + (long) max(arow[j], 0) * p.ldx + pc * 8 + st * KS, arow[j] >= 0);
+            }
+        }
+        asm volatile("cp.async.commit_group;");
+    };
+    float acc[NT][4];
+#pragma unroll
+    for (int b = 0; b < NT; ++b)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[b][c] = 0.f;
+    const int nact = (cnt + 15) >> 4;  // active 16-token column pairs
+#pragma unroll
+    for (int s = 0; s < NS - 1; ++s) issue(s, s);
+    for (int st = 0; st < NST; ++st) {
+        asm volatile("cp.async.wait_group %0;" ::"n"(NS - 2));
+        __syncthreads();
+        issue(st + NS - 1, (st + NS - 1) % NS);
+        const unsigned char* raw = fsm_ + (st % NS) * (RAW + ACT);
+        const half* B = reinterpret_cast<const half*>(raw + RAW);
+        const uint8_t* r0 = raw + (warp * 16 + gid) * RS;
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            unsigned a[4], f0[2], f1[2];
+            fd_frag<FMT>(r0, q, tig, f0, st);
+            fd_frag<FMT>(r0 + 8 * RS, q, tig, f1, st);
+            a[0] = f0[0]; a[1] = f1[0]; a[2] = f0[1]; a[3] = f1[1];
+#pragma unroll
+            for (int np = 0; np < NT / 2; ++np) {
+                if (np < nact) {
+                    unsigned r[4];
+                    ldsm_x4(r, B + (np * 16 + (lane & 7) + (lane >> 4) * 8) * LDB + q * 16 + ((lane >> 3) & 1) * 8);
+                    mma16816(acc[2 * np], a, r[0], r[1]); mma16816(acc[2 * np + 1], a, r[2], r[3]);
+                }
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;");
+    // epilogue (as k_gemm)
+    {
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            if ((nt >> 1) >= nact) continue;
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                const int m = m0 + warp * 16 + gid + hf * 8;
+                const float v0 = esc * acc[nt][2 * hf], v1 = esc * acc[nt][2 * hf + 1];
+                const int n = nt * 8 + tig * 2;
+                if (p.epi == EPI_SITU) {
+                    const float u0 = __shfl_down_sync(0xffffffffu, v0, 8), u1 = __shfl_down_sync(0xffffffffu, v1, 8);
+                    if ((m & 3) < 2) {
+                        const int i = (m >> 2) * 2 + (m & 3);
+                        const float g[2] = {v0, v1}, u[2] = {u0, u1};
+#pragma unroll
+                        for (int c = 0; c < 2; ++c) {
+                            if (n + c < cnt) {
+                                const float a = SITU_B * tanhf(g[c] / SITU_B) / (1.f + __expf(-g[c])) * SITU_LB * tanhf(u[c] / SITU_LB);
+                                p.act[(long) (outp0 + n + c) * FF + i] = __float2half(a);
+                            }
+                        }
+                    }
+                } else if (m < p.M) {
+                    const float vv[2] = {v0, v1};
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        if (n + c >= cnt) continue;
+                        if (p.epi == EPI_SOFTCAP) { if (m < VOCAB) p.Y[(long) (outp0 + n + c) * p.ldy + m] = SOFTCAP * tanhf(vv[c] / SOFTCAP); }
+                        else p.Y[(long) (outp0 + n + c) * p.ldy + m] = vv[c];
+                    }
+                }
+            }
+        }
+    }
+}
+template <int FMT, int K, int BN_, int NS = 4>
+constexpr size_t fd_smem() { return (size_t) NS * (BM * FD<FMT>::RS + BN_ * (FD<FMT>::KS + 8) * 2); }
 
 // ------------------------------------------------------------------------------------------ chunk scratch
 struct Pre {
@@ -298,6 +600,7 @@ struct Pre {
     float *logits;                            // [Tl][VOCAB]
     float *dump;                              // [NSLOT][T][E] or nullptr
     int *forced;                              // [NSLOT][T][8] or nullptr
+    float *rp;                                // [T][NEXP] router probabilities (k_pf_router_p -> k_pf_topk)
 };
 constexpr int YLD = 8672;
 
@@ -938,38 +1241,113 @@ __global__ void __launch_bounds__(256) k_pf_router(Pre P, const float* __restric
     }
 }
 
-// deterministic grouping of (token, slot) pairs by expert, in token order within an expert; job list of
-// <= BN pairs per job. One block of 128 threads (thread = expert); ids staged in shared memory chunks.
-__global__ void __launch_bounds__(NEXP) k_pf_group(Pre P) {
-    __shared__ int sid[1024];
-    __shared__ int cnt[NEXP], off[NEXP], joff[NEXP];
-    const int e = threadIdx.x, n = P.T * TOPK;
-    int c = 0;
-    for (int b = 0; b < n; b += 1024) {
-        __syncthreads();
-        for (int i = threadIdx.x; i < 1024 && b + i < n; i += NEXP) sid[i] = P.ids[b + i];
-        __syncthreads();
-        const int lim = min(1024, n - b);
-        for (int i = 0; i < lim; ++i) c += sid[i] == e;
+// router in two kernels (same arithmetic per (token, expert) dot as k_pf_router: lane l sums the float4 pairs
+// l + 32 i in order, then a butterfly). k_pf_router_p: block = 8 tokens x 16 experts, 4 warps x (4 experts x 8
+// tokens) register tiles, so each weight float4 is used for 8 tokens and each activation float4 for 4 experts.
+constexpr int RPT = 8, RPE = 16;
+__global__ void __launch_bounds__(128) k_pf_router_p(Pre P, const float* __restrict__ W) {
+    const int t0 = blockIdx.x * RPT, e0 = blockIdx.y * RPE + (threadIdx.x >> 5) * 4, lane = threadIdx.x & 31;
+    const int nt = min(RPT, P.T - t0);
+    const float4* x[RPT];
+#pragma unroll
+    for (int k = 0; k < RPT; ++k) x[k] = reinterpret_cast<const float4*>(P.xf + (long) (t0 + min(k, nt - 1)) * E);
+    const float4* w[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) w[j] = reinterpret_cast<const float4*>(W + (size_t) (e0 + j) * E);
+    float a[4][RPT] = {};
+#pragma unroll 2
+    for (int i = 0; i < E / 4 / 32; ++i) {
+        float4 wv[4], xv[RPT];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) wv[j] = __ldg(w[j] + lane + 32 * i);
+#pragma unroll
+        for (int k = 0; k < RPT; ++k) xv[k] = __ldg(x[k] + lane + 32 * i);
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int k = 0; k < RPT; ++k) a[j][k] += wv[j].x * xv[k].x + wv[j].y * xv[k].y + wv[j].z * xv[k].z + wv[j].w * xv[k].w;
     }
-    cnt[e] = c;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int k = 0; k < RPT; ++k) {
+            const float v = warp_sum(a[j][k]);
+            if (lane == 0 && k < nt) P.rp[(long) (t0 + k) * NEXP + e0 + j] = 1.f / (1.f + __expf(-v));
+        }
+}
+// top-8 by prob + bias, normalized weights (forced ids optional); one warp per token
+__global__ void __launch_bounds__(256) k_pf_topk(Pre P, const float* __restrict__ bias, int slot) {
+    const int t = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (t >= P.T) return;
+    const float* pr = P.rp + (long) t * NEXP;
+    float sel[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) sel[j] = pr[lane * 4 + j] + bias[lane * 4 + j];
+    int ids[TOPK];
+    for (int k = 0; k < TOPK; ++k) {
+        float bv = -INFINITY; int bi = 1 << 30;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) if (sel[j] > bv) { bv = sel[j]; bi = lane * 4 + j; }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o); const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        ids[k] = bi;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) if (lane * 4 + j == bi) sel[j] = -INFINITY;
+    }
+    if (P.forced) {
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k) ids[k] = P.forced[((long) slot * P.T + t) * TOPK + k];
+    }
+    if (lane == 0) {
+        float w8[TOPK], sum = 0.f;
+        for (int k = 0; k < TOPK; ++k) { w8[k] = pr[ids[k]]; sum += w8[k]; }
+        for (int k = 0; k < TOPK; ++k) { P.ids[t * TOPK + k] = ids[k]; P.wts[t * TOPK + k] = w8[k] / (sum + 1e-20f) * W_SCALE; }
+    }
+}
+
+// deterministic grouping of (token, slot) pairs by expert, in pair order (token, then slot) within an expert;
+// job list of <= jb pairs per job (jb = the expert GEMMs' token tile). One block of 1024 threads: counts by
+// shared-memory atomics, then rounds of 1024 pairs, each pair's rank among the equal ids of its warp from
+// __match_any_sync, the warps of a round ordered by a per-expert scan. Same perm / pidx / jobs as a serial pass.
+constexpr int GRP_T = 1024;
+__global__ void __launch_bounds__(GRP_T) k_pf_group(Pre P, int jb) {
+    __shared__ int cnt[NEXP], run[NEXP];
+    __shared__ int wc[GRP_T / 32][NEXP];
+    const int n = P.T * TOPK, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (tid < NEXP) cnt[tid] = 0;
     __syncthreads();
-    if (e == 0) {
+    for (int i = tid; i < n; i += GRP_T) atomicAdd(&cnt[P.ids[i]], 1);
+    __syncthreads();
+    if (tid == 0) {
         int a = 0, j = 0;
-        for (int x = 0; x < NEXP; ++x) { off[x] = a; joff[x] = j; a += cnt[x]; j += (cnt[x] + BN - 1) / BN; }
+        for (int x = 0; x < NEXP; ++x) {
+            const int c = cnt[x];
+            for (int q = 0; q * jb < c; ++q) P.jobs[j + q] = make_int4(x, a + q * jb, min(jb, c - q * jb), 0);
+            run[x] = a; a += c; j += (c + jb - 1) / jb;
+        }
         *P.njobs = j;
     }
-    __syncthreads();
-    int pos = off[e];
-    for (int b = 0; b < n; b += 1024) {
+    for (int b = 0; b < n; b += GRP_T) {
+        for (int x = tid; x < GRP_T / 32 * NEXP; x += GRP_T) (&wc[0][0])[x] = 0;
         __syncthreads();
-        for (int i = threadIdx.x; i < 1024 && b + i < n; i += NEXP) sid[i] = P.ids[b + i];
+        const int i = b + tid;
+        const int e = i < n ? P.ids[i] : -1;
+        const unsigned peers = __match_any_sync(0xffffffffu, e);
+        const int rank = __popc(peers & ((1u << lane) - 1u));
+        if (e >= 0 && rank == 0) wc[warp][e] = __popc(peers);
         __syncthreads();
-        const int lim = min(1024, n - b);
-        for (int i = 0; i < lim; ++i)
-            if (sid[i] == e) { P.perm[pos] = (b + i) / TOPK; P.pidx[b + i] = pos; ++pos; }
+        if (tid < NEXP) {
+            int base = run[tid];
+            for (int w = 0; w < GRP_T / 32; ++w) { const int c = wc[w][tid]; wc[w][tid] = base; base += c; }
+            run[tid] = base;
+        }
+        __syncthreads();
+        if (e >= 0) { const int pos = wc[warp][e] + rank; P.perm[pos] = i / TOPK; P.pidx[i] = pos; }
+        __syncthreads();
     }
-    for (int j = 0; j * BN < c; ++j) P.jobs[joff[e] + j] = make_int4(e, off[e] + j * BN, min(BN, c - j * BN), 0);
 }
 
 // raw FFN-out conv input per token: sum over slots in fixed order of weight * down row

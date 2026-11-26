@@ -15,6 +15,8 @@ The reply is chosen from the last user message:
 Images: {"image": {"data": BASE64, "sha256": HEX}} segments take ceil(w/40) * ceil(h/40) positions (capped at 4096)
 for PNGs (size from the IHDR chunk), 64 for JPEGs; anything else is "cannot decode image". An embedding cache is
 simulated (same keys, reported like the real engine's "vision" stats).
+Speculation: "speculation": "auto" (the default, --spec) emits the tokens in bursts of 1-4 (cycling), as verify rounds do,
+and checks for a cancel only between bursts; "off" one at a time. done carries a "spec" report like the real engine's.
 """
 import argparse
 import base64
@@ -152,7 +154,8 @@ class Mock:
             elif op == "status":
                 emit({"ev": "status", "rid": rid, "busy": self.cur is not None, "current": self.cur or "", "pos": len(self.kv),
                       "ctx": self.a.ctx, "queued": self.q.qsize(), "served": self.served, "gpu_free_mib": 0, "gpu_total_mib": 0,
-                      "vision": True, "image_cache": {"entries": len(self.emb_cache), "encodes": self.encodes}})
+                      "vision": True, "image_cache": {"entries": len(self.emb_cache), "encodes": self.encodes},
+                      "speculation": {"default": self.a.spec, "drafter": "mock", "requests": self.served}})
             else:
                 self.q.put(r)
         self.cancel.set()
@@ -192,6 +195,12 @@ class Mock:
                 emit({"ev": "error", "id": gid, "code": "bad_request", "msg": err})
                 return
             n = len(ids)
+            if r.get("speculation") not in (None, "auto", "off"):
+                emit({"ev": "error", "id": gid, "code": "bad_request", "msg": "speculation must be \"auto\" or \"off\""})
+                return
+            if 1024 < int(r.get("top_k", 0)) < 200058:
+                emit({"ev": "error", "id": gid, "code": "bad_request", "msg": "top_k above 1024 is not supported"})
+                return
             if n == 0:
                 emit({"ev": "error", "id": gid, "code": "bad_request", "msg": "empty prompt"})
                 return
@@ -230,32 +239,50 @@ class Mock:
             out = self.v.tok(self.script(text)) + [EOG]
             maxn = int(r.get("max_tokens", 1024))
             stop_ids = set(r.get("stop_ids") or [])
-            reason, ng = "length", 0
+            mode = r.get("speculation") or self.a.spec
+            reason, ng, i, burst, rounds, plain = "length", 0, 0, 0, 0, 0
             t1 = time.time()
-            for t in out:
+            while i < len(out):
                 if self.cancel.is_set():
                     reason = "cancel"
                     break
                 if ng >= maxn:
                     reason = "length"
                     break
-                if "[[crash]]" in text and ng == 3:
+                if "[[crash]]" in text and ng >= 3:
                     sys.stderr.write("mock: crashing on purpose\n")
                     sys.stderr.flush()
                     import os
                     os._exit(3)
-                time.sleep(delay)
-                ng += 1
-                if t == EOG or t in stop_ids:
-                    emit({"ev": "tok", "id": gid, "t": t, "s": "", "sp": True, "final": True})
-                    reason = "stop"
+                k = 1
+                if mode == "auto":
+                    burst = burst % 4 + 1
+                    k = burst
+                    rounds += k > 1
+                    plain += k == 1
+                else:
+                    plain += 1
+                time.sleep(delay * k)  # same time per token as one at a time
+                done_now = False
+                for t in out[i:i + k]:
+                    if ng >= maxn:
+                        break
+                    i += 1
+                    ng += 1
+                    if t == EOG or t in stop_ids:
+                        emit({"ev": "tok", "id": gid, "t": t, "s": "", "sp": True, "final": True})
+                        reason, done_now = "stop", True
+                        break
+                    emit({"ev": "tok", "id": gid, "t": t, "s": self.v.text.get(t, ""), "sp": t >= 199998})
+                    self.kv.append(t)
+                if done_now:
                     break
-                emit({"ev": "tok", "id": gid, "t": t, "s": self.v.text.get(t, ""), "sp": t >= 199998})
-                self.kv.append(t)
             dec = time.time() - t1
+            spec = {"mode": mode, "fallback": "", "rounds": rounds, "plain_steps": plain, "tokens_per_round": 2.5 if rounds else 0.0,
+                    "drafted": 3 * rounds, "accepted": 2 * rounds, "accept_rate": 0.667 if rounds else 0.0, "wasted_drafts": 0}
             emit({"ev": "done", "id": gid, "reason": reason, "prompt_tokens": n, "reused": reuse, "source": src, "prefilled": n - reuse,
                   "gen_tokens": ng, "last": -1, "prefill_s": pf, "decode_s": dec, "prefill_tps": (n - reuse) / max(pf, 1e-9),
-                  "decode_tps": ng / max(dec, 1e-9), "pos": len(self.kv), "seed": r.get("seed", 0), "vision": vision})
+                  "decode_tps": ng / max(dec, 1e-9), "pos": len(self.kv), "seed": r.get("seed", 0), "vision": vision, "spec": spec})
         finally:
             self.cur = None
             self.served += 1
@@ -286,6 +313,7 @@ def main():
     ap.add_argument("--load-delay", type=float, default=0.2)
     ap.add_argument("--token-delay", type=float, default=0.002)
     ap.add_argument("--prefill-delay", type=float, default=0.01)
+    ap.add_argument("--spec", default="auto")
     a, _ = ap.parse_known_args()
     sys.exit(Mock(a).run())
 

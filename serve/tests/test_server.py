@@ -300,6 +300,71 @@ class TestBasics(Base):
         self.assertIn("orinfer_queue_length", txt)
 
 
+class TestSpeculation(Base):
+    """The speculation field, the GPU-sampler option checks, exact usage with stop sequences while tokens arrive in bursts."""
+
+    def test_speculation_field(self):
+        for mode in ("auto", "off"):
+            st, b = self.chat("spec %s" % mode, speculation=mode)
+            self.assertEqual(st, 200)
+            self.assertEqual(b["timings"]["speculation"]["mode"], mode)
+        st, b = self.chat("spec default")
+        self.assertEqual(b["timings"]["speculation"]["mode"], "auto")
+        st, b = self.chat("spec bad", speculation="maybe")
+        self.assertEqual(st, 400)
+        self.assertEqual(b["error"]["param"], "speculation")
+        st, b = self.req("POST", "/v1/messages", {"max_tokens": 50, "speculation": "off", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(b["timings"]["speculation"]["mode"], "off")
+        st, b = self.req("GET", "/status.json")
+        self.assertEqual(b["speculation"]["config_default"], "auto")
+        self.assertIn("speculation", b["recent"][0])
+
+    def test_sampling_option_checks(self):
+        self.assertEqual(self.chat("k", top_k=5000)[0], 400)
+        self.assertEqual(self.chat("k", top_k=1024)[0], 200)
+        self.assertEqual(self.chat("k", top_k=300000)[0], 200)   # the whole vocabulary = no truncation
+        self.assertEqual(self.chat("b", logit_bias={"abc": 1})[0], 400)
+        self.assertEqual(self.chat("b", logit_bias={"5": 200})[0], 400)
+        self.assertEqual(self.chat("b", logit_bias={"5": -100, "7": 2.5})[0], 200)
+        self.assertEqual(self.chat("u", repeat_penalty=1.1)[0], 400)
+        self.assertEqual(self.chat("u", repeat_penalty=1.0)[0], 200)
+        self.assertEqual(self.chat("u", top_logprobs=3)[0], 400)
+        self.assertEqual(self.chat("u", ignore_eos="yes")[0], 400)
+
+    def test_usage_exact_with_stop_in_a_burst(self):
+        think = "<|content_thinking|>Thinking about: [[stop]]<|end_message|>"
+        st, tk = self.req("POST", "/tokenize", {"content": think + "<|message_model|><|content_text|>alpha beta STOP"})
+        want = len(tk["tokens"])
+        for mode in ("auto", "off"):
+            st, b = self.chat("[[stop]]", stop=["STOP"], speculation=mode)
+            self.assertEqual(b["choices"][0]["message"]["content"], "alpha beta ")
+            self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+            self.assertEqual(b["usage"]["completion_tokens"], want, mode)
+            st, evs = self.sse("/v1/chat/completions", {"messages": [{"role": "user", "content": "[[stop]]"}], "stream": True, "stop": "STOP",
+                                                        "speculation": mode, "stream_options": {"include_usage": True}})
+            self.assertEqual(evs[-2][1]["usage"]["completion_tokens"], want)
+            # max_tokens reached by the very token that completes the stop sequence: still a stop
+            st, b = self.chat("[[stop]]", stop=["STOP"], speculation=mode, max_tokens=want)
+            self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+            self.assertEqual(b["usage"]["completion_tokens"], want)
+            st, b = self.req("POST", "/v1/messages", {"max_tokens": 200, "stop_sequences": ["STOP"], "speculation": mode,
+                                                      "messages": [{"role": "user", "content": "[[stop]]"}]})
+            self.assertEqual(b["usage"]["output_tokens"], want)
+            self.assertEqual(b["stop_reason"], "stop_sequence")
+
+    def test_stream_in_bursts(self):
+        st, b = self.chat("[[unicode]]", speculation="auto")
+        st, evs = self.sse("/v1/chat/completions", {"messages": [{"role": "user", "content": "[[unicode]]"}], "stream": True, "speculation": "auto"})
+        chunks = [d for _, d in evs if d != "[DONE]" and d.get("choices")]
+        content = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks)
+        reasoning = "".join(c["choices"][0]["delta"].get("reasoning_content") or "" for c in chunks)
+        self.assertEqual(content, b["choices"][0]["message"]["content"])
+        self.assertEqual(content, "Grüße 👋 你好")
+        self.assertEqual(reasoning, b["choices"][0]["message"]["reasoning_content"])
+        st, b = self.chat("[[tool]] weather", tools=[WEATHER], speculation="auto")
+        self.assertEqual(b["choices"][0]["finish_reason"], "tool_calls")
+
+
 class TestErrors(Base):
     ctx = 300
 

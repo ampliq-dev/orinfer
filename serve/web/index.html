@@ -190,6 +190,9 @@ details.think .tb { padding: 0 14px 10px; color: var(--muted); font-size: 14px; 
     <div class="field"><label>Temperature <span id="v_temp"></span></label><input type="range" id="s_temp" min="0" max="2" step="0.05"></div>
     <div class="field"><label>Top-p <span id="v_topp"></span></label><input type="range" id="s_topp" min="0.05" max="1" step="0.01"></div>
     <div class="field"><label>Top-k <span id="v_topk"></span></label><input type="range" id="s_topk" min="0" max="200" step="1"><div class="hint">0 = off</div></div>
+    <div class="field"><label>Speculative decoding</label>
+      <select id="s_spec"><option value="">server default</option><option value="auto">auto</option><option value="off">off</option></select>
+      <div class="hint">auto: a small drafter proposes tokens and the model checks several at once when that pays; the text is the same as with off.</div></div>
     <div class="field"><label>Max tokens (reasoning + answer)</label><input type="number" id="s_max" min="16" max="32000" step="16"></div>
     <div class="field"><span class="chk"><input type="checkbox" id="s_keep"> Send earlier reasoning back to the model</span>
       <div class="hint">Off: earlier turns are sent without their reasoning (smaller context). On: the model sees its own earlier reasoning; the engine can then continue from its live state without re-reading the last answer.</div></div>
@@ -202,7 +205,7 @@ details.think .tb { padding: 0 14px 10px; color: var(--muted); font-size: 14px; 
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-const DEFAULTS = { system: "", effort: "", temp: 1.0, topp: 0.95, topk: 40, max: 4096, keep: false, open: false, key: "" };
+const DEFAULTS = { system: "", effort: "", temp: 1.0, topp: 0.95, topk: 40, max: 4096, keep: false, open: false, key: "", spec: "" };
 const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* storage full or blocked */ } },
@@ -388,7 +391,7 @@ function statsLine(s) {
   const p = [];
   if (s.ttft != null) p.push("first token " + (s.ttft / 1000).toFixed(2) + " s");
   if (s.pp) p.push("prefill " + Math.round(s.pp) + " t/s" + (s.prefilled != null ? " (" + s.prefilled + " new" + (s.cached ? ", " + s.cached + " reused" : "") + ")" : ""));
-  if (s.tg) p.push("decode " + s.tg.toFixed(1) + " t/s");
+  if (s.tg) p.push("decode " + s.tg.toFixed(1) + " t/s" + (s.spec && s.spec.mode === "auto" && s.spec.rounds ? " (speculative: " + s.spec.tokens_per_round.toFixed(2) + " tokens/round, " + Math.round(100 * s.spec.accept_rate) + "% of drafts accepted)" : ""));
   if (s.images) p.push(s.imageTokens + " image tokens" + (s.encodeMs ? ", encoded in " + Math.round(s.encodeMs) + " ms" : s.imagesEncoded === 0 ? " (cached)" : ""));
   if (s.gen != null) p.push(s.gen + " tokens" + (s.reasoning ? " (" + s.reasoning + " reasoning)" : ""));
   if (s.finish && s.finish !== "stop") p.push("finish: " + s.finish);
@@ -511,6 +514,7 @@ async function send(text, images) {
   const body = { model: "inkling-2-mini", messages: await apiMessages(c), stream: true, stream_options: { include_usage: true },
     temperature: +settings.temp, top_p: +settings.topp, top_k: +settings.topk, max_tokens: +settings.max };
   if (settings.effort) body.reasoning_effort = settings.effort;
+  if (settings.spec) body.speculation = settings.spec;
   const controller = new AbortController();
   busy = { controller, convId: c.id };
   setBusy(true);
@@ -583,7 +587,7 @@ async function send(text, images) {
     pp: final ? final.prompt_per_second : null, tg: final ? final.predicted_per_second : (first && ntok > 1 ? (ntok - 1) / ((performance.now() - first) / 1000) : null),
     prefilled: final ? final.prompt_n : null, cached: final ? final.cache_n : null, finish: m.finish,
     images: final ? final.images || 0 : 0, imageTokens: final ? final.image_tokens : 0, encodeMs: final ? final.encode_ms : 0,
-    imagesEncoded: final ? final.images_encoded : null };
+    imagesEncoded: final ? final.images_encoded : null, spec: final ? final.speculation || null : null };
   if (final && final.ttft_ms != null) m.stats.serverTtft = final.ttft_ms;
   $("live").textContent = statsLine(m.stats);
   const conv = convs.find((x) => x.id === c.id);
@@ -659,7 +663,7 @@ $("exportBtn").onclick = () => {
 };
 
 // ------------------------------------------------------------------ settings
-const fields = { system: "s_system", effort: "s_effort", temp: "s_temp", topp: "s_topp", topk: "s_topk", max: "s_max", keep: "s_keep", open: "s_open", key: "s_key" };
+const fields = { system: "s_system", effort: "s_effort", temp: "s_temp", topp: "s_topp", topk: "s_topk", max: "s_max", keep: "s_keep", open: "s_open", key: "s_key", spec: "s_spec" };
 function loadSettings() {
   for (const [k, id] of Object.entries(fields)) { const el = $(id); if (el.type === "checkbox") el.checked = !!settings[k]; else el.value = settings[k]; }
   $("v_temp").textContent = (+settings.temp).toFixed(2); $("v_topp").textContent = (+settings.topp).toFixed(2); $("v_topk").textContent = settings.topk;

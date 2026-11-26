@@ -719,17 +719,29 @@ int main(int argc, char** argv) {
         const int gctx = atoi(arg(argc, argv, "--ctx", "8192"));
         const bool raw = flag(argc, argv, "--raw"), show_ids = flag(argc, argv, "--ids");
         const std::string effort = arg(argc, argv, "--effort", "0.9"), system = arg(argc, argv, "--system", "");
-        fe::Sampler smp;
-        smp.temp = (float) atof(arg(argc, argv, "--temp", "0"));
-        smp.top_k = atoi(arg(argc, argv, "--top-k", "40"));
-        smp.top_p = (float) atof(arg(argc, argv, "--top-p", "0.95"));
-        smp.rng.seed((unsigned) atoi(arg(argc, argv, "--seed", "1")));
+        // sampling on the GPU (spec_sample.cuh) and speculative decoding (spec.cuh): --spec auto|off (default auto),
+        // --drafter F, --calib (time the machine against the gate's cost table; report only), --spec-stats
+        SpecCfg scfg;
+        scfg.temp = (float) atof(arg(argc, argv, "--temp", "0"));
+        scfg.top_k = atoi(arg(argc, argv, "--top-k", "40"));
+        scfg.top_p = (float) atof(arg(argc, argv, "--top-p", "0.95"));
+        scfg.min_p = (float) atof(arg(argc, argv, "--min-p", "0"));
+        scfg.seed = (uint64_t) atoll(arg(argc, argv, "--seed", "1"));
+        if (scfg.top_k < 0 || scfg.top_k >= VOCAB) scfg.top_k = 0;
+        if (scfg.top_k > smp::KC) { fprintf(stderr, "--top-k above %d is not supported (0 = no top-k)\n", smp::KC); return 1; }
+        const std::string spec_mode = arg(argc, argv, "--spec", "auto");
+        if (spec_mode != "auto" && spec_mode != "off") { fprintf(stderr, "--spec auto|off\n"); return 1; }
+        scfg.mode = spec_mode == "auto" ? SPEC_AUTO : SPEC_OFF;
+        const bool spec_stats = flag(argc, argv, "--spec-stats");
         std::string prompt = arg(argc, argv, "-p", "");
         if (const char* pf = arg(argc, argv, "--prompt-file")) { FILE* f = fopen(pf, "rb"); char b[65536]; size_t n = fread(b, 1, sizeof b, f); fclose(f); prompt.assign(b, n); }
         Engine eng(model, gctx, false);
         eng.alloc_prefill(ink::PF_TMAX, 1, false);
         eng.reset();
         eng.capture();
+        Spec sp(eng, arg(argc, argv, "--drafter", "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf"), gctx, model);
+        if (flag(argc, argv, "--calib")) sp.calibrate();
+        sp.seed(scfg.seed);
         // [vision] --image F (repeatable; gen: all go before the text, chat: attached to the first turn),
         // --mmproj F (default: mmproj-Inkling-2-Mini-Q8_0.gguf next to the model), --image-max-tokens N.
         // In chat, a line "/image F" attaches an image to the next turn.
@@ -766,34 +778,30 @@ int main(int argc, char** argv) {
             }
             ++turn_no;
             if (pos + n + 1 >= gctx) { fprintf(stderr, "\n[context full]\n"); return -2; }
-            const int chunk = std::min(n, ink::PF_TMAX);  // measured: the largest chunk is fastest
             auto t0 = std::chrono::steady_clock::now();
-            eng.prefill_seq(q, pos, chunk, nullptr);
+            sp.prefill_seq(q, pos);  // chunks of PF_TMAX (measured: the largest chunk is fastest), drafter context fed
             auto t1 = std::chrono::steady_clock::now();
             pos += n;
             int last = -1, ng = 0;
-            std::vector<float> lg(smp.temp > 0 ? VOCAB : 0);
-            for (; ng < n_gen && pos < gctx - 1; ++ng) {
-                int tok;
-                CK(cudaStreamSynchronize(eng.st));  // the decode graph runs on a non-blocking stream
-                if (smp.temp > 0) {
-                    CK(cudaMemcpy(lg.data(), eng.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost));
-                    tok = smp.sample(lg.data(), VOCAB);
-                    CK(cudaMemcpy(eng.s.tok, &tok, 4, cudaMemcpyHostToDevice));
-                } else {
-                    CK(cudaMemcpy(&tok, eng.s.pred, 4, cudaMemcpyDeviceToHost));  // argmax also set s.tok
-                }
-                gen_ids.push_back(tok);
-                if (fe::is_eog(tok)) { last = tok; break; }
-                fputs(fe::piece(tok).c_str(), stdout); fflush(stdout);
-                eng.step(false);
-                ++pos;
-            }
-            CK(cudaStreamSynchronize(eng.st));
+            sp.reset_gate_keep_ctx();
+            int tok = sp.first_token(scfg);
+            SpecStats st;
+            const int n_max = std::max(0, std::min(n_gen, gctx - 1 - pos));
+            if (n_max > 0)
+                sp.generate(tok, pos, n_max, scfg, [&](int t) -> int {
+                    gen_ids.push_back(t);
+                    if (fe::is_eog(t)) { last = t; return EMIT_STOP_UNFED; }  // not fed: the next turn's text starts with it
+                    ++ng;
+                    fputs(fe::piece(t).c_str(), stdout); fflush(stdout);
+                    return EMIT_CONT;
+                }, st);
+            sp.sync_ctx(pos);
             auto t2 = std::chrono::steady_clock::now();
             const double ps = std::chrono::duration<double>(t1 - t0).count(), ds = std::chrono::duration<double>(t2 - t1).count();
-            fprintf(stderr, "\n[prefill %d tokens (%d image) in %.2f s = %.1f tok/s | decode %d tokens in %.2f s = %.1f tok/s | ctx %d]\n",
-                    n, q.rows(), ps, n / ps, ng, ds, ng / std::max(ds, 1e-9), pos);
+            fprintf(stderr, "\n[prefill %d tokens (%d image) in %.2f s = %.1f tok/s | decode %d tokens in %.2f s = %.1f tok/s | ctx %d | spec %s: %d rounds, %.2f tok/round, %d plain]\n",
+                    n, q.rows(), ps, n / ps, ng, ds, ng / std::max(ds, 1e-9), pos, spec_mode.c_str(), st.rounds,
+                    st.rounds ? (double) st.kept / st.rounds : 0.0, st.plain);
+            if (spec_stats) st.print(stderr);
             if (show_ids) { printf("\n[ids]"); for (int t : gen_ids) printf(" %d", t); printf("\n"); fflush(stdout); }
             gen_ids.clear();
             return last;

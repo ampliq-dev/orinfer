@@ -574,10 +574,20 @@ struct Drafter {
 // cfg.mode: SPEC_OFF = plain decode steps; SPEC_FIXED = cfg.k drafts verified every round; SPEC_AUTO = gate.
 // Greedy output is identical to plain greedy decode in every mode (verify rows = decode arithmetic).
 enum { SPEC_OFF = 0, SPEC_FIXED = 1, SPEC_AUTO = 2 };
+// return values of generate()'s emit callback
+enum { EMIT_STOP_UNFED = -1,   // stop; this token is not fed to the model (an end-of-generation token, a cancel)
+       EMIT_STOP = 0,          // stop after this token; it is fed (the state includes it)
+       EMIT_CONT = 1 };
 struct SpecCfg {
     int mode = SPEC_AUTO;
     int k = 3;                 // fixed: drafts per round; auto: the most drafts the gate may verify (and the drafter computes)
     float temp = 0.f; int top_k = 0; float top_p = 1.f;
+    float min_p = 0.f;                          // on the top-p prefix: keep p >= min_p * p_max (forces the truncated list)
+    float presence = 0.f, frequency = 0.f;      // OpenAI presence / frequency penalties over the emitted tokens
+    std::vector<std::pair<int, float>> bias;    // OpenAI logit_bias (token, added logit), at most Spec::MAX_BIAS
+    int align = 0;                              // > 0: no verify round crosses a multiple of `align` positions, so a
+                                                // round ends exactly on it (the server's decode checkpoints land on the
+                                                // same positions as with plain decode)
     uint64_t seed = 1;
     bool verbose = false;
     bool wallclock_gate = false;   // A/B only: the gate on measured times (decisions depend on timing: not reproducible)
@@ -607,7 +617,9 @@ static const CostModel kCostTables[] = {
 };
 struct SpecStats {
     int rounds = 0, plain = 0, wasted_drafts = 0;   // verify rounds, plain steps, drafts thrown away by the gate
+    int capped = 0;                                 // sampled steps whose top-p / min-p set was cut by the 1,024-token list
     long drafted = 0, accepted = 0, emitted = 0;
+    long kept = 0;                                  // tokens committed by verify rounds (anchor + accepted drafts)
     int width[vr::RMAX + 1] = {};                   // verify calls per width
     double ms_draft = 0, ms_verify = 0, ms_plain = 0, ms_inject = 0, ms_total = 0;
     double ms_launch_v = 0, ms_launch_d = 0;        // host time inside the verify / draft graph launch calls
@@ -637,6 +649,9 @@ struct Spec {
     double cv[vr::RMAX + 1] = {}, cdraft = 6.0, cplain = 27.0;
     CostModel cm{};
     bool cm_fixed = false;              // cm from kCostTables (else from calibrate())
+    bool scale_unknown = true;          // no table for this file: scale the default table by calibrate()'s timings
+                                        // (false: keep the default table, so that decisions never depend on timing)
+    double cal_dev = -1;                // calibrate(): largest relative deviation of today's machine from the table
     bool wallclock = false;             // set per generate(): cfg.wallclock_gate or ORINFER_GATE_WALLCLOCK
     const bool calkeep = getenv("ORINFER_GATE_CALKEEP") != nullptr;   // keep the confidence calibration across requests
     double c_plain(int pos) const { return wallclock ? cplain : CostModel::at(cm.plain, pos); }
@@ -663,9 +678,11 @@ struct Spec {
     void seed(uint64_t s) { rng.seed(s); }
     float uni() { const float u = (float) std::uniform_real_distribution<double>(0.0, 1.0)(rng); return std::min(u, std::nextafter(1.0f, 0.0f)); }
     static smp::SP sparams(const SpecCfg& c) {
-        smp::SP p{}; p.inv_temp = 1.f / c.temp; p.top_k = c.top_k; p.top_p = c.top_p; p.full = c.top_k == 0 && c.top_p >= 1.f; return p;
+        smp::SP p{}; p.inv_temp = 1.f / c.temp; p.top_k = c.top_k; p.top_p = c.top_p; p.min_p = c.min_p;
+        p.full = c.top_k == 0 && c.top_p >= 1.f && c.min_p <= 0.f; return p;
     }
-    // sample rows 0..k (k drafts in dr.d_draft / dr.qid / dr.qp) of logits lg0 (row stride ld floats): out = {accepted, next token}
+    // sample rows 0..k (k drafts in dr.d_draft / dr.qid / dr.qp) of logits lg0 (row stride ld floats):
+    // out = {accepted, next token, capped} (pinned, 3 ints)
     void sample_rows(const SpecCfg& c, const float* lg0, long ld, int k, int* out) {
         const smp::SP sp = sparams(c);
         for (int i = 0; i <= k; ++i) h_u[i] = uni();
@@ -673,14 +690,92 @@ struct Spec {
         smp::k_dist<<<k + 1, 1024, 0, e.st>>>(lg0, ld, sp, d_dist);
         smp::AccP A{lg0, ld, sp, d_dist, k, dr.d_draft, dr.qid, dr.qp, d_uacc, d_acc};
         smp::k_accept<<<1, 1024, 0, e.st>>>(A);
-        CK(cudaMemcpyAsync(out, d_acc, 8, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(out, d_acc, 12, cudaMemcpyDeviceToHost, e.st));
     }
 
     // per request: the gate starts from the same state every time (the confidence calibration from its prior,
     // unless ORINFER_GATE_CALKEEP is set), so a seeded request is reproducible
-    void reset_gate() {
-        inj_upto = 0; plain_left = 0; backoff = g_backoff; ratio_ema = 1.0; waste_run = 0;
+    void reset_gate() { inj_upto = 0; reset_gate_keep_ctx(); }
+    // the same without dropping the drafter context (a resident server whose state continues across requests)
+    void reset_gate_keep_ctx() {
+        plain_left = 0; backoff = g_backoff; ratio_ema = 1.0; waste_run = 0;
         if (!calkeep) cal_prior();
+    }
+
+    // ---- logit adjustments: OpenAI logit_bias and presence / frequency penalties (spec_sample.cuh, smp::k_adj_*).
+    // Set per request with begin_adjust(cfg) (counts cleared), undone by end_adjust(). While active, every sampled
+    // row (first token, plain steps, verify rows) is sampled from an adjusted copy; greedy takes its argmax.
+    static constexpr int MAX_BIAS = 1024;
+    float* d_adj = nullptr; int* d_apred = nullptr;
+    float* d_biasv = nullptr; int* d_bias_ids = nullptr; float* d_bias_vals = nullptr; int nbias = 0;
+    int *d_cnt = nullptr, *d_list = nullptr, *d_nlist = nullptr;
+    bool adj_on = false; float pen_pres = 0.f, pen_freq = 0.f;
+    void begin_adjust(const SpecCfg& c) {
+        end_adjust();
+        pen_pres = c.presence; pen_freq = c.frequency;
+        nbias = (int) std::min(c.bias.size(), (size_t) MAX_BIAS);
+        if (nbias) {
+            std::vector<int> ids(nbias); std::vector<float> vals(nbias);
+            for (int i = 0; i < nbias; ++i) { ids[i] = c.bias[i].first; vals[i] = c.bias[i].second; }
+            CK(cudaMemcpyAsync(d_bias_ids, ids.data(), nbias * 4, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(d_bias_vals, vals.data(), nbias * 4, cudaMemcpyHostToDevice, e.st));
+            smp::k_bias_set<<<(nbias + 255) / 256, 256, 0, e.st>>>(d_bias_ids, d_bias_vals, nbias, d_biasv);
+            CK(cudaStreamSynchronize(e.st));
+        }
+        adj_on = nbias > 0 || pen_pres != 0.f || pen_freq != 0.f;
+    }
+    void end_adjust() {
+        if (nbias) smp::k_bias_set<<<(nbias + 255) / 256, 256, 0, e.st>>>(d_bias_ids, nullptr, nbias, d_biasv);
+        smp::k_cnt_reset<<<1, 1024, 0, e.st>>>(d_cnt, d_list, d_nlist);
+        nbias = 0; adj_on = false;
+    }
+    // tokens emitted (they count for the penalties of every later row)
+    void count_add(const int* t, int n) {
+        if (!adj_on || (pen_pres == 0.f && pen_freq == 0.f)) return;
+        for (int i0 = 0; i0 < n; i0 += 8) {
+            smp::TokN T{}; T.n = std::min(8, n - i0);
+            for (int i = 0; i < T.n; ++i) T.t[i] = t[i0 + i];
+            smp::k_cnt_add<<<1, 32, 0, e.st>>>(T, d_cnt, d_list, d_nlist);
+        }
+    }
+    // R adjusted rows of src (row stride lds floats) into d_adj (stride VOCAB_ROWS); row r also counts extra[0..r)
+    void adjust(const float* src, long lds, int R, const int* extra, int nextra) {
+        smp::AdjP A{};
+        A.src = src; A.lds = lds; A.dst = d_adj; A.ldd = VOCAB_ROWS;
+        A.bias = d_biasv; A.bias_ids = d_bias_ids; A.nbias = nbias;
+        A.cnt = d_cnt; A.list = d_list; A.nlist = d_nlist; A.presence = pen_pres; A.frequency = pen_freq;
+        A.nextra = std::min(nextra, 8);
+        for (int i = 0; i < A.nextra; ++i) A.extra[i] = extra[i];
+        smp::k_adj_copy<<<dim3(98, R), 256, 0, e.st>>>(A);
+        smp::k_adj_fix<<<R, 256, 0, e.st>>>(A);
+    }
+
+    // ---- drafter context for a resident server. Invariant: the drafter's context rows [0, inj_upto) belong to
+    // the engine's current token sequence (like full-attention KV rows, a row stays valid while the tokens before
+    // it are unchanged), inj_upto <= the engine position.
+    long ctx_holes = 0;   // positions a restore could not give drafter rows for (should stay 0, see serve.cuh)
+    void rewind(int p) { if (inj_upto > p) inj_upto = p; }
+    // a prefill chunk [p0, p0 + T) went through Engine::prefill / prefill_seq (the chunk hook filled the ring rows)
+    void fed_chunk(int p0, int T) {
+        if (inj_upto < p0) { ctx_holes += p0 - inj_upto; inj_upto = p0; }   // proposals only: never wrong tokens
+        if (inj_upto == p0) { dr.inject(p0, T); inj_upto = p0 + T; }
+    }
+    // inject everything up to position p (its features are still in the ring: generate() keeps the lag below NRING/2)
+    void sync_ctx(int p) { if (inj_upto < p) { dr.inject(inj_upto, p - inj_upto); inj_upto = p; } }
+    // the Markov context (features of the last injected position): checkpoints keep a copy for a restore that is
+    // followed by no prefill
+    void save_frnn(float* dst) { CK(cudaMemcpyAsync(dst, dr.frnn, E * 4, cudaMemcpyDeviceToDevice, e.st)); }
+    void load_frnn(const float* src) { CK(cudaMemcpyAsync(dr.frnn, src, E * 4, cudaMemcpyDeviceToDevice, e.st)); }
+    // a mixed prompt (token ids + image rows) at pos0 through the engine's chunk path, a chunk at a time so that every
+    // chunk's features are injected before the next chunk overwrites the ring
+    void prefill_seq(const mm::Seq& q, int pos0) {
+        const int n = q.size();
+        for (int c0 = 0; c0 < n; c0 += e.pf_tmax) {
+            const int T = std::min(e.pf_tmax, n - c0);
+            e.prefill(q.toks.data() + c0, T, pos0 + c0, T, nullptr, q.rows() > 0 ? q.emb.data() : nullptr);
+            fed_chunk(pos0 + c0, T);
+        }
+        CK(cudaStreamSynchronize(e.st));
     }
     // prior: the held-out calibration (spec_calib.h) as at most `cal_w` pseudo-observations per bin, so that the online
     // updates of a request still move it; cal_w = 0 (ORINFER_GATE_CALW=0): acceptance = confidence, 4 observations
@@ -707,7 +802,12 @@ struct Spec {
         stage_f = dalloc<float>((size_t) PF_TMAX * E); stage_h = dalloc<half>((size_t) PF_TMAX * E);
         CK(cudaMallocHost(&h_io, 64 * 4));
         CK(cudaMallocHost(&h_u, 64 * 4));
-        CK(cudaMalloc(&d_dist, sizeof(smp::Dist) * vr::RMAX)); d_uacc = dalloc<float>(vr::RMAX + 1); d_acc = dalloc<int>(2);
+        CK(cudaMalloc(&d_dist, sizeof(smp::Dist) * vr::RMAX)); d_uacc = dalloc<float>(vr::RMAX + 1); d_acc = dalloc<int>(3);
+        // logit adjustments (logit_bias, penalties): adjusted rows, their argmax, dense bias, emitted-token counts
+        d_adj = dalloc<float>((size_t) vr::RMAX * VOCAB_ROWS); d_apred = dalloc<int>(vr::RMAX);
+        d_biasv = dalloc<float>(VOCAB); d_bias_ids = dalloc<int>(MAX_BIAS); d_bias_vals = dalloc<float>(MAX_BIAS);
+        d_cnt = dalloc<int>(VOCAB); d_list = dalloc<int>(VOCAB); d_nlist = dalloc<int>(1);
+        CK(cudaMemset(d_biasv, 0, VOCAB * 4)); CK(cudaMemset(d_cnt, 0, VOCAB * 4)); CK(cudaMemset(d_nlist, 0, 4));
         // decode graph with the feature taps (the plain `graph` stays as it was)
         e.tok_hook = [this](int vi) {
             if (vi == NVISIT) vr::k_tap<<<1, 256, 0, e.st>>>(e.s.resnorm, feat, e.s.pos, 3);
@@ -737,7 +837,7 @@ struct Spec {
         cal_prior();
         for (int r = 1; r <= vr::RMAX; ++r) cv[r] = cplain * (1.0 + 0.35 * (r - 1));
         cm = kCostTables[0]; cm.file = "default";   // until calibrate() or costs_for()
-        dr.capture();
+        for (int nk = 1; nk <= ds::KMAX; ++nk) dr.capture(nk);   // the gate's width cap (SpecCfg::k, align) picks nk
         for (int r = 1; r <= vr::RMAX; ++r) ver.capture(r);
         if (model_path) costs_for(model_path);
         printf("spec: verify graphs %zu..%zu nodes, draft graph %zu nodes; gate costs: %s%s\n", ver.nodes[1], ver.nodes[vr::RMAX], dr.gnodes,
@@ -782,9 +882,10 @@ struct Spec {
         if (cm_fixed) {  // the table is what the gate uses; report how far today's machine is from it
             double worst = std::fabs(cplain / cm.plain[0] - 1);
             for (int R = 2; R <= 4; ++R) worst = std::max(worst, std::fabs(cv[R] / cm.ver[R][0] - 1));
+            cal_dev = worst;
             printf("spec calibration: largest deviation from the cost table (plain, verify 2-4) %.1f %%%s\n", 100 * worst,
                    worst > 0.05 ? "  WARNING: the GPU is shared or clocks differ; the gate stays on the table" : "");
-        } else {  // no table: the default table scaled to the costs measured at position 0
+        } else if (scale_unknown) {  // no table: the default table scaled to the costs measured at position 0
             for (int i = 0; i < CM_ND; ++i) {
                 cm.plain[i] = kCostTables[0].plain[i] * cplain / kCostTables[0].plain[0];
                 cm.draft[i] = kCostTables[0].draft[i] * cdraft / kCostTables[0].draft[0];
@@ -792,13 +893,16 @@ struct Spec {
             }
         }
     }
-    // cost table of this file at the CM_DEPTH depths; prints a kCostTables entry (spec_costs.h)
-    void measure_costs(const char* name, const std::vector<int>& text) {
-        double y[vr::RMAX + 2][CM_ND];   // [0] plain, [1] draft, [1 + R] verify R
+    // cost table of this file at the given depths (default CM_DEPTH); prints a kCostTables entry (spec_costs.h) whose
+    // columns are those depths
+    void measure_costs(const char* name, const std::vector<int>& text, std::vector<int> depths = {}) {
+        if (depths.empty()) depths.assign(CM_DEPTH, CM_DEPTH + CM_ND);
+        const int ND = (int) depths.size();
+        std::vector<std::vector<double>> y(vr::RMAX + 2, std::vector<double>(ND, 0.0));   // [0] plain, [1] draft, [1 + R] verify R
         auto best = [&](auto fn) { double b = 1e9; for (int rep = 0; rep < 5; ++rep) { auto t0 = std::chrono::steady_clock::now(); fn(); CK(cudaStreamSynchronize(e.st));
                                    b = std::min(b, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()); } return b; };
-        for (int di = 0; di < CM_ND; ++di) {
-            const int d = CM_DEPTH[di];
+        for (int di = 0; di < ND; ++di) {
+            const int d = depths[di];
             e.reset(); reset_gate();
             if (d > 0) prefill(text.data(), d, 0);
             // verify cost depends on the tokens (expert union): mean over 6 token windows of the best of 5
@@ -816,8 +920,11 @@ struct Spec {
             for (int R = 1; R <= vr::RMAX; ++R) fprintf(stderr, " %.2f", y[1 + R][di]);
             fprintf(stderr, "\n");
         }
-        for (int j = 0; j < vr::RMAX + 2; ++j) for (int i = 1; i < CM_ND; ++i) y[j][i] = std::max(y[j][i], y[j][i - 1]);  // monotone in depth
-        auto row = [&](const double* v) { printf("{"); for (int i = 0; i < CM_ND; ++i) printf("%s%.2f", i ? ", " : "", v[i]); printf("}"); };
+        for (int j = 0; j < vr::RMAX + 2; ++j) for (int i = 1; i < ND; ++i) y[j][i] = std::max(y[j][i], y[j][i - 1]);  // monotone in depth
+        printf("    // depths");
+        for (int d : depths) printf(" %d", d);
+        printf("\n");
+        auto row = [&](const std::vector<double>& v) { printf("{"); for (int i = 0; i < ND; ++i) printf("%s%.2f", i ? ", " : "", v[i]); printf("}"); };
         printf("    {\"%s\",\n     ", name); row(y[0]); printf(",\n     "); row(y[1]); printf(",\n     {{0}");
         for (int R = 1; R <= vr::RMAX; ++R) { printf(",\n      "); row(y[1 + R]); }
         printf("}},\n");
@@ -839,20 +946,32 @@ struct Spec {
         k_argmax<<<AM_BLOCKS, 256, 0, e.st>>>(e.s, 0);
         CK(cudaStreamSynchronize(e.st));
     }
+    // the token after the prompt: greedy argmax or a sample of s.logits (adjusted when begin_adjust() set any)
     int first_token(const SpecCfg& c) {
-        if (c.temp <= 0.f) { int t; CK(cudaMemcpy(&t, e.s.pred, 4, cudaMemcpyDeviceToHost)); return t; }
-        sample_rows(c, e.s.logits, VOCAB, 0, h_io + 60);
+        const float* L = e.s.logits; long ld = VOCAB;
+        if (adj_on) { adjust(e.s.logits, VOCAB, 1, nullptr, 0); L = d_adj; ld = VOCAB_ROWS; }
+        if (c.temp <= 0.f) {
+            int t;
+            if (adj_on) { smp::k_rowargmax<<<1, 1024, 0, e.st>>>(d_adj, VOCAB_ROWS, d_apred); CK(cudaMemcpyAsync(h_io + 60, d_apred, 4, cudaMemcpyDeviceToHost, e.st)); }
+            else CK(cudaMemcpyAsync(h_io + 60, e.s.pred, 4, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaStreamSynchronize(e.st));
+            t = h_io[60];
+            return t;
+        }
+        sample_rows(c, L, ld, 0, h_io + 60);
         CK(cudaStreamSynchronize(e.st));
+        first_capped = h_io[62];
         return h_io[61];
     }
+    int first_capped = 0;
 
     static int bin(float c) { return std::min(NBIN - 1, std::max(0, (int) (c * NBIN))); }
     // expected committed tokens per round for k drafts given the drafter's confidences
-    int pick_width(const SpecCfg& c, int pos, double& best_val) {
+    int pick_width(const SpecCfg& c, int pos, double& best_val, int kmax) {
         double ek = 1.0, run = 1.0;
         int best = 0; best_val = 1.0 / c_plain(pos);
         const double* cn = c.temp > 0.f ? cal_ns : cal_n; const double* ca = c.temp > 0.f ? cal_as : cal_a;
-        for (int k = 1; k <= std::min(c.k, ds::KMAX); ++k) {
+        for (int k = 1; k <= kmax; ++k) {
             const int b = bin(dr.conf(k - 1));
             run *= ca[b] / cn[b];
             ek += run;
@@ -862,7 +981,17 @@ struct Spec {
         return best;
     }
 
-    int generate(int& tok, int& pos, int n_max, const SpecCfg& c, const std::function<bool(int)>& emit, SpecStats& S) {
+    // Generates from the pending token `tok` (sampled, not yet emitted or fed) at position `pos`, at most n_max tokens.
+    // emit(t) is called once per token, in order, before the token is fed: EMIT_CONT, EMIT_STOP (stop, t is fed) or
+    // EMIT_STOP_UNFED (stop, t is not fed). on_fed(p0, toks, n, rows), if given, runs after tokens toks[0..n) were fed
+    // at positions p0 .. p0 + n - 1 (the state is consistent there: a decode checkpoint may be taken); rows >= n
+    // positions from p0 had K/V written (rows - n of them by rejected verify rows, beyond the state).
+    // On return: pos = the position after the last fed token; s.logits / s.pred / s.tok belong to that state (the
+    // logits of the last committed verify row are copied there), so the caller can continue as after plain decode.
+    // Returns the number of emit() calls.
+    using FedFn = std::function<void(int, const int*, int, int)>;
+    int generate(int& tok, int& pos, int n_max, const SpecCfg& c, const std::function<int(int)>& emit, SpecStats& S,
+                 const FedFn& on_fed = nullptr) {
         using clk = std::chrono::steady_clock;
         auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
         const auto tbeg = clk::now();
@@ -872,17 +1001,25 @@ struct Spec {
         wallclock = c.wallclock_gate || getenv("ORINFER_GATE_WALLCLOCK") != nullptr;
         dr.set_temp(samp ? c.temp : 0.f);
         float du[ds::KMAX];
-        while (emitted < n_max && !stop) {
+        int logits_row = -1;   // >= 0: the state's logits are verify row logits_row (s.logits is stale)
+        while (!stop && emitted < n_max) {
+            // the pending token goes out first; it is fed below (plain step, or row 0 of a verify call)
+            const int r0 = emit(tok);
+            ++emitted;
+            if (r0 == EMIT_STOP_UNFED) break;
+            const bool more = r0 == EMIT_CONT && emitted < n_max;
+            count_add(&tok, 1);
             int k = 0;
             bool drafted = false;
             double t_draft = 0;
-            const bool want = c.mode == SPEC_FIXED || (c.mode == SPEC_AUTO && plain_left == 0);
+            const int kmax = std::min({c.k, ds::KMAX, c.align > 0 ? (pos / c.align + 1) * c.align - pos - 1 : ds::KMAX});
+            const bool want = more && kmax > 0 && (c.mode == SPEC_FIXED || (c.mode == SPEC_AUTO && plain_left == 0));
             if (want && pos + ds::B + 1 < dr.cap && pos + vr::RMAX + 1 < e.max_ctx) {
                 const auto t0 = clk::now();
                 if (inj_upto < pos) { dr.inject(inj_upto, pos - inj_upto); inj_upto = pos; }
                 if (samp) for (int j = 0; j < ds::KMAX; ++j) du[j] = uni();
                 const auto tl0 = clk::now();
-                dr.draft(tok, pos, h_io + 32, samp ? du : nullptr, std::min(c.k, ds::KMAX));
+                dr.draft(tok, pos, h_io + 32, samp ? du : nullptr, kmax);
                 S.ms_launch_d += ms(tl0, clk::now());
                 CK(cudaStreamSynchronize(e.st));
                 const auto t1 = clk::now();
@@ -891,19 +1028,24 @@ struct Spec {
                 cdraft = 0.8 * cdraft + 0.2 * t_draft;
                 drafted = true;
                 double val;
-                k = c.mode == SPEC_FIXED ? std::min(c.k, ds::KMAX) : pick_width(c, pos, val);
+                k = c.mode == SPEC_FIXED ? kmax : pick_width(c, pos, val, kmax);
                 if (k == 0) ++S.wasted_drafts;
             }
-            if (k == 0) {  // plain decode step
+            if (k == 0) {  // plain decode step: feed tok; sample the next one unless this was the last
                 if (c.mode == SPEC_AUTO && plain_left > 0) --plain_left;
                 const auto t0 = clk::now();
                 h_io[0] = tok;
                 CK(cudaMemcpyAsync(e.s.tok, h_io, 4, cudaMemcpyHostToDevice, e.st));
                 CK(cudaGraphLaunch(graph_tap, e.st));
-                if (samp) { sample_rows(c, e.s.logits, VOCAB, 0, h_io + 2); }
-                else CK(cudaMemcpyAsync(h_io + 1, e.s.pred, 4, cudaMemcpyDeviceToHost, e.st));
+                if (more) {
+                    const float* L = e.s.logits; long ld = VOCAB;
+                    if (adj_on) { adjust(e.s.logits, VOCAB, 1, nullptr, 0); L = d_adj; ld = VOCAB_ROWS; }
+                    if (samp) sample_rows(c, L, ld, 0, h_io + 2);
+                    else if (adj_on) { smp::k_rowargmax<<<1, 1024, 0, e.st>>>(d_adj, VOCAB_ROWS, d_apred); CK(cudaMemcpyAsync(h_io + 1, d_apred, 4, cudaMemcpyDeviceToHost, e.st)); }
+                    else CK(cudaMemcpyAsync(h_io + 1, e.s.pred, 4, cudaMemcpyDeviceToHost, e.st));
+                }
                 CK(cudaStreamSynchronize(e.st));
-                if (samp) h_io[1] = h_io[3];
+                if (more && samp) { h_io[1] = h_io[3]; S.capped += h_io[4]; }
                 const double tp = ms(t0, clk::now());
                 S.ms_plain += tp; ++S.plain;
                 cplain = 0.9 * cplain + 0.1 * tp;
@@ -912,11 +1054,16 @@ struct Spec {
                     const double r = wallclock ? cplain / (t_draft + tp) : c_plain(pos) / (c_draft(pos) + c_plain(pos));
                     ratio_ema = g_decay * ratio_ema + (1 - g_decay) * r;
                 }
-                ++emitted; ++pos;
-                if (!emit(tok)) stop = true;
-                tok = h_io[1];
-                if (pos - inj_upto >= vr::NRING / 2) { const auto ti = clk::now(); dr.inject(inj_upto, pos - inj_upto); inj_upto = pos; CK(cudaStreamSynchronize(e.st)); S.ms_inject += ms(ti, clk::now()); }
-            } else {  // verify the anchor + k drafts
+                const int fed_tok = tok;
+                ++pos;
+                logits_row = -1;
+                if (on_fed) on_fed(pos - 1, &fed_tok, 1, 1);
+                if (!more) stop = true;
+                else {
+                    tok = h_io[1];
+                    if (pos - inj_upto >= vr::NRING / 2) { const auto ti = clk::now(); dr.inject(inj_upto, pos - inj_upto); inj_upto = pos; CK(cudaStreamSynchronize(e.st)); S.ms_inject += ms(ti, clk::now()); }
+                }
+            } else {  // verify the anchor (emitted above) + k drafts
                 const int R = k + 1;
                 const auto t0 = clk::now();
                 h_io[0] = tok;
@@ -925,33 +1072,47 @@ struct Spec {
                 const auto tl0 = clk::now();
                 ver.run(R);
                 S.ms_launch_v += ms(tl0, clk::now());
+                const float* L = ver.logits(0); long ld = ver.V.rs / 4;
+                if (adj_on) { adjust(ver.logits(0), ver.V.rs / 4, R, h_io + 1, k); L = d_adj; ld = VOCAB_ROWS; }
                 int a = 0;
                 if (samp) {
-                    sample_rows(c, ver.logits(0), ver.V.rs / 4, k, h_io + 30);
+                    sample_rows(c, L, ld, k, h_io + 26);
                     CK(cudaStreamSynchronize(e.st));
-                    a = h_io[30];
+                    a = h_io[26];
+                    S.capped += h_io[28];
                     for (int j = 0; j < a; ++j) h_io[16 + j] = h_io[1 + j];  // next token after row j
-                    h_io[16 + a] = h_io[31];
+                    h_io[16 + a] = h_io[27];
                 } else {
-                    CK(cudaMemcpy2DAsync(h_io + 16, 4, ver.pred(0), (size_t) ver.V.rs, 4, R, cudaMemcpyDeviceToHost, e.st));
+                    if (adj_on) {
+                        smp::k_rowargmax<<<R, 1024, 0, e.st>>>(d_adj, VOCAB_ROWS, d_apred);
+                        CK(cudaMemcpyAsync(h_io + 16, d_apred, R * 4, cudaMemcpyDeviceToHost, e.st));
+                    } else CK(cudaMemcpy2DAsync(h_io + 16, 4, ver.pred(0), (size_t) ver.V.rs, 4, R, cudaMemcpyDeviceToHost, e.st));
                     CK(cudaStreamSynchronize(e.st));
                     while (a < k && h_io[16 + a] == h_io[1 + a]) ++a;
                 }
                 // calibration: drafts 1..a accepted, draft a+1 rejected
                 double* cn = samp ? cal_ns : cal_n; double* ca = samp ? cal_as : cal_a;
                 for (int j = 0; j < std::min(k, a + 1); ++j) { const int b = bin(dr.conf(j)); cn[b] += 1; ca[b] += j < a ? 1 : 0; }
-                int kept = 0;
-                for (int j = 0; j <= a; ++j) {
-                    ++kept; ++emitted;
-                    if (!emit(h_io[j])) { stop = true; break; }
-                    if (emitted >= n_max) break;
+                // the accepted drafts go out in order; row 0 (the anchor) is fed in any case
+                int kept = 1;
+                for (int j = 1; j <= a && !stop; ++j) {
+                    if (emitted >= n_max) { stop = true; break; }
+                    const int r = emit(h_io[j]);
+                    ++emitted;
+                    if (r == EMIT_STOP_UNFED) { stop = true; break; }
+                    ++kept;
+                    count_add(h_io + j, 1);
+                    if (r == EMIT_STOP) stop = true;
                 }
+                if (emitted >= n_max) stop = true;
                 ver.commit(kept);
                 const int ntok = h_io[16 + kept - 1];
                 pos += kept; tok = ntok;
+                logits_row = kept - 1;
                 CK(cudaStreamSynchronize(e.st));
+                if (on_fed) on_fed(pos - kept, h_io, kept, R);
                 const double tv = ms(t0, clk::now());
-                S.ms_verify += tv; ++S.rounds; ++S.width[R]; S.drafted += k; S.accepted += a;
+                S.ms_verify += tv; ++S.rounds; ++S.width[R]; S.drafted += k; S.accepted += a; S.kept += kept;
                 cv[R] = 0.8 * cv[R] + 0.2 * tv;
                 S.decide(R * 16 + a);
                 if (c.mode == SPEC_AUTO) {  // throughput of the round vs plain steps, from the cost model and the outcome
@@ -969,6 +1130,11 @@ struct Spec {
                 else if (ratio_ema > 1.05) backoff = g_backoff;
             }
         }
+        if (logits_row >= 0) {  // the state's logits are the last committed verify row's: make s.logits / s.pred current
+            CK(cudaMemcpyAsync(e.s.logits, ver.logits(logits_row), VOCAB * 4, cudaMemcpyDeviceToDevice, e.st));
+            k_argmax<<<AM_BLOCKS, 256, 0, e.st>>>(e.s, 0);
+            CK(cudaStreamSynchronize(e.st));
+        }
         S.emitted += emitted;
         S.ms_total += ms(tbeg, clk::now());
         return emitted;
@@ -976,9 +1142,11 @@ struct Spec {
 };
 
 // scal: the gate's cost table for this weights file (paste the printed line into spec_costs.inc). Under gpu-run bench.
-//   orinfer M scal [--text tokens.i32]
+//   orinfer M scal [--text tokens.i32] [--depths D1,D2,...]   (default: the CM_DEPTH columns)
 int scal_main(const char* model, int argc, char** argv) {
-    const int dmax = CM_DEPTH[CM_ND - 1];
+    std::vector<int> depths;
+    if (const char* dl = arg(argc, argv, "--depths")) { std::string l = dl; size_t p = 0; while (p < l.size()) { size_t q = l.find(',', p); if (q == std::string::npos) q = l.size(); depths.push_back(atoi(l.substr(p, q - p).c_str())); p = q + 1; } }
+    const int dmax = depths.empty() ? CM_DEPTH[CM_ND - 1] : *std::max_element(depths.begin(), depths.end());
     std::vector<int> text;
     if (const char* tf = arg(argc, argv, "--text")) text = read_i32(tf);
     if (text.empty()) { uint32_t r = 777u; text.resize(4096); for (auto& t : text) { r = r * 1664525u + 1013904223u; t = (int) (r % VOCAB); } }
@@ -989,7 +1157,7 @@ int scal_main(const char* model, int argc, char** argv) {
     eng.capture();
     Spec sp(eng, arg(argc, argv, "--drafter", "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf"), dmax + 256, model);
     const char* b = strrchr(model, '/');
-    sp.measure_costs(b ? b + 1 : model, text);
+    sp.measure_costs(b ? b + 1 : model, text, depths);
     return 0;
 }
 
@@ -1047,7 +1215,7 @@ static double chi2_pvalue(double x, int df) {
 static std::vector<double> host_dist(const float* l, const SpecCfg& c) {
     std::vector<double> p(VOCAB, 0.0);
     const double it = 1.0 / c.temp;
-    if (c.top_k == 0 && c.top_p >= 1.f) {
+    if (c.top_k == 0 && c.top_p >= 1.f && c.min_p <= 0.f) {
         double m = -1e30; for (int i = 0; i < VOCAB; ++i) m = std::max(m, (double) l[i]);
         double z = 0; for (int i = 0; i < VOCAB; ++i) { p[i] = std::exp(((double) l[i] - m) * it); z += p[i]; }
         for (auto& v : p) v /= z;
@@ -1060,6 +1228,7 @@ static std::vector<double> host_dist(const float* l, const SpecCfg& c) {
     for (int j = 0; j < K; ++j) { q[j] = std::exp(((double) l[idx[j]] - l[idx[0]]) * it); z += q[j]; }
     double cum = 0; int keep = K;
     for (int j = 0; j < K; ++j) { cum += q[j] / z; if (cum >= c.top_p) { keep = j + 1; break; } }
+    if (c.min_p > 0.f) { int k2 = 1; while (k2 < keep && q[k2] >= c.min_p * q[0]) ++k2; keep = k2; }
     double s = 0; for (int j = 0; j < keep; ++j) s += q[j];
     for (int j = 0; j < keep; ++j) p[idx[j]] = q[j] / s;
     return p;
@@ -1102,6 +1271,7 @@ int stest_main(const char* model, int argc, char** argv) {
     c.temp = (float) atof(arg(argc, argv, "--temp", "1"));
     c.top_k = atoi(arg(argc, argv, "--top-k", "0"));
     c.top_p = (float) atof(arg(argc, argv, "--top-p", "1"));
+    c.min_p = (float) atof(arg(argc, argv, "--min-p", "0"));
     const long n1 = atol(arg(argc, argv, "--n1", "200000"));
     const int seeds = atoi(arg(argc, argv, "--seeds", "1000")), M = atoi(arg(argc, argv, "--m", "6")), K = atoi(arg(argc, argv, "--k", "3"));
     const std::string prompt = arg(argc, argv, "-p", "Tell me a short story about a fox.");
@@ -1129,7 +1299,7 @@ int stest_main(const char* model, int argc, char** argv) {
         CK(cudaMemcpy(eng.s.pos, &n, 4, cudaMemcpyHostToDevice));
         sp.inj_upto = n;
     };
-    printf("stest: prompt %d tokens, temp %.2f top-k %d top-p %.2f\n", n, c.temp, c.top_k, c.top_p);
+    printf("stest: prompt %d tokens, temp %.2f top-k %d top-p %.2f min-p %.3f\n", n, c.temp, c.top_k, c.top_p, c.min_p);
     // (1) kernel level: a real verify call of 2 rows after the prompt, the drafter's real q for row 0
     {
         restore();

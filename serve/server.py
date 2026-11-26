@@ -40,7 +40,17 @@ import chat  # noqa: E402
 from chat import BadRequest  # noqa: E402
 from engine import EngineError, EngineProcess  # noqa: E402
 
-VERSION = "orinfer-serve 1.1"
+VERSION = "orinfer-serve 1.2"
+VOCAB = 200058
+TOP_K_MAX = 1024  # the GPU sampler's candidate list (engine/spec_sample.cuh, smp::KC)
+
+# sampler extensions of other servers (llama.cpp, vLLM) that this engine does not implement: refused with a 400 when
+# set to anything but their neutral value, so that a request never silently samples differently from what it asked
+UNSUPPORTED_SAMPLING = {"repeat_penalty": 1.0, "repetition_penalty": 1.0, "typical_p": 1.0, "tfs_z": 1.0, "mirostat": 0,
+                        "dry_multiplier": 0.0, "xtc_probability": 0.0,
+                        "n_probs": 0, "top_n_sigma": -1.0, "dynatemp_range": 0.0, "grammar": "", "json_schema": None,
+                        "guided_json": None, "guided_regex": None, "guided_choice": None, "min_tokens": 0, "best_of": 1,
+                        "use_beam_search": False, "length_penalty": 1.0}
 MAX_BODY = 64 << 20  # replaced by the config's max_body_mb at startup
 
 DEFAULT_CONFIG = {
@@ -50,6 +60,10 @@ DEFAULT_CONFIG = {
     "models": {"ud": "/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf", "ad": "/data/models/Inkling-2-Mini-AD-Q4_K.gguf"},
     "model": None,
     "engine_args": ["--ctx", "32768", "--ckpts", "4", "--snap-every", "256"],
+    # speculative decoding with the DSpark drafter: "auto" (the gate drafts when it pays) or "off" (plain decode steps);
+    # the default for requests, which may override it with the extension field "speculation": "auto" | "off"
+    "speculation": "auto",
+    "drafter": "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf",
     # vision (engine side): mmproj null = mmproj-Inkling-2-Mini-Q8_0.gguf next to the model, "none" = images off
     "mmproj": None,
     "vision_encoder": "native",      # native (default, CUDA tower in the engine) | mtmd (llama.cpp's libmtmd)
@@ -114,6 +128,7 @@ class Job:
         self.images_encoded = 0
         self.encode_s = 0.0
         self.prep_ms = 0.0  # request parse + template + tokenize, before the queue (the client sees it in its TTFT)
+        self.spec = None    # the engine's speculation report for this request (done event "spec")
 
     def summary(self):
         ttft = (self.first_token - self.started) * 1000 if self.first_token and self.started else None
@@ -125,7 +140,7 @@ class Job:
                 "image_tokens": self.image_tokens, "images_encoded": self.images_encoded, "encode_ms": round(self.encode_s * 1000, 1),
                 "prep_ms": round(self.prep_ms, 1),
                 "gen_tokens": self.gen_tokens, "finish": self.reason, "prefill_tps": round(self.prefill_tps, 1),
-                "decode_tps": round(self.decode_tps, 2)}
+                "decode_tps": round(self.decode_tps, 2), "speculation": spec_summary(self.spec)}
 
 
 class Scheduler:
@@ -187,6 +202,9 @@ class App:
         argv = cfg.get("engine_cmd")
         if not argv:
             argv = [cfg["engine"], cfg["model"], "serve"] + list(cfg.get("engine_args") or [])
+            argv += ["--spec", cfg.get("speculation") or "auto"]
+            if cfg.get("drafter"):
+                argv += ["--drafter", cfg["drafter"]]
             if cfg.get("mmproj"):
                 argv += ["--mmproj", cfg["mmproj"]]
             for k, flag in (("vision_encoder", "--vision-encoder"), ("image_max_tokens", "--image-max-tokens"),
@@ -280,6 +298,8 @@ class App:
             "recent": [j for j in reversed(self.recent)],
             "requests": dict(self.counters),
             "memory": mem,
+            "speculation": dict(es.get("speculation") or {}, config_default=self.cfg.get("speculation")) if es else
+                           {"config_default": self.cfg.get("speculation")},
         }
 
     def record(self, job):
@@ -290,9 +310,13 @@ class App:
             self.last = s
         self.counters["total"] += 1
         self.counters[job.status] += 1
-        self.log("%s %s %s prompt=%d reused=%d(%s) images=%d tok/%d enc (%.0f ms) prep=%.0f ms gen=%d pp=%.0f t/s tg=%.1f t/s ttft=%s ms finish=%s" % (
+        sp = job.spec or {}
+        spec = "spec=%s%s rounds=%d tok/round=%.2f acc=%.0f%% plain=%d" % (
+            sp.get("mode", "-"), "(%s)" % sp["fallback"] if sp.get("fallback") else "", sp.get("rounds", 0), sp.get("tokens_per_round", 0),
+            100 * sp.get("accept_rate", 0), sp.get("plain_steps", 0)) if sp else "spec=-"
+        self.log("%s %s %s prompt=%d reused=%d(%s) images=%d tok/%d enc (%.0f ms) prep=%.0f ms gen=%d pp=%.0f t/s tg=%.1f t/s ttft=%s ms finish=%s %s" % (
             job.id, job.endpoint, job.status, job.prompt_tokens, job.reused, job.source, job.image_tokens, job.images_encoded,
-            job.encode_s * 1000, job.prep_ms, job.gen_tokens, job.prefill_tps, job.decode_tps, s["ttft_ms"], job.reason))
+            job.encode_s * 1000, job.prep_ms, job.gen_tokens, job.prefill_tps, job.decode_tps, s["ttft_ms"], job.reason, spec))
 
     # ------------------------------------------------------------------ generation core
     def sampling(self, body, max_key_names=("max_tokens",)):
@@ -310,6 +334,11 @@ class App:
         if out["top_p"] == 0:
             out["top_p"] = 1e-9
         out["top_k"] = req_int(body.get("top_k", d.get("top_k", 0)), "top_k", 0, 1 << 20)
+        if out["top_k"] >= VOCAB:
+            out["top_k"] = 0  # the whole vocabulary: no truncation
+        elif out["top_k"] > TOP_K_MAX:
+            raise BadRequest("'top_k' above %d is not supported (the GPU sampler keeps at most %d candidates); use 0 for no top-k "
+                             "truncation" % (TOP_K_MAX, TOP_K_MAX), param="top_k")
         out["min_p"] = req_num(body.get("min_p", d.get("min_p", 0.0)), "min_p", 0, 1)
         out["presence_penalty"] = req_num(body.get("presence_penalty", 0.0), "presence_penalty", -2, 2)
         out["frequency_penalty"] = req_num(body.get("frequency_penalty", 0.0), "frequency_penalty", -2, 2)
@@ -317,6 +346,42 @@ class App:
             out["seed"] = req_int(body["seed"], "seed", -(1 << 63), (1 << 64) - 1) & ((1 << 53) - 1)
         if body.get("n", 1) not in (1, None):
             raise BadRequest("only n=1 is supported", param="n")
+        lb = body.get("logit_bias")
+        if lb is not None:
+            if not isinstance(lb, dict):
+                raise BadRequest("'logit_bias' must be an object mapping token ids to biases", param="logit_bias")
+            if len(lb) > 1024:
+                raise BadRequest("'logit_bias' takes at most 1024 tokens", param="logit_bias")
+            bias = {}
+            for k, v in lb.items():
+                try:
+                    t = int(k)
+                except (TypeError, ValueError):
+                    raise BadRequest("'logit_bias' keys must be token ids", param="logit_bias")
+                if not 0 <= t < VOCAB:
+                    raise BadRequest("'logit_bias' token id %d out of range" % t, param="logit_bias")
+                bias[t] = req_num(v, "logit_bias", -100, 100)
+            if bias:
+                out["logit_bias"] = [[t, b] for t, b in sorted(bias.items())]
+        spec = body.get("speculation")
+        if spec is not None:
+            if spec not in ("auto", "off"):
+                raise BadRequest("'speculation' must be \"auto\" or \"off\"", param="speculation")
+            out["speculation"] = spec
+        if body.get("cache_prompt") is not None:  # llama.cpp's name; false = a cold prefill (no prefix reuse)
+            if not isinstance(body["cache_prompt"], bool):
+                raise BadRequest("'cache_prompt' must be a boolean", param="cache_prompt")
+            out["cache"] = body["cache_prompt"]
+        if body.get("ignore_eos") is not None:
+            if not isinstance(body["ignore_eos"], bool):
+                raise BadRequest("'ignore_eos' must be a boolean", param="ignore_eos")
+            out["ignore_eos"] = body["ignore_eos"]
+        if body.get("top_logprobs") not in (None, 0):
+            raise BadRequest("logprobs are not supported", param="top_logprobs")
+        for k, neutral in UNSUPPORTED_SAMPLING.items():
+            v = body.get(k)
+            if v is not None and v != neutral and not (neutral is None and v in ({}, [], "")):
+                raise BadRequest("'%s' is not supported by this server" % k, param=k)
         return out
 
     def check_context(self, n, sampling, image_tokens=0):
@@ -340,6 +405,7 @@ class App:
         except EngineError as e:
             raise HTTPError(503, str(e), e.code)
         cancelled = stopped_by_us = False
+        resp_tokens = 0  # tokens that made it into the response: up to and including the one that completed a stop sequence
         next_check = time.time() + 0.25
         try:
             while True:
@@ -359,11 +425,13 @@ class App:
                 if kind == "tok":
                     if job.first_token is None:
                         job.first_token = time.time()
-                    job.gen_tokens += 1
-                    if not cancelled and on_token(ev) is False:
-                        self.engine.cancel(job.id)
-                        cancelled = True
-                        stopped_by_us = not handler.gone  # a stop sequence matched (not a dead client)
+                    if not cancelled:
+                        resp_tokens += 1
+                        job.gen_tokens = resp_tokens
+                        if on_token(ev) is False:
+                            self.engine.cancel(job.id)
+                            cancelled = True
+                            stopped_by_us = not handler.gone  # a stop sequence matched (not a dead client)
                 elif kind == "prefill":
                     job.prompt_tokens = ev.get("prompt_tokens", 0)
                     job.reused = ev.get("reused", 0)
@@ -373,9 +441,14 @@ class App:
                     job.images_encoded = vi.get("images_encoded", 0)
                     job.encode_s = vi.get("encode_s", 0.0)
                 elif kind == "done":
-                    if stopped_by_us and ev.get("reason") == "cancel":
-                        ev = dict(ev, reason="stop")  # ended by a stop sequence: report it as a normal stop
+                    if stopped_by_us:
+                        # ended by a stop sequence: a normal stop, whatever the engine did meanwhile (with speculation a
+                        # round can carry tokens past the stop, or reach max_tokens / end of turn before the cancel
+                        # arrives); usage counts only the tokens up to the one that completed the stop sequence
+                        ev = dict(ev, reason="stop", gen_tokens=resp_tokens, engine_gen_tokens=ev.get("gen_tokens", 0))
                     job.reason = ev.get("reason", "")
+                    job.gen_tokens = ev.get("gen_tokens", resp_tokens)
+                    job.spec = ev.get("spec")
                     job.prefill_tps = ev.get("prefill_tps", 0.0)
                     job.decode_tps = ev.get("decode_tps", 0.0)
                     if handler.gone:
@@ -447,6 +520,14 @@ def proc_rss_mib(pid):
     return 0
 
 
+def spec_summary(sp):
+    if not sp:
+        return None
+    return {"mode": sp.get("mode"), "fallback": sp.get("fallback") or None, "rounds": sp.get("rounds", 0),
+            "tokens_per_round": round(sp.get("tokens_per_round", 0.0), 2), "accept_rate": round(sp.get("accept_rate", 0.0), 3),
+            "plain_steps": sp.get("plain_steps", 0)}
+
+
 def timings(done, job):
     pf_n = done.get("prefilled", 0)
     pf_s = done.get("prefill_s", 0.0)
@@ -456,6 +537,9 @@ def timings(done, job):
          "predicted_per_second": round(done.get("decode_tps", 0.0), 2), "cache_n": done.get("reused", 0),
          "cache_source": done.get("source", ""),
          "ttft_ms": round((job.first_token - job.started) * 1000, 1) if job.first_token else None}
+    sp = done.get("spec")
+    if sp:
+        t["speculation"] = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in sp.items()}
     vi = done.get("vision") or {}
     if vi.get("images"):
         # prompt_ms includes encode_ms; prompt_per_second excludes it
@@ -1100,6 +1184,12 @@ def prometheus(st):
     g("last_prefill_tokens_per_second", last.get("prefill_tps"), "prefill speed of the last request")
     g("last_decode_tokens_per_second", last.get("decode_tps"), "decode speed of the last request")
     g("last_ttft_ms", last.get("ttft_ms"), "time to first token of the last request")
+    ls = last.get("speculation") or {}
+    g("last_spec_tokens_per_round", ls.get("tokens_per_round"), "tokens committed per verify round, last request")
+    g("last_spec_accept_rate", ls.get("accept_rate"), "accepted fraction of drafted tokens, last request")
+    sp = st.get("speculation") or {}
+    g("spec_accept_rate", sp.get("accept_rate"), "accepted fraction of drafted tokens since the engine started")
+    g("spec_tokens_per_round", sp.get("tokens_per_round"), "tokens per verify round since the engine started")
     mem = st["memory"]
     g("mem_available_mib", mem.get("mem_available_mib"), "MemAvailable")
     g("engine_rss_mib", mem.get("engine_rss_mib"), "engine process RSS")
@@ -1121,6 +1211,8 @@ def load_config(path, overrides):
     for k, v in overrides.items():
         if v is not None:
             cfg[k] = v
+    if cfg.get("speculation") not in ("auto", "off"):
+        raise SystemExit("config: speculation must be \"auto\" or \"off\"")
     w = cfg.get("weights")
     if w:
         models = cfg.get("models") or {}
@@ -1155,12 +1247,14 @@ def main():
     ap.add_argument("--port", type=int)
     ap.add_argument("--api-key")
     ap.add_argument("--weights", help="key of the config's 'models' map (ud | ad)")
+    ap.add_argument("--speculation", choices=["auto", "off"], help="default speculation mode (overrides the config)")
     a = ap.parse_args()
-    cfg = load_config(a.config, {"host": a.host, "port": a.port, "api_key": a.api_key, "weights": a.weights})
+    cfg = load_config(a.config, {"host": a.host, "port": a.port, "api_key": a.api_key, "weights": a.weights,
+                                 "speculation": a.speculation})
     app = App(cfg)
     srv = make_server(app, cfg["host"], cfg["port"])
-    app.log("%s: listening on http://%s:%d (model %s, weights %s = %s, API key %s, remote image URLs %s)" % (
-        VERSION, cfg["host"], cfg["port"], cfg["model_name"], cfg.get("weights"), cfg.get("model"),
+    app.log("%s: listening on http://%s:%d (model %s, weights %s = %s, speculation %s, API key %s, remote image URLs %s)" % (
+        VERSION, cfg["host"], cfg["port"], cfg["model_name"], cfg.get("weights"), cfg.get("model"), cfg.get("speculation"),
         "required" if cfg.get("api_key") else "off", "fetched" if cfg.get("allow_remote_images") else "refused"))
     app.start()
     import signal

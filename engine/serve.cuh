@@ -20,6 +20,16 @@
 //     window is still in the ring (within SWA_RING - NSWA = 2048 positions of the newest write).
 // Only the suffix after the restored position is prefilled.
 //
+// Speculative decoding (spec.cuh). Generation runs through Spec::generate in both modes ("speculation": "auto" =
+// DSpark drafts verified by the decode arithmetic, "off" = plain decode steps); sampling is the GPU sampler in both
+// (spec_sample.cuh), with min_p, logit_bias and presence / frequency penalties applied on the GPU. The drafter's
+// context rows are positional like the full-attention KV: rows [0, sp.inj_upto) belong to kv. Every path that
+// truncates kv (cold start, checkpoint restore, reset) rewinds inj_upto; every prefill chunk is injected as it is
+// written; the end of a request injects the generated tail, so inj_upto == kv.size() between requests and any
+// valid checkpoint (P <= kv.size()) finds its drafter rows in place. Prompt checkpoints also keep the drafter's
+// Markov context (E floats) for a restore that is not followed by a prefill. Verify calls write K/V for rejected
+// rows beyond the state; their SWA ring rows are marked as holding no position (ring_pos = -1).
+//
 // Images. An input segment {"image": {"data": BASE64, "sha256": HEX, "max_tokens": N}} becomes `rows` embedding
 // positions (rows from the image header and the size policy in vision.h). Every position has an int key in kv: a
 // token id (>= 0) or, for row r of an image, -1 - (iid * KEY_ROWS + r), where iid is a small id assigned once per
@@ -302,49 +312,6 @@ struct Utf8 {
     std::string flush() { std::string o = pend.empty() ? "" : REPL; pend.clear(); return o; }
 };
 
-// ----------------------------------------------------------------------------- sampling
-struct SampleParams {
-    float temp = 0.f, top_p = 1.f, min_p = 0.f, presence = 0.f, frequency = 0.f;
-    int top_k = 0;
-    bool host() const { return temp > 0.f || presence != 0.f || frequency != 0.f; }
-};
-
-int sample_host(std::vector<float>& lg, const SampleParams& sp, std::mt19937_64& rng, const std::unordered_map<int, int>& counts) {
-    for (auto& kv : counts) lg[kv.first] -= sp.presence * (kv.second > 0) + sp.frequency * kv.second;
-    const int n = (int) lg.size();
-    if (sp.temp <= 0.f) return (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
-    const float m = *std::max_element(lg.begin(), lg.end());
-    const float thr = m - 30.f * sp.temp;  // exp(-30) relative probability and below are dropped
-    std::vector<int> c;
-    c.reserve(4096);
-    for (int i = 0; i < n; ++i) if (lg[i] >= thr) c.push_back(i);
-    auto by = [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); };
-    if (sp.top_k > 0 && (int) c.size() > sp.top_k) {
-        std::partial_sort(c.begin(), c.begin() + sp.top_k, c.end(), by);
-        c.resize(sp.top_k);
-    } else {
-        std::sort(c.begin(), c.end(), by);
-    }
-    std::vector<double> p(c.size());
-    double sum = 0;
-    for (size_t i = 0; i < c.size(); ++i) { p[i] = std::exp((double) (lg[c[i]] - m) / sp.temp); sum += p[i]; }
-    size_t keep = c.size();
-    if (sp.top_p < 1.f) {
-        double cum = 0;
-        for (size_t i = 0; i < c.size(); ++i) { cum += p[i] / sum; if (cum >= sp.top_p) { keep = i + 1; break; } }
-    }
-    if (sp.min_p > 0.f) {
-        size_t k2 = 1;
-        while (k2 < keep && p[k2] >= sp.min_p * p[0]) ++k2;
-        keep = k2;
-    }
-    double tot = 0;
-    for (size_t i = 0; i < keep; ++i) tot += p[i];
-    double r = std::uniform_real_distribution<double>(0.0, tot)(rng);
-    for (size_t i = 0; i < keep; ++i) { r -= p[i]; if (r <= 0) return c[i]; }
-    return c[keep - 1];
-}
-
 // ----------------------------------------------------------------------------- checkpoints
 constexpr int SNAP_ROWS = NSWA;  // a query at P reads keys P-NSWA+1 .. P
 
@@ -354,13 +321,25 @@ struct Ckpt {
     std::vector<int> toks;  // tokens [0, pos)
     float* conv = nullptr;
     float* logits = nullptr;
+    float* frnn = nullptr;  // big only: the drafter's Markov context at pos (features of position pos - 1)
     half* swa = nullptr;    // big only: [nswa][K|V][SNAP_ROWS][KVD]
     uint64_t stamp = 0;
 };
 
+// speculation totals since the engine started (status)
+struct SpecTotals {
+    long long requests = 0, auto_requests = 0, tokens = 0, rounds = 0, round_tokens = 0, plain = 0, drafted = 0, accepted = 0;
+    long long wasted = 0, capped = 0, tokens_auto = 0;
+    double decode_s_auto = 0;
+};
+
 struct Server {
     Engine& eng;
+    Spec& sp;
     int ctx;
+    int spec_default = SPEC_AUTO;
+    std::string drafter_path;
+    SpecTotals tot;
     size_t conv_bytes = (size_t) NSLOT * CONV_RING * C_TOT * 4;
     std::vector<int> kv;           // tokens whose state is valid, positions [0, kv.size()); the live state sits at kv.size()
     bool live_ok = false, logits_ok = false;
@@ -380,7 +359,7 @@ struct Server {
     int cur_gen = 0, cur_pos = 0;
     long long served = 0;
 
-    Server(Engine& e, int c, int nbig, int snap) : eng(e), ctx(c), ring_pos(SWA_RING, -1), snap_every(snap) {
+    Server(Engine& e, Spec& s, int c, int nbig, int snap) : eng(e), sp(s), ctx(c), ring_pos(SWA_RING, -1), snap_every(snap) {
         for (int sl = 0; sl < NSLOT; ++sl) {
             const int il = sl < NPHYS ? sl : CORE0 + (sl - NPHYS) % (CORE1 - CORE0);
             if (is_swa(il)) swa_slots.push_back(sl);
@@ -391,6 +370,7 @@ struct Server {
             CK(cudaMalloc(&c.conv, conv_bytes));
             CK(cudaMalloc(&c.logits, (size_t) VOCAB * 4));
             CK(cudaMalloc(&c.swa, swa_bytes()));
+            CK(cudaMalloc(&c.frnn, (size_t) E * 4));
         }
         small.resize(snap > 0 ? (SWA_RING - NSWA) / snap + 1 : 0);
         for (auto& c : small) CK(cudaMalloc(&c.conv, conv_bytes));
@@ -442,6 +422,7 @@ struct Server {
             c.has_logits = true;
             const int a = std::max(0, c.pos - SNAP_ROWS);
             swa_copy(c.swa, a, c.pos - a, false);
+            sp.save_frnn(c.frnn);  // taken right after a prefill: inj_upto == pos, frnn = features of pos - 1
         }
     }
 
@@ -472,6 +453,8 @@ struct Server {
             for (int qp = a; qp < c.pos; ++qp) ring_pos[qp % SWA_RING] = qp;
         }
         kv.resize(c.pos);
+        sp.rewind(c.pos);
+        if (c.big && sp.inj_upto == c.pos) sp.load_frnn(c.frnn);
         CK(cudaMemcpyAsync(eng.s.pos, &c.pos, 4, cudaMemcpyHostToDevice, eng.st));
         logits_ok = false;
         if (c.has_logits) {
@@ -502,6 +485,21 @@ struct Server {
         return s + "]";
     }
 
+    // static facts + totals since start (status, ready)
+    std::string spec_json() {
+        const SpecTotals& t = this->tot;
+        return sj::Obj().str("default", spec_default == SPEC_AUTO ? "auto" : "off").str("drafter", drafter_path)
+            .str("gate_costs", sp.cm_fixed ? sp.cm.file : "default table (no table for this file)")
+            .num("calibration_deviation", sp.cal_dev).boolean("calibration_warning", sp.cal_dev > 0.05)
+            .integer("drafter_ctx", sp.inj_upto).integer("drafter_ctx_cap", sp.dr.cap).integer("drafter_ctx_holes", sp.ctx_holes)
+            .integer("requests", t.requests).integer("auto_requests", t.auto_requests).integer("tokens", t.tokens)
+            .integer("rounds", t.rounds).integer("plain_steps", t.plain).integer("drafted", t.drafted).integer("accepted", t.accepted)
+            .integer("wasted_drafts", t.wasted).integer("capped_steps", t.capped)
+            .num("accept_rate", t.drafted ? (double) t.accepted / t.drafted : 0.0)
+            .num("tokens_per_round", t.rounds ? (double) t.round_tokens / t.rounds : 0.0)
+            .num("decode_tps_auto", t.decode_s_auto > 0 ? t.tokens_auto / t.decode_s_auto : 0.0).done();
+    }
+
     void status(const std::string& rid) {
         size_t fr = 0, tot = 0;
         cudaMemGetInfo(&fr, &tot);
@@ -509,7 +507,7 @@ struct Server {
         emit(sj::Obj().str("ev", "status").str("rid", rid).boolean("busy", !cur_id.empty()).str("current", cur_id)
                  .integer("gen_tokens", cur_gen).integer("pos", cur_pos).integer("ctx", ctx).integer("queued", (long long) q.size())
                  .integer("served", served).num("gpu_free_mib", fr / 1048576.0).num("gpu_total_mib", tot / 1048576.0)
-                 .boolean("vision", g_img.on).raw("image_cache", g_imgs.json()).done());
+                 .boolean("vision", g_img.on).raw("image_cache", g_imgs.json()).raw("speculation", spec_json()).done());
     }
 
     // ------------------------------------------------------------------------- generate
@@ -539,21 +537,43 @@ struct Server {
             return;
         }
         const int max_new = (int) r.num("max_tokens", 1024);
-        SampleParams sp;
-        sp.temp = (float) r.num("temperature", 0.0);
-        sp.top_k = (int) r.num("top_k", 0);
-        sp.top_p = (float) r.num("top_p", 1.0);
-        sp.min_p = (float) r.num("min_p", 0.0);
-        sp.presence = (float) r.num("presence_penalty", 0.0);
-        sp.frequency = (float) r.num("frequency_penalty", 0.0);
+        // ---- sampling (GPU sampler, spec_sample.cuh) and speculation
+        SpecCfg c;
+        c.temp = (float) r.num("temperature", 0.0);
+        c.top_k = (int) r.num("top_k", 0);
+        c.top_p = (float) r.num("top_p", 1.0);
+        c.min_p = (float) r.num("min_p", 0.0);
+        c.presence = (float) r.num("presence_penalty", 0.0);
+        c.frequency = (float) r.num("frequency_penalty", 0.0);
+        if (c.top_k < 0 || c.top_k >= VOCAB) c.top_k = 0;  // no truncation
+        if (c.top_k > smp::KC) err = "top_k above " + std::to_string(smp::KC) + " is not supported (the GPU sampler keeps at most " +
+                                     std::to_string(smp::KC) + " candidates); use 0 for no top-k truncation";
+        {
+            std::unordered_map<int, float> bias;
+            for (const Value& x : r.get("logit_bias").a) {
+                if (x.type != Value::ARR || x.a.size() != 2 || x.a[0].type != Value::NUM || x.a[1].type != Value::NUM ||
+                    x.a[0].n < 0 || x.a[0].n >= VOCAB || x.a[0].n != (int) x.a[0].n || !std::isfinite(x.a[1].n)) { err = "logit_bias: entries must be [token id, bias]"; break; }
+                bias[(int) x.a[0].n] = (float) x.a[1].n;
+            }
+            if ((int) bias.size() > Spec::MAX_BIAS) err = "logit_bias: at most " + std::to_string(Spec::MAX_BIAS) + " tokens";
+            for (auto& kv2 : bias) if (kv2.second != 0.f) c.bias.push_back(kv2);
+            std::sort(c.bias.begin(), c.bias.end());
+        }
+        const std::string sm = r.str("speculation");
+        c.mode = sm.empty() ? spec_default : sm == "auto" ? SPEC_AUTO : sm == "off" ? SPEC_OFF : -1;
+        if (c.mode < 0) err = "speculation must be \"auto\" or \"off\"";
         const bool use_cache = r.boolean("cache", true), keep_ckpt = r.boolean("checkpoint", true);
         const bool ignore_eos = r.boolean("ignore_eos", false);
         std::set<int> stop_ids;
         for (const Value& x : r.get("stop_ids").a) if (x.type == Value::NUM) stop_ids.insert((int) x.n);
         const unsigned long long seed = r.get("seed").type == Value::NUM ? (unsigned long long) r.num("seed", 0) : std::random_device{}();
-        std::mt19937_64 rng(seed);
+        c.seed = seed;
+        c.align = snap_every;  // decode checkpoints land on multiples of snap_every in both modes (like-for-like reuse)
         const std::string logits_out = r.str("logits_out");
         const int logits_n = (int) r.num("logits_n", 1);
+        std::string spec_fallback;
+        if (!logits_out.empty() && c.mode != SPEC_OFF) { c.mode = SPEC_OFF; spec_fallback = "logits_out"; }  // debug dump: plain steps
+        if (!err.empty()) { emit_error(id, "bad_request", err); finish_req(); return; }
         FILE* lfp = logits_out.empty() ? nullptr : fopen(logits_out.c_str(), "wb");
 
         const auto t0 = std::chrono::steady_clock::now();
@@ -600,7 +620,8 @@ struct Server {
         }
         bool swa_restored = false;
         if (from) swa_restored = restore(*from);
-        else if (reuse == 0) { eng.reset(); kv.clear(); logits_ok = false; }
+        else if (reuse == 0) { eng.reset(); kv.clear(); logits_ok = false; sp.rewind(0); }
+        else sp.rewind(reuse);  // live: reuse == kv.size() == inj_upto
         live_ok = true;  // from here on the live state always matches kv
         // ---- prefill the suffix in chunks (cancel is checked between chunks)
         bool cancelled = false;
@@ -623,6 +644,7 @@ struct Server {
                 }
                 eng.prefill_seq(q, c0, T, nullptr);
             }
+            sp.fed_chunk(c0, T);  // the chunk's features into the drafter context before the next chunk reuses the ring
             for (int i = 0; i < T; ++i) note_written(c0 + i, ids[c0 + i]);
             logits_ok = true;
             c0 += T;
@@ -638,59 +660,88 @@ struct Server {
         emit(sj::Obj().str("ev", "prefill").str("id", id).integer("prompt_tokens", n).integer("reused", reuse).str("source", src)
                  .boolean("swa_restored", swa_restored).num("prefill_s", pf_s).raw("vision", img_json).done());
 
-        // ---- decode
+        // ---- decode through the speculative engine (mode auto or off; GPU sampler in both)
         std::string reason = cancelled ? "cancel" : "length";
-        int ng = 0, last = -1, steps = 0;
+        int ng = 0, last = -1, n_start = (int) kv.size(), dumped = 0;
+        bool stopped = false;
         Utf8 u8;
-        std::unordered_map<int, int> counts;
+        SpecStats st;
         std::vector<float> lg;
-        const bool host = sp.host() || lfp;
-        while (!cancelled) {
-            if (cancel) { reason = "cancel"; break; }
-            if (ng >= max_new) { reason = "length"; break; }
-            if ((int) kv.size() >= ctx - 1) { reason = "context"; break; }
+        auto dump = [&]() {  // debug: f32 logits of the first logits_n sampled positions (raw, before bias / penalties)
+            if (!lfp || dumped >= logits_n) return;
+            lg.resize(VOCAB);
+            CK(cudaMemcpyAsync(lg.data(), eng.s.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost, eng.st));
             CK(cudaStreamSynchronize(eng.st));
-            int tok;
-            if (host) {
-                lg.resize(VOCAB);
-                CK(cudaMemcpy(lg.data(), eng.s.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost));
-                if (lfp && ng < logits_n) fwrite(lg.data(), 4, VOCAB, lfp);
-                tok = sample_host(lg, sp, rng, counts);
-                CK(cudaMemcpy(eng.s.tok, &tok, 4, cudaMemcpyHostToDevice));
-            } else {
-                CK(cudaMemcpy(&tok, eng.s.pred, 4, cudaMemcpyDeviceToHost));  // argmax; s.tok already holds it
-            }
-            last = tok;
-            if ((!ignore_eos && is_eog(tok)) || stop_ids.count(tok)) {
-                reason = "stop";
-                emit(sj::Obj().str("ev", "tok").str("id", id).integer("t", tok).str("s", u8.flush()).boolean("sp", true).boolean("final", true).done());
+            fwrite(lg.data(), 4, VOCAB, lfp);
+            ++dumped;
+        };
+        if (!cancelled) {
+            const int n_max = std::max(0, std::min(max_new, ctx - 1 - n_start));
+            sp.reset_gate_keep_ctx();
+            sp.seed(seed);
+            sp.begin_adjust(c);
+            dump();
+            int tok = sp.first_token(c);
+            if (c.temp > 0.f) st.capped += sp.first_capped;
+            int pos = n_start;
+            auto emitf = [&](int t) -> int {
+                if (cancel) { reason = "cancel"; return EMIT_STOP_UNFED; }
+                last = t;
+                if ((!ignore_eos && is_eog(t)) || stop_ids.count(t)) {  // not fed back (as before speculation)
+                    stopped = true;
+                    emit(sj::Obj().str("ev", "tok").str("id", id).integer("t", t).str("s", u8.flush()).boolean("sp", true).boolean("final", true).done());
+                    ++ng;
+                    return EMIT_STOP_UNFED;
+                }
+                const std::string txt = u8.push(piece(t));
+                emit(sj::Obj().str("ev", "tok").str("id", id).integer("t", t).str("s", txt).boolean("sp", is_special(t)).done());
                 ++ng;
-                break;
-            }
-            const std::string txt = u8.push(piece(tok));
-            emit(sj::Obj().str("ev", "tok").str("id", id).integer("t", tok).str("s", txt).boolean("sp", is_special(tok)).done());
-            ++ng;
-            ++counts[tok];
-            const int p = (int) kv.size();
-            eng.step(false);
-            ++steps;
-            note_written(p, tok);
-            if (snap_every > 0 && (int) kv.size() % snap_every == 0) save_decode_ckpt();
-            std::lock_guard<std::mutex> g(mu);
-            cur_gen = ng; cur_pos = (int) kv.size();
+                return EMIT_CONT;
+            };
+            auto fedf = [&](int p0, const int* toks, int nf, int rows) {
+                for (int i = 0; i < nf; ++i) note_written(p0 + i, toks[i]);
+                for (int q2 = p0 + nf; q2 < p0 + rows; ++q2) ring_pos[q2 % SWA_RING] = -1;  // rejected verify rows: junk K/V
+                const int L = (int) kv.size();
+                if (snap_every > 0 && L / snap_every > (L - nf) / snap_every) save_decode_ckpt();
+                if (lfp) dump();
+                std::lock_guard<std::mutex> g(mu);
+                cur_gen = ng; cur_pos = L;
+            };
+            if (n_max > 0) sp.generate(tok, pos, n_max, c, emitf, st, fedf);
+            sp.sync_ctx(pos);  // the generated tail into the drafter context: inj_upto == kv.size() between requests
+            sp.end_adjust();
+            CK(cudaStreamSynchronize(eng.st));
+            if (pos != (int) kv.size()) fprintf(stderr, "serve: BUG: spec position %d != kv %zu\n", pos, kv.size());
+            if (reason != "cancel") reason = stopped ? "stop" : ng >= max_new ? "length" : "context";
         }
-        CK(cudaStreamSynchronize(eng.st));
-        logits_ok = true;  // s.logits belongs to the state at kv.size()
+        logits_ok = true;  // s.logits belongs to the state at kv.size() (generate() leaves it so)
         if (lfp) fclose(lfp);
         const auto t2 = std::chrono::steady_clock::now();
         const double dec_s = std::chrono::duration<double>(t2 - t1).count();
         const int prefilled = cancelled ? (int) kv.size() - reuse : n - reuse;
+        const int fed = (int) kv.size() - n_start;
+        // speculation report
+        std::string widths = "{";
+        for (int R = 2; R <= vr::RMAX; ++R) if (st.width[R]) widths += (widths.size() > 1 ? ",\"" : "\"") + std::to_string(R - 1) + "\":" + std::to_string(st.width[R]);
+        widths += "}";
+        const std::string spec_js = sj::Obj().str("mode", c.mode == SPEC_AUTO ? "auto" : "off").str("fallback", spec_fallback)
+            .integer("rounds", st.rounds).integer("round_tokens", st.kept)
+            .num("tokens_per_round", st.rounds ? (double) st.kept / st.rounds : 0.0).integer("plain_steps", st.plain)
+            .integer("drafted", st.drafted).integer("accepted", st.accepted).num("accept_rate", st.drafted ? (double) st.accepted / st.drafted : 0.0)
+            .integer("wasted_drafts", st.wasted_drafts).raw("drafts_per_round", widths).integer("capped_steps", st.capped)
+            .num("draft_ms", st.ms_draft).num("verify_ms", st.ms_verify).num("plain_ms", st.ms_plain).done();
+        {
+            std::lock_guard<std::mutex> g(mu);
+            ++tot.requests; tot.tokens += ng; tot.rounds += st.rounds; tot.round_tokens += st.kept; tot.plain += st.plain;
+            tot.drafted += st.drafted; tot.accepted += st.accepted; tot.wasted += st.wasted_drafts; tot.capped += st.capped;
+            if (c.mode == SPEC_AUTO) { ++tot.auto_requests; tot.tokens_auto += fed; tot.decode_s_auto += dec_s; }
+        }
         emit(sj::Obj().str("ev", "done").str("id", id).str("reason", reason).integer("prompt_tokens", n).integer("reused", reuse)
                  .str("source", src).integer("prefilled", prefilled).integer("gen_tokens", ng).integer("last", last)
                  .num("prefill_s", pf_s).num("decode_s", dec_s).num("prefill_tps", prefilled / std::max(pf_s - enc_s, 1e-9))
                  .raw("vision", img_json)
-                 .num("decode_tps", steps / std::max(dec_s, 1e-9)).integer("pos", (long long) kv.size())
-                 .integer("seed", (long long) seed).done());
+                 .num("decode_tps", fed / std::max(dec_s, 1e-9)).integer("pos", (long long) kv.size())
+                 .integer("seed", (long long) seed).raw("spec", spec_js).done());
         finish_req();
     }
 
@@ -790,7 +841,7 @@ struct Server {
             const std::string op = v.str("op");
             if (op == "generate") generate(v);
             else if (op == "reset") {
-                kv.clear(); live_ok = false; logits_ok = false;
+                kv.clear(); live_ok = false; logits_ok = false; sp.rewind(0);
                 std::fill(ring_pos.begin(), ring_pos.end(), -1);
                 for (auto* pool : {&big, &small}) for (auto& c : *pool) c.used = false;
                 if (v.boolean("images", false)) g_imgs.clear();
@@ -816,12 +867,27 @@ int serve_main(int argc, char** argv) {
     const int nbig = atoi(arg(argc, argv, "--ckpts", "4"));
     const int snap = atoi(arg(argc, argv, "--snap-every", "256"));
     const auto t0 = std::chrono::steady_clock::now();
+    size_t fr0 = 0, fr1 = 0, fr2 = 0, frt = 0;
+    cudaMemGetInfo(&fr0, &frt);  // device memory accounting (free memory is system-wide on Tegra: other processes count too)
     if (!fe::init(model)) { emit_error("", "load_failed", "tokenizer load failed"); return 1; }
     Engine eng(model, ctx, false);
     eng.alloc_prefill(PF_TMAX, 1, false);
     eng.reset();
     eng.capture();
-    Server srv(eng, ctx, nbig, snap);
+    // speculative engine: drafter, verify graphs, GPU sampler. --drafter F, --spec auto|off (the default for requests
+    // without a "speculation" field), --spec-calibrate 0|1 (startup timing vs the gate's fixed cost table: report only)
+    const std::string dpath = arg(argc, argv, "--drafter", "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf");
+    if (access(dpath.c_str(), R_OK) != 0) { emit_error("", "load_failed", "drafter not found: " + dpath); return 1; }
+    cudaMemGetInfo(&fr1, &frt);
+    Spec spec(eng, dpath.c_str(), ctx, model);
+    cudaMemGetInfo(&fr2, &frt);
+    fprintf(stderr, "serve: speculative engine (drafter, its context cache for %d positions, feature ring, verify scratch, graphs) %.0f MiB\n",
+            ctx, (fr1 - fr2) / 1048576.0);
+    spec.scale_unknown = false;  // decisions never depend on startup timing (seeded requests stay reproducible)
+    if (atoi(arg(argc, argv, "--spec-calibrate", "1"))) spec.calibrate();
+    Server srv(eng, spec, ctx, nbig, snap);
+    srv.drafter_path = dpath;
+    srv.spec_default = std::string(arg(argc, argv, "--spec", "auto")) == "off" ? SPEC_OFF : SPEC_AUTO;
     // vision: --mmproj F (default: mmproj-Inkling-2-Mini-Q8_0.gguf next to the model; "none" = off),
     // --vision-encoder native|mtmd, --image-max-tokens N (process cap, 0 = the model's 4096),
     // --image-cache-mb N (embedding cache, default 512), --image-max-mpix N (refuse larger images, default 50)
@@ -846,12 +912,17 @@ int serve_main(int argc, char** argv) {
                 g_img.on ? "on" : "OFF", mp.c_str(), g_img.backend.c_str(), g_img.cap, g_img.cache_bytes / 1048576.0, g_img.max_mpix);
     }
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    size_t fr3 = 0;
+    cudaMemGetInfo(&fr3, &frt);
+    fprintf(stderr, "serve: device memory taken while loading %.0f MiB (model + caches + checkpoints + speculation %.0f + vision)\n",
+            (fr0 - fr3) / 1048576.0, (fr1 - fr2) / 1048576.0);
     std::vector<int> eog;
     for (int t = 199998; t < VOCAB; ++t) if (fe::is_eog(t)) eog.push_back(t);
     emit(sj::Obj().str("ev", "ready").str("model", model).integer("ctx", ctx).integer("vocab", VOCAB).num("load_s", load_s)
              .raw("eog", sj::int_array(eog)).integer("pid", getpid()).integer("prefill_chunk", PF_TMAX).boolean("vision", g_img.on)
              .integer("image_max_tokens", g_img.cap).num("image_cache_mib", g_img.cache_bytes / 1048576.0)
-             .num("image_max_mpix", g_img.max_mpix).done());
+             .num("image_max_mpix", g_img.max_mpix).raw("speculation", srv.spec_json())
+             .num("load_mib", (fr0 - fr3) / 1048576.0).num("spec_mib", (fr1 - fr2) / 1048576.0).done());
     return srv.run();
 }
 

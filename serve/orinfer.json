@@ -1,5 +1,5 @@
 {
-  "_doc": "orinfer API server config; field reference in serve/README.md. weights: ud (default) or ad; restart after changing.",
+  "_doc": "orinfer API server config; field reference in serve/README.md. weights: ud (default) or ad; speculation: auto (default) or off; restart after changing.",
   "engine": "/data/orinfer-main/build/orinfer",
   "weights": "ud",
   "models": {
@@ -7,6 +7,8 @@
     "ad": "/data/models/Inkling-2-Mini-AD-Q4_K.gguf"
   },
   "engine_args": ["--ctx", "32768", "--ckpts", "4", "--snap-every", "256"],
+  "speculation": "auto",
+  "drafter": "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf",
   "mmproj": null,
   "vision_encoder": "native",
   "image_max_tokens": 0,

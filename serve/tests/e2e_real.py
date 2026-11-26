@@ -77,10 +77,17 @@ def status():
 
 
 def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--weights", default=None, help="ud | ad (default: the config's)")
+    ap.add_argument("--engine", help="engine binary (default: the config's)")
+    args = ap.parse_args()
     os.makedirs(SCR, exist_ok=True)
-    cfg = server.load_config(os.path.join(SERVE, "orinfer.json"), {"host": "127.0.0.1", "port": PORT})
+    cfg = server.load_config(os.path.join(SERVE, "orinfer.json"), {"host": "127.0.0.1", "port": PORT, "weights": args.weights,
+                                                                    "engine": args.engine})
     cfg["log"] = os.path.join(SCR, "e2e_server.log")
     cfg["engine_log"] = os.path.join(SCR, "e2e_engine.log")
+    print("weights %s, engine %s, speculation %s" % (cfg["weights"], cfg["engine"], cfg.get("speculation")), flush=True)
     app = server.App(cfg)
     srv = server.make_server(app, "127.0.0.1", PORT)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -228,7 +235,7 @@ def main():
         app.shutdown()
         srv.shutdown()
         srv.server_close()
-        with open(os.path.join(SCR, "e2e_real.json"), "w") as f:
+        with open(os.path.join(SCR, "e2e_real_%s.json" % cfg["weights"]), "w") as f:
             json.dump(REPORT, f, indent=1)
     bad = [k for k, v in REPORT.items() if not v["ok"]]
     print("RESULT:", "all checks passed" if not bad else "FAILED: %s" % bad)

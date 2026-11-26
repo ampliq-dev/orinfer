@@ -52,6 +52,12 @@ th { font-size: 12px; color: var(--muted); font-weight: 600; }
       <div class="kv"><span>first token</span><span id="lastTtft">&ndash;</span></div>
       <div class="kv"><span>prompt / reused</span><span id="lastPrompt">&ndash;</span></div>
       <div class="kv"><span>generated</span><span id="lastGen">&ndash;</span></div></div>
+    <div class="card"><h2>Speculation</h2><div class="big" id="spDefault">&ndash;</div>
+      <div class="kv"><span>tokens / round (all)</span><span id="spTpr">&ndash;</span></div>
+      <div class="kv"><span>drafts accepted</span><span id="spAcc">&ndash;</span></div>
+      <div class="kv"><span>rounds / plain steps</span><span id="spRounds">&ndash;</span></div>
+      <div class="kv"><span>decode, auto requests</span><span id="spTps">&ndash;</span></div>
+      <div class="kv"><span>startup vs cost table</span><span id="spCal">&ndash;</span></div></div>
     <div class="card"><h2>Memory</h2><div class="big" id="memAvail">&ndash;</div>
       <div class="kv"><span>total</span><span id="memTotal">&ndash;</span></div>
       <div class="kv"><span>engine RSS</span><span id="memRss">&ndash;</span></div>
@@ -59,8 +65,8 @@ th { font-size: 12px; color: var(--muted); font-weight: 600; }
       <div class="kv"><span>server up</span><span id="srvUp">&ndash;</span></div></div>
   </div>
   <div class="tw"><table>
-    <thead><tr><th>time</th><th>endpoint</th><th>status</th><th>queued</th><th>prompt</th><th>reused</th><th>generated</th><th>first token</th><th>prefill t/s</th><th>decode t/s</th><th>finish</th></tr></thead>
-    <tbody id="rows"><tr><td colspan="11" class="muted">no requests yet</td></tr></tbody>
+    <thead><tr><th>time</th><th>endpoint</th><th>status</th><th>queued</th><th>prompt</th><th>reused</th><th>generated</th><th>first token</th><th>prefill t/s</th><th>decode t/s</th><th>speculation</th><th>finish</th></tr></thead>
+    <tbody id="rows"><tr><td colspan="12" class="muted">no requests yet</td></tr></tbody>
   </table></div>
   <p class="muted" id="err"></p>
 </div>
@@ -94,11 +100,18 @@ async function tick() {
     const m = s.memory;
     set("memAvail", mib(m.mem_available_mib) + " free"); set("memTotal", mib(m.mem_total_mib)); set("memRss", mib(m.engine_rss_mib));
     set("memGpu", mib(m.gpu_free_mib)); set("srvUp", dur(s.uptime_s));
+    const sp = s.speculation || {};
+    set("spDefault", "default: " + (sp.default || sp.config_default || "–"));
+    set("spTpr", sp.rounds ? (+sp.tokens_per_round).toFixed(2) : "–"); set("spAcc", sp.drafted ? Math.round(100 * sp.accept_rate) + " %" : "–");
+    set("spRounds", sp.requests != null ? sp.rounds + " / " + sp.plain_steps : "–"); set("spTps", n(sp.decode_tps_auto, 1) + (sp.decode_tps_auto ? " t/s" : ""));
+    set("spCal", sp.calibration_deviation == null || sp.calibration_deviation < 0 ? "–" : (100 * sp.calibration_deviation).toFixed(1) + " %" + (sp.calibration_warning ? " (GPU busy at startup?)" : ""));
     const rows = s.recent.map((j) => {
       const t = new Date(j.created * 1000).toLocaleTimeString();
       const cells = [t, j.endpoint + (j.stream ? " (stream)" : ""), j.status, (j.queued_ms / 1000).toFixed(1) + " s", j.prompt_tokens || "–",
         j.reused_tokens ? j.reused_tokens + (j.reuse_source ? " " + j.reuse_source.replace("_ckpt", "") : "") : "–", j.gen_tokens,
-        j.ttft_ms != null ? (j.ttft_ms / 1000).toFixed(2) + " s" : "–", n(j.prefill_tps), n(j.decode_tps, 1), j.finish || "–"];
+        j.ttft_ms != null ? (j.ttft_ms / 1000).toFixed(2) + " s" : "–", n(j.prefill_tps), n(j.decode_tps, 1),
+        j.speculation ? j.speculation.mode + (j.speculation.fallback ? " (" + j.speculation.fallback + ")" : "") + (j.speculation.rounds ? ", " + j.speculation.tokens_per_round.toFixed(2) + " t/round, " + Math.round(100 * j.speculation.accept_rate) + " %" : "") : "–",
+        j.finish || "–"];
       const tr = document.createElement("tr");
       cells.forEach((v, i) => { const td = document.createElement("td"); td.textContent = v; if (i === 2 && j.status === "error") td.className = "bad"; tr.appendChild(td); });
       return tr;

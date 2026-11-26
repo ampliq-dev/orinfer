@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Server-path speed with speculation off / auto (real engine, under the exclusive lock).
+
+    /data/locks/gpu-run bench /data/venv/bin/python serve/tests/bench_spec_server.py --weights ud --part eval|ttft|depth
+
+  eval   the spec branch's eval prompts (code / essay / facts, effort 0.0, 256 tokens, cold prompts) x {off, auto} x
+         {greedy, T=1 top-k 0 top-p 1 (seeds 1-3), server defaults T=1 top-k 40 top-p 0.95 (seeds 1-3)}
+  ttft   time to first token of short requests (client side, streaming), off and auto, cold prompts
+  depth  decode speed after a long document prompt (2k, 4k, 8k, 16k, 30k tokens), greedy 256 tokens, off then auto
+         (auto restores the off run's prompt checkpoint: both decode from the same state); prefill speed of the off run
+Decode speed is the server's predicted_per_second (fed tokens / decode time). Prints JSON; writes
+.scratch/bench_spec_<weights>_<part>.json.
+"""
+import argparse
+import glob
+import http.client
+import json
+import os
+import statistics
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SERVE = os.path.dirname(HERE)
+ROOT = os.path.dirname(SERVE)
+sys.path.insert(0, SERVE)
+import server  # noqa: E402
+
+PORT = 18083
+PROMPTS = {"code": "Write a Python function that merges overlapping intervals, with a docstring and three unit tests.",
+           "essay": "Write a short essay about the history of the printing press and its effect on science.",
+           "facts": "List ten facts about the planet Mars, one per line."}
+
+
+def stream(body):
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=1800)
+    t0 = time.time()
+    c.request("POST", "/v1/chat/completions", body=json.dumps(dict(body, stream=True, stream_options={"include_usage": True})).encode(),
+              headers={"Content-Type": "application/json"})
+    r = c.getresponse()
+    first, tim, usage = None, None, None
+    for raw in r:
+        line = raw.decode().strip()
+        if not line.startswith("data: ") or line == "data: [DONE]":
+            continue
+        j = json.loads(line[6:])
+        ch = j.get("choices") or []
+        if first is None and ch and (ch[0]["delta"].get("content") or ch[0]["delta"].get("reasoning_content")):
+            first = time.time() - t0
+        tim = j.get("timings") or tim
+        usage = j.get("usage") or usage
+    c.close()
+    if r.status != 200:
+        raise RuntimeError(r.status)
+    return {"ttft_s": first, "wall_s": time.time() - t0, "timings": tim, "usage": usage}
+
+
+def row(r):
+    t = r["timings"]
+    s = t.get("speculation") or {}
+    return {"tok_s": t["predicted_per_second"], "n": t["predicted_n"], "rounds": s.get("rounds", 0), "tok_round": round(s.get("tokens_per_round", 0), 2),
+            "acc": round(s.get("accept_rate", 0), 3), "plain": s.get("plain_steps", 0), "wasted": s.get("wasted_drafts", 0),
+            "prefill_tok_s": t["prompt_per_second"], "prompt_n": t["prompt_n"], "cache": t["cache_source"]}
+
+
+def document(n_chars):
+    parts = []
+    for p in ["/data/orinfer-ref/text.txt"] + sorted(glob.glob("/data/llama.cpp/docs/**/*.md", recursive=True)):
+        try:
+            parts.append(open(p, encoding="utf-8", errors="replace").read())
+        except OSError:
+            pass
+        if sum(len(x) for x in parts) > n_chars:
+            break
+    return "\n\n".join(parts)[:n_chars]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--weights", default="ud")
+    ap.add_argument("--part", default="eval", choices=["eval", "ttft", "depth"])
+    ap.add_argument("--depths", default="2048,4096,8192,16384,30000")
+    a = ap.parse_args()
+    scr = os.path.join(ROOT, ".scratch")
+    os.makedirs(scr, exist_ok=True)
+    cfg = server.load_config(os.path.join(SERVE, "orinfer.json"), {"host": "127.0.0.1", "port": PORT, "weights": a.weights})
+    cfg["log"] = os.path.join(scr, "bench_spec.log")
+    cfg["engine_log"] = os.path.join(scr, "bench_spec_engine.log")
+    app = server.App(cfg)
+    srv = server.make_server(app, "127.0.0.1", PORT)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    t0 = time.time()
+    app.start()
+    out = {"weights": cfg["weights"], "part": a.part}
+    try:
+        if not app.engine.wait_ready(300):
+            raise SystemExit("engine did not start")
+        out["load_s_engine"] = app.engine.ready_info.get("load_s")
+        out["load_s_wall"] = round(time.time() - t0, 1)
+        out["speculation"] = app.engine.ready_info.get("speculation")
+        stream({"messages": [{"role": "user", "content": "Warm-up: say OK."}], "max_tokens": 32, "temperature": 0, "reasoning_effort": "low"})
+        if a.part == "eval":
+            res = {}
+            samp = {"greedy": [dict(temperature=0)],
+                    "t1": [dict(temperature=1.0, top_k=0, top_p=1.0, seed=s) for s in (1, 2, 3)],
+                    "default": [dict(temperature=1.0, top_k=40, top_p=0.95, seed=s) for s in (1, 2, 3)]}
+            for pid, q in PROMPTS.items():
+                for sname, kws in samp.items():
+                    for mode in ("off", "auto"):
+                        rows = []
+                        for kw in kws:
+                            r = stream(dict(kw, messages=[{"role": "user", "content": q}], max_tokens=256, reasoning_effort=0.0,
+                                            speculation=mode, cache_prompt=False))
+                            rows.append(row(r))
+                        key = "%s %s %s" % (pid, sname, mode)
+                        res[key] = {"mean_tok_s": round(statistics.mean(x["tok_s"] for x in rows), 2), "runs": rows}
+                        print(key, res[key]["mean_tok_s"], [(x["tok_s"], x["n"], x["tok_round"], x["plain"]) for x in rows], flush=True)
+            out["eval"] = res
+        elif a.part == "ttft":
+            res = {}
+            qs = ["What is the capital of France? One word.", "Name the largest planet. One word.", "What is 7 times 8? Just the number."]
+            for mode in ("off", "auto", "off", "auto"):
+                for q in qs:
+                    r = stream({"messages": [{"role": "user", "content": q}], "max_tokens": 64, "temperature": 0, "reasoning_effort": "low",
+                                "speculation": mode, "cache_prompt": False})
+                    res.setdefault(mode, []).append({"client_ms": round(r["ttft_s"] * 1000, 1), "server_ms": r["timings"]["ttft_ms"],
+                                                     "prompt_ms": r["timings"]["prompt_ms"], "prompt_n": r["timings"]["prompt_n"]})
+            for mode in ("off", "auto"):
+                res[mode + "_median_client_ms"] = statistics.median(x["client_ms"] for x in res[mode])
+                res[mode + "_median_server_ms"] = statistics.median(x["server_ms"] for x in res[mode])
+            out["ttft"] = res
+            print(json.dumps(res), flush=True)
+        else:
+            res = {}
+            doc = document(200000)
+            for d in [int(x) for x in a.depths.split(",")]:
+                lo, hi = 0, len(doc)
+                ids = None
+                while hi - lo > 200:  # characters for ~d prompt tokens
+                    mid = (lo + hi) // 2
+                    n = len(app.engine.tokenize([{"text": doc[:mid]}]))
+                    if n < d - 60:
+                        lo = mid
+                    else:
+                        hi = mid
+                text = doc[:lo]
+                for task, ask in (("summary", "Summarize the document above in detail."), ):
+                    msgs = [{"role": "user", "content": text + "\n\n" + ask}]
+                    r_off = stream({"messages": msgs, "max_tokens": 256, "temperature": 0, "reasoning_effort": 0.0, "speculation": "off"})
+                    r_auto = stream({"messages": msgs, "max_tokens": 256, "temperature": 0, "reasoning_effort": 0.0, "speculation": "auto"})
+                    key = "%d %s" % (d, task)
+                    res[key] = {"prompt_tokens": r_off["usage"]["prompt_tokens"], "off": row(r_off), "auto": row(r_auto),
+                                "speedup": round(r_auto["timings"]["predicted_per_second"] / r_off["timings"]["predicted_per_second"], 4)}
+                    print(key, json.dumps(res[key]), flush=True)
+            out["depth"] = res
+    finally:
+        app.shutdown()
+        srv.shutdown()
+        srv.server_close()
+    with open(os.path.join(scr, "bench_spec_%s_%s.json" % (a.weights, a.part)), "w") as f:
+        json.dump(out, f, indent=1)
+    print(json.dumps({k: v for k, v in out.items() if k not in ("eval", "depth")}, indent=1))
+
+
+if __name__ == "__main__":
+    main()

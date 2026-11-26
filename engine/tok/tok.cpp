@@ -292,7 +292,7 @@ struct Tokenizer::Impl {
     std::vector<uint32_t> piece_off;
     std::string empty;
 
-    void load(const std::string& path, LoadStats* st);
+    void load(const std::string& path, LoadStats* st, const LoadOptions& opt);
     void build_specials();
     void build_pieces();
     std::string piece_uncached(token id) const;
@@ -315,7 +315,7 @@ static const char* const k_role_keys[] = {
     "tokenizer.ggml.fim_pad_token_id", "tokenizer.ggml.fim_rep_token_id", "tokenizer.ggml.fim_sep_token_id",
 };
 
-void Tokenizer::Impl::load(const std::string& path, LoadStats* st) {
+void Tokenizer::Impl::load(const std::string& path, LoadStats* st, const LoadOptions& opt) {
     size_t nread = 0;
     std::map<std::string, GValue> kv = read_gguf_kv(path, &nread);
     if (st) st->file_bytes_read = nread;
@@ -347,6 +347,7 @@ void Tokenizer::Impl::load(const std::string& path, LoadStats* st) {
     if (model != "gpt2") throw std::runtime_error("unsupported tokenizer model '" + model + "' (only gpt2 / BPE is implemented)");
     if (pre.empty()) throw std::runtime_error("no tokenizer.ggml.pre in " + path + " (llama.cpp would fall back to 'default'; not implemented)");
     if (!pre_config(pre, cfg)) throw std::runtime_error("unknown pre-tokenizer '" + pre + "'");
+    if (opt.publisher_split && cfg.splitter == Splitter::O200K_COLLAPSED) cfg.splitter = Splitter::O200K_CASED;
 
     // flags (llama_vocab::impl::load: BPE defaults, then the pre-tokenizer's, then the file's)
     clean_spaces = cfg.clean_spaces;
@@ -770,11 +771,11 @@ std::vector<token> Tokenizer::Impl::tokenize(std::string_view text, bool add_spe
 Tokenizer::Tokenizer(std::unique_ptr<Impl> p) : p_(std::move(p)) {}
 Tokenizer::~Tokenizer() = default;
 
-std::unique_ptr<Tokenizer> Tokenizer::load(const std::string& path, std::string* err, LoadStats* st) {
+std::unique_ptr<Tokenizer> Tokenizer::load(const std::string& path, std::string* err, LoadStats* st, const LoadOptions& opt) {
     const auto t0 = std::chrono::steady_clock::now();
     try {
         auto impl = std::make_unique<Impl>();
-        impl->load(path, st);
+        impl->load(path, st, opt);
         if (st) {
             st->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             const Impl& I = *impl;

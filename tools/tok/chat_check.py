@@ -148,6 +148,21 @@ def main():
             extra = f"  llama-server prompt_tokens {pt}, native {len(mine)}" + ("" if pt == len(mine) else "  COUNT DIFFERS")
         report(os.path.basename(p), ref_ids, mine, extra)
 
+    # ------------------------------------------------------------------------------------------ Ornith (no engine yet)
+    orn = "/data/models/ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf"
+    if os.path.exists(orn) and os.path.exists("/data/models/ornith-1.5-35b-a3b/fetch.done"):
+        print("Ornith-1.5 — no front end exists yet: llama.cpp renders the conversations of Inkling's check with the GGUF's "
+              "template (build/lltmpl), native ids of that text vs llama.cpp's ids")
+        for name, req in ink_check.CASES.items():
+            rp = os.path.join(td, "req.json")
+            json.dump(req, open(rp, "w"))
+            try:
+                out = run([lltmpl, orn, rp]).split("\n")
+            except subprocess.CalledProcessError:
+                print("  %-62s (llama.cpp cannot render it)" % name[:62])
+                continue
+            report(name, out[1].split(), native(a.tokdemo, orn, write(json.loads(out[0]))))
+
     print(f"chat_check: {same}/{total} identical")
     return 0 if same == total else 1
 

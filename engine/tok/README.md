@@ -6,7 +6,8 @@ reference for that pre-tokenizer. C++17, standard library only, no llama.cpp at 
 in `tools/tok/`). It also implements the engine's tokenizer seam `core::Tokenizer` (branch `core`,
 `engine/core/tokenizer.h`) as the `native` backend: `tok_native.cpp`.
 
-Status: see "Results" at the end (filled in from the logs under `/data/orinfer-tok-out/results/`).
+Status (2026-11-27): Inkling-2-Mini, GigaChat4 and Ornith-1.5 all identical to their reference on the whole corpus,
+the generated special-token cases and the fuzzer — see "Results" at the end (logs: `/data/orinfer-tok-out/results/`).
 
 ## Files
 
@@ -29,7 +30,7 @@ at load (never a guess):
 | `inkling2` | Inkling-2-Mini | llama.cpp `beb9d49` (`/data/llama.cpp`) | `O200K_COLLAPSED`: the GPT4O expression as llama.cpp runs it, through `std::regex` on its "collapsed" text (one byte per code point, letter case lost above ASCII) — reproduced in closed form, checked against `std::regex` itself by `tools/tok/test_pretok.cpp` |
 | `gpt-4o`, `llama4`, `kanana2`, `talkie` | (same expression) | beb9d49 | `O200K_COLLAPSED` (not tested on a model) |
 | `gigachat4` | GigaChat4-37B-A4B | llama.cpp PR tree `0541e50e2f` (`/data/llama.cpp-gigachat4`) | `O200K_CASED`: port of the PR's `unicode_regex_split_custom_llama3(o200k = true)` |
-| `qwen35` | Ornith-1.5-35B-A3B (`qwen3_5_moe`) | beb9d49 | `QWEN35`: port of `unicode_regex_split_custom_qwen35` (hook in place; see Results for its status) |
+| `qwen35` | Ornith-1.5-35B-A3B (`qwen35moe`) | beb9d49 | `QWEN35`: port of `unicode_regex_split_custom_qwen35` |
 
 Per-name settings are those of `llama_vocab::impl::load()`: `inkling2` = no BOS id, `clean_spaces = false`,
 `ignore_merges = true`; `gigachat4` = `clean_spaces = false`; `qwen35` = `clean_spaces = false`. The file's own keys
@@ -187,4 +188,73 @@ empty input and single characters; four 1 MB inputs (prose, code, mixed, Russian
 
 ## Results
 
-(filled in below as the runs complete)
+All numbers measured on the Jetson, 2026-11-27, corpus seed 1 (6,821 records, 14,672,244 bytes). "Tokens" = ids
+produced with `add_special` and `parse_special` on. Every tokenize comparison covers the four
+`add_special` × `parse_special` modes; detokenize covers `remove_special` × `unparse_special`; streaming compares each
+`push` and the final `flush` of `StreamDecoder` with serve.cuh's `Utf8` fed llama.cpp's pieces.
+
+### Exactness against the reference
+
+| | Inkling-2-Mini (`inkling2`, ref beb9d49) | GigaChat4 (`gigachat4`, ref PR 0541e50e2f) | Ornith-1.5 (`qwen35`, ref beb9d49) |
+|---|---|---|---|
+| vocab: every id (pieces ×2, attributes, EOG, single-id detokenize), roles, flags | 200,058 ids, 0 mismatches | 128,256 ids, 0 | 248,320 ids, 0 |
+| corpus: tokens | 6,275,021 | 6,457,382 | 6,521,150 |
+| corpus: tokenize / detokenize (54,568 cases) / stream (steps) mismatches | 0 / 0 / 0 (12.55 M steps) | 0 / 0 / 0 (12.91 M) | 0 / 0 / 0 (13.04 M) |
+| specials: generated inputs (special/added texts) | 32,180 (60) | 8,288 (18) | 16,136 (33) |
+| specials: tokenize / detokenize / stream mismatches | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| fuzzer (seed, budget): rounds, mismatches | FUZZ_INK | FUZZ_GIGA | FUZZ_ORN |
+| chat prompts (`chat_check.py`) | 36 / 36 identical (10 server conversations vs llama.cpp's template + tokenizer, 24 CLI `chat_turn` texts, `text.txt` ×2) | 33 / 33 (25 server-worker conversations vs `lltmpl-giga`, 8 recorded prompts also = llama-server's `prompt_tokens`) | 10 / 10 (llama.cpp-rendered conversations) |
+| `core::Tokenizer` side by side with `tok_llama.cpp` (`corecheck`, sample of 600 records + all ids) | 608,097 comparisons, 0 differences | — (tok_llama links beb9d49, which cannot load gigachat4) | — |
+
+Extra coverage: the `qwen35` splitter also runs over Inkling's vocabulary (a tensor-less copy of the Inkling GGUF
+with `tokenizer.ggml.pre = qwen35`, `gguf_vocab_variant.py`): vocab, corpus (6,573,361 tokens), specials: 0
+mismatches. `test_pretok`: the closed-form `O200K_COLLAPSED` splitter equals `std::regex` on 220,000 random strings.
+`orinfer-ref/text.ids` (16,397 ids) is not the tokenization of `text.txt` as a file: it was made with llama.cpp's
+escape processing (`\x64` read as `d`); with that processing applied the native ids are identical, and on the raw
+file they equal llama.cpp's (16,404 ids).
+
+### llama.cpp vs the publisher's tokenizer
+
+`hf_compare.py`: the 5,630 corpus records that are valid UTF-8 (1,191 are not and cannot be given to HF/tiktoken),
+llama.cpp's ids against Hugging Face `tokenizers` 0.23.3 with the publisher's `tokenizer.json` (and tiktoken 0.14.0
+with the original `tiktoken/tokenizer.model` for Inkling), both with and without special-token parsing.
+
+- **Inkling-2-Mini — letter case above ASCII.** llama.cpp beb9d49 runs the o200k expression on its collapsed text,
+  where every non-ASCII letter is both upper- and lowercase, so a word boundary between case runs can move. On the
+  corpus: 8 records differ (all the same phrase, `ÇA VA` → llama.cpp ` Ç` `A`, publisher ` ` `ÇA`); HF and tiktoken
+  agree with each other everywhere. Targeted probe (`case_probe.py`, 20,000 words): 0 differences for
+  lower→upper (`приветМир`), upper→lower, capitalized and ASCII+non-ASCII words; 20 of 4,000 (0.5 %) all-uppercase
+  words mixing ASCII and non-ASCII capitals (`ÁR` → `Á` `R`). Byte-level BPE hides most moved boundaries.
+  `LoadOptions::publisher_split = true` (cased o200k splitter, the GigaChat4 PR's implementation of the same
+  expression) gives **0 differences from HF and tiktoken on the whole corpus and the probe**; it is off by default
+  because it differs from what the engine and llama.cpp produce today.
+- **GigaChat4 — Unicode version.** 2 records differ: code points assigned in Unicode 16 (U+11BC0–U+11BF9 Sunuwar,
+  U+13F00–U+13FFF in Egyptian Hieroglyphs Extended-A) are unassigned in llama.cpp's tables (generated from Unicode 15)
+  but letters for HF's regex engine, so `'s` after them is a contraction for HF only. No difference elsewhere,
+  including all Russian, CJK, emoji, bidi and normalization strings.
+  Decoding: `tokenizer_config.json` sets `clean_up_tokenization_spaces: true` (transformers' `decode` would remove
+  the space in ` .`, ` ,`, ` 's`, …) while the GGUF and llama.cpp have `clean_spaces = false` — llama.cpp returns the
+  exact text (inferred from the configs; transformers is not installed here).
+- **Ornith-1.5 — NFC normalizer.** The publisher's `tokenizer.json` NFC-normalizes the input; llama.cpp never
+  normalizes for BPE vocabularies (the GGUF has no normalizer key and `normalizer.nfc` is read only for UGM). 340
+  records differ (decomposed accents, NFD/NFKD forms, CJK compatibility characters such as `〉` U+2329); with the
+  normalizer removed from `tokenizer.json`, 2 remain — the same Unicode-16 code points as GigaChat4. Not
+  implemented as an option here (it needs Unicode composition tables matching HF's).
+- Detokenization: HF `decode` of llama.cpp's plain-mode ids gives back the input text exactly for every compared
+  record, for all three models (decoding has no normalization step).
+
+### Speed and memory
+
+| | Inkling | GigaChat4 | Ornith |
+|---|---|---|---|
+| load, native (llama.cpp vocab-only) | 0.29 s (0.55 s) | 0.09 s (0.28 s) | 0.48 s (0.58 s) |
+| header bytes read | 12.6 MB | 6.3 MB | 11.5 MB |
+| RSS added by the load, native (llama.cpp) | +28 MB (+93 MB, on top of 176 MB of libllama/ggml/CUDA libraries) | +12 MB (+47 MB) | ORN_RSS |
+| throughput, 1 MB inputs, native | 10.5 MB/s, 3.5 M tokens/s | 9.4 MB/s, 3.4 M tokens/s | ORN_TP |
+| same inputs, llama.cpp | 0.9–1.5 MB/s (native 7.5–11× faster) | 0.7–1.7 MB/s (5–14×) | ORN_LL |
+| fixed cost per call, llama.cpp | ~1.1 ms (17-byte input; the std::regex is built per call) | ~0.013 ms | ORN_FIX |
+| 100k-token prompt (≈ 335 KB of prose) | tokenize 33.5 ms, detokenize 1.7 ms | 37.0 ms, 1.5 ms | ORN_100K |
+| concurrency: 8 threads, tokenize + detokenize + stream, 292 records each | 0 differences | 0 differences | ORN_CONC |
+
+A 100k-token prompt costs ~35 ms of CPU before prefill (llama.cpp: ~0.3 s); short chat segments cost microseconds.
+Timings were taken under `gpu-run mem` while other jobs ran (fuzzers on other cores); best of 3.

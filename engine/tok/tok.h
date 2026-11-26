@@ -33,6 +33,14 @@ enum Attr : uint32_t {
 // special-token roles (the ids llama.cpp keeps per vocabulary); NO_TOKEN when the file has none
 enum class Role { BOS, EOS, EOT, EOM, UNK, SEP, PAD, MASK, NL, FIM_PRE, FIM_SUF, FIM_MID, FIM_PAD, FIM_REP, FIM_SEP };
 
+struct LoadOptions {
+    // Default (false): split words exactly like the reference llama.cpp tree. True: for the o200k-family names
+    // ("inkling2", "gpt-4o", ...) use the cased o200k splitter (real Unicode letter case, as the publisher's
+    // tokenizer.json / tiktoken do) instead of llama.cpp beb9d49's case-insensitive one. No effect on other names.
+    // See README "llama.cpp vs the publisher's tokenizer".
+    bool publisher_split = false;
+};
+
 struct LoadStats {
     double seconds = 0;          // wall time of Tokenizer::load
     size_t file_bytes_read = 0;  // bytes of the GGUF header actually read (the tensors are never touched)
@@ -45,7 +53,7 @@ public:
     // *err on failure: unreadable file, no vocabulary, unsupported tokenizer model, or a pre-tokenizer name this
     // library does not implement (never guessed).
     static std::unique_ptr<Tokenizer> load(const std::string& gguf_path, std::string* err = nullptr,
-                                           LoadStats* stats = nullptr);
+                                           LoadStats* stats = nullptr, const LoadOptions& opt = LoadOptions());
     ~Tokenizer();
 
     // text -> ids, = llama_tokenize(vocab, text, len, ..., add_special, parse_special).

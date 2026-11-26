@@ -34,7 +34,9 @@ int main(int argc, char** argv) {
     if (argc < 3) { fprintf(stderr, "usage: tokdemo <gguf> info | encode [--plain] [--no-add] <text> | encode-file ... <file> | decode <ids> | dump <records> <out> <add> <parse>\n"); return 2; }
     std::string err;
     otok::LoadStats st;
-    auto tk = otok::Tokenizer::load(argv[1], &err, &st);
+    otok::LoadOptions opt;
+    if (const char* e = getenv("OTOK_PUBLISHER_SPLIT")) opt.publisher_split = atoi(e) != 0;  // for hf_compare / case_probe
+    auto tk = otok::Tokenizer::load(argv[1], &err, &st, opt);
     if (!tk) { fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
     const std::string cmd = argv[2];
     if (cmd == "info") {

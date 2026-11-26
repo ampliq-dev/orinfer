@@ -47,11 +47,18 @@ def main():
     ap.add_argument("--tiktoken")
     ap.add_argument("--examples", type=int, default=12)
     ap.add_argument("--report")
+    ap.add_argument("--drop-normalizer", action="store_true", help="remove tokenizer.json's normalizer (to isolate its effect)")
     a = ap.parse_args()
 
     from tokenizers import Tokenizer
-    hf = Tokenizer.from_file(a.json)
-    hf_plain = Tokenizer.from_file(a.json)
+    if a.drop_normalizer:
+        j = json.load(open(a.json))
+        j["normalizer"] = None
+        hf = Tokenizer.from_str(json.dumps(j))
+        hf_plain = Tokenizer.from_str(json.dumps(j))
+    else:
+        hf = Tokenizer.from_file(a.json)
+        hf_plain = Tokenizer.from_file(a.json)
     hf_plain.encode_special_tokens = True
     pattern = None
     cfg = json.load(open(a.json))
@@ -122,11 +129,9 @@ def main():
                 note("tokenize, plain text: llama.cpp != tiktoken", k, text, i00, t00, cls)
             if t00 != h00:
                 note("tokenize, plain text: HF tokenizers != tiktoken", k, text, h00, t00, cls)
-        d = hf.decode(i11, skip_special_tokens=False)
+        d = hf.decode(i00, skip_special_tokens=False)  # plain mode: no BOS, special-looking text is text
         bos = []
-        if i11 and hf.id_to_token(i11[0]) == "<s>" and not text.startswith("<s>"):
-            bos = ["<s>"]
-        if d != ("".join(bos) + text):
+        if d != text:
             stat["decode: HF decode(llama.cpp ids) != input text"] += 1
             by_cls["decode: HF decode(llama.cpp ids) != input text"][cls] += 1
             if len(examples["decode"]) < a.examples:

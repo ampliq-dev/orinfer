@@ -392,15 +392,16 @@ struct Engine {
     }
     // token tile of the chunk GEMMs for a chunk of T tokens (dense: per launch; experts: also the job size of
     // k_pf_group). ORINFER_PF_BN / ORINFER_PF_BNX override (tuning).
+    // (measured, tools/pp_sweep.sh, UD file, random ids and text; /data/orinfer-prefill-ref/sweep_*.log)
     int bn_dense(int T) const {
         static const int o = getenv("ORINFER_PF_BN") ? atoi(getenv("ORINFER_PF_BN")) : 0;
         if (o) return o;
-        return T <= 32 ? 16 : T <= 128 ? 32 : 64;
+        return T < 64 ? 16 : 64;
     }
     int bn_exp(int T) const {
         static const int o = getenv("ORINFER_PF_BNX") ? atoi(getenv("ORINFER_PF_BNX")) : 0;
         if (o) return o;
-        return T <= 256 ? 16 : T <= 1024 ? 32 : 64;
+        return T <= 160 ? 16 : T <= 320 ? 32 : 64;
     }
     // set the attribute of every GEMM this model uses before any capture
     void prep_gemms() {
@@ -418,9 +419,10 @@ struct Engine {
         gemm_attr<F_Q8_0, QD>();
         with_fmt<E, M_HEAD>(m.head, e);
     }
-    // fragment-direct GEMM (Q8_0 / NVFP4): ORINFER_PF_FD = 0 off, 1 experts + dense (default), 2 experts only, 3 dense only
-    int pf_fd = getenv("ORINFER_PF_FD") ? atoi(getenv("ORINFER_PF_FD")) : 1;
-    static constexpr int fd_ns(int bn) { return bn == 64 ? 3 : 4; }  // pipeline stages of k_gemm_fd per token tile
+    // fragment-direct GEMM (k_gemm_fd): ORINFER_PF_FD = 0 off, 1 every token tile it has, 2 experts only, 3 dense only,
+    // 4 (default) only for 16-token tiles (measured: it wins there; the A-tile kernel wins at 32 and 64 tokens)
+    int pf_fd = getenv("ORINFER_PF_FD") ? atoi(getenv("ORINFER_PF_FD")) : 4;
+    static constexpr int fd_ns(int bn) { return bn == 64 ? 2 : 4; }  // pipeline stages of k_gemm_fd per token tile
     template <int FMT, int K, int BN_>
     static void fd_attr() {
         static bool attr = false;
@@ -436,7 +438,7 @@ struct Engine {
         if constexpr (pf::HasFD<FMT>::value) {
             if constexpr (K % pf::FD<FMT>::KS == 0) {
                 const bool exp = g.jobs != nullptr;
-                if (!(pf_fd == 1 || (pf_fd == 2 && exp) || (pf_fd == 3 && !exp))) return false;
+                if (!(pf_fd == 1 || (pf_fd == 2 && exp) || (pf_fd == 3 && !exp) || (pf_fd == 4 && bn == 16))) return false;
                 if (bn == 16) { fd_launch<FMT, K, 16>(g, grid); return true; }
                 if (bn == 32) { fd_launch<FMT, K, 32>(g, grid); return true; }
                 if (bn == 64) { fd_launch<FMT, K, 64>(g, grid); return true; }
@@ -500,10 +502,12 @@ struct Engine {
     std::vector<int> chunk_order;
     double capture_ms = 0; int captures = 0;
     static constexpr size_t MAX_CHUNK_GRAPHS = 48;
+    size_t max_chunk_graphs = getenv("ORINFER_PF_GCACHE") ? (size_t) atoi(getenv("ORINFER_PF_GCACHE")) : MAX_CHUNK_GRAPHS;
+    static constexpr int PER_CLASS = 8;
     void clear_chunk_graphs() {
         CK(cudaStreamSynchronize(st));
         for (auto& kv : chunk_graphs) CK(cudaGraphExecDestroy(kv.second));
-        chunk_graphs.clear(); chunk_order.clear();
+        chunk_graphs.clear(); chunk_order.clear(); chunk_cls.clear();
     }
     // diagnostic (ORINFER_PF_STATS=1 with ORINFER_PF_EAGER=1): distinct experts per visit, summed over chunks
     bool pf_stats = getenv("ORINFER_PF_STATS") != nullptr;
@@ -519,25 +523,57 @@ struct Engine {
         st_union[vi] += u;
         if (vi == 0) ++st_chunks;
     }
+    // graph-cache cost split (host ms): capture, instantiate, exec update; updates = misses served by updating an evicted
+    // graph of the same kernel sequence instead of instantiating (ORINFER_PF_NOGUPD=1 disables)
+    double cap_only_ms = 0, inst_ms = 0, upd_ms = 0; int updates = 0;
+    bool pf_gupd = getenv("ORINFER_PF_NOGUPD") == nullptr;
+    // chunks of the same class run the same kernel sequence (token tiles and kernel choice depend on T only through
+    // these thresholds, rows path below SR), so a cached executable graph of the class can be updated in place
+    int chunk_class(int T, int tl_first) const {
+        return T <= pf::SR ? T : (bn_dense(T) * 1000 + bn_exp(T) * 10 + (T - tl_first > pf::SR ? 2 : 0) + (tl_first == 0 ? 1 : 0));
+    }
+    std::map<int, int> chunk_cls;  // key -> class
     void run_chunk(int T, int tl_first) {
         if (!pf_graphs) { enqueue_chunk(T, tl_first); return; }
         const int key = T * 2 + (tl_first == 0 ? 1 : 0);
         auto it = chunk_graphs.find(key);
         if (it == chunk_graphs.end()) {
             auto t0 = std::chrono::steady_clock::now();
-            if (chunk_graphs.size() >= MAX_CHUNK_GRAPHS) {  // evict the oldest
-                CK(cudaStreamSynchronize(st));
-                CK(cudaGraphExecDestroy(chunk_graphs[chunk_order.front()]));
-                chunk_graphs.erase(chunk_order.front()); chunk_order.erase(chunk_order.begin());
-            }
+            const int cls = chunk_class(T, tl_first);
             cudaGraph_t g;
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
             enqueue_chunk(T, tl_first);
             CK(cudaStreamEndCapture(st, &g));
-            cudaGraphExec_t ex;
-            CK(cudaGraphInstantiate(&ex, g, 0));
+            auto t1 = std::chrono::steady_clock::now();
+            cap_only_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            cudaGraphExec_t ex = nullptr;
+            // measured per miss: capture 2.1 ms, instantiate 6.3 ms, update 1.6 ms. A class keeps at most
+            // PER_CLASS graphs; a miss beyond that (or with the cache full) updates the class's oldest graph in place.
+            int ncls = 0; size_t oldest_cls = chunk_order.size();
+            for (size_t i = 0; i < chunk_order.size(); ++i)
+                if (chunk_cls[chunk_order[i]] == cls) { if (!ncls) oldest_cls = i; ++ncls; }
+            if (chunk_graphs.size() >= max_chunk_graphs || (pf_gupd && ncls >= PER_CLASS)) {  // evict (and reuse if same class)
+                size_t vi = 0;
+                if (pf_gupd && oldest_cls < chunk_order.size()) vi = oldest_cls;
+                const int vk = chunk_order[vi], vcls = chunk_cls[vk];
+                cudaGraphExec_t old = chunk_graphs[vk];
+                chunk_graphs.erase(vk); chunk_cls.erase(vk); chunk_order.erase(chunk_order.begin() + vi);
+                bool done = false;
+                if (pf_gupd && vcls == cls) {
+                    cudaGraphExecUpdateResultInfo info;
+                    if (cudaGraphExecUpdate(old, g, &info) == cudaSuccess) { ex = old; done = true; ++updates; }
+                    else (void) cudaGetLastError();
+                }
+                if (!done) { CK(cudaStreamSynchronize(st)); CK(cudaGraphExecDestroy(old)); }
+                upd_ms += done ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() : 0.0;
+            }
+            if (!ex) {
+                auto t2 = std::chrono::steady_clock::now();
+                CK(cudaGraphInstantiate(&ex, g, 0));
+                inst_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count();
+            }
             CK(cudaGraphDestroy(g));
-            it = chunk_graphs.emplace(key, ex).first; chunk_order.push_back(key);
+            it = chunk_graphs.emplace(key, ex).first; chunk_order.push_back(key); chunk_cls[key] = cls;
             capture_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); ++captures;
         }
         CK(cudaGraphLaunch(it->second, st));
@@ -1173,6 +1209,8 @@ int main(int argc, char** argv) {
             }
             printf("pp%d @ depth %d (chunk %d): mean %.1f ms = %.1f tok/s (best %.1f ms)\n", pp, depth, chunk, sum / reps * 1e3, pp * reps / sum, best * 1e3);
         }
+        printf("graph cache: %d misses, %.1f ms total = capture %.1f + instantiate %.1f + update %.1f (%d updates)\n", eng.captures, eng.capture_ms,
+               eng.cap_only_ms, eng.inst_ms, eng.upd_ms, eng.updates);
         return 0;
     }
     if (mode == "bench" && arg(argc, argv, "--pp")) {

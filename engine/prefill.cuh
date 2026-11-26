@@ -192,7 +192,7 @@ __device__ __forceinline__ void w_store2(const typename GW<FMT, K>::R& r, int kt
 
 // Block = BM weight rows x BN_ tokens; 8 warps as WARPS_M x WARPS_N, warp tile (16 MT) x (8 NT).
 template <int FMT, int K, int BN_ = BN>
-__global__ void __launch_bounds__(GT_) k_gemm(GemmP p) {
+__global__ void __launch_bounds__(GT_, BN_ == 128 ? 2 : 1) k_gemm(GemmP p) {
     constexpr int WARPS_M = BN_ == 16 ? 8 : 4, WARPS_N = 8 / WARPS_M;
     constexpr int MT = BM / WARPS_M / 16, NT = BN_ / WARPS_N / 8;
     static_assert(NT % 2 == 0, "B fragments are loaded 16 tokens at a time");

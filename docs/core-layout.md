@@ -16,7 +16,8 @@ engine/
     serve_json.h     JSON for the serve-mode line protocol
     model_api.h      core::IModel: what a model module implements for the shared CLI and server
     tokenizer.h      core::Tokenizer (the tokenizer interface), core::load_tokenizer, core::Utf8Stream
-    tok_llama.cpp    the libllama backend of that interface (Makefile TOKENIZER=llama, today's default)
+    tok_llama.cpp    the libllama backend of that interface (Makefile TOKENIZER=llama)
+  tok/               the native tokenizer (default backend, tok_native.cpp; README.md)
     frontend.{h,cpp} fe::init / tokenize / piece / is_eog: the process's tokenizer behind the engine's short calls
   inkling/           Inkling-2-Mini (everything model-specific; arithmetic unchanged)
   gigachat4/         (to come) the GigaChat4 module
@@ -119,22 +120,28 @@ the decode-checkpoint spacing, `positional_rewind = false`, `emb_dim = 0`.
 
 ## The tokenizer interface (`engine/core/tokenizer.h`)
 
-One abstract class, one implementation per backend, chosen at build time (`make TOKENIZER=llama`, the default today).
-The native backend (branch `tokenizer`, `engine/tok/`) implements the same class and becomes the default; `llama`
-stays as a build option for tests. No other engine file includes `llama.h` for tokenization (only Inkling's libmtmd
-reference encoder in `inkling/vision.cpp`, which needs the llama backend's vocab-only model via `native_handle()`).
+One abstract class, one implementation per backend, chosen at build time: `make` = `TOKENIZER=native` (`engine/tok/`,
+merged from branch `tokenizer` 10cc32e; reads everything from the GGUF, no llama.cpp), `make TOKENIZER=llama`
+(`core/tok_llama.cpp`, libllama of /data/llama.cpp; tests and reference). Both give the same ids, pieces and text
+(below). The binary still links libmtmd + libllama for one optional path only: Inkling's reference vision encoder
+(`--vision-encoder mtmd`), which takes the llama backend's vocab-only model or, with the native backend, loads its
+own; the native vision tower (default) does not use them.
 
 ```cpp
 namespace core {
+enum class TokRole { BOS, EOS, EOT, EOM, UNK, SEP, PAD, MASK, NL, FIM_PRE, FIM_SUF, FIM_MID, FIM_PAD, FIM_REP, FIM_SEP };
 struct Tokenizer {
-    virtual std::vector<int> encode(const std::string& text, bool parse_special, bool add_bos) const = 0;
+    virtual std::vector<int> encode(const std::string& text, bool parse_special, bool add_special) const = 0;
     virtual std::string piece(int id, bool render_special = true) const = 0;     // bytes, may be partial UTF-8
     virtual std::string decode(const std::vector<int>& ids, bool render_special = true) const = 0;
     virtual int n_vocab() const = 0;
     virtual bool is_eog(int id) const = 0;
-    virtual int bos() const = 0;  virtual int eos() const = 0;  virtual int eot() const = 0;   // -1 = none
-    virtual int find(const std::string& text) const = 0;        // id of a token by its exact text, -1 if none
-    virtual const char* backend() const = 0;                     // "llama", "native"
+    virtual std::vector<int> eog_ids() const = 0;                // sorted
+    virtual int special(TokRole role) const = 0;                 // -1 = none;  bos() / eos() / eot() shorthands
+    virtual bool add_bos_flag() const = 0;                       // the vocabulary asks for BOS
+    virtual int find(const std::string& text) const = 0;        // see below
+    virtual bool thread_safe() const = 0;                        // native: true; llama: false (caller serialises)
+    virtual const char* backend() const = 0;                     // "native", "llama"
     virtual const void* native_handle() const;                   // llama backend: the vocab-only llama_model*
 };
 std::unique_ptr<Tokenizer> load_tokenizer(const char* gguf_path);   // nullptr + message on failure
@@ -142,19 +149,34 @@ class Utf8Stream { std::string push(const std::string& bytes); std::string flush
 }
 ```
 
-- `encode(text, parse_special, add_bos)`: `parse_special` turns special-token text (`<|end_message|>`) into its id;
-  `add_bos` = llama's `add_special` (BOS and whatever the vocabulary's add flags ask for). The engine always calls it
-  with `parse_special = true` (`fe::tokenize(text, add_special)`).
-- `piece(id, render_special)`: the token's bytes; control tokens render as their text when `render_special` (the
-  engine always passes true). `decode` = llama_detokenize without leading-space removal.
-- `Utf8Stream`: pieces in, the longest prefix ending on a UTF-8 character boundary out; at most 3 bytes held;
-  `flush()` at end of stream. Header-only, backend independent.
-- Contract for a new backend: ids identical to the reference tokenizer (`build/tok_dump MODEL --file prompts.txt` vs
-  `llama-tokenize -m MODEL --ids --no-bos --log-disable -p TEXT`; the llama backend matches it on 20 test prompts
-  for Inkling, `/data/orinfer-core-ref/tok/`), `piece` / `is_eog` / special ids identical, and the engine's
-  regression (`tools/check.sh` uses token files, so also an end-to-end greedy `sgen` comparison).
-- Build: a backend adds `engine/core/tok_<name>.cpp` (or its own directory) defining `core::load_tokenizer`, and a
-  `TOKENIZER=<name>` branch in the Makefile that sets `TOK_O` / `TOK_LIB`. Exactly one backend is linked.
+- `encode(text, parse_special, add_special)` = `llama_tokenize`: `parse_special` turns control / unknown token text
+  (`<|end_message|>`) into its id (user-defined added tokens match either way); `add_special` prepends BOS only if
+  `add_bos_flag()` and appends EOS only if the vocabulary's add_eos flag is set (Inkling: no effect; GigaChat4: one
+  BOS, id 1). The engine always calls it with `parse_special = true` (`fe::tokenize(text, add_special)`).
+- `piece(id, render_special)` = `llama_token_to_piece(lstrip 0)`; `decode` = `llama_detokenize(remove_special =
+  false, unparse_special = render_special)`. Raw bytes.
+- Ids outside `[0, n_vocab())`: `piece` returns "", `decode` skips them, `is_eog` is false (both backends; libllama
+  itself would abort, the llama backend never passes such ids on).
+- `find(text)`: the single token the text stands for, as decoded text: `text` tokenizes (specials parsed, nothing
+  added) to exactly one id whose rendered piece equals `text` (`" the"`, not the GGUF entry `"Ġthe"`), else -1.
+  (`otok::Tokenizer::find` in `engine/tok/tok.h` is the raw vocabulary-entry lookup, if a module needs that.)
+- `eog_ids()` / `special(role)` / `add_bos_flag()`: llama.cpp's end-of-generation set, role ids and BOS flag
+  (Inkling: EOG 199999, 200006, no BOS; GigaChat4: EOG 2, BOS 1, `add_bos` true). The llama backend cannot report EOM
+  and UNK (not in libllama's API: -1).
+- Threads: all methods are const; concurrent calls only when `thread_safe()` (native). serve.cuh keeps its lock.
+- `Utf8Stream` = the engine's streaming rule, byte for byte serve.cuh's `Utf8` (and engine/tok's `StreamDecoder`):
+  complete characters out, a byte that cannot start a sequence or a lead byte broken by a non-continuation byte
+  becomes U+FFFD, an incomplete tail is held, `flush()` gives U+FFFD for held bytes. Header-only.
+- Long inputs: libllama's inkling2 word splitter recurses per character (a single word of ~26,100 characters
+  overflowed the default 8 MB stack); the llama backend tokenizes inputs above 16 KB on a thread with a 512-bytes-
+  per-input-byte stack (checked: 30,000 letters and 40,000 spaces tokenize, same ids as native). The native backend
+  has no such limit.
+- Checked on core [M]: native = llama backend on the 20 test prompts (ids, pieces, decode; UD and AD files), llama
+  backend = `llama-tokenize` (20 / 20), plus the end-to-end greedy comparison in STATUS. The tokenizer's own
+  exhaustive results (every id, a 14.7 MB corpus, fuzzing, three models): `engine/tok/README.md`.
+- Owner decisions left as they are: `LoadOptions::publisher_split` off for Inkling, no NFC normalization for Ornith.
+- A further backend adds its sources and a `TOKENIZER=<name>` Makefile branch setting `TOK_O` / `TOK_LIB`, defining
+  `core::load_tokenizer`. Exactly one backend is linked.
 
 ## Porting a standalone module that includes headers by their old paths
 
@@ -176,8 +198,8 @@ any other code written against the pre-split tree:
    them to the `orinfer` link line, and add one line to `engine/main.cu`
    (`if (arch == "<general.architecture>") return <ns>::cli_main(argc, argv);`). Each module is its own translation
    unit with its own constants in its own namespace; nothing inside a token is virtual.
-6. Tokenizer: through `core::Tokenizer` only. The `llama` backend links `/data/llama.cpp`, which does not know
-   `gigachat4`; GigaChat4 runs need the native backend (or, for tests, a llama backend built against the PR tree).
+6. Tokenizer: through `core::Tokenizer` only. The default native backend loads GigaChat4's vocabulary (the `llama`
+   backend links `/data/llama.cpp`, which does not know `gigachat4`).
 7. If a step changes a file Inkling compiles (anything in `core/`, or a helper moved out of `inkling/`), prove
    Inkling unchanged: `tools/sass_cmp.py` on the old and new objects (0 different kernels), `tools/check.sh` on
    both weights files, `vtest`, `tools/bench_all.sh`.

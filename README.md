@@ -23,9 +23,8 @@ cd /data/orinfer-main
 /data/locks/gpu-run build make vref lltmpl  # optional: llama.cpp reference tools used by the checks
 ```
 
-The engine links `/data/llama.cpp/build/bin` for three things only: the tokenizer (the `llama` backend of
-`core::Tokenizer`, `make TOKENIZER=llama`, the default for now), libmtmd (used only with `--vision-encoder mtmd`) and
-stb_image. It does all model math itself. The sources are a shared core plus one module per model; the binary picks
+The engine tokenizes with its own native tokenizer (`engine/tok/`, `make TOKENIZER=llama` = libllama instead) and
+links `/data/llama.cpp/build/bin` only for libmtmd (used only with `--vision-encoder mtmd`) and stb_image. It does all model math itself. The sources are a shared core plus one module per model; the binary picks
 the module from the GGUF's `general.architecture` (`docs/core-layout.md`).
 
 ## Weights

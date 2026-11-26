@@ -1,4 +1,4 @@
-// tok_native.cpp — the "native" backend of core::Tokenizer (engine/core/tokenizer.h on branch `core`, a11f4e3):
+// tok_native.cpp — the "native" backend of core::Tokenizer (engine/core/tokenizer.h on branch `core`):
 // the engine's tokenizer interface over otok::Tokenizer, no llama.cpp. Same results as core/tok_llama.cpp for every
 // call (tools/tok/corecheck.cpp compares the two through the interface).
 //
@@ -12,14 +12,15 @@
 #include <cstdio>
 
 namespace otok {
+static_assert((int) Role::FIM_SEP == (int) core::TokRole::FIM_SEP && (int) Role::NL == (int) core::TokRole::NL, "role order");
 
 class CoreTokenizer final : public core::Tokenizer {
 public:
     explicit CoreTokenizer(std::unique_ptr<otok::Tokenizer> t) : t_(std::move(t)) {}
 
-    // add_bos is llama_tokenize's add_special: BOS only if the vocabulary's add_bos flag is set, EOS if add_eos
-    std::vector<int> encode(const std::string& text, bool parse_special, bool add_bos) const override {
-        const std::vector<token> v = t_->tokenize(text, add_bos, parse_special);
+    // add_special = llama_tokenize's: BOS only if the vocabulary's add_bos flag is set, EOS if add_eos
+    std::vector<int> encode(const std::string& text, bool parse_special, bool add_special) const override {
+        const std::vector<token> v = t_->tokenize(text, add_special, parse_special);
         return std::vector<int>(v.begin(), v.end());
     }
     std::string piece(int id, bool render_special) const override { return t_->piece(id, render_special); }
@@ -29,15 +30,16 @@ public:
     }
     int n_vocab() const override { return t_->n_vocab(); }
     bool is_eog(int id) const override { return t_->is_eog(id); }
-    int bos() const override { return t_->special(Role::BOS); }
-    int eos() const override { return t_->special(Role::EOS); }
-    int eot() const override { return t_->special(Role::EOT); }
+    std::vector<int> eog_ids() const override { const auto& e = t_->eog_ids(); return std::vector<int>(e.begin(), e.end()); }
+    int special(core::TokRole r) const override { return t_->special((Role) (int) r); }   // same enumerator order
+    bool add_bos_flag() const override { return t_->add_bos(); }
     // as core/tok_llama.cpp defines it: the text tokenizes (special tokens parsed, nothing added) to exactly one
     // token whose rendered piece is the text
     int find(const std::string& text) const override {
         const std::vector<token> v = t_->tokenize(text, false, true);
         return v.size() == 1 && t_->piece(v[0]) == text ? v[0] : -1;
     }
+    bool thread_safe() const override { return true; }
     const char* backend() const override { return "native"; }
     const void* native_handle() const override { return nullptr; }
 

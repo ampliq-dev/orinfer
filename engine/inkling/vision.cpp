@@ -222,7 +222,15 @@ bool init(const char* mmproj_path, const Options& opt) {
     cp.warmup = opt.warmup;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;  // the ViT attends over up to 16,385 rows
     if (opt.max_tokens > 0) cp.image_max_tokens = opt.max_tokens;
-    g_ctx = mtmd_init_from_file(mmproj_path, (const llama_model*) fe::model(), cp);   // the llama tokenizer backend's vocab-only model
+    // libmtmd needs a libllama text model: the llama tokenizer backend's vocab-only one, or (native tokenizer) its own
+    const llama_model* lm = (const llama_model*) fe::model();
+    if (!lm && !fe::model_path().empty()) {
+        auto mp = llama_model_default_params();
+        mp.vocab_only = true;
+        mp.n_gpu_layers = 0;
+        lm = llama_model_load_from_file(fe::model_path().c_str(), mp);   // kept for the process lifetime
+    }
+    g_ctx = lm ? mtmd_init_from_file(mmproj_path, lm, cp) : nullptr;
     if (!g_ctx || !mtmd_support_vision(g_ctx)) { fprintf(stderr, "vision: cannot load %s\n", mmproj_path); return false; }
     return true;
 }

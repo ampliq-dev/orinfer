@@ -1,11 +1,12 @@
 # build on the Jetson: /data/locks/gpu-run build make -j6
 # Layout (docs/core-layout.md): engine/core = model-independent, engine/inkling = the Inkling-2-Mini module,
 # engine/main.cu = the architecture seam. TOKENIZER selects the core::Tokenizer backend (engine/core/tokenizer.h):
-# llama = libllama of /data/llama.cpp (today's default; the native backend of branch `tokenizer` is to replace it).
+# native = engine/tok (default, no llama.cpp), llama = libllama of /data/llama.cpp (tests, reference).
+# libmtmd (and with it libllama) stays linked for Inkling's optional reference vision encoder (--vision-encoder mtmd).
 NVCC = /usr/local/cuda/bin/nvcc
 NVFLAGS = -O3 -arch=sm_87 -std=c++17 -lineinfo
 B = build
-TOKENIZER ?= llama
+TOKENIZER ?= native
 CORE_H = engine/core/*.h engine/core/*.cuh
 INK_H = engine/inkling/*.h engine/inkling/*.cuh
 
@@ -31,8 +32,14 @@ TOK_O = $(B)/core/tok_llama.o
 TOK_LIB = $(LLLIB)
 $(B)/core/tok_llama.o: engine/core/tok_llama.cpp engine/core/tokenizer.h | $(B)/core
 	g++ -O2 -std=c++17 $(LLINC) -c $< -o $@
+else ifeq ($(TOKENIZER),native)
+TOK_O = $(B)/tok/tok.o $(B)/tok/pretok.o $(B)/tok/unicode.o $(B)/tok/tok_native.o
+TOK_LIB =
+$(B)/tok/%.o: engine/tok/%.cpp engine/tok/tok.h engine/tok/pretok.h engine/tok/unicode.h engine/tok/unicode_tables.inc engine/core/tokenizer.h
+	@mkdir -p $(B)/tok
+	g++ -O2 -std=c++17 -Iengine/core -Iengine/tok -c $< -o $@
 else
-$(error TOKENIZER=$(TOKENIZER): only "llama" exists so far)
+$(error TOKENIZER=$(TOKENIZER): "native" or "llama")
 endif
 
 # vision input (Inkling): native tower (vision_enc.cu) or libmtmd (llama.cpp tools/mtmd, unmodified; it reuses the
@@ -41,14 +48,14 @@ $(B)/inkling/vision.o: engine/inkling/vision.cpp engine/inkling/vision.h engine/
 	g++ -O2 -std=c++17 $(LLINC) -I$(LLAMA)/tools/mtmd -I$(LLAMA)/vendor/stb -c $< -o $@
 
 INK_O = $(B)/inkling/ink_engine.o $(B)/inkling/ink_model.o $(B)/inkling/vision.o $(B)/inkling/vision_enc.o
-INK_LIB = -L$(LLAMA)/build/bin -lmtmd
+INK_LIB = $(LLLIB) -lmtmd
 
 $(B)/orinfer: $(B)/main.o $(INK_O) $(B)/core/frontend.o $(TOK_O)
-	$(NVCC) $(NVFLAGS) $^ -o $@ $(INK_LIB) $(TOK_LIB)
+	$(NVCC) $(NVFLAGS) $^ -o $@ $(TOK_LIB) $(INK_LIB)
 
 # tokenizer check tool: the build's backend alone (build/tok_dump MODEL.gguf --file prompts.txt)
 $(B)/tok_dump: tools/tok_dump.cpp $(TOK_O)
-	g++ -O2 -std=c++17 -Iengine/core $^ -o $@ $(subst -Xlinker -rpath -Xlinker ,-Wl$(comma)-rpath$(comma),$(TOK_LIB))
+	g++ -O2 -std=c++17 -Iengine/core $^ -o $@ $(subst -Xlinker -rpath -Xlinker ,-Wl$(comma)-rpath$(comma),$(TOK_LIB)) -lpthread
 comma := ,
 
 # llama.cpp + libmtmd vision reference (tools/vision/verify.sh): make vref

@@ -8,11 +8,13 @@
 namespace fe {
 namespace {
 std::unique_ptr<core::Tokenizer> g_tok;
+std::string g_path;
 }
 
 bool init(const char* path) {
     if (g_tok) return true;
     g_tok = core::load_tokenizer(path);
+    g_path = path;
     return g_tok != nullptr;
 }
 
@@ -21,6 +23,7 @@ std::vector<int> tokenize(const std::string& text, bool add_special) { return g_
 std::string piece(int tok) { return g_tok->piece(tok, true); }
 bool is_eog(int tok) { return g_tok->is_eog(tok); }
 const void* model() { return g_tok ? g_tok->native_handle() : nullptr; }
+const std::string& model_path() { return g_path; }
 
 int Sampler::sample(const float* lg, int n) {
     if (temp <= 0.f) return (int) (std::max_element(lg, lg + n) - lg);

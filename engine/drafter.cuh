@@ -347,6 +347,193 @@ __global__ void __launch_bounds__(256) k_ds_attn(BP P, const half* K, const half
         for (int p = 0; p < 4; ++p) o[2 + lane + 32 * p] = acc[h][p];
     }
 }
+// Attention on the tensor cores (flash-attention style; replaces k_ds_attn, which walked each split's keys one by one
+// per warp and was latency-bound: ~30 ms at 128k for 0.54 GB). Per kv head the 24 queries (8 rows x 3 heads, f16,
+// pre-scaled) form two m16 tiles; keys are staged in shared memory in tiles of FA_TK (cp.async, double-buffered) and
+// processed 16 at a time: S = Q K^T and O += P V by mma.m16n8k16 (f32 accumulate), online softmax in f32. Warp w: query
+// tile w & 1, key stream w >> 1 (keys 16 s .. 16 s + 15 of every tile). The context [lo, pos0) is split into
+// fa_nspl(n) parts so that a deep context still fills the GPU; split 0 also takes the 8 block keys. Partials
+// -> part[sp][r][h][2 + DHD] as before (m, l, unnormalized acc); k_ds_fa_merge merges the fa_nspl(n) splits.
+// Numerics differ from k_ds_attn in rounding (f16 q and p, another summation order): proposals only.
+constexpr int FA_TK = 64, FA_LD = DHD + 8, FA_NSPL = 128, FA_KPB = 128;   // keys per tile, smem row (halves), max splits, min keys per split
+__host__ __device__ __forceinline__ int fa_lo(int pos0, int swa) { return swa ? max(0, pos0 - SWA_W) : 0; }
+__host__ __device__ __forceinline__ int fa_nspl(int n) { return max(1, min(FA_NSPL, (n + FA_KPB - 1) / FA_KPB)); }
+constexpr size_t FA_SMEM = (size_t) 2 * 2 * FA_TK * FA_LD * sizeof(half);   // [buf][K|V][FA_TK][FA_LD]; Q and the merge reuse it
+__device__ __forceinline__ void fa_cp16(void* dst, const void* src, bool ok = true) {   // !ok: 16 zero bytes
+    const unsigned a = (unsigned) __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(src), "r"(ok ? 16 : 0));
+}
+__device__ __forceinline__ void fa_ldm4(unsigned* r, const half* p) {
+    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void fa_ldm4t(unsigned* r, const half* p) {
+    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void fa_mma(float* c, const unsigned* a, unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ unsigned fa_pack(float x, float y) {
+    const half2 h = __floats2half2_rn(x, y);
+    return *reinterpret_cast<const unsigned*>(&h);
+}
+__global__ void __launch_bounds__(256) k_ds_fa(BP P, const half* K, const half* V, const half* bk, const half* bv, int swa, float* part) {
+    extern __shared__ __align__(16) char fsm[];
+    half* tiles = reinterpret_cast<half*>(fsm);
+    const int kvh = blockIdx.x, sp = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int pos0 = *P.pos0, lo = fa_lo(pos0, swa), n = pos0 - lo, nspl = fa_nspl(n);
+    if (sp >= nspl) return;
+    const int chunk = (n + nspl - 1) / nspl;
+    const int j0 = min(lo + sp * chunk, pos0), j1 = min(j0 + chunk, pos0);
+    const int nctx = j1 - j0, nkeys = nctx + (sp == 0 ? B : 0);   // virtual keys: context, then (split 0) the block keys
+    const int mt = warp & 1, ks = warp >> 1, g = lane >> 2, t4 = lane & 3;
+    // Q (24 queries, row-major [32][FA_LD], rows 24..31 zero) into the tile area, then A fragments into registers
+    {
+        const float scale = rsqrtf((float) DHD);
+        for (int i = threadIdx.x; i < 32 * (DHD / 2); i += 256) {
+            const int qi = i / (DHD / 2), d2 = (i % (DHD / 2)) * 2;
+            float2 v = make_float2(0.f, 0.f);
+            if (qi < 3 * B) {
+                const float* qr = rp(P.r.q, qi / 3, P.rs) + (kvh * 3 + qi % 3) * DHD + d2;
+                v = make_float2(qr[0] * scale, qr[1] * scale);
+            }
+            *reinterpret_cast<half2*>(tiles + qi * FA_LD + d2) = __floats2half2_rn(v.x, v.y);
+        }
+    }
+    __syncthreads();
+    unsigned qa[DHD / 16][4];
+#pragma unroll
+    for (int kk = 0; kk < DHD / 16; ++kk) {
+        const int mi = lane >> 3;
+        fa_ldm4(qa[kk], tiles + (16 * mt + (lane & 7) + (mi & 1) * 8) * FA_LD + 16 * kk + (mi >> 1) * 8);
+    }
+    __syncthreads();
+    auto load_tile = [&](int v0, int b) {
+        half* dk = tiles + (size_t) b * 2 * FA_TK * FA_LD;
+        half* dv = dk + FA_TK * FA_LD;
+        for (int c = threadIdx.x; c < FA_TK * 16 * 2; c += 256) {
+            const int isv = c >= FA_TK * 16, cc = isv ? c - FA_TK * 16 : c, key = cc >> 4, part16 = cc & 15;
+            const int v = v0 + key;
+            // keys past the end are zero-filled: their p is 0, and stale shared memory could hold NaN / Inf (0 * Inf)
+            const half* src = v >= nkeys ? bk : v < nctx ? (isv ? V : K) + (size_t) (j0 + v) * DKVD : (isv ? bv : bk) + (size_t) (v - nctx) * DKVD;
+            fa_cp16((isv ? dv : dk) + key * FA_LD + part16 * 8, src + kvh * DHD + part16 * 8, v < nkeys);
+        }
+        asm volatile("cp.async.commit_group;");
+    };
+    float o[DHD / 8][4];
+#pragma unroll
+    for (int i = 0; i < DHD / 8; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;   // rows g, g + 8 of this warp's query tile
+    const int ntile = (nkeys + FA_TK - 1) / FA_TK;
+    if (ntile > 0) load_tile(0, 0);
+    for (int it = 0; it < ntile; ++it) {
+        if (it + 1 < ntile) { load_tile((it + 1) * FA_TK, (it + 1) & 1); asm volatile("cp.async.wait_group 1;"); }
+        else asm volatile("cp.async.wait_group 0;");
+        __syncthreads();
+        const int kb = it * FA_TK + 16 * ks;   // first virtual key of this warp's 16
+        if (kb < nkeys) {
+            const half* tk = tiles + (size_t) (it & 1) * 2 * FA_TK * FA_LD + 16 * ks * FA_LD;
+            const half* tv = tk + FA_TK * FA_LD;
+            float s[2][4] = {};
+#pragma unroll
+            for (int kk = 0; kk < DHD / 16; ++kk) {
+                unsigned b[4];
+                const int mi = lane >> 3;
+                fa_ldm4(b, tk + ((mi >> 1) * 8 + (lane & 7)) * FA_LD + 16 * kk + (mi & 1) * 8);
+                fa_mma(s[0], qa[kk], b[0], b[1]);
+                fa_mma(s[1], qa[kk], b[2], b[3]);
+            }
+            // mask keys beyond the range; online softmax per row
+            float mx0 = -INFINITY, mx1 = -INFINITY;
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    if (kb + nt * 8 + 2 * t4 + c >= nkeys) { s[nt][c] = -INFINITY; s[nt][2 + c] = -INFINITY; }
+                    mx0 = fmaxf(mx0, s[nt][c]); mx1 = fmaxf(mx1, s[nt][2 + c]);
+                }
+            mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1)); mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+            mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1)); mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+            const float n0 = fmaxf(m0, mx0), n1 = fmaxf(m1, mx1);   // > -inf: the warp's first key is valid
+            const float c0 = __expf(m0 - n0), c1 = __expf(m1 - n1);
+            m0 = n0; m1 = n1;
+            float p[2][4];
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+                for (int c = 0; c < 2; ++c) { p[nt][c] = __expf(s[nt][c] - n0); p[nt][2 + c] = __expf(s[nt][2 + c] - n1); }
+            l0 = l0 * c0 + p[0][0] + p[0][1] + p[1][0] + p[1][1];
+            l1 = l1 * c1 + p[0][2] + p[0][3] + p[1][2] + p[1][3];
+#pragma unroll
+            for (int i = 0; i < DHD / 8; ++i) { o[i][0] *= c0; o[i][1] *= c0; o[i][2] *= c1; o[i][3] *= c1; }
+            const unsigned pa[4] = {fa_pack(p[0][0], p[0][1]), fa_pack(p[0][2], p[0][3]), fa_pack(p[1][0], p[1][1]), fa_pack(p[1][2], p[1][3])};
+#pragma unroll
+            for (int nt = 0; nt < DHD / 8; nt += 2) {
+                unsigned b[4];
+                const int mi = lane >> 3;
+                fa_ldm4t(b, tv + ((mi & 1) * 8 + (lane & 7)) * FA_LD + 8 * nt + (mi >> 1) * 8);
+                fa_mma(o[nt], pa, b[0], b[1]);
+                fa_mma(o[nt + 1], pa, b[2], b[3]);
+            }
+        }
+        __syncthreads();
+    }
+    // merge the 4 key streams of each query tile through shared memory (tile area is free now)
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1); l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1); l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    float* mb = reinterpret_cast<float*>(fsm);   // [8 warps][16 rows][2 + DHD]
+    float* w = mb + (size_t) warp * 16 * (2 + DHD);
+    if (t4 == 0) { w[g * (2 + DHD)] = m0; w[g * (2 + DHD) + 1] = l0; w[(g + 8) * (2 + DHD)] = m1; w[(g + 8) * (2 + DHD) + 1] = l1; }
+#pragma unroll
+    for (int nt = 0; nt < DHD / 8; ++nt) {
+        const int d = nt * 8 + 2 * t4;
+        w[g * (2 + DHD) + 2 + d] = o[nt][0]; w[g * (2 + DHD) + 3 + d] = o[nt][1];
+        w[(g + 8) * (2 + DHD) + 2 + d] = o[nt][2]; w[(g + 8) * (2 + DHD) + 3 + d] = o[nt][3];
+    }
+    __syncthreads();
+    // 24 queries x (2 + DHD) values, 256 threads
+    for (int i = threadIdx.x; i < 3 * B * (2 + DHD); i += 256) {
+        const int qi = i / (2 + DHD), e = i % (2 + DHD), tq = qi >> 4, row = qi & 15;
+        float ms[4], M = -INFINITY;
+#pragma unroll
+        for (int s4 = 0; s4 < 4; ++s4) {
+            // streams without any valid key keep m = -inf
+            ms[s4] = mb[(size_t) ((s4 * 2 + tq) * 16 + row) * (2 + DHD)];
+            M = fmaxf(M, ms[s4]);
+        }
+        float acc = 0.f;
+        if (e == 0) acc = M;
+        else {
+#pragma unroll
+            for (int s4 = 0; s4 < 4; ++s4)
+                if (ms[s4] > -INFINITY) acc += mb[(size_t) ((s4 * 2 + tq) * 16 + row) * (2 + DHD) + e] * __expf(ms[s4] - M);
+        }
+        part[(((size_t) sp * B + qi / 3) * DH + kvh * 3 + qi % 3) * DPART + e] = acc;
+    }
+}
+// merge the fa_nspl splits of k_ds_fa -> q8_1 attention output per row. grid B, GT threads (4 values each)
+__global__ void __launch_bounds__(GT) k_ds_fa_merge(BP P, const float* part, int swa) {
+    const int r = blockIdx.x;
+    const int pos0 = *P.pos0, nspl = fa_nspl(pos0 - fa_lo(pos0, swa));
+    float o[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = threadIdx.x + GT * k, h = i / DHD, d = i % DHD;
+        float M = -INFINITY;
+        for (int sp = 0; sp < nspl; ++sp) M = fmaxf(M, part[(((size_t) sp * B + r) * DH + h) * DPART]);
+        float L = 0.f, A = 0.f;
+        for (int sp = 0; sp < nspl; ++sp) {
+            const float* pp = part + (((size_t) sp * B + r) * DH + h) * DPART;
+            if (pp[0] > -INFINITY) { const float f = __expf(pp[0] - M); L += pp[1] * f; A += pp[2 + d] * f; }
+        }
+        o[k] = A / L;
+    }
+    int8_t* dst = rp(P.r.aact, r, P.rs);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) q8_store(dst, DQ, k, o[k]);
+}
 // merge the splits -> q8_1 attention output per row. grid B, GT threads (4 values each)
 __global__ void __launch_bounds__(GT) k_ds_attn_merge(BP P, const float* part) {
     const int r = blockIdx.x;

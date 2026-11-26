@@ -29,7 +29,7 @@ ROOT = os.path.dirname(SERVE)
 sys.path.insert(0, SERVE)
 import server  # noqa: E402
 
-PORT = 18083
+PORT = int(os.environ.get("ORINFER_TEST_PORT", "18083"))   # ORINFER_TEST_PORT: another port when the default is taken
 PROMPTS = {"code": "Write a Python function that merges overlapping intervals, with a docstring and three unit tests.",
            "essay": "Write a short essay about the history of the printing press and its effect on science.",
            "facts": "List ten facts about the planet Mars, one per line."}

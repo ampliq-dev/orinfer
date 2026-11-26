@@ -22,7 +22,7 @@ ROOT = os.path.dirname(SERVE)
 sys.path.insert(0, SERVE)
 import server  # noqa: E402
 
-PORT = 18081
+PORT = int(os.environ.get("ORINFER_TEST_PORT", "18081"))   # ORINFER_TEST_PORT: another port when the default is taken
 SCR = os.path.join(ROOT, ".scratch")
 REPORT = {}
 

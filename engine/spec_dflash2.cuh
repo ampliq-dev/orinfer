@@ -208,6 +208,15 @@ struct Drafter2 {
         CK(cudaGraphGetNodes(gr, nullptr, &gnodes));
         CK(cudaGraphDestroy(gr));
     }
+    // timing only (Spec::fill_depth): context rows [0, P) replicated up to D (attention reads only the last WIN rows)
+    void fill_depth(int P, int D) {
+        for (int l = 0; l < df2::NL; ++l)
+            for (int p = P; p < D; p += P) {
+                const size_t n = (size_t) std::min(P, D - p) * df2::DKVD * 2;
+                CK(cudaMemcpyAsync(L[l].K + (size_t) p * df2::DKVD, L[l].K, n, cudaMemcpyDeviceToDevice, e.st));
+                CK(cudaMemcpyAsync(L[l].V + (size_t) p * df2::DKVD, L[l].V, n, cudaMemcpyDeviceToDevice, e.st));
+            }
+    }
     void set_temp(float t) { const float it = t > 0.f ? 1.f / t : 0.f; CK(cudaMemcpy(d_itemp, &it, 4, cudaMemcpyHostToDevice)); }
     void draft(int anchor, int pos0, int* h_in, const float* u = nullptr, int nk = df2::KMAX) {
         h_in[0] = anchor; h_in[1] = pos0;

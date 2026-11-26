@@ -838,6 +838,8 @@ int main(int argc, char** argv) {
     if (mode == "seval") return seval_main(model, argc, argv);
     if (mode == "scal") return scal_main(model, argc, argv);
     if (mode == "slog") return slog_main(model, argc, argv);
+    if (mode == "dprof") return dprof_main(model, argc, argv);
+    if (mode == "dscmp") return dscmp_main(model, argc, argv);
     if (mode == "bench" && arg(argc, argv, "--vrows")) return vbench_main(model, argc, argv);
 
     if (mode == "encode") {  // [vision] image -> embeddings only (no language model load): timing and dumps

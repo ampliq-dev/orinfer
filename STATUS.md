@@ -1,4 +1,4 @@
-# STATUS — orinfer `main` / `develop`
+# STATUS — orinfer `main` / `develop` / `core`
 
 Updated 2026-11-26. Branch `main` (worktree `/data/orinfer-main`), local commits only, no remotes.
 `README.md` is the newcomer guide. This file holds the state, the measured numbers and what is open.
@@ -13,6 +13,50 @@ Tags: **[M]** measured on this box on `main`, **[I]** inferred, **[B]** measured
 - verification tooling for both files.
 
 The source worktrees are untouched.
+
+## Branch `core`: `develop` + `deep` merged, then the core / model-module split (2026-11-27)
+
+Worktree `/data/orinfer-core`, logs and scripts `/data/orinfer-core-ref/`. **[M]** = measured on `core`,
+**[I]** = inferred. Base: `develop` at 77e7c5f (its tree was clean, but its worker was still running verification jobs at
+the time; anything `develop` commits later must be merged in) and `deep` at 58b6fab.
+
+### Merge: conflicts and how they were settled
+- Textual: `engine/orinfer.cu` (mode dispatch: both `slog` and `dprof` / `dscmp` kept) and `engine/spec.cuh` (`scal`:
+  the `+dflash2` table name and deep's `--fill` both kept). `STATUS.md` merged without conflict (both sections kept).
+- **Cost tables.** `deep` widened the tables to 11 depth columns (to 131,072) and re-measured them; `develop`'s
+  `spec_costs_df2.h` still had 9 columns (it would have compiled with the last two columns zero) and copied main's old
+  plain / verify rows. Neither branch had measured verify calls of 5..8 rows with develop's row-loop expert kernels
+  plus deep's attention, nor DFlash2's draft beyond 8,192. Measured on the merged binary (`tools/scal_deep.sh`, DFlash2
+  attached, one short exclusive hold per column group): verify 5..8 at 0 ... 65,536 (131,072 inferred: deep's value +
+  the depth-independent change), the DFlash2 draft column at 0 ... 65,536. Plain and verify 1..4 (kernels the merge did
+  not change) stay deep's: the merged binary reproduces them within 0.8 % / 0.7 % at every column [M]. Finding: the
+  row-loop kernels are faster than the register-tile ones on UD (5-row call 70.7 vs 75.9 ms at depth 0) but slower on
+  AD (76.6 vs 73.9; 8 rows 105.8 vs 98.7) [M]. Only lookup rounds use more than 4 rows (k = 3 for the drafter).
+- **DFlash2 at depth.** Its draft cost grows from 5.46 ms (depth 0) to ~7.4 ms at 2,048 and is flat beyond (7.3-7.5 ms
+  at 4k-65k, both files) [M]: every DFlash2 layer attends to a 2,048-position window. Deep's drafter-attention fix
+  (`k_ds_fa`) is for DSpark's global middle layer, whose cost grew with the whole context; it does not apply to DFlash2
+  as a depth problem. DFlash2's `df2::k_attn` has the same latency-bound shape as DSpark's old kernel (8 splits, each warp
+  walking its keys one by one), so a tensor-core version could save part of the ~1.9 ms it adds between depth 0 and
+  2,048 [I]; not done (draft numerics would change; worth at most ~3 % of a round).
+- **`fill_depth` with DFlash2.** With DFlash2 attached the DSpark drafter's own context cache holds only 2 x 8
+  positions, so deep's `Drafter::fill_depth` would have written past it: it now forwards to `Drafter2::fill_depth`
+  (new, same replication for DFlash2's cache). `dprof` uses the default drafter (`--drafter2 none` = DSpark); `dscmp`
+  stays DSpark-only (it compares DSpark's two attention kernels).
+- **Gate.** `deep` switched the depth rule off because the draft's share of a plain step no longer grows with depth;
+  with DFlash2 the share falls with depth (28 % at 0, 22 % at 32k, 18 % at 64k), so the rule stays off. `develop`'s
+  draft-source choice (lookup vs drafter, agreement tables) reads the same `c_ver` / `c_plain` cost model, now with the
+  deep columns. Checked end to end at 8k / 32k (below).
+- Tools: `tools/scal_deep.sh` and `tools/deep_e2e.sh` take `OUT=` (log directory) and `SCAL_ARGS=`; `deep_e2e.sh`
+  declares 52 KB per position (DFlash2's cache is 20 KB per position for the whole context, DSpark's was 12 KB). The
+  server test scripts take `ORINFER_TEST_PORT` (two workers ran the same suites on the same default ports).
+- Seen, not changed: `orinfer M gen` / `chat` construct `Spec` without `--drafter2`, so the CLI drafts with DSpark while
+  `serve`, `seval`, `sgen`, `stest`, `scal` default to DFlash2 (develop's state).
+- Incident: the box was hard-reset at 00:38 (external reset line; not caused by a job) during an AD `scal` hold; the
+  tree and git state were intact (`git fsck` clean), the interrupted columns were re-measured. Two `scal` runs made
+  under heavy CPU load from other jobs gave +2-8 % at single columns; those columns were re-measured too.
+
+### Merge verification [M]
+(filled in below as the runs finish)
 
 ## Draft sources on `develop`: lookup drafting and the DFlash2 drafter (work in progress)
 
@@ -78,6 +122,225 @@ Since leg 7 the server and the CLI generate through speculative decoding (`auto`
 - decode is +12-38 % faster on the eval prompts, and 1.00-1.23 x at 2k-30k context;
 - costs: 1.38 GiB of memory and ~2.5 % prefill speed.
 `e2e_real.py` now passes on AD too. Details in the next section.
+
+## Speculative decoding at depth (branch `deep`, worktree `/data/orinfer-deep`)
+
+Goal: verify calls whose depth-dependent cost is one cache read per call instead of one per row (rows stay
+bit-identical to decode steps), a drafter whose cost does not grow 8x with depth, cost tables and gate rules for
+contexts beyond 32k. Logs and binaries: `/data/orinfer-deep-ref/`.
+
+Result in short [M]: at 128k a 4-row verify costs 111 ms instead of 160 and the draft 8.9 ms instead of 36; every
+verify row is still bit-identical to its decode step (`vtest`, both files, depths to 40,000). Speculation through the
+server is now faster than plain decoding at every measured depth and task: needle extraction 1.26-1.35 x greedy and
+1.15-1.28 x at T=1 from 8k to 126k (main: ~0.97 x at 126k), free prose 1.04-1.11 x; worst single T=1 seed pair 1.006 x
+(old gate rule) / 1.022 x (new default). Plain decode, prefill and shallow speculation are unchanged.
+
+Code changes (all behind the existing interfaces):
+- `engine/spec_rows.cuh`: `k_vr_attn_x` (shared-read verify attention with the decode arithmetic reorganised, default
+  for full-attention visits with >= 1,536 cached keys), `k_vr_attn_s` (shared read, decode instruction stream per row;
+  `ORINFER_VR_ATTN=s`, kept for A/B), `vr_attn_merge_d`, `VP::xmin`; `k_vr_attn` returns early when the x kernel
+  takes the call.
+- `engine/drafter.cuh`: `k_ds_fa` / `k_ds_fa_merge` (tensor-core drafter attention, depth-dependent split count;
+  `ORINFER_DRAFT_ATTN_OLD=1` = the old kernel).
+- `engine/spec.cuh`: kernel selection (`ORINFER_VR_ATTN`, `ORINFER_VR_XMIN`), cost model with 11 depth columns and
+  linear extrapolation, the deep gate rule off by default (`ORINFER_GATE_LO_D0=8192` restores it), `Spec::fill_depth` /
+  `Drafter::fill_depth`, `scal --fill`, new modes `dprof` and `dscmp`.
+- `engine/spec_costs.h`: re-measured tables for both files. `engine/orinfer.cu`: two mode dispatch lines.
+- New: `bench/attnbench.cu`, `serve/tests/bench_deep.py`, `tools/{prof_depth.sh,prof_depth.py,scal_deep.sh,
+  deep_e2e.sh,vtest_deep.sh,guard.sh,watchdog.sh}`.
+- Untouched: `kernels.cuh`, `prefill.cuh`, `mv.cuh`, `serve.cuh`, `server.py`, the gate's draft-source logic.
+
+### How to measure
+
+- `orinfer M dprof --depths D1,D2 [--fill 4096] [--rows 2,3,4] [--calls N]`: plain step, verify calls and the draft
+  graph (+ one-position injection, as in the cost table) timed at each depth, each phase between `k_mark` kernels.
+  Depths beyond `--fill` are reached by `Spec::fill_depth`: a real prefill of 4,096 positions, then the
+  full-attention K/V rows and the drafter's context rows replicated up to the depth and the position set there
+  (the SWA, conv and feature rings hold real rows). Attention reads the same bytes as at a real depth; at 32k the
+  filled timings under nsys are within 0.1-2.6 % of the cost table's real-prefill ones [M].
+- `tools/prof_depth.sh {ud|ad} D1,D2 tag [binary]` (under `gpu-run bench`): nsys + per-phase kernel budget
+  (`tools/prof_depth.py`), output `/data/orinfer-deep-ref/prof/<tag>.budget.txt`.
+- `orinfer M scal --fill 4096 --depths ...`: cost-table columns beyond the fill depth the same way.
+
+### Budget before (UD, nsys, kernel ms per call, `prof/base_ud.budget.txt`) [M]
+
+| | depth 4,096 | 32,768 (filled) | 131,072 (filled) |
+|---|---|---|---|
+| plain step, total | 29.4 | 35.0 | 53.9 |
+| of which `k_attn` (48 visits) | 2.76 | 8.32 | 27.17 |
+| verify 2 / 3 / 4, total | 40.6 / 52.7 / 63.8 | 52.0 / 67.6 / 81.9 | 97.1 / 129.0 / 160.1 |
+| of which `k_vr_attn` | 5.30 / 7.10 / 9.02 | 18.10 / 24.86 / 31.77 | 62.88 / 86.36 / 110.58 |
+| draft + injection, total | 5.95 | 12.66 | 35.84 |
+| of which `k_ds_attn` (3 layers) | 1.49 | 8.24 | 31.39 |
+
+- All depth-dependent time is in three kernels: `k_attn` (plain), `k_vr_attn` (verify), `k_ds_attn` (draft). Every
+  other kernel is flat in depth (the expert kernels vary only with the tokens' expert union).
+- Plain attention runs at the DRAM roof: 32 KB per position per token (8 full-attention visits x 4 KB), and from
+  32k to 128k `k_attn` grows by 18.85 ms for 98,304 positions = 167 GB/s.
+- Verify attention costs R times the plain step's: `k_vr_attn` at 128k = 2.31 / 3.18 / 4.07 x `k_attn` for
+  R = 2 / 3 / 4. Every row reads the whole cache again; there is no reuse through L2 (4 MB against 128 MB per visit at
+  32k). Even at 4k the SWA windows (40 visits x 1,024 positions x 4 KB = 168 MB per row) cost 2.1 ms per extra row.
+- The drafter's `k_ds_attn` is not bandwidth-bound: layer 1 is a global layer (the config's `local_layer_ids` are
+  [0, 2], so the 1,024 window applies to layers 0 and 2 only) and reads 4 KB per context position, which is 0.54 GB at
+  128k = 3.2 ms at the roof, but takes ~30 ms. The kernel has 64 blocks (8 kv heads x 8 splits); each warp walks
+  1/8 of the context key by key (16k dependent iterations at 128k), so it is latency-bound.
+
+### Plan (in order)
+
+1. Shared-read verify attention (`k_vr_attn_s`): one block per (kv head, split) for all rows, 4 warps per row. Each
+   warp is exactly the decode kernel's warp for that row (same split bounds from the row's position, same keys in the
+   same order, same per-key code, same merges), so bit-identity holds by construction; the block stages the union of
+   the rows' key ranges in shared memory (cp.async tiles), so each key comes from DRAM once per call. For all 48
+   visits (SWA too). Expected floor: the per-row arithmetic stays (it is what bit-identity fixes), so the kernel
+   becomes compute-bound when R x (arithmetic per row) exceeds one cache read; to be measured.
+2. Drafter attention: more parallel work per key range (split count following the depth, keys staged in shared
+   memory, the 8 block rows sharing each key) so the global layer runs near the roof. Draft numerics may change in
+   the last bits (proposals only, never the verified output); acceptance re-checked.
+3. Drafter memory: layers 0 and 2 only need the last 1,024 context rows (ring instead of full context: 8 KB per
+   position less).
+4. Cost tables to 131,072 (and beyond if memory allows) for both files with the new costs; re-tune the depth rules of
+   the gate (pause threshold) against measured end-to-end runs at 8k / 32k / 65k / 128k on needle extraction and free
+   prose, greedy and T=1.
+5. Server context: memory arithmetic for 65,536 / 131,072.
+
+### Progress log (newest last)
+
+- **Drafter attention on the tensor cores** (`ds::k_ds_fa` + `k_ds_fa_merge`, default; `ORINFER_DRAFT_ATTN_OLD=1`
+  = the old kernel): draft graph + injection 4.59 -> 4.39 ms at depth 256, 5.87 -> 4.77 at 4k, 12.58 -> 6.05 at 32k,
+  35.64 -> 8.83 at 128k [M, `dprof`, wall clock, `dprof_s1.txt` vs `dprof_x1.txt`].
+  - Why the old kernel grew with depth: the drafter's middle layer is global by design (`mtp_config.local_layer_ids`
+    = [0, 2]; the 1,024 window is for layers 0 and 2 only), so 4 KB per context position per draft is inherent
+    (0.54 GB at 128k, ~3.2 ms at the roof). What was not inherent: 64 blocks, each warp walking 1/8 of the context
+    one dependent key at a time (~0.64 us per key), i.e. latency-bound at ~17 GB/s.
+  - First version had a bug: keys past the end of a split's last tile were left as stale shared memory, and
+    p = 0 times a stale NaN / Inf in P V poisoned rows (acceptance with 1 draft fell from 0.81 to 0.57 on code).
+    Fixed by zero-filling those rows (cp.async with source size 0).
+  - Draft quality after the fix (`draftq5.log`, seval greedy, fixed 3 drafts and fixed 1 draft per round, so the
+    acceptance does not depend on the gate; same text both ways) [M]: UD new / old acceptance code 0.53 / 0.53 and
+    0.81 / 0.81, essay 0.30 / 0.30 and 0.52 / 0.52, facts 0.40 / 0.40 and 0.66 / 0.66; AD code 0.54 / 0.54 and
+    0.80 / 0.80, essay 0.31 / 0.31 and 0.55 / 0.55, facts 0.41 / 0.41 and 0.67 / 0.67 (the AD "old" figures are
+    from the first draftq run, `draftq.log`, same binary otherwise). Tokens per round equal or within 0.01 (UD essay, 3 drafts: 135 vs 134 rounds); the draft numerics differ in rounding only.
+- **`k_vr_attn_s`** (shared read, the decode instruction stream per row): bit-identical (`vtest` UD depth 300 / 1,300:
+  0 differing rows) but only 12-14 ms faster per call at 128k (verify 2 / 3 / 4: 97.5 / 129.6 / 160.4 -> 83.2 / 110.0 /
+  143.8 ms) and 0.4-1.0 ms slower at 256-4k. Finding: one row's attention costs ~22-24 ms at 128k in that instruction
+  stream, about what the whole decode kernel takes (27 ms), so the decode kernel is itself bound by its arithmetic
+  (per key and row: 3 butterfly sums = 15 shuffles + 15 adds, 6 exponentials whose results are warp-uniform, ~106
+  instructions), not by DRAM. Sharing the read cannot help while each row repeats that stream.
+- **`k_vr_attn_x`** (shared read, same values computed once each: one lane per key for the score with the butterfly's
+  tree order, a lane scan for the running maxima, the exponentials once per key; contraction order taken from
+  `k_attn`'s SASS): bit-identical (`vtest` 0 differing rows) on the first version, which was slower (occupancy: 142
+  registers, one warp per row doing the scores while three waited). Reworked (K / V tiles f16 in shared memory by
+  cp.async, the 4 warps of a row each computing half of the score tree for 32 keys and 3 heads, 64 registers):
+  still bit-identical, and the first kernel whose cost per extra row is well below a cache read.
+- `bench/attnbench.cu` (new): the three verify attention kernels on random K/V for one visit, outside the model;
+  compares s and x bit for bit with the per-row kernel (all equal) and times them. One full-attention visit, ms
+  [M, `attnbench_final.txt`]:
+
+  | keys | one read (R = 1) | row R = 2 / 3 / 4 | s R = 2 / 3 / 4 | x R = 2 / 3 / 4 |
+  |---|---|---|---|---|
+  | 131,072 | 4.88 | 7.54 / 10.30 / 13.11 | 5.68 / 7.88 / 10.62 | 3.92 / 5.40 / 7.17 |
+  | 32,768 | 1.18 | 1.86 / 2.57 / 3.29 | 1.47 / 2.11 / 2.62 | 0.96 / 1.37 / 1.74 |
+
+  Where x's time goes at 131,072 keys, R = 4 (variants with a phase compiled out): loads and barriers only 3.20 ms
+  (= one read at ~170 GB/s), + phase A (scores) only 4.18, + phase B (recurrence) only 4.24, both 7.17. Below ~1,500
+  keys the per-row kernel is faster (one tile, little to share), so `x` mode launches both and each returns at once
+  for the other's calls (`VP::xmin`, `ORINFER_VR_XMIN`, default 1,536); SWA visits (<= 1,023 keys) use the per-row
+  kernel.
+- `vtest` with the final kernels (`vtest_deep1.log`): UD and AD at depths 300 (random ids), 1,300 and 40,000
+  (text; the 40,000 runs go through `k_vr_attn_x` for every full-attention visit): 6 of 6 PASS, 0 differing rows,
+  0 argmax mismatches [M].
+- **Cost tables** (`engine/spec_costs.h`, both files, 11 columns 0 ... 131,072, linear extrapolation beyond; `tools/scal_deep.sh`,
+  logs `scal_{ud,ad}_x7.txt` and `scal_{ud,ad}_131k.txt`) [M]. UD, ms, before (main's table; 131,072 from
+  `prof/base_ud`, under nsys) -> after:
+
+  | depth | plain | draft + inject | verify 2 | verify 3 | verify 4 |
+  |---|---|---|---|---|---|
+  | 0 | 26.37 -> 26.41 | 4.39 -> 4.35 | 35.96 -> 35.98 | 44.58 -> 44.55 | 51.43 -> 51.42 |
+  | 8,192 | 29.15 -> 29.20 | 6.79 -> 5.08 | 41.02 -> 39.50 | 51.32 -> 49.08 | 60.84 -> 58.13 |
+  | 32,768 | 33.91 -> 33.96 | 12.56 -> 6.15 | 52.45 -> 45.94 | 67.82 -> 58.60 | 81.48 -> 70.25 |
+  | 65,536 | (not in table) -> 40.23 | -> 7.08 | -> 52.54 | -> 67.19 | -> 82.66 |
+  | 131,072 | 53.68 -> 52.78 | 36.11 -> 8.86 | 97.53 -> 67.55 | 129.60 -> 88.38 | 160.43 -> 111.01 |
+
+  Depth-dependent part (cost at depth minus cost at 0) in units of the plain step's: at 32,768 verify 2 / 3 / 4 went
+  from 2.19 / 3.08 / 3.99 to 1.32 / 1.86 / 2.49, at 131,072 from ~2.3 / ~3.1 / ~4.0 (nsys) to 1.20 / 1.66 / 2.26;
+  the draft's from 1.08 to 0.24 (32k) and 0.17 (128k). Shallow columns unchanged within 0.1 %.
+- **Speculative vs plain through the server at depth** (`tools/deep_e2e.sh`, `serve/tests/bench_deep.py`: own server
+  on port 18093, `gpu-run bench`, jetson_clocks, ctx = prompt + 2,048, 2 prompt checkpoints; prompt = the warehouse
+  log of `ctx/gen_doc.py` (five needles) + a task; every request after the first restores the prompt checkpoint, so
+  off and auto decode from the same state; 320 new tokens, reasoning effort 0.2; T=1 = temperature 1, top-k 0, top-p
+  1, seeds 1-3, mean and worst seed pair; 0 service requests during any run) [M], UD, decode tok/s:
+
+  | prompt tokens | task | sampling | off | auto | auto / off (worst pair) | auto: tok/round, acceptance |
+  |---|---|---|---|---|---|---|
+  | 8,205 | needle (quote the codes) | greedy | 34.16 | 43.07 | 1.261 | 2.63, 87 % |
+  | 8,205 | needle | T=1 | 33.87 | 39.02 | 1.152 (1.063) | |
+  | 8,168 | prose (story) | greedy | 34.17 | 38.10 | 1.115 | 2.38, 82 % |
+  | 8,168 | prose | T=1 | 33.88 | 36.42 | 1.075 (1.050) | |
+  | 32,708 | needle | greedy | 29.48 | 39.29 | 1.333 | |
+  | 32,708 | needle | T=1 | 29.26 | 35.03 | 1.197 (1.107) | |
+  | 32,671 | prose | greedy | 29.49 | 31.24 | 1.059 | |
+  | 32,671 | prose | T=1 | 29.27 | 31.34 | 1.071 (1.068) | |
+  | 65,489 | needle | greedy | 24.80 | 33.07 | 1.334 | |
+  | 65,489 | needle | T=1 | 24.66 | 31.47 | 1.276 (1.189) | |
+  | 65,452 | prose | greedy | 24.81 | 25.91 | 1.044 | |
+  | 65,452 | prose | T=1 | 24.66 | 26.37 | 1.070 (1.022) | |
+  | 125,919 | needle | greedy | 19.36 | 26.05 | 1.346 | 2.57, 87 % |
+  | 125,919 | needle | T=1 | 19.26 | 24.08 | 1.250 (1.095) | 2.52-2.61, 85 % |
+  | 125,882 | prose | greedy | 19.36 | 21.42 | 1.106 | 1.82, 65 % |
+  | 125,882 | prose | T=1 | 19.26 | 20.91 | 1.085 (1.080) | 1.78, 63 % |
+
+  Gate rule check (same binary, `ORINFER_GATE_LO_D0=8192` = the old rising pause threshold): 32k prose T=1 1.030
+  (worst 1.006, 249 of 320 tokens by plain steps on seed 1) vs 1.071 (worst 1.068) with the rule off. Logs
+  `e2e_ud_*.log` / `.json`. For comparison: main at 30k 1.00-1.05; main on the 126k needle prompt (CLI, slightly
+  different question) 18.8 tok/s with speculation vs ~19.3 plain. The 126k run used 5 GB headroom (approved), a
+  memory watchdog, and the engine took 22.6 GB of device memory (log: kv cache 4,481 MiB at ctx 128,048; prompt
+  checkpoints 166 MiB each, the same as at ctx 10,240).
+- **What a verify row still costs at depth, and whether it is a floor.** UD at 131,072: verify 2 / 3 / 4 = 67.6 /
+  88.4 / 111.0 ms, +21-23 ms per extra row; at depth 0 the same steps are +8.6 / +6.9 ms (experts, projections, head:
+  per-row work that does not depend on depth). So the depth-dependent cost per extra row is ~12-16 ms at 128k, about
+  half of what the plain step pays for depth there (26.4 ms), where it was a whole read (~27 ms) before [M, tables].
+  Per full-attention visit (`attnbench`, 131,072 keys): one read alone 3.2 ms; x kernel R = 2 / 3 / 4 = 3.9 / 5.3 /
+  7.1 ms, so ~1.6 ms per extra row and visit, x 8 visits = ~13 ms per row, which matches [M]. That remainder is the
+  per-row arithmetic that bit-identity fixes: for every (key, row) the 3 scores with decode's exact 32-partial tree
+  (~190 FP operations per head) and the 3 x 4-dim recurrence acc = fma(v, p, corr acc) per lane, which no row can share
+  with another. Compiled out one at a time (`XEXP`), scores alone add 1.0 ms and the recurrence alone 1.0 ms over the
+  3.2 ms read at R = 4, both together 3.9 ms: they do not overlap well (barrier between the phases; a software-pipelined
+  variant with one barrier per tile was 4-6 % slower). Estimated issue floor of that arithmetic, ~65 warp instructions
+  per key and row: ~0.8 ms per row and visit [I], i.e. about half of the remaining 1.6 ms. So it is not yet at the
+  floor (a better phase overlap could save up to ~half), but the floor itself is not "almost nothing": with the decode
+  arithmetic, each extra row costs at least ~6-7 ms per token at 128k [I]. Going below that needs different arithmetic
+  for verify rows (e.g. tensor-core attention), which gives up bit-identity with decode.
+- **Regression on the final binary** (`regress.log`) [M]:
+  - plain decode / prefill (`tools/bench_all.sh ud dec|pp`): tg128 37.79 tok/s, 34.36 at depth 8,192; pp39 / 256 /
+    1024 / 2048 = 266.3 / 686.1 / 1001.4 / 1060.4, pp256 @ 8192 657.1 (the decode and chunk kernels are untouched);
+  - shallow speculation (`tools/spec_bench.sh`, 256 tokens): UD greedy code / essay / facts 50.96 / 43.15 / 45.21
+    tok/s (off 37.55); AD greedy 49.89 / 40.96 / 42.82 (off 36.36); greedy identity 3 / 3 on both files. UD T=1
+    (seeds 1-3, mean) 47.73 / 39.99 / 42.48 vs off 37.22 / 37.20 / 37.22 (the spec branch's table: 49.51 / 39.32 /
+    43.40; T=1 texts differ with any change of the draft numerics, seed spread 3-12 %);
+  - `tools/check.sh` (AD) and `FILE=ud tools/check.sh`: every number as before (AD S1 2.029e-2 / 1.282e-2, logits
+    KLD 3.676e-4, S2 KLD 1.732e-3, 99.09 %, +0.244 %, S3 8 / 8; UD S1 1.966e-2 / 2.513e-2 = the known miss, KLD
+    5.747e-4, ...). S5 not re-run (decode and chunk kernels untouched, S1-S3 digit-identical);
+  - `stest` UD, 1,000 seeds per side: T=1 qflat (1) chi2 222.5 / df 235, p 0.711 (identical to before: verify row 0
+    and a flat q do not involve the drafter), (2) per position p 0.28-0.88, pair 0.62, (3) 8 / 8 same-seed runs
+    identical; T=0.8 / k40 / p0.95 (1) chi2 2.9 / df 3, p 0.40 (q is the drafter's own, so it moved slightly), (2) p
+    0.42-0.89, pair 0.42, (3) 8 / 8;
+  - `serve/tests/spec_server_check.py --engine <deep binary>` (own server, port 18082): UD 23 / 23, AD 23 / 23;
+    `spec_engine_check.py --file ud --long`: 24 / 24.
+- **Server context (question 5)**, from the allocation code [I], checked against the 126k bench server's log below:
+  - per context position: engine K/V of the 8 full-attention visits 32 KiB (8 x K + V x 1,024 x f16) plus the
+    drafter's context cache 12 KiB (3 layers x 4 KiB; all three are allocated for the whole context although layers 0
+    and 2 only read the last 1,024 positions);
+  - fixed: SWA rings 480 MiB, prompt checkpoints 166 MiB each (the SWA window + conv ring + logits; `SNAP_ROWS =
+    NSWA`, so **checkpoints do not grow with the context**), decode checkpoints 5 MiB each, verify / drafter scratch;
+  - so relative to today's 32,768: 65,536 costs +1.38 GiB (engine +1.0, drafter +0.375), 131,072 +4.1 GiB (+3.0,
+    +1.125): the service would go from ~21 GB RSS to ~22.4 / ~25.1 GB.
+  - What has to change: only `--ctx` in `serve/orinfer.json`. Cost tables now cover 131,072 (and extrapolate beyond),
+    the gate's depth rule no longer depends on 32k, the feature ring (2,048 positions) is independent of the context.
+    Not changed: the default stays 32,768 as asked. Optional saving, not done: a 1,024-row ring for the drafter's layers
+    0 and 2 (8 KiB per position, 1 GiB at 131k) needs the server's rewind / checkpoint paths to restore those rows,
+    as the main SWA ring's snapshots do.
+- Incident: an Nsight Compute kernel-replay run on a 25 GB process exhausted host memory (ncu backs device memory up
+  in system memory) and the machine had to be power-cycled. No ncu on this box.
 
 ## Speculative decoding on `main` (leg 7)
 

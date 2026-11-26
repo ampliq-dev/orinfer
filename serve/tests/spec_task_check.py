@@ -17,7 +17,7 @@ ROOT = os.path.dirname(SERVE)
 sys.path.insert(0, SERVE)
 import server  # noqa: E402
 
-PORT = 18083
+PORT = int(os.environ.get("ORINFER_TEST_PORT", "18083"))   # ORINFER_TEST_PORT: another port when the default is taken
 SCR = os.path.join(ROOT, ".scratch")
 IMG = "/data/orinfer-vision-ref/img/chart.png"
 REPORT = []

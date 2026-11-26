@@ -36,6 +36,8 @@ struct VP {
     float* feat;    // [NRING][NTAP][E] feature ring or nullptr
     int* uexp; int* ucnt; int* upair; int* nu;  // expert union: [UMAX], [UMAX], [UMAX][RMAX] = row * TOPK + slot, [1]
     int R;          // rows in this call
+    int xmin;       // > 0: attention ranges of at least xmin cached keys (row 0) go to k_vr_attn_x, shorter ones to
+                    // k_vr_attn (both are launched; each returns at once for the other's calls)
 };
 
 template <class T> __device__ __forceinline__ T* rsh(T* p, long o) { return p ? (T*) ((char*) p + o) : p; }
@@ -1098,7 +1100,12 @@ __device__ __forceinline__ void vr_attn_row(const VP& V, const AttnL& a, int r) 
     if (threadIdx.x == 0) s.ticket[4 + kvh] = 0;
 }
 
-__global__ void __launch_bounds__(128) k_vr_attn(VP V, AttnL a) { vr_attn_row<true>(V, a, blockIdx.z); }  // grid (HKV, NSPLIT, R)
+// cached keys row 0 of the call attends to (k_vr_attn / k_vr_attn_x choice, block-uniform)
+__device__ __forceinline__ int vr_nkeys(const VP& V, const AttnL& a) { const int p = *V.b.pos; return a.swa ? min(p, NSWA - 1) : p; }
+__global__ void __launch_bounds__(128) k_vr_attn(VP V, AttnL a) {   // grid (HKV, NSPLIT, R)
+    if (V.xmin > 0 && vr_nkeys(V, a) >= V.xmin) return;
+    vr_attn_row<true>(V, a, blockIdx.z);
+}
 // all rows of the call in one block per (kv head, split): later rows find the keys in L1. grid (HKV, NSPLIT)
 __global__ void __launch_bounds__(128) k_vr_attn_m(VP V, AttnL a) {
     for (int r = 0; r < V.R; ++r) vr_attn_row<false>(V, a, r);
@@ -1111,6 +1118,466 @@ __global__ void __launch_bounds__(128) k_vr_attn_m(VP V, AttnL a) {
     __threadfence();
     for (int r = 0; r < V.R; ++r) vr_attn_merge(rowS(V, r), blockIdx.x);
     if (threadIdx.x == 0) V.b.ticket[4 + blockIdx.x] = 0;
+}
+
+// Shared-read attention: one block per (kv head, split) for all R rows of the call, 4 warps per row (block 128 R).
+// Warp w of row r is decode k_attn's warp w of the block (kvh, sp) of that row's own decode step: the same split
+// bounds (from the row's position), the same keys in the same order (j0_r + w, + 4, ...), the same per-key
+// arithmetic (visit_key copied from k_attn), the same 4-warp merge and the same last-split merge, so a row's result
+// is bit-identical to its decode step. What changes is only where a key comes from: the block stages the union of the
+// rows' key ranges for this split through shared memory in tiles of TK keys (cp.async, double-buffered), so a key is
+// read from DRAM once per call instead of once per row. grid (HKV, NSPLIT), block 128 R, dynamic smem attn_s_smem(R).
+constexpr int TK = 32;   // keys per tile
+__device__ __forceinline__ void cp16(void* dst, const void* src) {
+    const unsigned a = (unsigned) __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(a), "l"(src));
+}
+struct alignas(16) AttnSm {   // per-row prologue values (16-byte multiple: float4 access, tiles after it)
+    float sq[3][HD], skc[HD], svc[HD], sr[3][NREL], ssk[3];
+};
+__host__ __device__ constexpr size_t attn_s_tiles() { return (size_t) 2 * 2 * TK * HD * sizeof(half); }   // [buf][K|V][TK][HD]
+__host__ __device__ constexpr size_t attn_s_merge(int R) { return (size_t) R * (4 * 3 * 2 + 4 * 3 * HD) * sizeof(float); }
+__host__ __device__ constexpr size_t attn_s_smem(int R) {
+    return (size_t) R * sizeof(AttnSm) + (attn_s_tiles() > attn_s_merge(R) ? attn_s_tiles() : attn_s_merge(R));
+}
+// vr_attn_merge with the thread index d (0..127) of the row's warp group
+__device__ __forceinline__ void vr_attn_merge_d(const Scr& s, int kvh, int d) {
+    const int lane = d & 31;
+#pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        const int hh = kvh * 3 + h, i = hh * HD + d;
+        float M = 0.f;
+        float mp[NSPLIT];
+#pragma unroll
+        for (int p = 0; p < NSPLIT; ++p) { mp[p] = __ldcg(s.part + ((size_t) p * H + hh) * PART); M = fmaxf(M, mp[p]); }
+        float L = __expf(-M), A = 0.f;
+#pragma unroll
+        for (int p = 0; p < NSPLIT; ++p) {
+            if (mp[p] > -INFINITY) {
+                const float* pp = s.part + ((size_t) p * H + hh) * PART;
+                const float f = __expf(mp[p] - M);
+                L += __ldcg(pp + 1) * f; A += __ldcg(pp + 2 + d) * f;
+            }
+        }
+        const float g = s.proj[CAT_G + i];
+        const float o = A / L / (1.f + __expf(-g));
+        const float amax = warp_max(fabsf(o));
+        const float dq = amax / 127.f;
+        const int q = amax == 0.f ? 0 : (int) roundf(o / dq);
+        const float sum = warp_sum((float) q);
+        s.actO[i] = (int8_t) q;
+        if (lane == 0) reinterpret_cast<half2*>(s.actO + QD)[i / 32] = __floats2half2_rn(dq, dq * sum);
+    }
+}
+template <int NR>
+__global__ void __launch_bounds__(128 * NR) k_vr_attn_s(VP V, AttnL a) {
+    extern __shared__ __align__(16) char smraw[];
+    const int kvh = blockIdx.x, sp = blockIdx.y;
+    const int R = V.R, r = threadIdx.x >> 7, t = threadIdx.x & 127;
+    const int warp = t >> 5, lane = threadIdx.x & 31;
+    AttnSm* rs = reinterpret_cast<AttnSm*>(smraw);
+    AttnSm& S = rs[r];
+    half* tiles = reinterpret_cast<half*>(smraw + R * sizeof(AttnSm));
+    const Scr s = rowS(V, r);
+    const int pos0 = *V.b.pos, pos = pos0 + r;
+    const float scale = rsqrtf((float) HD);
+    // prologue of row r (vr_attn_row)
+    if (warp < 3) {
+        const float tau = a.swa ? 1.f : 1.f + LOG_ALPHA * logf(fmaxf(1.f, (pos + 1.f) / LOG_FLOOR));
+        const int h = kvh * 3 + warp;
+        float4 q = reinterpret_cast<const float4*>(s.proj + CAT_Q + h * HD)[lane];
+        const float4 cs = reinterpret_cast<const float4*>(a.q_clip + h * HD)[lane];
+        q.x *= cs.x; q.y *= cs.y; q.z *= cs.z; q.w *= cs.w;
+        const float n = sqrtf(warp_sum(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w));
+        const float f = QK_CLIP / fmaxf(n, QK_CLIP) * tau * scale;
+        q.x *= f; q.y *= f; q.z *= f; q.w *= f;
+        reinterpret_cast<float4*>(S.sq[warp])[lane] = q;
+        float rr = lane < NREL ? s.proj[CAT_R + h * NREL + lane] * a.rel_clip[h * NREL + lane] : 0.f;
+        const float rn = sqrtf(warp_sum(rr * rr));
+        rr = rr * (REL_CLIP / fmaxf(rn, REL_CLIP)) * tau;
+        if (lane < NREL) S.sr[warp][lane] = rr;
+        if (lane == 0) S.ssk[warp] = s.proj[CAT_S + h];
+    } else {
+        const int kslot = a.swa ? pos % SWA_RING : pos;
+        const half2* kp = reinterpret_cast<const half2*>(a.K + (size_t) kslot * KVD + kvh * HD + lane * 4);
+        const half2* vp = reinterpret_cast<const half2*>(a.V + (size_t) kslot * KVD + kvh * HD + lane * 4);
+        const float2 k01 = __half22float2(kp[0]), k23 = __half22float2(kp[1]), v01 = __half22float2(vp[0]), v23 = __half22float2(vp[1]);
+        S.skc[lane * 4 + 0] = k01.x; S.skc[lane * 4 + 1] = k01.y; S.skc[lane * 4 + 2] = k23.x; S.skc[lane * 4 + 3] = k23.y;
+        S.svc[lane * 4 + 0] = v01.x; S.svc[lane * 4 + 1] = v01.y; S.svc[lane * 4 + 2] = v23.x; S.svc[lane * 4 + 3] = v23.y;
+    }
+    // this row's split bounds (decode k_attn at position pos) and the union over the rows (block-uniform)
+    auto bounds = [&](int p, int& j0, int& j1) {
+        const int first = a.swa ? max(0, p - (NSWA - 1)) : 0;
+        const int n = p - first;
+        const int chunk = (n + NSPLIT - 1) / NSPLIT;
+        j0 = first + sp * chunk; j1 = min(j0 + chunk, p);
+    };
+    int j0, j1;
+    bounds(pos, j0, j1);
+    int lo = 1 << 30, hi = 0;
+    for (int rr = 0; rr < R; ++rr) { int b0, b1; bounds(pos0 + rr, b0, b1); if (b0 < b1) { lo = min(lo, b0); hi = max(hi, b1); } }
+    // tile loader: keys [k0, k0 + TK) of this kv head (K and V, 256 B each) into buffer b; 16 B per thread step
+    auto load_tile = [&](int k0, int b) {
+        half* dk = tiles + (size_t) b * 2 * TK * HD;
+        half* dv = dk + TK * HD;
+        for (int c = threadIdx.x; c < TK * 16 * 2; c += 128 * R) {
+            const int isv = c >= TK * 16, cc = isv ? c - TK * 16 : c, key = cc >> 4, part = cc & 15;
+            const int j = k0 + key;
+            if (j < hi) {
+                const int slot = a.swa ? j % SWA_RING : j;
+                cp16((isv ? dv : dk) + key * HD + part * 8, (isv ? a.V : a.K) + (size_t) slot * KVD + kvh * HD + part * 8);
+            }
+        }
+        asm volatile("cp.async.commit_group;");
+    };
+    const int ntile = hi > lo ? (hi - lo + TK - 1) / TK : 0;
+    if (ntile > 0) load_tile(lo, 0);
+    __syncthreads();
+    float q[3][4], Rq[3], sink[3];
+#pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        const float4 qv = reinterpret_cast<const float4*>(S.sq[h])[lane];
+        q[h][0] = qv.x; q[h][1] = qv.y; q[h][2] = qv.z; q[h][3] = qv.w;
+        Rq[h] = lane < NREL ? S.sr[h][lane] : 0.f;
+        sink[h] = S.ssk[h];
+    }
+    float m[3] = {-INFINITY, -INFINITY, -INFINITY}, l[3] = {0.f, 0.f, 0.f}, acc[3][4] = {};
+    float (&R_)[3] = Rq;
+    auto visit_key = [&](float2 k01, float2 k23, float2 v01, float2 v23, int dist) {
+        const float tt = lane < NREL ? a.table[dist * NREL + lane] : 0.f;
+        float sc[3];
+#pragma unroll
+        for (int h = 0; h < 3; ++h)
+            sc[h] = warp_sum(q[h][0] * k01.x + q[h][1] * k01.y + q[h][2] * k23.x + q[h][3] * k23.y + R_[h] * tt) - sink[h];
+#pragma unroll
+        for (int h = 0; h < 3; ++h) {
+            const float mn = fmaxf(m[h], sc[h]);
+            const float corr = __expf(m[h] - mn), p = __expf(sc[h] - mn);
+            l[h] = l[h] * corr + p;
+            acc[h][0] = acc[h][0] * corr + p * v01.x; acc[h][1] = acc[h][1] * corr + p * v01.y;
+            acc[h][2] = acc[h][2] * corr + p * v23.x; acc[h][3] = acc[h][3] * corr + p * v23.y;
+            m[h] = mn;
+        }
+    };
+    if (sp == 0 && warp == 0) {
+        const float4 kv = reinterpret_cast<const float4*>(S.skc)[lane], vv = reinterpret_cast<const float4*>(S.svc)[lane];
+        visit_key(make_float2(kv.x, kv.y), make_float2(kv.z, kv.w), make_float2(vv.x, vv.y), make_float2(vv.z, vv.w), 0);
+    }
+    int j = j0 + warp;   // this warp's next key
+    for (int it = 0; it < ntile; ++it) {
+        const int k0 = lo + it * TK;
+        if (it + 1 < ntile) { load_tile(k0 + TK, (it + 1) & 1); asm volatile("cp.async.wait_group 1;"); }
+        else asm volatile("cp.async.wait_group 0;");
+        __syncthreads();
+        const half* tk = tiles + (size_t) (it & 1) * 2 * TK * HD;
+        const half* tv = tk + TK * HD;
+        const int jend = min(j1, k0 + TK);
+        for (; j < jend; j += 4) {
+            const half2* kp = reinterpret_cast<const half2*>(tk + (j - k0) * HD + lane * 4);
+            const half2* vp = reinterpret_cast<const half2*>(tv + (j - k0) * HD + lane * 4);
+            visit_key(__half22float2(kp[0]), __half22float2(kp[1]), __half22float2(vp[0]), __half22float2(vp[1]), min(pos - j, EXT));
+        }
+        __syncthreads();
+    }
+    // 4-warp merge of row r (k_attn), buffers in the tile area (free now)
+    float* mb = reinterpret_cast<float*>(tiles) + (size_t) r * (4 * 3 * 2 + 4 * 3 * HD);
+    float (*sm)[3] = reinterpret_cast<float (*)[3]>(mb);
+    float (*sl)[3] = reinterpret_cast<float (*)[3]>(mb + 12);
+    float (*sa)[3][HD] = reinterpret_cast<float (*)[3][HD]>(mb + 24);
+    if (lane == 0) {
+#pragma unroll
+        for (int h = 0; h < 3; ++h) { sm[warp][h] = m[h]; sl[warp][h] = l[h]; }
+    }
+#pragma unroll
+    for (int h = 0; h < 3; ++h) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) sa[warp][h][lane * 4 + i] = acc[h][i];
+    }
+    __syncthreads();
+    const int d = t;
+#pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        float M = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) M = fmaxf(M, sm[w][h]);
+        float L = 0.f, A = 0.f;
+        if (M > -INFINITY) {
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const float f = sm[w][h] > -INFINITY ? __expf(sm[w][h] - M) : 0.f;
+                L += sl[w][h] * f; A += sa[w][h][d] * f;
+            }
+        }
+        float* out = s.part + ((size_t) sp * H + kvh * 3 + h) * PART;
+        if (d == 0) { out[0] = M; out[1] = L; }
+        out[2 + d] = A;
+    }
+    __shared__ int lastm;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) lastm = atomicAdd(V.b.ticket + 4 + kvh, 1) == NSPLIT - 1;
+    __syncthreads();
+    if (!lastm) return;
+    __threadfence();
+    vr_attn_merge_d(s, kvh, d);
+    if (threadIdx.x == 0) V.b.ticket[4 + kvh] = 0;
+}
+
+// Shared-read attention with the decode arithmetic reorganised (k_vr_attn_x). k_vr_attn_s keeps the decode kernel's
+// instruction stream per row, and that stream, not DRAM, is what a row costs: per key and row each of the 32 lanes
+// runs three butterfly sums (15 shuffles) and six exponentials whose results are warp-uniform. Here every value of
+// the decode recurrence is computed exactly as decode computes it, but each only once:
+// - scores (phase A): one lane per key computes, for the 3 heads of its row, the 32 per-lane partials of decode's dot
+//   product (dims 4i..4i+3: fma(q0, k0, q1 k1), then fma q2 k2, q3 k3, then fma(R, t); R = t = 0 for i >= 16, as in
+//   k_attn's SASS) and adds them in the butterfly's tree order (pairs i, i + 16, then + 8, + 4, + 2, + 1; float
+//   addition is commutative, so this is the value every lane of the butterfly ends with), minus the sink;
+// - per decode warp (chain w of row r, keys j0_r + w + 4 i), phase B: the running maxima of the chain's keys in this
+//   tile by a lane scan (max is exact, so any order gives the same values), then corr_i = __expf(m_{i-1} - m_i) and
+//   p_i = __expf(s_i - m_i) once per key (lane i), then the l / acc recurrence key by key in the chain's order with
+//   decode's operations (l = fma(corr, l, p), acc d = fma(v d, p, corr acc d), 4 dims per lane as in k_attn).
+// The current key (dist 0, split 0, warp 0) goes through k_attn's visit code first, and the 4-warp and split merges are
+// k_attn's. K and V tiles of XT keys stay f16 in shared memory (converted exactly when used) and are loaded by
+// cp.async: K of the next tile while phase B runs, V of the next tile while phase A runs. Phase A: the 4 warps of a row,
+// two per 32 keys, each half of the tree. (A software-pipelined variant, phase A of tile i with phase B of tile i - 1
+// and one barrier per iteration, measured 4-6 % slower.) grid (HKV, NSPLIT), block 128 R, dynamic smem attn_x_smem(R).
+constexpr int XT = 64, XLK = HD + 8;   // keys per tile; K row stride in halves (16-byte rows, conflict-free 16-byte reads)
+__host__ __device__ constexpr size_t attn_x_tile(int R) {
+    return (size_t) XT * XLK * 2 + (size_t) XT * HD * 2 + (size_t) R * 3 * XT * 4 + (size_t) R * 4 * 3 * (XT / 4) * 8;   // K, V, S, CP
+}
+__host__ __device__ constexpr size_t attn_x_smem(int R) {
+    return (size_t) R * sizeof(AttnSm) + (attn_x_tile(R) > attn_s_merge(R) ? attn_x_tile(R) : attn_s_merge(R));
+}
+template <int NR>
+__global__ void __launch_bounds__(128 * NR, NR == 2 ? 4 : NR == 4 ? 2 : 1) k_vr_attn_x(VP V, AttnL a) {
+    if (vr_nkeys(V, a) < V.xmin) return;
+    extern __shared__ __align__(16) char smraw[];
+    const int kvh = blockIdx.x, sp = blockIdx.y;
+    const int R = V.R, r = threadIdx.x >> 7, t = threadIdx.x & 127;
+    const int warp = t >> 5, lane = threadIdx.x & 31;
+    AttnSm* rs = reinterpret_cast<AttnSm*>(smraw);
+    AttnSm& S = rs[r];
+    char* area = smraw + R * sizeof(AttnSm);
+    half* Kt = reinterpret_cast<half*>(area);                    // [XT][XLK]
+    half* Vt = Kt + XT * XLK;                                    // [XT][HD]
+    float* Sc = reinterpret_cast<float*>(Vt + XT * HD);          // [R][3][XT]
+    float2* CP = reinterpret_cast<float2*>(Sc + R * 3 * XT);     // [R][4][3][XT / 4]
+    const Scr s = rowS(V, r);
+    const int pos0 = *V.b.pos, pos = pos0 + r;
+    const float scale = rsqrtf((float) HD);
+    if (warp < 3) {   // prologue of row r (k_attn)
+        const float tau = a.swa ? 1.f : 1.f + LOG_ALPHA * logf(fmaxf(1.f, (pos + 1.f) / LOG_FLOOR));
+        const int h = kvh * 3 + warp;
+        float4 q = reinterpret_cast<const float4*>(s.proj + CAT_Q + h * HD)[lane];
+        const float4 cs = reinterpret_cast<const float4*>(a.q_clip + h * HD)[lane];
+        q.x *= cs.x; q.y *= cs.y; q.z *= cs.z; q.w *= cs.w;
+        const float n = sqrtf(warp_sum(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w));
+        const float f = QK_CLIP / fmaxf(n, QK_CLIP) * tau * scale;
+        q.x *= f; q.y *= f; q.z *= f; q.w *= f;
+        reinterpret_cast<float4*>(S.sq[warp])[lane] = q;
+        float rr = lane < NREL ? s.proj[CAT_R + h * NREL + lane] * a.rel_clip[h * NREL + lane] : 0.f;
+        const float rn = sqrtf(warp_sum(rr * rr));
+        rr = rr * (REL_CLIP / fmaxf(rn, REL_CLIP)) * tau;
+        if (lane < NREL) S.sr[warp][lane] = rr;
+        if (lane == 0) S.ssk[warp] = s.proj[CAT_S + h];
+    } else {
+        const int kslot = a.swa ? pos % SWA_RING : pos;
+        const half2* kp = reinterpret_cast<const half2*>(a.K + (size_t) kslot * KVD + kvh * HD + lane * 4);
+        const half2* vp = reinterpret_cast<const half2*>(a.V + (size_t) kslot * KVD + kvh * HD + lane * 4);
+        const float2 k01 = __half22float2(kp[0]), k23 = __half22float2(kp[1]), v01 = __half22float2(vp[0]), v23 = __half22float2(vp[1]);
+        S.skc[lane * 4 + 0] = k01.x; S.skc[lane * 4 + 1] = k01.y; S.skc[lane * 4 + 2] = k23.x; S.skc[lane * 4 + 3] = k23.y;
+        S.svc[lane * 4 + 0] = v01.x; S.svc[lane * 4 + 1] = v01.y; S.svc[lane * 4 + 2] = v23.x; S.svc[lane * 4 + 3] = v23.y;
+    }
+    auto bounds = [&](int p, int& j0, int& j1) {
+        const int first = a.swa ? max(0, p - (NSWA - 1)) : 0;
+        const int n = p - first;
+        const int chunk = (n + NSPLIT - 1) / NSPLIT;
+        j0 = first + sp * chunk; j1 = min(j0 + chunk, p);
+    };
+    int j0, j1;
+    bounds(pos, j0, j1);
+    int lo = 1 << 30, hi = 0;
+    for (int rr = 0; rr < R; ++rr) { int b0, b1; bounds(pos0 + rr, b0, b1); if (b0 < b1) { lo = min(lo, b0); hi = max(hi, b1); } }
+    const int ntile = hi > lo ? (hi - lo + XT - 1) / XT : 0;
+    // K or V rows of tile keys [k0, k0 + XT) of this kv head into shared memory (16-byte pieces), one commit group
+    auto load = [&](int k0, bool isv) {
+        for (int c = threadIdx.x; c < XT * 16; c += 128 * R) {
+            const int key = c >> 4, part = c & 15, j = k0 + key;
+            if (j < hi) {
+                const int slot = a.swa ? j % SWA_RING : j;
+                cp16((isv ? Vt + key * HD : Kt + key * XLK) + part * 8, (isv ? a.V : a.K) + (size_t) slot * KVD + kvh * HD + part * 8);
+            }
+        }
+        asm volatile("cp.async.commit_group;");
+    };
+    if (ntile > 0) { load(lo, false); load(lo, true); }
+    __syncthreads();
+    float m[3] = {-INFINITY, -INFINITY, -INFINITY}, l[3] = {0.f, 0.f, 0.f}, acc[3][4] = {};
+    if (sp == 0 && warp == 0) {   // the current key: k_attn's visit code (operation order from its SASS)
+        float q[3][4], Rq[3], sink[3];
+#pragma unroll
+        for (int h = 0; h < 3; ++h) {
+            const float4 qv = reinterpret_cast<const float4*>(S.sq[h])[lane];
+            q[h][0] = qv.x; q[h][1] = qv.y; q[h][2] = qv.z; q[h][3] = qv.w;
+            Rq[h] = lane < NREL ? S.sr[h][lane] : 0.f;
+            sink[h] = S.ssk[h];
+        }
+        const float4 kv = reinterpret_cast<const float4*>(S.skc)[lane], vv = reinterpret_cast<const float4*>(S.svc)[lane];
+        const float2 k01 = make_float2(kv.x, kv.y), k23 = make_float2(kv.z, kv.w), v01 = make_float2(vv.x, vv.y), v23 = make_float2(vv.z, vv.w);
+        const float tt = lane < NREL ? a.table[0 * NREL + lane] : 0.f;
+        float sc[3];
+#pragma unroll
+        for (int h = 0; h < 3; ++h) {
+            float pp = __fmul_rn(q[h][1], k01.y);
+            pp = __fmaf_rn(q[h][0], k01.x, pp); pp = __fmaf_rn(q[h][2], k23.x, pp); pp = __fmaf_rn(q[h][3], k23.y, pp);
+            pp = __fmaf_rn(Rq[h], tt, pp);
+            sc[h] = __fsub_rn(warp_sum(pp), sink[h]);
+        }
+#pragma unroll
+        for (int h = 0; h < 3; ++h) {
+            const float mn = fmaxf(m[h], sc[h]);
+            const float corr = __expf(__fsub_rn(m[h], mn)), p = __expf(__fsub_rn(sc[h], mn));
+            l[h] = __fmaf_rn(l[h], corr, p);
+            acc[h][0] = __fmaf_rn(p, v01.x, __fmul_rn(acc[h][0], corr)); acc[h][1] = __fmaf_rn(p, v01.y, __fmul_rn(acc[h][1], corr));
+            acc[h][2] = __fmaf_rn(p, v23.x, __fmul_rn(acc[h][2], corr)); acc[h][3] = __fmaf_rn(p, v23.y, __fmul_rn(acc[h][3], corr));
+            m[h] = mn;
+        }
+    }
+    int jc = j0 + warp;   // this chain's next key
+    for (int it = 0; it < ntile; ++it) {
+        const int k0 = lo + it * XT;
+        asm volatile("cp.async.wait_group 1;");   // K of this tile (V may still be in flight)
+        __syncthreads();
+        // phase A: the 4 warps of row r; lane = key k0 + 32 (warp >> 1) + lane, warp & 1 = which half of the tree
+        // (D_0: parts with even index, D_1: odd), the 3 heads; the score is (D_0 + D_1) - sink
+        float dsum[3];
+        const int kk = (warp >> 1) * 32 + lane, ja = k0 + kk;
+        const bool act = ja >= j0 && ja < j1;
+        if (act) {
+            const int dist = min(pos - ja, EXT);
+            const half* kr = Kt + kk * XLK;
+            const float* tb = a.table + dist * NREL;
+            // parts c and c + 16 of the 3 heads; then the butterfly's tree, depth first
+            auto A3 = [&](int c, float* o) {
+                const half2* k2 = reinterpret_cast<const half2*>(kr + 4 * c);
+                const half2* k2b = reinterpret_cast<const half2*>(kr + 4 * (c + 16));
+                const float2 ka = __half22float2(k2[0]), kb = __half22float2(k2[1]);
+                const float2 kc = __half22float2(k2b[0]), kd = __half22float2(k2b[1]);
+                const float tc = __ldg(tb + c);
+#pragma unroll
+                for (int h = 0; h < 3; ++h) {
+                    const float4 q4 = reinterpret_cast<const float4*>(S.sq[h])[c];
+                    const float4 q5 = reinterpret_cast<const float4*>(S.sq[h])[c + 16];
+                    float p0 = __fmul_rn(q4.y, ka.y);
+                    p0 = __fmaf_rn(q4.x, ka.x, p0); p0 = __fmaf_rn(q4.z, kb.x, p0); p0 = __fmaf_rn(q4.w, kb.y, p0);
+                    p0 = __fmaf_rn(S.sr[h][c], tc, p0);
+                    float p1 = __fmul_rn(q5.y, kc.y);
+                    p1 = __fmaf_rn(q5.x, kc.x, p1); p1 = __fmaf_rn(q5.z, kd.x, p1); p1 = __fmaf_rn(q5.w, kd.y, p1);
+                    p1 = __fadd_rn(p1, 0.f);   // fma(R = 0, t = 0, .) of lanes >= 16
+                    o[h] = __fadd_rn(p0, p1);
+                }
+            };
+            auto B3 = [&](int c, float* o) { float x[3], y[3]; A3(c, x); A3(c + 8, y); for (int h = 0; h < 3; ++h) o[h] = __fadd_rn(x[h], y[h]); };
+            auto C3 = [&](int c, float* o) { float x[3], y[3]; B3(c, x); B3(c + 4, y); for (int h = 0; h < 3; ++h) o[h] = __fadd_rn(x[h], y[h]); };
+            float x[3], y[3];
+            const int half_ = warp & 1;
+            C3(half_, x); C3(half_ + 2, y);
+#pragma unroll
+            for (int h = 0; h < 3; ++h) dsum[h] = __fadd_rn(x[h], y[h]);
+            if (half_) {
+#pragma unroll
+                for (int h = 0; h < 3; ++h) Sc[(r * 3 + h) * XT + kk] = dsum[h];
+            }
+        }
+        __syncthreads();
+        if (act && !(warp & 1)) {
+#pragma unroll
+            for (int h = 0; h < 3; ++h) Sc[(r * 3 + h) * XT + kk] = __fsub_rn(__fadd_rn(dsum[h], Sc[(r * 3 + h) * XT + kk]), S.ssk[h]);
+        }
+        __syncthreads();
+        if (it + 1 < ntile) load(k0 + XT, false);   // K of the next tile while phase B runs
+        else asm volatile("cp.async.commit_group;");   // (empty group: the wait below must cover this tile's V)
+        asm volatile("cp.async.wait_group 1;");   // V of this tile
+        __syncthreads();
+        // phase B: chain `warp` of row r: keys jc, jc + 4, ... inside this tile and the row's range
+        const int jend = min(j1, k0 + XT);
+        const int nk = jc < jend ? (jend - jc + 3) / 4 : 0;
+        if (nk > 0) {
+            float2* cp = CP + ((r * 4 + warp) * 3) * (XT / 4);
+#pragma unroll
+            for (int h = 0; h < 3; ++h) {
+                const float sv = lane < nk ? Sc[(r * 3 + h) * XT + (jc - k0) + 4 * lane] : -INFINITY;
+                float mx = sv;
+#pragma unroll
+                for (int o = 1; o < XT / 4; o <<= 1) { const float u = __shfl_up_sync(0xffffffffu, mx, o); if (lane >= o) mx = fmaxf(mx, u); }
+                mx = fmaxf(m[h], mx);
+                float mprev = __shfl_up_sync(0xffffffffu, mx, 1);
+                if (lane == 0) mprev = m[h];
+                if (lane < nk) cp[h * (XT / 4) + lane] = make_float2(__expf(__fsub_rn(mprev, mx)), __expf(__fsub_rn(sv, mx)));
+                m[h] = __shfl_sync(0xffffffffu, mx, nk - 1);
+            }
+            __syncwarp();
+            for (int i = 0; i < nk; ++i) {
+                const half2* vp = reinterpret_cast<const half2*>(Vt + (jc - k0 + 4 * i) * HD + lane * 4);
+                const float2 v01 = __half22float2(vp[0]), v23 = __half22float2(vp[1]);
+#pragma unroll
+                for (int h = 0; h < 3; ++h) {
+                    const float2 c2 = cp[h * (XT / 4) + i];
+                    const float corr = c2.x, p = c2.y;
+                    l[h] = __fmaf_rn(l[h], corr, p);   // k_attn's SASS: l = fma(corr, l, p), acc = fma(v, p, corr acc)
+                    acc[h][0] = __fmaf_rn(p, v01.x, __fmul_rn(acc[h][0], corr)); acc[h][1] = __fmaf_rn(p, v01.y, __fmul_rn(acc[h][1], corr));
+                    acc[h][2] = __fmaf_rn(p, v23.x, __fmul_rn(acc[h][2], corr)); acc[h][3] = __fmaf_rn(p, v23.y, __fmul_rn(acc[h][3], corr));
+                }
+            }
+            jc += 4 * nk;
+        }
+        __syncthreads();
+        if (it + 1 < ntile) load(k0 + XT, true);    // V of the next tile while phase A runs
+        else asm volatile("cp.async.commit_group;");
+    }
+    asm volatile("cp.async.wait_group 0;");
+    __syncthreads();
+    // 4-warp merge of row r (k_attn), buffers in the tile area (free now)
+    float* mb = reinterpret_cast<float*>(area) + (size_t) r * (4 * 3 * 2 + 4 * 3 * HD);
+    float (*sm)[3] = reinterpret_cast<float (*)[3]>(mb);
+    float (*sl)[3] = reinterpret_cast<float (*)[3]>(mb + 12);
+    float (*sa)[3][HD] = reinterpret_cast<float (*)[3][HD]>(mb + 24);
+    if (lane == 0) {
+#pragma unroll
+        for (int h = 0; h < 3; ++h) { sm[warp][h] = m[h]; sl[warp][h] = l[h]; }
+    }
+#pragma unroll
+    for (int h = 0; h < 3; ++h) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) sa[warp][h][lane * 4 + i] = acc[h][i];
+    }
+    __syncthreads();
+    const int d = t;
+#pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        float M = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) M = fmaxf(M, sm[w][h]);
+        float L = 0.f, A = 0.f;
+        if (M > -INFINITY) {
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const float f = sm[w][h] > -INFINITY ? __expf(sm[w][h] - M) : 0.f;
+                L += sl[w][h] * f; A += sa[w][h][d] * f;
+            }
+        }
+        float* out = s.part + ((size_t) sp * H + kvh * 3 + h) * PART;
+        if (d == 0) { out[0] = M; out[1] = L; }
+        out[2 + d] = A;
+    }
+    __shared__ int lastx;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) lastx = atomicAdd(V.b.ticket + 4 + kvh, 1) == NSPLIT - 1;
+    __syncthreads();
+    if (!lastx) return;
+    __threadfence();
+    vr_attn_merge_d(s, kvh, d);
+    if (threadIdx.x == 0) V.b.ticket[4 + kvh] = 0;
 }
 
 // ------------------------------------------------------------------------------------------ head, argmax, commit

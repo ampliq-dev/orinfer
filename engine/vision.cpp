@@ -254,6 +254,15 @@ int tokens_for_size(int w, int h, int max_tokens) {
     return (ceil_al(tw) / ALIGN) * (ceil_al(th) / ALIGN);
 }
 
+bool probe_bytes(const uint8_t* data, size_t n, int& w, int& h, std::string* err) {
+    int nc = 0;
+    if (n == 0 || n > (size_t) INT32_MAX || !stbi_info_from_memory(data, (int) n, &w, &h, &nc))
+        return fail(err, std::string("cannot decode image: ") + (n ? stbi_failure_reason() : "empty"));
+    return true;
+}
+
+int token_cap() { return g_cap; }
+
 void append_user_turn(mm::Seq& seq, const std::vector<Part>& parts, bool first, const std::string& system,
                       const std::string& effort, int prefix_tok) {
     if (prefix_tok >= 0) seq.add_token(prefix_tok);

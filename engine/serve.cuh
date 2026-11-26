@@ -4,7 +4,8 @@
 // as JSON lines on stdout. All logging goes to stderr (fd 1 is re-pointed at stderr at startup, so stray
 // printf()s from the engine cannot corrupt the protocol). The protocol is documented in serve/README.md.
 //
-// Included by orinfer.cu after the Engine definition (same translation unit, so Engine stays internal).
+// Included by orinfer.cu after the Engine definition (same translation unit, so Engine stays internal), and after
+// vision.h / mm.h.
 //
 // Prefix reuse. The engine records the token at every position whose state is valid (`kv`). The model's
 // per-sequence state is: full-attention KV (position p at row p, never overwritten by other positions),
@@ -18,6 +19,13 @@
 //   - "decode" checkpoints (conv only) every --snap-every generated positions, usable while their SWA
 //     window is still in the ring (within SWA_RING - NSWA = 2048 positions of the newest write).
 // Only the suffix after the restored position is prefilled.
+//
+// Images. An input segment {"image": {"data": BASE64, "sha256": HEX, "max_tokens": N}} becomes `rows` embedding
+// positions (rows from the image header and the size policy in vision.h). Every position has an int key in kv: a
+// token id (>= 0) or, for row r of an image, -1 - (iid * KEY_ROWS + r), where iid is a small id assigned once per
+// (image hash, encoding settings). Prefix reuse therefore compares image spans by hash, exactly like tokens.
+// Embeddings live in a bounded LRU cache in host memory with the same key; an image is encoded only when some
+// of its rows lie after the reuse point and it is not in the cache.
 #pragma once
 #include "serve_json.h"
 
@@ -27,6 +35,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <set>
@@ -75,8 +84,166 @@ bool is_eog(int t) {
 }
 bool is_special(int t) { return t >= 199998 && t < VOCAB; }  // the control tokens sit at the end of the vocab
 
-// input: [{"ids":[...]}, {"text":"..."}, {"image":...}] -> ids; false + msg on error
-bool build_input(const Value& req, std::vector<int>& ids, std::string& err) {
+// ----------------------------------------------------------------------------- images
+constexpr int KEY_ROWS = 8192;      // > any image's rows (the model's cap is 4096 tokens)
+constexpr int MAX_IID = (INT_MAX - 1) / KEY_ROWS - 1;
+
+bool b64_decode(const std::string& in, std::vector<uint8_t>& out) {
+    static int8_t T[256];
+    static std::once_flag once;
+    std::call_once(once, [] {
+        memset(T, -1, sizeof T);
+        const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; i < 64; ++i) T[(uint8_t) a[i]] = (int8_t) i;
+        T[(uint8_t) '-'] = 62; T[(uint8_t) '_'] = 63;  // base64url too
+    });
+    out.clear();
+    out.reserve(in.size() / 4 * 3 + 3);
+    uint32_t acc = 0;
+    int bits = 0, pad = 0;
+    for (unsigned char c : in) {
+        if (c == '=') { ++pad; continue; }
+        if (c == '\n' || c == '\r' || c == ' ' || c == '\t') continue;
+        if (pad || T[c] < 0) return false;  // data after padding, or not a base64 character
+        acc = (acc << 6) | (uint32_t) T[c];
+        bits += 6;
+        if (bits >= 8) { bits -= 8; out.push_back((uint8_t) (acc >> bits)); }
+    }
+    return bits < 6 && pad <= 2;
+}
+
+std::string hash_hex(const std::vector<uint8_t>& b) {  // engine-side content hash when the server sends none
+    uint64_t h1 = 1469598103934665603ULL, h2 = 0x9E3779B97F4A7C15ULL ^ b.size();
+    for (uint8_t c : b) { h1 = (h1 ^ c) * 1099511628211ULL; h2 = (h2 + c) * 0xff51afd7ed558ccdULL; h2 ^= h2 >> 29; }
+    char o[40];
+    snprintf(o, sizeof o, "fnv%016llx%016llx", (unsigned long long) h1, (unsigned long long) h2);
+    return o;
+}
+
+struct ImgCfg {
+    bool on = false;
+    int cap = 0;                 // process-wide token cap (vis::token_cap())
+    double max_mpix = 50;        // larger images are refused before decoding
+    size_t cache_bytes = 512ull << 20;
+    std::string backend = "native";
+};
+ImgCfg g_img;
+
+struct ImgMeta { int iid = 0, rows = 0, w = 0, h = 0, cap = 0; };
+struct ImgEmb { std::shared_ptr<const std::vector<float>> e; uint64_t stamp = 0; };
+struct ImgCache {
+    std::mutex mu;
+    std::unordered_map<std::string, ImgMeta> meta;   // key -> layout (never evicted: tiny)
+    std::unordered_map<std::string, ImgEmb> emb;     // key -> embeddings, LRU-bounded by bytes
+    size_t bytes = 0;
+    int next_iid = 0;
+    uint64_t clock = 0;
+    long long hits = 0, misses = 0, encodes = 0, evictions = 0;
+    double encode_s = 0;
+
+    std::shared_ptr<const std::vector<float>> get(const std::string& k) {
+        std::lock_guard<std::mutex> g(mu);
+        auto it = emb.find(k);
+        if (it == emb.end()) { ++misses; return nullptr; }
+        ++hits;
+        it->second.stamp = ++clock;
+        return it->second.e;
+    }
+    void put(const std::string& k, std::shared_ptr<const std::vector<float>> e, double enc_s) {
+        std::lock_guard<std::mutex> g(mu);
+        ++encodes;
+        encode_s += enc_s;
+        const size_t nb = e->size() * sizeof(float);
+        if (nb > g_img.cache_bytes) return;  // larger than the whole cache: use once, do not keep
+        auto old = emb.find(k);
+        if (old != emb.end()) { bytes -= old->second.e->size() * sizeof(float); emb.erase(old); }
+        while (bytes + nb > g_img.cache_bytes && !emb.empty()) {
+            auto lru = emb.begin();
+            for (auto it = emb.begin(); it != emb.end(); ++it) if (it->second.stamp < lru->second.stamp) lru = it;
+            bytes -= lru->second.e->size() * sizeof(float);
+            emb.erase(lru);  // a request still using it holds its own shared_ptr
+            ++evictions;
+        }
+        ImgEmb& slot = emb[k];
+        slot.e = std::move(e);
+        slot.stamp = ++clock;
+        bytes += nb;
+    }
+    void clear() {
+        std::lock_guard<std::mutex> g(mu);
+        emb.clear();
+        bytes = 0;
+    }
+    std::string json() {
+        std::lock_guard<std::mutex> g(mu);
+        return sj::Obj().integer("entries", (long long) emb.size()).num("mib", bytes / 1048576.0)
+            .num("cap_mib", g_img.cache_bytes / 1048576.0).integer("known_images", (long long) meta.size())
+            .integer("hits", hits).integer("misses", misses).integer("encodes", encodes).integer("evictions", evictions)
+            .num("encode_s", encode_s).done();
+    }
+};
+ImgCache g_imgs;
+
+struct ImgSpan {
+    int pos = 0, rows = 0, cap = 0;
+    std::string key;
+    const std::string* b64 = nullptr;             // the segment's base64 text (lives in the request)
+    std::vector<uint8_t> bytes;                   // decoded, if building the layout had to decode the header
+    std::shared_ptr<const std::vector<float>> emb;
+};
+
+// one image segment -> its span (layout only: the header is read, no pixel decode, no encode)
+bool image_span(const Value& seg, int pos, ImgSpan& sp, int& iid, std::string& err) {
+    if (!g_img.on) { err = "this engine was started without vision (no mmproj): image input is disabled"; return false; }
+    const Value& im = seg.get("image");
+    const Value* data = nullptr;
+    std::string sha;
+    int cap = g_img.cap;
+    if (im.type == Value::STR) data = &im;
+    else if (im.type == Value::OBJ) {
+        data = &im.get("data");
+        sha = im.str("sha256");
+        const int mt = (int) im.num("max_tokens", 0);
+        if (mt > 0) cap = std::min(cap, mt);
+    }
+    if (!data || data->type != Value::STR || data->s.empty()) { err = "image segment needs base64 'data'"; return false; }
+    if (sha.empty() || sha.size() > 128) {
+        if (!b64_decode(data->s, sp.bytes)) { err = "image data is not valid base64"; return false; }
+        sha = hash_hex(sp.bytes);
+    }
+    sp.key = sha + "/cap" + std::to_string(cap) + "/" + g_img.backend;
+    sp.pos = pos; sp.cap = cap; sp.b64 = &data->s;
+    {
+        std::lock_guard<std::mutex> g(g_imgs.mu);
+        auto it = g_imgs.meta.find(sp.key);
+        if (it != g_imgs.meta.end()) { sp.rows = it->second.rows; iid = it->second.iid; return true; }
+    }
+    if (sp.bytes.empty() && !b64_decode(data->s, sp.bytes)) { err = "image data is not valid base64"; return false; }
+    int w = 0, h = 0;
+    if (!vis::probe_bytes(sp.bytes.data(), sp.bytes.size(), w, h, &err)) return false;
+    if ((double) w * h > g_img.max_mpix * 1e6) {
+        char b[200];
+        snprintf(b, sizeof b, "image too large: %d x %d px (%.1f megapixels); the limit is %.0f megapixels", w, h,
+                 w * (double) h / 1e6, g_img.max_mpix);
+        err = b;
+        return false;
+    }
+    std::lock_guard<std::mutex> g(g_imgs.mu);
+    auto it = g_imgs.meta.find(sp.key);  // another thread may have added it meanwhile
+    if (it == g_imgs.meta.end()) {
+        if (g_imgs.next_iid >= MAX_IID) { err = "image id space exhausted; restart the engine"; return false; }
+        ImgMeta m;
+        m.iid = g_imgs.next_iid++; m.w = w; m.h = h; m.cap = cap; m.rows = vis::tokens_for_size(w, h, cap);
+        it = g_imgs.meta.emplace(sp.key, m).first;
+    }
+    sp.rows = it->second.rows;
+    iid = it->second.iid;
+    return true;
+}
+
+// input: [{"ids":[...]}, {"text":"..."}, {"image":{"data":BASE64,"sha256":HEX,"max_tokens":N}}] -> keys (token ids;
+// image rows < 0) plus the image spans; false + msg on error
+bool build_input(const Value& req, std::vector<int>& ids, std::string& err, std::vector<ImgSpan>* spans = nullptr) {
     const Value& in = req.get("input");
     if (in.type != Value::ARR) {
         if (req.get("text").type == Value::STR) { ids = tok_text(req.str("text")); return true; }
@@ -96,8 +263,11 @@ bool build_input(const Value& req, std::vector<int>& ids, std::string& err) {
             auto t = tok_text(seg.str("text"));
             ids.insert(ids.end(), t.begin(), t.end());
         } else if (seg.has("image")) {
-            err = "image segments are not supported by this engine build";
-            return false;
+            ImgSpan sp;
+            int iid = 0;
+            if (!image_span(seg, (int) ids.size(), sp, iid, err)) return false;
+            for (int r = 0; r < sp.rows; ++r) ids.push_back(-1 - (iid * KEY_ROWS + r));
+            if (spans) spans->push_back(std::move(sp));
         } else {
             err = "unknown input segment";
             return false;
@@ -338,7 +508,8 @@ struct Server {
         std::lock_guard<std::mutex> g(mu);
         emit(sj::Obj().str("ev", "status").str("rid", rid).boolean("busy", !cur_id.empty()).str("current", cur_id)
                  .integer("gen_tokens", cur_gen).integer("pos", cur_pos).integer("ctx", ctx).integer("queued", (long long) q.size())
-                 .integer("served", served).num("gpu_free_mib", fr / 1048576.0).num("gpu_total_mib", tot / 1048576.0).done());
+                 .integer("served", served).num("gpu_free_mib", fr / 1048576.0).num("gpu_total_mib", tot / 1048576.0)
+                 .boolean("vision", g_img.on).raw("image_cache", g_imgs.json()).done());
     }
 
     // ------------------------------------------------------------------------- generate
@@ -353,12 +524,17 @@ struct Server {
             }
         }
         std::vector<int> ids;
+        std::vector<ImgSpan> spans;
         std::string err;
-        if (!build_input(r, ids, err)) { emit_error(id, "bad_request", err); finish_req(); return; }
+        if (!build_input(r, ids, err, &spans)) { emit_error(id, "bad_request", err); finish_req(); return; }
         const int n = (int) ids.size();
+        int img_tokens = 0;
+        for (auto& sp : spans) img_tokens += sp.rows;
         if (n == 0) { emit_error(id, "bad_request", "empty prompt"); finish_req(); return; }
         if (n >= ctx) {
-            emit_error(id, "context_overflow", "prompt has " + std::to_string(n) + " tokens, the context holds " + std::to_string(ctx));
+            std::string m = "prompt has " + std::to_string(n) + " tokens";
+            if (img_tokens) m += " (" + std::to_string(img_tokens) + " of them for " + std::to_string(spans.size()) + " image" + (spans.size() > 1 ? "s" : "") + ")";
+            emit_error(id, "context_overflow", m + ", the context holds " + std::to_string(ctx));
             finish_req();
             return;
         }
@@ -394,16 +570,57 @@ struct Server {
                         reuse = c.pos; from = &c; src = c.big ? "prompt_ckpt" : "decode_ckpt";
                     }
         }
+        // ---- image embeddings for the spans that are not entirely inside the reused prefix (before touching
+        // the state, so a bad image leaves it as it was)
+        int n_enc = 0, n_hit = 0, n_inprefix = 0;
+        double enc_s = 0;
+        for (auto& sp : spans) {
+            if (sp.pos + sp.rows <= reuse) { ++n_inprefix; continue; }
+            if (cancel) break;
+            if ((sp.emb = g_imgs.get(sp.key))) { ++n_hit; continue; }
+            if (sp.bytes.empty() && !b64_decode(*sp.b64, sp.bytes)) { err = "image data is not valid base64"; break; }
+            vis::Image im;
+            if (!vis::encode_bytes(sp.bytes.data(), sp.bytes.size(), im, &err, sp.cap)) break;
+            if (im.rows != sp.rows) { err = "image layout mismatch (" + std::to_string(im.rows) + " vs " + std::to_string(sp.rows) + " rows)"; break; }
+            fprintf(stderr, "serve: image %dx%d px -> %dx%d grid = %d tokens, encode %.0f ms\n", im.src_w, im.src_h, im.grid_x, im.grid_y,
+                    im.rows, im.encode_ms);
+            enc_s += im.encode_ms / 1000.0;
+            ++n_enc;
+            sp.emb = std::make_shared<const std::vector<float>>(std::move(im.emb));
+            g_imgs.put(sp.key, sp.emb, im.encode_ms / 1000.0);
+            sp.bytes.clear(); sp.bytes.shrink_to_fit();
+        }
+        if (!err.empty()) {
+            emit_error(id, "bad_request", err);
+            if (lfp) fclose(lfp);
+            finish_req();
+            return;
+        }
         bool swa_restored = false;
         if (from) swa_restored = restore(*from);
         else if (reuse == 0) { eng.reset(); kv.clear(); logits_ok = false; }
         live_ok = true;  // from here on the live state always matches kv
         // ---- prefill the suffix in chunks (cancel is checked between chunks)
         bool cancelled = false;
+        mm::Seq q;
+        size_t si = 0;
         for (int c0 = reuse; c0 < n;) {
             if (cancel) { cancelled = true; break; }
             const int T = std::min(n - c0, (int) PF_TMAX);
-            eng.prefill(ids.data() + c0, T, c0, T, nullptr);
+            if (spans.empty()) {
+                eng.prefill(ids.data() + c0, T, c0, T, nullptr);
+            } else {  // mixed chunk: token ids plus the image rows of the spans it overlaps
+                q.clear();
+                for (int p = c0; p < c0 + T;) {
+                    if (ids[p] >= 0) { q.add_token(ids[p++]); continue; }
+                    while (spans[si].pos + spans[si].rows <= p) ++si;
+                    const ImgSpan& sp = spans[si];
+                    const int r = p - sp.pos, cnt = std::min(sp.pos + sp.rows, c0 + T) - p;
+                    q.add_embeddings(sp.emb->data() + (size_t) r * mm::EMB_DIM, cnt);
+                    p += cnt;
+                }
+                eng.prefill_seq(q, c0, T, nullptr);
+            }
             for (int i = 0; i < T; ++i) note_written(c0 + i, ids[c0 + i]);
             logits_ok = true;
             c0 += T;
@@ -413,8 +630,11 @@ struct Server {
         if (!cancelled && keep_ckpt && reuse < n) { save_prompt_ckpt(); CK(cudaStreamSynchronize(eng.st)); }
         const auto t1 = std::chrono::steady_clock::now();
         const double pf_s = std::chrono::duration<double>(t1 - t0).count();
+        const std::string img_json = sj::Obj().integer("images", (long long) spans.size()).integer("image_tokens", img_tokens)
+                                         .integer("images_encoded", n_enc).integer("images_cached", n_hit)
+                                         .integer("images_in_reused_prefix", n_inprefix).num("encode_s", enc_s).done();
         emit(sj::Obj().str("ev", "prefill").str("id", id).integer("prompt_tokens", n).integer("reused", reuse).str("source", src)
-                 .boolean("swa_restored", swa_restored).num("prefill_s", pf_s).done());
+                 .boolean("swa_restored", swa_restored).num("prefill_s", pf_s).raw("vision", img_json).done());
 
         // ---- decode
         std::string reason = cancelled ? "cancel" : "length";
@@ -465,7 +685,8 @@ struct Server {
         const int prefilled = cancelled ? (int) kv.size() - reuse : n - reuse;
         emit(sj::Obj().str("ev", "done").str("id", id).str("reason", reason).integer("prompt_tokens", n).integer("reused", reuse)
                  .str("source", src).integer("prefilled", prefilled).integer("gen_tokens", ng).integer("last", last)
-                 .num("prefill_s", pf_s).num("decode_s", dec_s).num("prefill_tps", prefilled / std::max(pf_s, 1e-9))
+                 .num("prefill_s", pf_s).num("decode_s", dec_s).num("prefill_tps", prefilled / std::max(pf_s - enc_s, 1e-9))
+                 .raw("vision", img_json)
                  .num("decode_tps", steps / std::max(dec_s, 1e-9)).integer("pos", (long long) kv.size())
                  .integer("seed", (long long) seed).done());
         finish_req();
@@ -496,7 +717,11 @@ struct Server {
                 }
             } else if (op == "tokenize") {
                 std::vector<int> ids;
-                if (build_input(v, ids, err)) emit(sj::Obj().str("ev", "tokens").str("rid", rid).raw("ids", sj::int_array(ids)).done());
+                if (build_input(v, ids, err)) {
+                    int ni = 0;
+                    for (int k : ids) ni += k < 0;
+                    emit(sj::Obj().str("ev", "tokens").str("rid", rid).raw("ids", sj::int_array(ids)).integer("image_tokens", ni).done());
+                }
                 else emit(sj::Obj().str("ev", "error").str("rid", rid).str("code", "bad_request").str("msg", err).done());
             } else if (op == "detokenize") {
                 std::string s;
@@ -543,6 +768,7 @@ struct Server {
                 kv.clear(); live_ok = false; logits_ok = false;
                 std::fill(ring_pos.begin(), ring_pos.end(), -1);
                 for (auto* pool : {&big, &small}) for (auto& c : *pool) c.used = false;
+                if (v.boolean("images", false)) g_imgs.clear();
                 emit(sj::Obj().str("ev", "reset").str("rid", v.str("rid")).done());
             } else if (op == "quit") {
                 emit(sj::Obj().str("ev", "bye").done());
@@ -571,11 +797,36 @@ int serve_main(int argc, char** argv) {
     eng.reset();
     eng.capture();
     Server srv(eng, ctx, nbig, snap);
+    // vision: --mmproj F (default: mmproj-Inkling-2-Mini-Q8_0.gguf next to the model; "none" = off),
+    // --vision-encoder native|mtmd, --image-max-tokens N (process cap, 0 = the model's 4096),
+    // --image-cache-mb N (embedding cache, default 512), --image-max-mpix N (refuse larger images, default 50)
+    {
+        std::string mp = arg(argc, argv, "--mmproj", "");
+        if (mp.empty()) {
+            const std::string m(model);
+            const size_t sl = m.rfind('/');
+            mp = (sl == std::string::npos ? std::string() : m.substr(0, sl + 1)) + "mmproj-Inkling-2-Mini-Q8_0.gguf";
+        }
+        vis::Options vo;
+        g_img.backend = arg(argc, argv, "--vision-encoder", "native");
+        vo.backend = g_img.backend == "mtmd" ? vis::Backend::MTMD : vis::Backend::NATIVE;
+        vo.max_tokens = atoi(arg(argc, argv, "--image-max-tokens", "0"));
+        g_img.cache_bytes = (size_t) atof(arg(argc, argv, "--image-cache-mb", "512")) * 1048576.0;
+        g_img.max_mpix = atof(arg(argc, argv, "--image-max-mpix", "50"));
+        if (mp != "none" && access(mp.c_str(), R_OK) == 0) {
+            g_img.on = vis::init(mp.c_str(), vo);
+            g_img.cap = vis::token_cap();
+        }
+        fprintf(stderr, "serve: vision %s (%s, encoder %s, image cap %d tokens, embedding cache %.0f MiB, max %.0f MP)\n",
+                g_img.on ? "on" : "OFF", mp.c_str(), g_img.backend.c_str(), g_img.cap, g_img.cache_bytes / 1048576.0, g_img.max_mpix);
+    }
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::vector<int> eog;
     for (int t = 199998; t < VOCAB; ++t) if (fe::is_eog(t)) eog.push_back(t);
     emit(sj::Obj().str("ev", "ready").str("model", model).integer("ctx", ctx).integer("vocab", VOCAB).num("load_s", load_s)
-             .raw("eog", sj::int_array(eog)).integer("pid", getpid()).integer("prefill_chunk", PF_TMAX).done());
+             .raw("eog", sj::int_array(eog)).integer("pid", getpid()).integer("prefill_chunk", PF_TMAX).boolean("vision", g_img.on)
+             .integer("image_max_tokens", g_img.cap).num("image_cache_mib", g_img.cache_bytes / 1048576.0)
+             .num("image_max_mpix", g_img.max_mpix).done());
     return srv.run();
 }
 

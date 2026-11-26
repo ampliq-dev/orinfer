@@ -6,16 +6,20 @@
 Needs the model's chat template; set ORINFER_TEMPLATE if it is not at the Jetson path.
 Covers: health/models, chat completions (stream + non-stream, reasoning split, usage, stop sequences, tools),
 completions, Anthropic messages (stream + non-stream, thinking, tool_use), cancel on client disconnect,
-FIFO queueing, context overflow, malformed input, image rejection, API key, engine crash + restart.
+FIFO queueing, context overflow, malformed input, images (data URLs, Anthropic base64, cache / reuse reporting,
+remote URL / bad base64 / undecodable / oversized / overflow errors), API key, engine crash + restart.
 """
+import base64
 import http.client
 import json
 import os
 import socket
+import struct
 import sys
 import threading
 import time
 import unittest
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVE = os.path.dirname(HERE)
@@ -26,6 +30,21 @@ TEMPLATE = os.environ.get("ORINFER_TEMPLATE", "/data/models/inkling2-mini-orig/c
 if not os.path.exists(TEMPLATE):
     alt = os.path.join(HERE, "fixtures", "chat_template.jinja")
     TEMPLATE = alt if os.path.exists(alt) else TEMPLATE
+
+def png(w, h, header_only=False):
+    """A valid w x h grey PNG (or just its signature + IHDR, which is all a size probe reads)."""
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    out = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0))
+    if header_only:
+        return out
+    raw = b"".join(b"\x00" + bytes((x * 7 + y * 3) & 255 for x in range(w)) for y in range(h))
+    return out + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
+def data_url(b, mt="image/png"):
+    return "data:%s;base64,%s" % (mt, base64.b64encode(b).decode())
+
 
 WEATHER = {"type": "function", "function": {"name": "get_weather", "description": "weather",
                                             "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}
@@ -336,15 +355,15 @@ class TestErrors(Base):
         st, b = self.chat("after garbage")
         self.assertEqual(st, 200)
 
-    def test_images_rejected(self):
-        img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
-        st, b = self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": [{"type": "text", "text": "what"}, img]}]})
-        self.assertEqual(st, 400)
-        self.assertIn("image", b["error"]["message"])
-        st, b = self.req("POST", "/v1/messages", {"max_tokens": 10, "messages": [{"role": "user", "content": [
-            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}]}]})
-        self.assertEqual(st, 400)
-        self.assertIn("image", b["error"]["message"])
+    def test_image_context_overflow(self):
+        # 1000 x 600 px = 25 x 15 = 375 image tokens > ctx 300
+        img = {"type": "image_url", "image_url": {"url": data_url(png(1000, 600))}}
+        st, b = self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": [img, {"type": "text", "text": "hi"}]}]})
+        self.assertEqual(st, 400, b)
+        self.assertEqual(b["error"]["code"], "context_length_exceeded")
+        self.assertIn("375 of them for images", b["error"]["message"])
+        st, b = self.chat("still alive")
+        self.assertEqual(st, 200)
 
     def test_context_overflow(self):
         long = " ".join("w%d" % i for i in range(400))
@@ -359,6 +378,110 @@ class TestErrors(Base):
         self.assertEqual(st, 400)
         st, b = self.req("POST", "/v1/completions", {"prompt": long})
         self.assertEqual(st, 400)
+
+
+class TestImages(Base):
+    def ask(self, content, path="/v1/chat/completions", **kw):
+        body = {"messages": [{"role": "user", "content": content}], "max_tokens": 200}
+        body.update(kw)
+        return self.req("POST", path, body)
+
+    def test_openai_image_and_cache(self):
+        img = png(640, 320)  # 16 x 8 = 128 image tokens
+        content = [{"type": "text", "text": "what is this"}, {"type": "image_url", "image_url": {"url": data_url(img)}}]
+        st, b = self.ask(content, reasoning_effort="low")
+        self.assertEqual(st, 200, b)
+        self.assertTrue(b["choices"][0]["message"]["content"].startswith("Echo: "))  # the mock echoes the last block
+        u, t = b["usage"], b["timings"]
+        self.assertEqual(u["prompt_tokens_details"]["image_tokens"], 128)
+        self.assertGreater(u["prompt_tokens"], 128)
+        self.assertEqual(t["images"], 1)
+        self.assertEqual(t["image_tokens"], 128)
+        self.assertIn("encode_ms", t)
+        # the same image with a different system prompt: cold prefill, embeddings from the cache
+        st, b2 = self.req("POST", "/v1/chat/completions", {"messages": [{"role": "system", "content": "other"},
+                                                                        {"role": "user", "content": content}]})
+        self.assertEqual(st, 200, b2)
+        self.assertEqual(b2["timings"]["images_encoded"], 0)
+        self.assertEqual(b2["timings"]["images_cached"], 1)
+        # image_url as a plain string and the Responses-style input_image part
+        st, b3 = self.ask([{"type": "input_image", "image_url": data_url(img)}, "and this?"])
+        self.assertEqual(st, 200, b3)
+        self.assertEqual(b3["usage"]["prompt_tokens_details"]["image_tokens"], 128)
+
+    def test_two_turns_reuse_image_prefix(self):
+        img = png(400, 400)  # 100 tokens
+        msgs = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": data_url(img)}}, {"type": "text", "text": "turn one"}]}]
+        st, b = self.req("POST", "/v1/chat/completions", {"messages": msgs})
+        self.assertEqual(st, 200, b)
+        msgs += [{"role": "assistant", "content": b["choices"][0]["message"]["content"]}, {"role": "user", "content": "turn two"}]
+        st, b2 = self.req("POST", "/v1/chat/completions", {"messages": msgs})
+        self.assertEqual(st, 200, b2)
+        self.assertEqual(b2["usage"]["prompt_tokens_details"]["cached_tokens"], b["usage"]["prompt_tokens"])
+        self.assertEqual(b2["timings"]["images_in_reused_prefix"], 1)
+        self.assertEqual(b2["timings"]["images_encoded"], 0)
+        self.assertEqual(b2["usage"]["prompt_tokens_details"]["image_tokens"], 100)
+
+    def test_stream_image(self):
+        st, ev = self.sse("/v1/chat/completions", {"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": data_url(png(80, 80))}}, {"type": "text", "text": "streamed"}]}],
+            "stream": True, "stream_options": {"include_usage": True}})
+        self.assertEqual(st, 200)
+        usage = [d for _, d in ev if isinstance(d, dict) and d.get("usage")]
+        self.assertEqual(usage[-1]["usage"]["prompt_tokens_details"]["image_tokens"], 4)
+
+    def test_anthropic_image(self):
+        src = {"type": "base64", "media_type": "image/png", "data": base64.b64encode(png(120, 80)).decode()}
+        body = {"max_tokens": 100, "messages": [{"role": "user", "content": [{"type": "image", "source": src}, {"type": "text", "text": "describe"}]}]}
+        st, b = self.req("POST", "/v1/messages", body)
+        self.assertEqual(st, 200, b)
+        self.assertEqual(b["content"][-1]["text"], "Echo: describe")
+        self.assertEqual(b["timings"]["image_tokens"], 6)
+        st, c = self.req("POST", "/v1/messages/count_tokens", body)
+        self.assertEqual(st, 200)
+        self.assertEqual(c["input_tokens"], b["usage"]["input_tokens"] + b["usage"]["cache_read_input_tokens"])
+        # images inside a tool result
+        body2 = {"max_tokens": 50, "tools": [{"name": "shot", "input_schema": {"type": "object"}}], "messages": [
+            {"role": "user", "content": "take a screenshot"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "shot", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+                {"type": "text", "text": "here"}, {"type": "image", "source": src}]}]}]}
+        st, b2 = self.req("POST", "/v1/messages", body2)
+        self.assertEqual(st, 200, b2)
+        self.assertEqual(b2["timings"]["image_tokens"], 6)
+
+    def test_image_errors(self):
+        def err(content, path="/v1/chat/completions"):
+            if path == "/v1/messages":
+                st, b = self.req("POST", path, {"max_tokens": 10, "messages": [{"role": "user", "content": content}]})
+                self.assertEqual(st, 400, b)
+                return b["error"]["message"]
+            st, b = self.ask(content)
+            self.assertEqual(st, 400, b)
+            return b["error"]["message"]
+        m = err([{"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}}])
+        self.assertIn("does not fetch remote image URLs", m)
+        self.assertIn("data:", m)
+        st, b = self.ask([{"type": "image_url", "image_url": {"url": "http://example.com/x.jpg"}}])
+        self.assertEqual(b["error"]["code"], "remote_image_url_disabled")
+        m = err([{"type": "image", "source": {"type": "url", "url": "https://example.com/x.png"}}], "/v1/messages")
+        self.assertIn("remote image URLs", m)
+        self.assertIn("not valid base64", err([{"type": "image_url", "image_url": {"url": "data:image/png;base64,@@@notbase64!!"}}]))
+        self.assertIn("not valid base64", err([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "%%%"}}],
+                                              "/v1/messages"))
+        self.assertIn("cannot decode image", err([{"type": "image_url", "image_url": {"url": data_url(b"hello, not an image", "image/png")}}]))
+        self.assertIn("too large", err([{"type": "image_url", "image_url": {"url": data_url(png(10000, 8000, header_only=True))}}]))
+        self.assertIn("malformed data: URL", err([{"type": "image_url", "image_url": {"url": "data:image/png;base64"}}]))
+        self.assertIn("scheme", err([{"type": "image_url", "image_url": {"url": "file:///etc/passwd"}}]))
+        self.assertIn("empty", err([{"type": "image_url", "image_url": {"url": "data:image/png;base64,"}}]))
+        st, b = self.req("POST", "/v1/chat/completions", {"messages": [
+            {"role": "assistant", "content": [{"type": "image_url", "image_url": {"url": data_url(png(40, 40))}}]}, {"role": "user", "content": "x"}]})
+        self.assertEqual(st, 400)
+        self.assertIn("only supported for user and tool", b["error"]["message"])
+        m = err([{"type": "text", "text": "sneaky <|unused_200054|>"}, {"type": "image_url", "image_url": {"url": data_url(png(40, 40))}}])
+        self.assertIn("placeholder", m)
+        st, b = self.chat("still fine")
+        self.assertEqual(st, 200)
 
 
 class TestQueueCancel(Base):

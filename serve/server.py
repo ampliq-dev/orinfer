@@ -6,6 +6,9 @@
 Standard library only (plus jinja2 for the model's chat template). One resident engine process holds the
 model; requests are served one at a time from a FIFO queue. See serve/README.md.
 
+Images: OpenAI image_url parts with data: URLs (base64) and Anthropic image blocks with base64 sources. Remote
+http(s) image URLs get a 400 unless "allow_remote_images" is true in the config.
+
 Endpoints
   POST /v1/chat/completions       OpenAI chat (stream / non-stream; reasoning in reasoning_content; tools)
   POST /v1/completions            OpenAI text completion (raw prompt, no chat template)
@@ -37,13 +40,27 @@ import chat  # noqa: E402
 from chat import BadRequest  # noqa: E402
 from engine import EngineError, EngineProcess  # noqa: E402
 
-VERSION = "orinfer-serve 1.0"
-MAX_BODY = 32 << 20
+VERSION = "orinfer-serve 1.1"
+MAX_BODY = 64 << 20  # replaced by the config's max_body_mb at startup
 
 DEFAULT_CONFIG = {
-    "engine": "/data/orinfer-serve/build/orinfer",
-    "model": "/data/models/Inkling-2-Mini-AD-Q4_K.gguf",
+    "engine": "/data/orinfer-main/build/orinfer",
+    # weights: a key of "models" (the file the engine loads); "model" (a path) is used when weights is null
+    "weights": "ud",
+    "models": {"ud": "/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf", "ad": "/data/models/Inkling-2-Mini-AD-Q4_K.gguf"},
+    "model": None,
     "engine_args": ["--ctx", "32768", "--ckpts", "4", "--snap-every", "256"],
+    # vision (engine side): mmproj null = mmproj-Inkling-2-Mini-Q8_0.gguf next to the model, "none" = images off
+    "mmproj": None,
+    "vision_encoder": "native",      # native (default, CUDA tower in the engine) | mtmd (llama.cpp's libmtmd)
+    "image_max_tokens": 0,           # per-image token cap, 0 = the model's 4096 (larger images are downscaled)
+    "image_cache_mb": 512,           # image-embedding cache in the engine (host memory, LRU)
+    "image_max_mpix": 50,            # images above this many megapixels are refused
+    # vision (server side)
+    "max_image_mb": 20,              # per image, after base64 decoding
+    "allow_remote_images": False,    # fetch http(s) image URLs (off: 400 with a clear message)
+    "low_detail_tokens": 256,        # OpenAI "detail": "low" caps the image at this many tokens
+    "max_body_mb": 64,
     "engine_cmd": None,          # full argv override (used for the mock engine)
     "cwd": None,
     "chat_template": "/data/models/inkling2-mini-orig/chat_template.jinja",
@@ -93,6 +110,9 @@ class Job:
         self.decode_tps = 0.0
         self.status = "queued"
         self.client = ""
+        self.image_tokens = 0
+        self.images_encoded = 0
+        self.encode_s = 0.0
 
     def summary(self):
         ttft = (self.first_token - self.started) * 1000 if self.first_token and self.started else None
@@ -101,6 +121,7 @@ class Job:
                 "ttft_ms": round(ttft, 1) if ttft is not None else None,
                 "duration_ms": round(((self.finished or time.time()) - (self.started or time.time())) * 1000, 1),
                 "prompt_tokens": self.prompt_tokens, "reused_tokens": self.reused, "reuse_source": self.source,
+                "image_tokens": self.image_tokens, "images_encoded": self.images_encoded, "encode_ms": round(self.encode_s * 1000, 1),
                 "gen_tokens": self.gen_tokens, "finish": self.reason, "prefill_tps": round(self.prefill_tps, 1),
                 "decode_tps": round(self.decode_tps, 2)}
 
@@ -159,9 +180,17 @@ class App:
         self.restarts = 0
         self.last = None
         self._logf = open(cfg["log"], "a", buffering=1) if cfg.get("log") else None
+        self.images = chat.ImageLoader(allow_remote=bool(cfg.get("allow_remote_images")), max_bytes=int(float(cfg.get("max_image_mb", 20)) * 1e6),
+                                       low_detail_tokens=int(cfg.get("low_detail_tokens") or 0))
         argv = cfg.get("engine_cmd")
         if not argv:
             argv = [cfg["engine"], cfg["model"], "serve"] + list(cfg.get("engine_args") or [])
+            if cfg.get("mmproj"):
+                argv += ["--mmproj", cfg["mmproj"]]
+            for k, flag in (("vision_encoder", "--vision-encoder"), ("image_max_tokens", "--image-max-tokens"),
+                            ("image_cache_mb", "--image-cache-mb"), ("image_max_mpix", "--image-max-mpix")):
+                if cfg.get(k) not in (None, ""):
+                    argv += [flag, str(cfg[k])]
         self.engine = EngineProcess(argv, cwd=cfg.get("cwd"), log_path=cfg.get("engine_log"), log=self.log)
         self._stop = False
 
@@ -202,6 +231,10 @@ class App:
     def ctx(self):
         return int(self.engine.ready_info.get("ctx") or 0)
 
+    @property
+    def vision(self):
+        return bool(self.engine.ready_info.get("vision"))
+
     def require_ready(self):
         if self.engine.state != "ready":
             msg = "the model is still loading" if self.engine.state == "loading" else "the engine is not running (%s)" % self.engine.state
@@ -229,7 +262,10 @@ class App:
             mem["gpu_free_mib"] = round(es.get("gpu_free_mib", 0))
             mem["gpu_total_mib"] = round(es.get("gpu_total_mib", 0))
         return {
-            "model": self.cfg["model_name"], "version": VERSION,
+            "model": self.cfg["model_name"], "version": VERSION, "weights": self.cfg.get("weights"), "model_path": self.cfg.get("model"),
+            "vision": {"enabled": self.vision, "image_cache": es.get("image_cache") if es else None,
+                       "image_max_tokens": self.engine.ready_info.get("image_max_tokens"),
+                       "allow_remote_images": bool(self.cfg.get("allow_remote_images"))},
             "uptime_s": round(time.time() - self.started, 1),
             "engine": {"state": eng.state, "loaded": eng.state == "ready", "pid": eng.pid if eng.alive() else None,
                        "ctx": self.ctx, "load_s": eng.ready_info.get("load_s"), "restarts": self.restarts,
@@ -252,9 +288,9 @@ class App:
             self.last = s
         self.counters["total"] += 1
         self.counters[job.status] += 1
-        self.log("%s %s %s prompt=%d reused=%d(%s) gen=%d pp=%.0f t/s tg=%.1f t/s ttft=%s ms finish=%s" % (
-            job.id, job.endpoint, job.status, job.prompt_tokens, job.reused, job.source, job.gen_tokens, job.prefill_tps,
-            job.decode_tps, s["ttft_ms"], job.reason))
+        self.log("%s %s %s prompt=%d reused=%d(%s) images=%d tok/%d enc (%.0f ms) gen=%d pp=%.0f t/s tg=%.1f t/s ttft=%s ms finish=%s" % (
+            job.id, job.endpoint, job.status, job.prompt_tokens, job.reused, job.source, job.image_tokens, job.images_encoded,
+            job.encode_s * 1000, job.gen_tokens, job.prefill_tps, job.decode_tps, s["ttft_ms"], job.reason))
 
     # ------------------------------------------------------------------ generation core
     def sampling(self, body, max_key_names=("max_tokens",)):
@@ -281,19 +317,22 @@ class App:
             raise BadRequest("only n=1 is supported", param="n")
         return out
 
-    def check_context(self, n, sampling):
+    def check_context(self, n, sampling, image_tokens=0):
         ctx = self.ctx
         if n >= ctx:
-            raise HTTPError(400, "This model's maximum context length is %d tokens. However, your request has %d prompt tokens. "
-                                 "Shorten the conversation; the server does not truncate prompts." % (ctx, n), "context_length_exceeded")
+            img = (" (%d of them for images; an image takes one token per 40 x 40 pixels, up to %s)" % (
+                image_tokens, self.engine.ready_info.get("image_max_tokens") or 4096)) if image_tokens else ""
+            raise HTTPError(400, "This model's maximum context length is %d tokens. However, your request has %d prompt tokens%s. "
+                                 "Shorten the conversation; the server does not truncate prompts." % (ctx, n, img), "context_length_exceeded")
         sampling["max_tokens"] = min(sampling["max_tokens"], ctx - 1 - n)
 
-    def generate(self, handler, job, ids, sampling, on_token, stop_parser=None):
+    def generate(self, handler, job, ids, sampling, on_token, segments=None):
         """Runs one generation (the caller holds the scheduler). on_token(ev) returns False to cancel.
+        segments: the prompt as engine segments when it holds images (ids alone cannot carry them).
         Returns the engine's 'done' event (reason 'cancel' when the client went away)."""
         job.started = time.time()
         job.status = "running"
-        params = dict(sampling, input=[{"ids": ids}])
+        params = dict(sampling, input=segments if segments else [{"ids": ids}])
         try:
             q = self.engine.generate(job.id, params)
         except EngineError as e:
@@ -327,6 +366,10 @@ class App:
                     job.prompt_tokens = ev.get("prompt_tokens", 0)
                     job.reused = ev.get("reused", 0)
                     job.source = ev.get("source", "")
+                    vi = ev.get("vision") or {}
+                    job.image_tokens = vi.get("image_tokens", 0)
+                    job.images_encoded = vi.get("images_encoded", 0)
+                    job.encode_s = vi.get("encode_s", 0.0)
                 elif kind == "done":
                     if stopped_by_us and ev.get("reason") == "cancel":
                         ev = dict(ev, reason="stop")  # ended by a stop sequence: report it as a normal stop
@@ -406,11 +449,18 @@ def timings(done, job):
     pf_n = done.get("prefilled", 0)
     pf_s = done.get("prefill_s", 0.0)
     dec_s = done.get("decode_s", 0.0)
-    return {"prompt_n": pf_n, "prompt_ms": round(pf_s * 1000, 2), "prompt_per_second": round(done.get("prefill_tps", 0.0), 2),
-            "predicted_n": done.get("gen_tokens", 0), "predicted_ms": round(dec_s * 1000, 2),
-            "predicted_per_second": round(done.get("decode_tps", 0.0), 2), "cache_n": done.get("reused", 0),
-            "cache_source": done.get("source", ""),
-            "ttft_ms": round((job.first_token - job.started) * 1000, 1) if job.first_token else None}
+    t = {"prompt_n": pf_n, "prompt_ms": round(pf_s * 1000, 2), "prompt_per_second": round(done.get("prefill_tps", 0.0), 2),
+         "predicted_n": done.get("gen_tokens", 0), "predicted_ms": round(dec_s * 1000, 2),
+         "predicted_per_second": round(done.get("decode_tps", 0.0), 2), "cache_n": done.get("reused", 0),
+         "cache_source": done.get("source", ""),
+         "ttft_ms": round((job.first_token - job.started) * 1000, 1) if job.first_token else None}
+    vi = done.get("vision") or {}
+    if vi.get("images"):
+        # prompt_ms includes encode_ms; prompt_per_second excludes it
+        t.update({"images": vi.get("images", 0), "image_tokens": vi.get("image_tokens", 0), "images_encoded": vi.get("images_encoded", 0),
+                  "images_cached": vi.get("images_cached", 0), "images_in_reused_prefix": vi.get("images_in_reused_prefix", 0),
+                  "encode_ms": round(vi.get("encode_s", 0.0) * 1000, 1)})
+    return t
 
 
 # ============================================================================= HTTP handler
@@ -518,7 +568,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 raise HTTPError(400, "bad Content-Length")
             if n > MAX_BODY:
-                raise HTTPError(413, "request body too large")
+                raise HTTPError(413, "request body too large (%d bytes; the limit is %d MB)" % (n, MAX_BODY >> 20))
             raw = self.rfile.read(n) if n > 0 else b""
         if not raw.strip():
             raise HTTPError(400, "the request body is empty; expected a JSON object")
@@ -581,7 +631,7 @@ class Handler(BaseHTTPRequestHandler):
                 a = self.app
                 return self.send_json(200, {"object": "list", "data": [{
                     "id": a.cfg["model_name"], "object": "model", "created": int(a.started), "owned_by": "orinfer",
-                    "meta": {"context_length": a.ctx, "loaded": a.engine.state == "ready"}}]})
+                    "meta": {"context_length": a.ctx, "loaded": a.engine.state == "ready", "vision": a.vision}}]})
             if path in ("/status.json", "/v1/status"):
                 return self.send_json(200, self.app.status())
             if path == "/metrics":
@@ -589,6 +639,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/props":
                 a = self.app
                 return self.send_json(200, {"model_alias": a.cfg["model_name"], "model_path": a.cfg.get("model"), "n_ctx": a.ctx,
+                                            "modalities": {"vision": a.vision, "audio": False},
                                             "total_slots": 1, "default_generation_settings": a.cfg["defaults"],
                                             "chat_template": open(a.cfg["chat_template"], encoding="utf-8").read(), "build_info": VERSION})
             if path == "/slots":
@@ -647,7 +698,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_bytes(200, data, ctype or "text/html; charset=utf-8")
 
     # ------------------------------------------------------------------ shared request path
-    def run_job(self, job, ids, sampling, on_token, keepalive=None):
+    def run_job(self, job, ids, sampling, on_token, keepalive=None, segments=None):
         """Queue, then generate. Returns the done event, or None when the client left while queued."""
         app = self.app
         job.client = self.client_address[0]
@@ -657,7 +708,7 @@ class Handler(BaseHTTPRequestHandler):
                 job.reason = "client left while queued"
                 return None
             try:
-                done = app.generate(self, job, ids, sampling, on_token)
+                done = app.generate(self, job, ids, sampling, on_token, segments)
                 if job.status == "running":
                     job.status = "ok"
                 return done
@@ -670,16 +721,24 @@ class Handler(BaseHTTPRequestHandler):
             app.record(job)
 
     def prepare_chat(self, messages, tools, effort):
+        """Renders and tokenizes. Returns (segments or None, ids, image tokens): segments only when there are images
+        (the engine then gets the segments, since the ids hold image keys, not tokens)."""
         app = self.app
         app.require_ready()
+        images = chat.collect_images(messages)
+        if images and not app.vision:
+            raise BadRequest("image input is not available: the engine runs without the vision projector (mmproj)", code="unsupported_content")
         prompt = app.tmpl.render(messages, tools=tools, reasoning_effort=effort)
-        ids = app.tokenize([{"text": prompt}])
-        return prompt, ids
+        if not images:
+            return None, app.tokenize([{"text": prompt}]), 0
+        segs = chat.prompt_segments(prompt, images)
+        ids = app.tokenize(segs)
+        return segs, ids, sum(1 for t in ids if t < 0)
 
     # ------------------------------------------------------------------ /v1/chat/completions
     def chat_completions(self, body):
         app = self.app
-        messages = chat.normalize_openai(body.get("messages"))
+        messages = chat.normalize_openai(body.get("messages"), app.images)
         tools = chat.normalize_tools(body.get("tools"))
         tc = body.get("tool_choice")
         if tc == "none":
@@ -697,8 +756,8 @@ class Handler(BaseHTTPRequestHandler):
         stops = stop_list(body.get("stop"))
         stream = bool(body.get("stream"))
         include_usage = stream and bool((body.get("stream_options") or {}).get("include_usage"))
-        _, ids = self.prepare_chat(messages, tools, effort)
-        app.check_context(len(ids), sampling)
+        segs, ids, nimg = self.prepare_chat(messages, tools, effort)
+        app.check_context(len(ids), sampling, nimg)
         job = Job("chat", stream)
         parser = chat.OutputParser(stops, tools_enabled=bool(tools))
         cid = "chatcmpl-" + job.id
@@ -738,7 +797,7 @@ class Handler(BaseHTTPRequestHandler):
 
             if not self.sse(chunk({"role": "assistant", "content": ""})):
                 return
-            done = self.run_job(job, ids, sampling, on_token, keepalive)
+            done = self.run_job(job, ids, sampling, on_token, keepalive, segs)
             if done is None or self.gone:
                 return
             emit_events(parser.finish())
@@ -760,7 +819,7 @@ class Handler(BaseHTTPRequestHandler):
                     return False
             return True
 
-        done = self.run_job(job, ids, sampling, on_token)
+        done = self.run_job(job, ids, sampling, on_token, segments=segs)
         if done is None or self.gone:
             return
         parser.finish()
@@ -785,6 +844,9 @@ class Handler(BaseHTTPRequestHandler):
         p, g = done.get("prompt_tokens", 0), done.get("gen_tokens", 0)
         u = {"prompt_tokens": p, "completion_tokens": g, "total_tokens": p + g,
              "prompt_tokens_details": {"cached_tokens": done.get("reused", 0)}}
+        vi = done.get("vision") or {}
+        if vi.get("images"):
+            u["prompt_tokens_details"]["image_tokens"] = vi.get("image_tokens", 0)  # included in prompt_tokens
         if parser is not None:
             u["completion_tokens_details"] = {"reasoning_tokens": parser.reasoning_tokens}
         return u
@@ -876,13 +938,13 @@ class Handler(BaseHTTPRequestHandler):
         return chat.parse_effort(self.app.cfg["defaults"].get("reasoning_effort"))
 
     def count_tokens(self, body):
-        msgs, tools = chat.normalize_anthropic(body)
-        _, ids = self.prepare_chat(msgs, tools, self.anthropic_effort(body))
+        msgs, tools = chat.normalize_anthropic(body, self.app.images)
+        _, ids, _ = self.prepare_chat(msgs, tools, self.anthropic_effort(body))
         self.send_json(200, {"input_tokens": len(ids)})
 
     def messages(self, body):
         app = self.app
-        msgs, tools = chat.normalize_anthropic(body)
+        msgs, tools = chat.normalize_anthropic(body, app.images)
         tc = body.get("tool_choice")
         if isinstance(tc, dict) and tc.get("type") == "none":
             tools = None
@@ -891,8 +953,8 @@ class Handler(BaseHTTPRequestHandler):
         sampling = app.sampling(body)
         stops = stop_list(body.get("stop_sequences"), "stop_sequences")
         stream = bool(body.get("stream"))
-        _, ids = self.prepare_chat(msgs, tools, effort)
-        app.check_context(len(ids), sampling)
+        segs, ids, nimg = self.prepare_chat(msgs, tools, effort)
+        app.check_context(len(ids), sampling, nimg)
         job = Job("messages", stream)
         parser = chat.OutputParser(stops, tools_enabled=bool(tools))
         mid = "msg_" + job.id
@@ -917,7 +979,7 @@ class Handler(BaseHTTPRequestHandler):
             def on_token(ev):
                 return not any(e[0] == "stop" for e in parser.feed_event(ev))
 
-            done = self.run_job(job, ids, sampling, on_token)
+            done = self.run_job(job, ids, sampling, on_token, segments=segs)
             if done is None or self.gone:
                 return
             parser.finish()
@@ -982,7 +1044,7 @@ class Handler(BaseHTTPRequestHandler):
                                                        "stop_reason": None, "stop_sequence": None,
                                                        "usage": {"input_tokens": len(ids), "output_tokens": 0}}}, "message_start")
         done = self.run_job(job, ids, sampling, lambda ev: emit_events(parser.feed_event(ev)),
-                            lambda: self.sse({"type": "ping"}, "ping"))
+                            lambda: self.sse({"type": "ping"}, "ping"), segs)
         if done is None or self.gone:
             return
         emit_events(parser.finish())
@@ -1054,6 +1116,16 @@ def load_config(path, overrides):
     for k, v in overrides.items():
         if v is not None:
             cfg[k] = v
+    w = cfg.get("weights")
+    if w:
+        models = cfg.get("models") or {}
+        if w not in models:
+            raise SystemExit("config: weights %r is not one of %s" % (w, ", ".join(sorted(models))))
+        cfg["model"] = models[w]
+    if not cfg.get("model") and not cfg.get("engine_cmd"):
+        raise SystemExit("config: set \"weights\" (a key of \"models\") or \"model\" (a GGUF path)")
+    global MAX_BODY
+    MAX_BODY = int(float(cfg.get("max_body_mb") or 64) * (1 << 20))
     for k in ("log", "engine_log"):
         if cfg.get(k):
             os.makedirs(os.path.dirname(os.path.abspath(cfg[k])), exist_ok=True)
@@ -1077,12 +1149,14 @@ def main():
     ap.add_argument("--host")
     ap.add_argument("--port", type=int)
     ap.add_argument("--api-key")
+    ap.add_argument("--weights", help="key of the config's 'models' map (ud | ad)")
     a = ap.parse_args()
-    cfg = load_config(a.config, {"host": a.host, "port": a.port, "api_key": a.api_key})
+    cfg = load_config(a.config, {"host": a.host, "port": a.port, "api_key": a.api_key, "weights": a.weights})
     app = App(cfg)
     srv = make_server(app, cfg["host"], cfg["port"])
-    app.log("%s: listening on http://%s:%d (model %s, API key %s)" % (VERSION, cfg["host"], cfg["port"], cfg["model_name"],
-                                                                      "required" if cfg.get("api_key") else "off"))
+    app.log("%s: listening on http://%s:%d (model %s, weights %s = %s, API key %s, remote image URLs %s)" % (
+        VERSION, cfg["host"], cfg["port"], cfg["model_name"], cfg.get("weights"), cfg.get("model"),
+        "required" if cfg.get("api_key") else "off", "fetched" if cfg.get("allow_remote_images") else "refused"))
     app.start()
     import signal
 

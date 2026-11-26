@@ -12,9 +12,9 @@ RequiresMountsFor=/data
 Type=simple
 User=orin
 Group=orin
-WorkingDirectory=/data/orinfer-serve
+WorkingDirectory=/data/orinfer-main
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/data/venv/bin/python /data/orinfer-serve/serve/server.py --config /data/orinfer-serve/serve/orinfer.json
+ExecStart=/data/venv/bin/python /data/orinfer-main/serve/server.py --config /data/orinfer-main/serve/orinfer.json
 KillMode=control-group
 TimeoutStopSec=30
 Restart=on-failure

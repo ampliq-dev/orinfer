@@ -102,6 +102,25 @@ details.think .tb { padding: 0 14px 10px; color: var(--muted); font-size: 14px; 
 .send:disabled { opacity: .5; cursor: default; }
 .live { max-width: 820px; margin: 5px auto 0; font-size: 12px; color: var(--muted); min-height: 16px; font-variant-numeric: tabular-nums; }
 
+/* images */
+.attach { border: 1px solid var(--line); background: var(--bg); border-radius: 10px; width: 44px; height: 44px; flex: none; display: flex; align-items: center; justify-content: center; color: var(--muted); padding: 0; }
+.attach:hover { color: var(--text); border-color: var(--accent); }
+.attach svg { width: 20px; height: 20px; }
+.pending { max-width: 820px; margin: 0 auto 8px; display: none; gap: 8px; flex-wrap: wrap; }
+.pending.has { display: flex; }
+.chip { position: relative; width: 84px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); overflow: hidden; font-size: 11px; color: var(--muted); }
+.chip img { display: block; width: 84px; height: 64px; object-fit: cover; }
+.chip span { display: block; padding: 2px 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chip button { position: absolute; top: 3px; right: 3px; width: 20px; height: 20px; border-radius: 50%; border: 0; background: rgba(0,0,0,.6); color: #fff; font-size: 12px; line-height: 20px; padding: 0; }
+.thumbs { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; margin-bottom: 6px; }
+.thumbs img { max-width: 180px; max-height: 140px; border-radius: 8px; border: 1px solid var(--line); cursor: zoom-in; display: block; }
+.msg.user .bubble:empty { display: none; }
+.dropzone { position: fixed; inset: 0; z-index: 30; display: none; align-items: center; justify-content: center; background: rgba(47,111,94,.18); border: 3px dashed var(--accent); font-size: 18px; font-weight: 600; color: var(--text); pointer-events: none; }
+.dropzone.on { display: flex; }
+.lightbox { position: fixed; inset: 0; z-index: 40; background: rgba(0,0,0,.85); display: none; align-items: center; justify-content: center; cursor: zoom-out; }
+.lightbox.on { display: flex; }
+.lightbox img { max-width: 96vw; max-height: 94vh; object-fit: contain; }
+
 /* settings */
 .drawer { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: none; z-index: 20; }
 .drawer.open { display: block; }
@@ -141,14 +160,20 @@ details.think .tb { padding: 0 14px 10px; color: var(--muted); font-size: 14px; 
     </div>
     <div class="scroll" id="scroll"><div class="thread" id="thread"></div></div>
     <div class="composer">
+      <div class="pending" id="pending"></div>
       <div class="row">
-        <textarea id="input" rows="1" placeholder="Message Inkling-2-Mini"></textarea>
+        <button class="attach" id="attachBtn" title="Attach images (or paste / drop them)" aria-label="Attach images"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
+        <input type="file" id="fileInput" accept="image/*" multiple hidden>
+        <textarea id="input" rows="1" placeholder="Message Inkling-2-Mini (paste or drop images)"></textarea>
         <button class="send" id="sendBtn">Send</button>
       </div>
       <div class="live" id="live"></div>
     </div>
   </main>
 </div>
+
+<div class="dropzone" id="dropzone">Drop images to attach</div>
+<div class="lightbox" id="lightbox"><img id="lightboxImg" alt=""></div>
 
 <div class="drawer" id="drawer">
   <div class="sheet">
@@ -194,6 +219,68 @@ function headers() {
   const h = { "Content-Type": "application/json" };
   if (settings.key) h["Authorization"] = "Bearer " + settings.key;
   return h;
+}
+
+// ------------------------------------------------------------------ images
+// Full image data (data: URLs) lives in IndexedDB, keyed by image id; localStorage keeps only a small thumbnail
+// per image (it is too small for photos). The server gets the full data URL with every request of the chat; its
+// engine caches image embeddings by content hash, so re-sending earlier images does not re-encode them.
+const MAX_IMAGE_BYTES = 20e6, IMAGE_CAP_TOKENS = 4096;
+const idb = (() => {
+  let dbp = null;
+  const db = () => dbp || (dbp = new Promise((res, rej) => {
+    const r = indexedDB.open("orinfer", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("images");
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  }));
+  const tx = async (mode, fn) => { const d = await db(); return new Promise((res, rej) => {
+    const t = d.transaction("images", mode); const req = fn(t.objectStore("images"));
+    t.oncomplete = () => res(req.result); t.onerror = () => rej(t.error); }); };
+  return { put: (k, v) => tx("readwrite", (s) => s.put(v, k)).catch(() => {}),
+           get: (k) => tx("readonly", (s) => s.get(k)).catch(() => null),
+           del: (k) => tx("readwrite", (s) => s.delete(k)).catch(() => {}) };
+})();
+const imgMem = new Map();  // id -> data URL (this page session)
+let pending = [];          // images attached to the next message: {id, name, type, size, w, h, thumb, tokens}
+async function imageData(id) { if (imgMem.has(id)) return imgMem.get(id); const d = await idb.get(id); if (d) imgMem.set(id, d); return d || null; }
+const readAsDataURL = (f) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsDataURL(f); });
+const loadImg = (src) => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error("not a readable image")); i.src = src; });
+function estTokens(w, h) { const t = Math.ceil(w / 40) * Math.ceil(h / 40); return Math.min(t, IMAGE_CAP_TOKENS); }
+async function addFiles(files) {
+  for (const f of files) {
+    if (!f || !/^image\//.test(f.type || "")) { $("live").textContent = (f && f.name ? f.name + ": " : "") + "only images can be attached"; continue; }
+    if (f.size > MAX_IMAGE_BYTES) { $("live").textContent = f.name + ": " + (f.size / 1e6).toFixed(1) + " MB is over the 20 MB limit"; continue; }
+    try {
+      const data = await readAsDataURL(f);
+      const im = await loadImg(data);
+      const sc = Math.min(1, 256 / Math.max(im.naturalWidth, im.naturalHeight));
+      const cv = document.createElement("canvas");
+      cv.width = Math.max(1, Math.round(im.naturalWidth * sc)); cv.height = Math.max(1, Math.round(im.naturalHeight * sc));
+      cv.getContext("2d").drawImage(im, 0, 0, cv.width, cv.height);
+      const id = "img-" + uid();
+      imgMem.set(id, data); idb.put(id, data);
+      pending.push({ id, name: f.name || "pasted image", type: f.type, size: f.size, w: im.naturalWidth, h: im.naturalHeight,
+                     thumb: cv.toDataURL("image/jpeg", 0.8), tokens: estTokens(im.naturalWidth, im.naturalHeight) });
+    } catch (e) { $("live").textContent = (f.name || "image") + ": " + e.message; }
+  }
+  renderPending();
+}
+function renderPending() {
+  const box = $("pending");
+  box.innerHTML = "";
+  box.classList.toggle("has", pending.length > 0);
+  pending.forEach((p, i) => {
+    const d = document.createElement("div"); d.className = "chip"; d.title = p.name + " (" + p.w + "x" + p.h + ")";
+    d.innerHTML = '<img alt=""><span></span><button title="Remove">&#10005;</button>';
+    d.querySelector("img").src = p.thumb;
+    d.querySelector("span").textContent = "~" + p.tokens + " tok";
+    d.querySelector("button").onclick = () => { pending.splice(i, 1); renderPending(); };
+    box.appendChild(d);
+  });
+}
+async function showImage(img) {
+  $("lightboxImg").src = (await imageData(img.id)) || img.thumb;
+  $("lightbox").classList.add("on");
 }
 
 // ------------------------------------------------------------------ markdown
@@ -284,6 +371,7 @@ function renderConvs() {
     d.onclick = (e) => {
       if (e.target.classList.contains("x")) {
         if (!confirm("Delete this conversation?")) return;
+        for (const m of c.messages) for (const img of m.images || []) { idb.del(img.id); imgMem.delete(img.id); }
         convs = convs.filter((x) => x.id !== c.id);
         if (activeId === c.id) activeId = convs.length ? convs[0].id : null;
         save(); renderConvs(); renderThread();
@@ -301,6 +389,7 @@ function statsLine(s) {
   if (s.ttft != null) p.push("first token " + (s.ttft / 1000).toFixed(2) + " s");
   if (s.pp) p.push("prefill " + Math.round(s.pp) + " t/s" + (s.prefilled != null ? " (" + s.prefilled + " new" + (s.cached ? ", " + s.cached + " reused" : "") + ")" : ""));
   if (s.tg) p.push("decode " + s.tg.toFixed(1) + " t/s");
+  if (s.images) p.push(s.imageTokens + " image tokens" + (s.encodeMs ? ", encoded in " + Math.round(s.encodeMs) + " ms" : s.imagesEncoded === 0 ? " (cached)" : ""));
   if (s.gen != null) p.push(s.gen + " tokens" + (s.reasoning ? " (" + s.reasoning + " reasoning)" : ""));
   if (s.finish && s.finish !== "stop") p.push("finish: " + s.finish);
   return p.join(" · ");
@@ -341,6 +430,14 @@ function msgNode(m, idx, streaming) {
     if (m.error) { const e = document.createElement("div"); e.className = "err"; e.textContent = m.error; d.appendChild(e); }
     const st = document.createElement("div"); st.className = "stats"; st.textContent = statsLine(m.stats); d.appendChild(st);
   } else {
+    if (m.images && m.images.length) {
+      const th = document.createElement("div"); th.className = "thumbs";
+      for (const img of m.images) {
+        const el = document.createElement("img"); el.src = img.thumb; el.alt = img.name || "image"; el.title = (img.name || "image") + " (" + img.w + "x" + img.h + ")";
+        el.onclick = () => showImage(img); th.appendChild(el);
+      }
+      d.appendChild(th);
+    }
     const b = document.createElement("div"); b.className = "bubble"; b.textContent = m.content; d.appendChild(b);
   }
   return d;
@@ -352,7 +449,7 @@ function renderThread() {
   t.innerHTML = "";
   $("title").textContent = c ? (c.title || "New chat") : "New chat";
   if (!c || !c.messages.length) {
-    t.innerHTML = '<div class="empty"><h2>Inkling-2-Mini</h2><div>26B MoE on the Jetson AGX Orin, served by orinfer.<br>Reasoning appears first, then the answer.</div></div>';
+    t.innerHTML = '<div class="empty"><h2>Inkling-2-Mini</h2><div>26B MoE on the Jetson AGX Orin, served by orinfer.<br>Reasoning appears first, then the answer.<br>Attach images with the clip button, by pasting, or by dropping them here.</div></div>';
     return;
   }
   c.messages.forEach((m, i) => t.appendChild(msgNode(m, i, false)));
@@ -370,11 +467,20 @@ document.addEventListener("click", (e) => {
 });
 
 // ------------------------------------------------------------------ chat
-function apiMessages(c) {
+async function apiMessages(c) {
   const out = [];
   if (settings.system.trim()) out.push({ role: "system", content: settings.system });
   for (const m of c.messages) {
-    if (m.role === "user") out.push({ role: "user", content: m.content });
+    if (m.role === "user" && m.images && m.images.length) {
+      const parts = [];
+      for (const img of m.images) {
+        const url = await imageData(img.id);
+        if (url) parts.push({ type: "image_url", image_url: { url } });
+        else parts.push({ type: "text", text: "[an image that is no longer stored in this browser]" });
+      }
+      if (m.content) parts.push({ type: "text", text: m.content });
+      out.push({ role: "user", content: parts });
+    } else if (m.role === "user") out.push({ role: "user", content: m.content });
     else if (m.role === "assistant" && !m.error) {
       const a = { role: "assistant", content: m.content || "" };
       if (settings.keep && m.reasoning) a.reasoning_content = m.reasoning;
@@ -384,13 +490,15 @@ function apiMessages(c) {
   return out;
 }
 
-async function send(text) {
+async function send(text, images) {
   if (busy) return;
   let c = active();
   if (!c) { c = { id: uid(), title: "", created: Date.now(), updated: Date.now(), messages: [] }; convs.push(c); activeId = c.id; }
   if (text !== null) {
-    c.messages.push({ role: "user", content: text });
-    if (!c.title) c.title = text.replace(/\s+/g, " ").slice(0, 60);
+    const um = { role: "user", content: text };
+    if (images && images.length) um.images = images;
+    c.messages.push(um);
+    if (!c.title) c.title = text.trim() ? text.replace(/\s+/g, " ").slice(0, 60) : "Image";
   }
   c.updated = Date.now();
   save(); renderConvs(); renderThread();
@@ -400,7 +508,7 @@ async function send(text) {
   scrollDown(true);
   const det = node.querySelector("details.think"), tb = det.querySelector(".tb"), sum = det.querySelector("summary");
   const bubble = node.querySelector(".bubble"), statsEl = node.querySelector(".stats");
-  const body = { model: "inkling-2-mini", messages: apiMessages(c), stream: true, stream_options: { include_usage: true },
+  const body = { model: "inkling-2-mini", messages: await apiMessages(c), stream: true, stream_options: { include_usage: true },
     temperature: +settings.temp, top_p: +settings.topp, top_k: +settings.topk, max_tokens: +settings.max };
   if (settings.effort) body.reasoning_effort = settings.effort;
   const controller = new AbortController();
@@ -473,7 +581,9 @@ async function send(text) {
   }
   m.stats = { ttft: first ? first - t0 : null, gen: usage ? usage.completion_tokens : ntok, reasoning: usage && usage.completion_tokens_details ? usage.completion_tokens_details.reasoning_tokens : nreason,
     pp: final ? final.prompt_per_second : null, tg: final ? final.predicted_per_second : (first && ntok > 1 ? (ntok - 1) / ((performance.now() - first) / 1000) : null),
-    prefilled: final ? final.prompt_n : null, cached: final ? final.cache_n : null, finish: m.finish };
+    prefilled: final ? final.prompt_n : null, cached: final ? final.cache_n : null, finish: m.finish,
+    images: final ? final.images || 0 : 0, imageTokens: final ? final.image_tokens : 0, encodeMs: final ? final.encode_ms : 0,
+    imagesEncoded: final ? final.images_encoded : null };
   if (final && final.ttft_ms != null) m.stats.serverTtft = final.ttft_ms;
   $("live").textContent = statsLine(m.stats);
   const conv = convs.find((x) => x.id === c.id);
@@ -493,8 +603,9 @@ function editFrom(idx) {
   const c = active();
   if (!c || busy) return;
   const text = c.messages[idx].content;
+  pending = (c.messages[idx].images || []).slice();
   c.messages = c.messages.slice(0, idx);
-  save(); renderThread();
+  save(); renderThread(); renderPending();
   $("input").value = text; autosize(); $("input").focus();
 }
 
@@ -506,10 +617,28 @@ function setBusy(b) {
 $("sendBtn").onclick = () => {
   if (busy) { busy.controller.abort(); return; }
   const text = $("input").value;
-  if (!text.trim()) return;
+  if (!text.trim() && !pending.length) return;
+  const images = pending; pending = []; renderPending();
   $("input").value = ""; autosize();
-  send(text);
+  send(text, images);
 };
+$("attachBtn").onclick = () => $("fileInput").click();
+$("fileInput").onchange = (e) => { addFiles([...e.target.files]); e.target.value = ""; };
+document.addEventListener("paste", (e) => {
+  const files = [...(e.clipboardData ? e.clipboardData.items : [])].filter((it) => it.kind === "file" && /^image\//.test(it.type)).map((it) => it.getAsFile());
+  if (files.length) { e.preventDefault(); addFiles(files); }
+});
+let dragDepth = 0;
+const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+window.addEventListener("dragenter", (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth++; $("dropzone").classList.add("on"); });
+window.addEventListener("dragover", (e) => { if (hasFiles(e)) e.preventDefault(); });
+window.addEventListener("dragleave", (e) => { if (!hasFiles(e)) return; if (--dragDepth <= 0) { dragDepth = 0; $("dropzone").classList.remove("on"); } });
+window.addEventListener("drop", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault(); dragDepth = 0; $("dropzone").classList.remove("on");
+  addFiles([...e.dataTransfer.files]);
+});
+$("lightbox").onclick = () => $("lightbox").classList.remove("on");
 const touch = matchMedia("(pointer: coarse)").matches;
 $("input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !touch && !e.isComposing) { e.preventDefault(); $("sendBtn").click(); }
@@ -521,7 +650,7 @@ function autosize() {
   t.style.overflowY = t.scrollHeight > max ? "auto" : "hidden";
 }
 $("input").addEventListener("input", autosize);
-$("newBtn").onclick = () => { if (busy) return; activeId = null; save(); renderConvs(); renderThread(); $("side").classList.remove("open"); $("input").focus(); };
+$("newBtn").onclick = () => { if (busy) return; activeId = null; pending = []; renderPending(); save(); renderConvs(); renderThread(); $("side").classList.remove("open"); $("input").focus(); };
 $("menuBtn").onclick = () => $("side").classList.toggle("open");
 $("scroll").addEventListener("click", () => $("side").classList.remove("open"));
 $("exportBtn").onclick = () => {

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Show the orinfer service state, health, queue, last request speeds and memory.
 PORT=${ORINFER_PORT:-8080}
-CONF=/data/orinfer-serve/serve/orinfer.json
+CONF=/data/orinfer-main/serve/orinfer.json
 printf "service: %s, autostart at boot: %s\n" "$(systemctl is-active orinfer 2>/dev/null)" "$(systemctl is-enabled orinfer 2>/dev/null)"
 H=$(curl -s -m 3 "http://127.0.0.1:$PORT/health") && echo "health:  $H" || echo "health:  no answer on port $PORT"
 KEY=$(python3 -c "import json;print(json.load(open('$CONF')).get('api_key') or '')" 2>/dev/null)
@@ -12,6 +12,11 @@ import json, sys
 s = json.load(sys.stdin)
 e, c, l, m = s["engine"], s["current"], s["last"], s["memory"]
 print("engine:  %s, pid %s, ctx %s, load %.1f s, restarts %d" % (e["state"], e["pid"], e["ctx"], e["load_s"] or 0, e["restarts"]))
+v = s.get("vision") or {}
+ic = v.get("image_cache") or {}
+print("model:   weights %s = %s" % (s.get("weights"), s.get("model_path")))
+print("vision:  %s, image cache %s of %s MiB, %s entries, %s hits, %s encodes" % ("on" if v.get("enabled") else "off",
+      round(ic.get("mib", 0)), round(ic.get("cap_mib", 0)), ic.get("entries", 0), ic.get("hits", 0), ic.get("encodes", 0)))
 print("queue:   %d waiting; now: %s" % (s["queue_length"], "%s %s, %d tokens" % (c["endpoint"], c["id"], c["gen_tokens"]) if c else "idle"))
 if l:
     print("last:    prefill %.0f t/s, decode %.1f t/s, first token %s ms, prompt %d (reused %d), generated %d" % (

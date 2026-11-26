@@ -12,9 +12,16 @@ The reply is chosen from the last user message:
   [[stop]]   content "alpha beta STOP gamma delta"
   [[crash]]  the process exits mid-generation
   otherwise  reasoning "Thinking about: <text>" then content "Echo: <text>"
+Images: {"image": {"data": BASE64, "sha256": HEX}} segments take ceil(w/40) * ceil(h/40) positions (capped at 4096)
+for PNGs (size from the IHDR chunk), 64 for JPEGs; anything else is "cannot decode image". An embedding cache is
+simulated (same keys, reported like the real engine's "vision" stats).
 """
 import argparse
+import base64
+import binascii
+import hashlib
 import json
+import struct
 import queue
 import re
 import sys
@@ -76,8 +83,31 @@ class Mock:
         self.prompt_ckpts = []
         self.cancelled = set()
         self.served = 0
+        self.iids = {}          # image key -> iid
+        self.emb_cache = set()  # keys with "embeddings"
+        self.encodes = 0
 
-    def build(self, req):
+    def image(self, seg):
+        im = seg["image"]
+        data = im.get("data") if isinstance(im, dict) else im
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except (binascii.Error, ValueError, TypeError):
+            return None, "image data is not valid base64"
+        if raw[:8] == b"\x89PNG\r\n\x1a\n" and len(raw) >= 24:
+            w, h = struct.unpack(">II", raw[16:24])
+            if w * h > 50e6:
+                return None, "image too large: %d x %d px (%.1f megapixels); the limit is 50 megapixels" % (w, h, w * h / 1e6)
+            rows = min(-(-w // 40) * -(-h // 40), 4096)
+        elif raw[:3] == b"\xff\xd8\xff":
+            rows = 64
+        else:
+            return None, "cannot decode image: unknown image type"
+        key = (im.get("sha256") if isinstance(im, dict) else None) or hashlib.sha256(raw).hexdigest()
+        iid = self.iids.setdefault(key, len(self.iids))
+        return (key, [-1 - (iid * 8192 + r) for r in range(rows)]), None
+
+    def build(self, req, spans=None):
         ids = []
         if "input" not in req:
             return self.v.tok(req.get("text", "")), None
@@ -87,7 +117,12 @@ class Mock:
             elif "text" in seg:
                 ids += self.v.tok(seg["text"])
             elif "image" in seg:
-                return None, "image segments are not supported by this engine build"
+                r, err = self.image(seg)
+                if err:
+                    return None, err
+                if spans is not None:
+                    spans.append((len(ids), len(r[1]), r[0]))
+                ids += r[1]
             else:
                 return None, "unknown input segment"
         return ids, None
@@ -110,12 +145,14 @@ class Mock:
                     self.cancelled.add(r.get("id"))
             elif op == "tokenize":
                 ids, err = self.build(r)
-                emit({"ev": "tokens", "rid": rid, "ids": ids} if err is None else {"ev": "error", "rid": rid, "code": "bad_request", "msg": err})
+                emit({"ev": "tokens", "rid": rid, "ids": ids, "image_tokens": sum(1 for t in ids if t < 0)} if err is None
+                     else {"ev": "error", "rid": rid, "code": "bad_request", "msg": err})
             elif op == "detokenize":
                 emit({"ev": "text", "rid": rid, "text": self.v.detok(r.get("ids") or [])})
             elif op == "status":
                 emit({"ev": "status", "rid": rid, "busy": self.cur is not None, "current": self.cur or "", "pos": len(self.kv),
-                      "ctx": self.a.ctx, "queued": self.q.qsize(), "served": self.served, "gpu_free_mib": 0, "gpu_total_mib": 0})
+                      "ctx": self.a.ctx, "queued": self.q.qsize(), "served": self.served, "gpu_free_mib": 0, "gpu_total_mib": 0,
+                      "vision": True, "image_cache": {"entries": len(self.emb_cache), "encodes": self.encodes}})
             else:
                 self.q.put(r)
         self.cancel.set()
@@ -148,7 +185,8 @@ class Mock:
             return
         self.cur = gid
         self.cancel.clear()
-        ids, err = self.build(r)
+        spans = []
+        ids, err = self.build(r, spans)
         try:
             if err:
                 emit({"ev": "error", "id": gid, "code": "bad_request", "msg": err})
@@ -168,12 +206,25 @@ class Mock:
                 for c in self.prompt_ckpts:
                     if reuse < len(c) <= n and ids[:len(c)] == c:
                         reuse, src = len(c), "prompt_ckpt"
+            enc = hit = inpre = 0
+            for pos, rows, key in spans:
+                if pos + rows <= reuse:
+                    inpre += 1
+                elif key in self.emb_cache:
+                    hit += 1
+                else:
+                    enc += 1
+                    self.encodes += 1
+                    self.emb_cache.add(key)
+            vision = {"images": len(spans), "image_tokens": sum(s[1] for s in spans), "images_encoded": enc, "images_cached": hit,
+                      "images_in_reused_prefix": inpre, "encode_s": 0.001 * enc}
             self.kv = list(ids)
             if r.get("checkpoint", True):
                 self.prompt_ckpts = (self.prompt_ckpts + [list(ids)])[-4:]
             time.sleep(self.a.prefill_delay)
             pf = time.time() - t0
-            emit({"ev": "prefill", "id": gid, "prompt_tokens": n, "reused": reuse, "source": src, "swa_restored": False, "prefill_s": pf})
+            emit({"ev": "prefill", "id": gid, "prompt_tokens": n, "reused": reuse, "source": src, "swa_restored": False, "prefill_s": pf,
+                  "vision": vision})
             text = self.v.detok(ids)
             delay = 0.03 if "[[slow]]" in text.split("<|message_user|>")[-1] else self.a.token_delay
             out = self.v.tok(self.script(text)) + [EOG]
@@ -204,7 +255,7 @@ class Mock:
             dec = time.time() - t1
             emit({"ev": "done", "id": gid, "reason": reason, "prompt_tokens": n, "reused": reuse, "source": src, "prefilled": n - reuse,
                   "gen_tokens": ng, "last": -1, "prefill_s": pf, "decode_s": dec, "prefill_tps": (n - reuse) / max(pf, 1e-9),
-                  "decode_tps": ng / max(dec, 1e-9), "pos": len(self.kv), "seed": r.get("seed", 0)})
+                  "decode_tps": ng / max(dec, 1e-9), "pos": len(self.kv), "seed": r.get("seed", 0), "vision": vision})
         finally:
             self.cur = None
             self.served += 1
@@ -212,7 +263,7 @@ class Mock:
     def run(self):
         time.sleep(self.a.load_delay)
         emit({"ev": "ready", "model": "mock", "ctx": self.a.ctx, "vocab": 200058, "load_s": self.a.load_delay, "eog": [EOG], "pid": 0,
-              "prefill_chunk": 2048})
+              "prefill_chunk": 2048, "vision": True, "image_max_tokens": 4096})
         threading.Thread(target=self.reader, daemon=True).start()
         while True:
             r = self.q.get()

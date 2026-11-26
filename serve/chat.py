@@ -4,6 +4,9 @@
   checkpoint), rendered with jinja2 the way llama.cpp's own template engine renders it
   (checked token for token by tests/check_template.py against llama.cpp).
 - normalize_openai() / normalize_anthropic(): API messages -> template messages, with clear errors.
+- ImageLoader / prompt_segments(): image content parts (data: URLs, Anthropic base64 sources) -> engine input
+  segments. The template renders each image part as <|content_image|><|unused_200054|><|end_message|>; the
+  placeholder token is replaced by the image's embedding rows in the engine (as llama-server does with --mmproj).
 - OutputParser: the generated token stream -> reasoning, content and tool calls.
 
 The model's turn is a list of blocks, each closed by <|end_message|>:
@@ -12,7 +15,13 @@ The model's turn is a list of blocks, each closed by <|end_message|>:
     <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>
 and ends with <|content_model_end_sampling|> (the EOG token). The generation prompt is <|message_model|>.
 """
+import base64
+import binascii
+import hashlib
 import json
+import re
+import urllib.parse
+import urllib.request
 import uuid
 
 import jinja2
@@ -106,18 +115,160 @@ def parse_effort(v):
     raise BadRequest("reasoning_effort must be one of %s or a number in [0, 0.99]" % ", ".join(EFFORT_NAMES), param="reasoning_effort")
 
 
-def _image_error():
-    return BadRequest("image input is not supported yet: the orinfer engine has no vision path in this build", code="unsupported_content")
+# ----------------------------------------------------------------------------- images
+
+IMAGE_PLACEHOLDER = "<|unused_200054|>"  # what the template renders for an image part
+_B64_RE = re.compile(r"^[A-Za-z0-9+/]*={0,2}$")
+_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]*={0,2}$")
 
 
-def _text_parts(content, where):
-    """Content (string or list of parts) -> string or list of {"type":"text","text":...}; images rejected."""
+class ImageRef:
+    """One image of a request: validated base64 text, its SHA-256, and an optional per-image token cap."""
+
+    def __init__(self, b64, raw, media_type=None, max_tokens=0):
+        self.b64 = b64
+        self.nbytes = len(raw)
+        self.sha256 = hashlib.sha256(raw).hexdigest()
+        self.media_type = media_type
+        self.max_tokens = max_tokens
+
+    def segment(self):
+        im = {"data": self.b64, "sha256": self.sha256}
+        if self.max_tokens:
+            im["max_tokens"] = self.max_tokens
+        return {"image": im}
+
+
+class ImageLoader:
+    """Turns API image references into ImageRefs. Remote http(s) URLs are refused unless allow_remote."""
+
+    def __init__(self, allow_remote=False, max_bytes=20 << 20, low_detail_tokens=256, remote_timeout=15):
+        self.allow_remote = allow_remote
+        self.max_bytes = max_bytes
+        self.low_detail_tokens = low_detail_tokens
+        self.remote_timeout = remote_timeout
+
+    def _check_size(self, n, where):
+        if n == 0:
+            raise BadRequest("%s: the image is empty" % where, code="invalid_image")
+        if n > self.max_bytes:
+            raise BadRequest("%s: the image is %.1f MB; the limit is %.0f MB" % (where, n / 1e6, self.max_bytes / 1e6), code="image_too_large")
+
+    def from_base64(self, data, where, media_type=None, max_tokens=0):
+        if not isinstance(data, str):
+            raise BadRequest("%s: image data must be a base64 string" % where, code="invalid_image")
+        b64 = "".join(data.split())
+        if len(b64) * 3 // 4 > self.max_bytes + 3:
+            self._check_size(len(b64) * 3 // 4, where)
+        try:
+            if _B64_RE.match(b64):
+                raw = base64.b64decode(b64 + "=" * (-len(b64) % 4), validate=True)
+            elif _B64URL_RE.match(b64):
+                raw = base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4))
+            else:
+                raise ValueError("bad character")
+        except (binascii.Error, ValueError):
+            raise BadRequest("%s: the image data is not valid base64" % where, code="invalid_image")
+        self._check_size(len(raw), where)
+        if media_type and not str(media_type).lower().startswith("image/"):
+            raise BadRequest("%s: media type %r is not an image" % (where, media_type), code="invalid_image")
+        return ImageRef(b64, raw, media_type, max_tokens)
+
+    def from_url(self, url, where, detail=None):
+        if not isinstance(url, str) or not url:
+            raise BadRequest("%s: image_url needs a 'url' string" % where, code="invalid_image")
+        max_tokens = self.low_detail_tokens if detail == "low" else 0
+        if url.startswith("data:"):
+            head, sep, data = url[5:].partition(",")
+            if not sep:
+                raise BadRequest("%s: malformed data: URL (no comma)" % where, code="invalid_image")
+            params = head.split(";")
+            media = params[0] or None
+            if "base64" in [p.strip().lower() for p in params[1:]]:
+                return self.from_base64(data, where, media, max_tokens)
+            raw = urllib.parse.unquote_to_bytes(data)
+            self._check_size(len(raw), where)
+            return ImageRef(base64.b64encode(raw).decode("ascii"), raw, media, max_tokens)
+        scheme = url.split(":", 1)[0].lower() if ":" in url else ""
+        if scheme in ("http", "https"):
+            if not self.allow_remote:
+                raise BadRequest("%s: this server does not fetch remote image URLs; send the image inline as a data: URL with base64 "
+                                 "content (data:image/png;base64,...). The operator can enable fetching with "
+                                 "\"allow_remote_images\": true in serve/orinfer.json." % where, code="remote_image_url_disabled")
+            return self._fetch(url, where, max_tokens)
+        raise BadRequest("%s: unsupported image URL scheme %r (use a data: URL with base64 content)" % (where, scheme or url[:16]),
+                         code="invalid_image")
+
+    def _fetch(self, url, where, max_tokens):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "orinfer-serve"})
+            with urllib.request.urlopen(req, timeout=self.remote_timeout) as r:
+                raw = r.read(self.max_bytes + 1)
+                media = r.headers.get_content_type()
+        except Exception as e:  # noqa: BLE001 -- any fetch failure is the client's problem
+            raise BadRequest("%s: could not fetch the image URL: %s" % (where, e), code="invalid_image")
+        self._check_size(len(raw), where)
+        return ImageRef(base64.b64encode(raw).decode("ascii"), raw, media, max_tokens)
+
+    def from_anthropic(self, source, where):
+        if not isinstance(source, dict):
+            raise BadRequest("%s: image block needs a 'source' object" % where, code="invalid_image")
+        st = source.get("type")
+        if st == "base64":
+            return self.from_base64(source.get("data"), where, source.get("media_type"))
+        if st == "url":
+            return self.from_url(source.get("url"), where)
+        raise BadRequest("%s: image source type %r is not supported (use 'base64')" % (where, st), code="invalid_image")
+
+
+def _image_part(part, where, loader):
+    if loader is None:
+        raise BadRequest("image input is disabled on this server", code="unsupported_content")
+    t = part.get("type")
+    if t == "image" and isinstance(part.get("source"), dict):
+        ref = loader.from_anthropic(part["source"], where)
+    else:
+        iu = part.get("image_url", part.get("url"))
+        detail = part.get("detail")
+        if isinstance(iu, dict):
+            detail = iu.get("detail", detail)
+            iu = iu.get("url")
+        ref = loader.from_url(iu, where, detail)
+    return {"type": "image", "image": ref}
+
+
+def collect_images(messages):
+    """The ImageRefs of template messages, in the order the template renders them."""
+    out = []
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, list):
+            out += [p["image"] for p in c if isinstance(p, dict) and p.get("type") == "image" and "image" in p]
+    return out
+
+
+def prompt_segments(prompt, images):
+    """A rendered prompt with image placeholders -> engine input segments [{"text"}, {"image"}, ...]."""
+    pieces = prompt.split(IMAGE_PLACEHOLDER)
+    if len(pieces) - 1 != len(images):
+        raise BadRequest("the message text contains the reserved image placeholder %s" % IMAGE_PLACEHOLDER)
+    segs = []
+    for i, txt in enumerate(pieces):
+        if txt:
+            segs.append({"text": txt})
+        if i < len(images):
+            segs.append(images[i].segment())
+    return segs
+
+
+def _text_parts(content, where, loader=None):
+    """Content (string or list of parts) -> string or list of parts ({"type":"text"} / {"type":"image"})."""
     if content is None or isinstance(content, str):
         return content
     if not isinstance(content, list):
         raise BadRequest("%s: content must be a string or an array of content parts" % where)
     out = []
-    for part in content:
+    for j, part in enumerate(content):
         if isinstance(part, str):
             out.append({"type": "text", "text": part})
             continue
@@ -130,14 +281,14 @@ def _text_parts(content, where):
                 raise BadRequest("%s: text part must have a string 'text'" % where)
             out.append({"type": "text", "text": txt})
         elif t in ("image", "image_url", "input_image"):
-            raise _image_error()
+            out.append(_image_part(part, "%s.content[%d]" % (where, j), loader))
         elif t in ("input_audio", "audio", "audio_url"):
             raise BadRequest("audio input is not supported", code="unsupported_content")
         else:
             raise BadRequest("%s: unsupported content part type %r" % (where, t))
     # one text part is the same as a plain string; several stay separate parts (the template renders one
     # block per part, as llama.cpp does)
-    if len(out) == 1:
+    if len(out) == 1 and out[0]["type"] == "text":
         return out[0]["text"]
     return out if out else ""
 
@@ -178,8 +329,8 @@ def normalize_tools(tools):
     return out or None
 
 
-def normalize_openai(messages):
-    """OpenAI chat messages -> template messages."""
+def normalize_openai(messages, loader=None):
+    """OpenAI chat messages -> template messages (image parts carry an ImageRef under "image")."""
     if not isinstance(messages, list) or not messages:
         raise BadRequest("'messages' must be a non-empty array", param="messages")
     out = []
@@ -193,7 +344,7 @@ def normalize_openai(messages):
         if role not in ("system", "user", "assistant", "tool"):
             raise BadRequest("%s: unknown role %r" % (where, role), param="messages")
         msg = {"role": role}
-        content = _text_parts(m.get("content"), where)
+        content = _text_parts(m.get("content"), where, loader)
         msg["content"] = content if content is not None else ""
         if role == "assistant":
             rc = m.get("reasoning_content", m.get("reasoning"))
@@ -224,7 +375,20 @@ def normalize_openai(messages):
     return out
 
 
-def normalize_anthropic(body):
+def _join_parts(parts):
+    """Anthropic user blocks -> a string (text only: blocks joined by blank lines, as before) or a part list."""
+    if not any(p["type"] == "image" for p in parts):
+        return "\n\n".join(p["text"] for p in parts)
+    out = []
+    for p in parts:
+        if p["type"] == "text" and out and out[-1]["type"] == "text":
+            out[-1] = {"type": "text", "text": out[-1]["text"] + "\n\n" + p["text"]}
+        else:
+            out.append(p)
+    return out
+
+
+def normalize_anthropic(body, loader=None):
     """Anthropic /v1/messages body -> (template messages, tools)."""
     msgs = []
     system = body.get("system")
@@ -248,35 +412,38 @@ def normalize_anthropic(body):
         if not isinstance(content, list):
             raise BadRequest("%s: content must be a string or an array of blocks" % where)
         if m["role"] == "user":
-            texts = []
-            for b in content:
+            parts = []
+            for j, b in enumerate(content):
                 if not isinstance(b, dict):
                     raise BadRequest("%s: content blocks must be objects" % where)
                 t = b.get("type")
+                bw = "%s.content[%d]" % (where, j)
                 if t == "text":
-                    texts.append(b.get("text", ""))
+                    parts.append({"type": "text", "text": b.get("text", "")})
+                elif t == "image":
+                    parts.append(_image_part(b, bw, loader))
                 elif t == "tool_result":
-                    if texts:
-                        msgs.append({"role": "user", "content": "\n\n".join(texts)})
-                        texts = []
+                    if parts:
+                        msgs.append({"role": "user", "content": _join_parts(parts)})
+                        parts = []
                     rc = b.get("content", "")
                     if isinstance(rc, list):
-                        parts = []
-                        for x in rc:
+                        tparts = []
+                        for k, x in enumerate(rc):
                             if isinstance(x, dict) and x.get("type") == "image":
-                                raise _image_error()
-                            if isinstance(x, dict) and x.get("type") == "text":
-                                parts.append(x.get("text", ""))
-                        rc = "\n\n".join(parts)
+                                tparts.append(_image_part(x, "%s.content[%d]" % (bw, k), loader))
+                            elif isinstance(x, dict) and x.get("type") == "text":
+                                tparts.append({"type": "text", "text": x.get("text", "")})
+                        rc = _join_parts(tparts)
                     if b.get("is_error"):
-                        rc = "Error: " + str(rc)
-                    msgs.append({"role": "tool", "tool_call_id": str(b.get("tool_use_id", "")), "content": str(rc)})
-                elif t in ("image", "document"):
-                    raise _image_error() if t == "image" else BadRequest("document blocks are not supported", code="unsupported_content")
+                        rc = ("Error: " + rc) if isinstance(rc, str) else [{"type": "text", "text": "Error:"}] + rc
+                    msgs.append({"role": "tool", "tool_call_id": str(b.get("tool_use_id", "")), "content": rc if isinstance(rc, list) else str(rc)})
+                elif t == "document":
+                    raise BadRequest("document blocks are not supported", code="unsupported_content")
                 else:
                     raise BadRequest("%s: unsupported block type %r" % (where, t))
-            if texts:
-                msgs.append({"role": "user", "content": "\n\n".join(texts)})
+            if parts:
+                msgs.append({"role": "user", "content": _join_parts(parts)})
         else:
             a = {"role": "assistant", "content": ""}
             texts, calls = [], []

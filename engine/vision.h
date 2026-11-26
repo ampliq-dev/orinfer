@@ -46,6 +46,12 @@ bool encode_bytes(const uint8_t* data, size_t n, Image& out, std::string* err = 
 // Image tokens an image of w x h pixels would take (no decode, no encode), with the same policy.
 int tokens_for_size(int w, int h, int max_tokens = 0);
 
+// Image size from the file header only (stb_image's info call: no pixel decode). Thread-safe.
+bool probe_bytes(const uint8_t* data, size_t n, int& w, int& h, std::string* err = nullptr);
+
+// The effective process-wide token cap (after init).
+int token_cap();
+
 // One part of a user message: text, or an image (image != nullptr).
 struct Part {
     std::string text;

@@ -81,6 +81,9 @@ def main():
     ap.add_argument("--weights", default="ud")
     ap.add_argument("--part", default="eval", choices=["eval", "ttft", "depth"])
     ap.add_argument("--depths", default="2048,4096,8192,16384,30000")
+    ap.add_argument("--tasks", default="summary", help="depth part: summary (copies from the document: drafts work) and/or poem "
+                    "(unrelated prose: drafts mostly fail)")
+    ap.add_argument("--samples", default="greedy", help="depth part: greedy and/or t1 (temperature 1, top-k 0, seeds 1-3)")
     a = ap.parse_args()
     scr = os.path.join(ROOT, ".scratch")
     os.makedirs(scr, exist_ok=True)
@@ -99,6 +102,8 @@ def main():
         out["load_s_engine"] = app.engine.ready_info.get("load_s")
         out["load_s_wall"] = round(time.time() - t0, 1)
         out["speculation"] = app.engine.ready_info.get("speculation")
+        out["load_mib"] = app.engine.ready_info.get("load_mib")
+        out["spec_mib"] = app.engine.ready_info.get("spec_mib")
         stream({"messages": [{"role": "user", "content": "Warm-up: say OK."}], "max_tokens": 32, "temperature": 0, "reasoning_effort": "low"})
         if a.part == "eval":
             res = {}
@@ -145,14 +150,22 @@ def main():
                     else:
                         hi = mid
                 text = doc[:lo]
-                for task, ask in (("summary", "Summarize the document above in detail."), ):
-                    msgs = [{"role": "user", "content": text + "\n\n" + ask}]
-                    r_off = stream({"messages": msgs, "max_tokens": 256, "temperature": 0, "reasoning_effort": 0.0, "speculation": "off"})
-                    r_auto = stream({"messages": msgs, "max_tokens": 256, "temperature": 0, "reasoning_effort": 0.0, "speculation": "auto"})
-                    key = "%d %s" % (d, task)
-                    res[key] = {"prompt_tokens": r_off["usage"]["prompt_tokens"], "off": row(r_off), "auto": row(r_auto),
-                                "speedup": round(r_auto["timings"]["predicted_per_second"] / r_off["timings"]["predicted_per_second"], 4)}
-                    print(key, json.dumps(res[key]), flush=True)
+                asks = {"summary": "Summarize the document above in detail.",
+                        "poem": "Ignore the document above. Write an original, whimsical poem about a lighthouse keeper and a seagull."}
+                for task in a.tasks.split(","):
+                    msgs = [{"role": "user", "content": text + "\n\n" + asks[task]}]
+                    for smp in a.samples.split(","):
+                        kws = [dict(temperature=0)] if smp == "greedy" else [dict(temperature=1.0, top_k=0, top_p=1.0, seed=sd) for sd in (1, 2, 3)]
+                        offs, autos = [], []
+                        for kw in kws:  # off first (cold prefill or the previous request's checkpoint), then auto from the checkpoint
+                            offs.append(stream(dict(kw, messages=msgs, max_tokens=256, reasoning_effort=0.0, speculation="off")))
+                            autos.append(stream(dict(kw, messages=msgs, max_tokens=256, reasoning_effort=0.0, speculation="auto")))
+                        key = "%d %s %s" % (d, task, smp)
+                        to = statistics.mean(r["timings"]["predicted_per_second"] for r in offs)
+                        ta = statistics.mean(r["timings"]["predicted_per_second"] for r in autos)
+                        res[key] = {"prompt_tokens": offs[0]["usage"]["prompt_tokens"], "off": [row(r) for r in offs], "auto": [row(r) for r in autos],
+                                    "off_tok_s": round(to, 2), "auto_tok_s": round(ta, 2), "speedup": round(ta / to, 4)}
+                        print(key, "off %.2f auto %.2f speedup %.4f" % (to, ta, ta / to), json.dumps([row(r) for r in autos]), flush=True)
             out["depth"] = res
     finally:
         app.shutdown()

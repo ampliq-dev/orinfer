@@ -598,8 +598,8 @@ struct SpecCfg {
 // `orinfer M scal` under gpu-run bench, MAXN + jetson_clocks), so that the gate's decisions are a function of the
 // token history, the drafter's confidences and the acceptance outcomes only: two runs (or two server starts) with the
 // same seed give the same text. Unknown files use the costs `calibrate()` measures (fixed for the process).
-constexpr int CM_ND = 7;
-constexpr int CM_DEPTH[CM_ND] = {0, 256, 512, 1024, 2048, 4096, 8192};
+constexpr int CM_ND = 9;
+constexpr int CM_DEPTH[CM_ND] = {0, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768};
 struct CostModel {
     const char* file;   // basename of the weights file
     double plain[CM_ND], draft[CM_ND];

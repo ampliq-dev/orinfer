@@ -78,7 +78,8 @@ def chat(messages, mode, **kw):
 
 def msg(b):
     m = b["choices"][0]["message"]
-    return (m.get("reasoning_content") or "", m.get("content") or "", json.dumps(m.get("tool_calls")), b["choices"][0]["finish_reason"],
+    calls = [(c["function"]["name"], c["function"]["arguments"]) for c in m.get("tool_calls") or []]  # ids are random
+    return (m.get("reasoning_content") or "", m.get("content") or "", json.dumps(calls), b["choices"][0]["finish_reason"],
             b["usage"]["completion_tokens"], b["usage"]["prompt_tokens"])
 
 

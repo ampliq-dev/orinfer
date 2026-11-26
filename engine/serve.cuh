@@ -580,14 +580,16 @@ struct Server {
             if ((sp.emb = g_imgs.get(sp.key))) { ++n_hit; continue; }
             if (sp.bytes.empty() && !b64_decode(*sp.b64, sp.bytes)) { err = "image data is not valid base64"; break; }
             vis::Image im;
+            const auto te0 = std::chrono::steady_clock::now();
             if (!vis::encode_bytes(sp.bytes.data(), sp.bytes.size(), im, &err, sp.cap)) break;
+            const double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - te0).count();  // decode + resize + tower
             if (im.rows != sp.rows) { err = "image layout mismatch (" + std::to_string(im.rows) + " vs " + std::to_string(sp.rows) + " rows)"; break; }
-            fprintf(stderr, "serve: image %dx%d px -> %dx%d grid = %d tokens, encode %.0f ms\n", im.src_w, im.src_h, im.grid_x, im.grid_y,
-                    im.rows, im.encode_ms);
-            enc_s += im.encode_ms / 1000.0;
+            fprintf(stderr, "serve: image %dx%d px -> %dx%d grid = %d tokens, tower %.0f ms, decode+resize+tower %.0f ms\n", im.src_w, im.src_h,
+                    im.grid_x, im.grid_y, im.rows, im.encode_ms, wall_s * 1000);
+            enc_s += wall_s;
             ++n_enc;
             sp.emb = std::make_shared<const std::vector<float>>(std::move(im.emb));
-            g_imgs.put(sp.key, sp.emb, im.encode_ms / 1000.0);
+            g_imgs.put(sp.key, sp.emb, wall_s);
             sp.bytes.clear(); sp.bytes.shrink_to_fit();
         }
         if (!err.empty()) {

@@ -170,7 +170,7 @@ Anthropic SDKs use `base_url="http://192.168.0.84:8080"`; the SDK appends `/v1/m
     - `usage.prompt_tokens` includes image tokens; `usage.prompt_tokens_details.image_tokens` gives them separately;
     - `timings` adds `images`, `image_tokens`, `images_encoded`, `images_cached`, `images_in_reused_prefix` and
       `encode_ms`;
-    - `prompt_ms` includes the encode time; `prompt_per_second` excludes it.
+    - `prompt_ms` includes the encode time (wall: decode + resize + tower); `prompt_per_second` excludes it.
 - **Queue and cancel.** One generation at a time, FIFO, at most `max_queue` waiting (above that: 429).
   - A client that disconnects, streaming or not, cancels its generation within about 0.3 s.
   - A client that leaves while queued is removed from the queue.

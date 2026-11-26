@@ -62,6 +62,11 @@ struct Parser {
     bool string(std::string& out) {
         ++p;  // opening quote
         while (p < e) {
+            const char* q = p;  // bulk-append the run up to the next quote or escape (base64 images are megabytes)
+            while (q < e && *q != '"' && *q != '\\') ++q;
+            out.append(p, q);
+            p = q;
+            if (p >= e) break;
             char c = *p++;
             if (c == '"') return true;
             if (c != '\\') { out += c; continue; }

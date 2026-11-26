@@ -113,6 +113,7 @@ class Job:
         self.image_tokens = 0
         self.images_encoded = 0
         self.encode_s = 0.0
+        self.prep_ms = 0.0  # request parse + template + tokenize, before the queue (the client sees it in its TTFT)
 
     def summary(self):
         ttft = (self.first_token - self.started) * 1000 if self.first_token and self.started else None
@@ -122,6 +123,7 @@ class Job:
                 "duration_ms": round(((self.finished or time.time()) - (self.started or time.time())) * 1000, 1),
                 "prompt_tokens": self.prompt_tokens, "reused_tokens": self.reused, "reuse_source": self.source,
                 "image_tokens": self.image_tokens, "images_encoded": self.images_encoded, "encode_ms": round(self.encode_s * 1000, 1),
+                "prep_ms": round(self.prep_ms, 1),
                 "gen_tokens": self.gen_tokens, "finish": self.reason, "prefill_tps": round(self.prefill_tps, 1),
                 "decode_tps": round(self.decode_tps, 2)}
 
@@ -288,9 +290,9 @@ class App:
             self.last = s
         self.counters["total"] += 1
         self.counters[job.status] += 1
-        self.log("%s %s %s prompt=%d reused=%d(%s) images=%d tok/%d enc (%.0f ms) gen=%d pp=%.0f t/s tg=%.1f t/s ttft=%s ms finish=%s" % (
+        self.log("%s %s %s prompt=%d reused=%d(%s) images=%d tok/%d enc (%.0f ms) prep=%.0f ms gen=%d pp=%.0f t/s tg=%.1f t/s ttft=%s ms finish=%s" % (
             job.id, job.endpoint, job.status, job.prompt_tokens, job.reused, job.source, job.image_tokens, job.images_encoded,
-            job.encode_s * 1000, job.gen_tokens, job.prefill_tps, job.decode_tps, s["ttft_ms"], job.reason))
+            job.encode_s * 1000, job.prep_ms, job.gen_tokens, job.prefill_tps, job.decode_tps, s["ttft_ms"], job.reason))
 
     # ------------------------------------------------------------------ generation core
     def sampling(self, body, max_key_names=("max_tokens",)):
@@ -650,6 +652,7 @@ class Handler(BaseHTTPRequestHandler):
             self.error(e)
 
     def do_POST(self):
+        self._t_req = time.time()
         path = self.path.split("?", 1)[0]
         anthropic = path.startswith("/v1/messages")
         try:
@@ -759,6 +762,7 @@ class Handler(BaseHTTPRequestHandler):
         segs, ids, nimg = self.prepare_chat(messages, tools, effort)
         app.check_context(len(ids), sampling, nimg)
         job = Job("chat", stream)
+        job.prep_ms = (time.time() - self._t_req) * 1000
         parser = chat.OutputParser(stops, tools_enabled=bool(tools))
         cid = "chatcmpl-" + job.id
         created = int(time.time())
@@ -956,6 +960,7 @@ class Handler(BaseHTTPRequestHandler):
         segs, ids, nimg = self.prepare_chat(msgs, tools, effort)
         app.check_context(len(ids), sampling, nimg)
         job = Job("messages", stream)
+        job.prep_ms = (time.time() - self._t_req) * 1000
         parser = chat.OutputParser(stops, tools_enabled=bool(tools))
         mid = "msg_" + job.id
         model = app.cfg["model_name"]

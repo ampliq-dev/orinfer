@@ -882,7 +882,7 @@ int main(int argc, char** argv) {
         }
         const bool spec_stats = flag(argc, argv, "--spec-stats");
         std::string prompt = arg(argc, argv, "-p", "");
-        if (const char* pf = arg(argc, argv, "--prompt-file")) { FILE* f = fopen(pf, "rb"); char b[65536]; size_t n = fread(b, 1, sizeof b, f); fclose(f); prompt.assign(b, n); }
+        if (const char* pf = arg(argc, argv, "--prompt-file")) { FILE* f = fopen(pf, "rb"); if (!f) { fprintf(stderr, "cannot open %s\n", pf); return 1; } char b[65536]; size_t n; prompt.clear(); while ((n = fread(b, 1, sizeof b, f)) > 0) prompt.append(b, n); fclose(f); }
         Engine eng(model, gctx, false);
         eng.alloc_prefill(ink::PF_TMAX, 1, false);
         eng.reset();

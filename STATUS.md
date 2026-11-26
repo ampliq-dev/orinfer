@@ -151,6 +151,52 @@ contexts beyond 32k. Logs and binaries: `/data/orinfer-deep-ref/`.
   Depth-dependent part (cost at depth minus cost at 0) in units of the plain step's: at 32,768 verify 2 / 3 / 4 went
   from 2.19 / 3.08 / 3.99 to 1.32 / 1.86 / 2.49, at 131,072 from ~2.3 / ~3.1 / ~4.0 (nsys) to 1.20 / 1.66 / 2.26;
   the draft's from 1.08 to 0.24 (32k) and 0.17 (128k). Shallow columns unchanged within 0.1 %.
+- **Speculative vs plain through the server at depth** (`tools/deep_e2e.sh`, `serve/tests/bench_deep.py`: own server
+  on port 18093, `gpu-run bench`, jetson_clocks, ctx = prompt + 2,048, 2 prompt checkpoints; prompt = the warehouse
+  log of `ctx/gen_doc.py` (five needles) + a task; every request after the first restores the prompt checkpoint, so
+  off and auto decode from the same state; 320 new tokens, reasoning effort 0.2; T=1 = temperature 1, top-k 0, top-p
+  1, seeds 1-3, mean and worst seed pair; 0 service requests during any run) [M], UD, decode tok/s:
+
+  | prompt tokens | task | sampling | off | auto | auto / off (worst pair) | auto: tok/round, acceptance |
+  |---|---|---|---|---|---|---|
+  | 8,205 | needle (quote the codes) | greedy | 34.16 | 43.07 | 1.261 | 2.63, 87 % |
+  | 8,205 | needle | T=1 | 33.87 | 39.02 | 1.152 (1.063) | |
+  | 8,168 | prose (story) | greedy | 34.17 | 38.10 | 1.115 | 2.38, 82 % |
+  | 8,168 | prose | T=1 | 33.88 | 36.42 | 1.075 (1.050) | |
+  | 32,708 | needle | greedy | 29.48 | 39.29 | 1.333 | |
+  | 32,708 | needle | T=1 | 29.26 | 35.03 | 1.197 (1.107) | |
+  | 32,671 | prose | greedy | 29.49 | 31.24 | 1.059 | |
+  | 32,671 | prose | T=1 | 29.27 | 31.34 | 1.071 (1.068) | |
+  | 65,489 | needle | greedy | 24.80 | 33.07 | 1.334 | |
+  | 65,489 | needle | T=1 | 24.66 | 31.47 | 1.276 (1.189) | |
+  | 65,452 | prose | greedy | 24.81 | 25.91 | 1.044 | |
+  | 65,452 | prose | T=1 | 24.66 | 26.37 | 1.070 (1.022) | |
+  | 125,919 | needle | greedy | 19.36 | 26.05 | 1.346 | 2.57, 87 % |
+  | 125,919 | needle | T=1 | 19.26 | 24.08 | 1.250 (1.095) | 2.52-2.61, 85 % |
+  | 125,882 | prose | greedy | 19.36 | 21.42 | 1.106 | 1.82, 65 % |
+  | 125,882 | prose | T=1 | 19.26 | 20.91 | 1.085 (1.080) | 1.78, 63 % |
+
+  Gate rule check (same binary, `ORINFER_GATE_LO_D0=8192` = the old rising pause threshold): 32k prose T=1 1.030
+  (worst 1.006, 249 of 320 tokens by plain steps on seed 1) vs 1.071 (worst 1.068) with the rule off. Logs
+  `e2e_ud_*.log` / `.json`. For comparison: main at 30k 1.00-1.05; main on the 126k needle prompt (CLI, slightly
+  different question) 18.8 tok/s with speculation vs ~19.3 plain. The 126k run used 5 GB headroom (approved), a
+  memory watchdog, and the engine took 22.6 GB of device memory (log: kv cache 4,481 MiB at ctx 128,048; prompt
+  checkpoints 166 MiB each, the same as at ctx 10,240).
+- **What a verify row still costs at depth, and whether it is a floor.** UD at 131,072: verify 2 / 3 / 4 = 67.6 /
+  88.4 / 111.0 ms, +21-23 ms per extra row; at depth 0 the same steps are +8.6 / +6.9 ms (experts, projections, head:
+  per-row work that does not depend on depth). So the depth-dependent cost per extra row is ~12-16 ms at 128k, about
+  half of what the plain step pays for depth there (26.4 ms), where it was a whole read (~27 ms) before [M, tables].
+  Per full-attention visit (`attnbench`, 131,072 keys): one read alone 3.2 ms; x kernel R = 2 / 3 / 4 = 3.9 / 5.3 /
+  7.1 ms, so ~1.6 ms per extra row and visit, x 8 visits = ~13 ms per row, which matches [M]. That remainder is the
+  per-row arithmetic that bit-identity fixes: for every (key, row) the 3 scores with decode's exact 32-partial tree
+  (~190 FP operations per head) and the 3 x 4-dim recurrence acc = fma(v, p, corr acc) per lane, which no row can share
+  with another. Compiled out one at a time (`XEXP`), scores alone add 1.0 ms and the recurrence alone 1.0 ms over the
+  3.2 ms read at R = 4, both together 3.9 ms: they do not overlap well (barrier between the phases; a software-pipelined
+  variant with one barrier per tile was 4-6 % slower). Estimated issue floor of that arithmetic, ~65 warp instructions
+  per key and row: ~0.8 ms per row and visit [I], i.e. about half of the remaining 1.6 ms. So it is not yet at the
+  floor (a better phase overlap could save up to ~half), but the floor itself is not "almost nothing": with the decode
+  arithmetic, each extra row costs at least ~6-7 ms per token at 128k [I]. Going below that needs different arithmetic
+  for verify rows (e.g. tensor-core attention), which gives up bit-identity with decode.
 - **Server context (question 5)**, from the allocation code [I], checked against the 126k bench server's log below:
   - per context position: engine K/V of the 8 full-attention visits 32 KiB (8 x K + V x 1,024 x f16) plus the
     drafter's context cache 12 KiB (3 layers x 4 KiB; all three are allocated for the whole context although layers 0

@@ -20,6 +20,12 @@ struct Verify {
     size_t nodes[vr::RMAX + 1] = {};
     int vr_gu_minb = getenv("ORINFER_VR_GU_MINB") ? atoi(getenv("ORINFER_VR_GU_MINB")) : 1;
     bool vr_attn_m = getenv("ORINFER_VR_ATTN_M") != nullptr;  // all rows in one block per (kv head, split)
+    // attention of R >= 2 rows (ORINFER_VR_ATTN): "x" (default) shared read with the decode arithmetic reorganised
+    // (k_vr_attn_x), "s" shared read with the decode kernel's per-row instruction stream (k_vr_attn_s), "row" one block
+    // per (kv head, split, row), each row reading the cache again (k_vr_attn). All bit-identical to decode.
+    int vr_attn = [] { const char* v = getenv("ORINFER_VR_ATTN"); return !v ? 2 : !strcmp(v, "row") ? 0 : !strcmp(v, "s") ? 1 : 2; }();
+    // "x": ranges of fewer cached keys than this run the per-row kernel (measured crossover, bench/attnbench.cu)
+    int vr_xmin = getenv("ORINFER_VR_XMIN") ? atoi(getenv("ORINFER_VR_XMIN")) : 1536;
     int vr_gu_nw = getenv("ORINFER_VR_GU_NW") ? atoi(getenv("ORINFER_VR_GU_NW")) : 4;  // 4 / 8: small-block gate_up; 16: the decode block shape
 
     explicit Verify(Engine& eng, float* feat = nullptr) : e(eng) {
@@ -55,6 +61,12 @@ struct Verify {
         V.tok = d_tok;
         V.feat = feat;
         V.uexp = dalloc<int>(vr::UMAX); V.ucnt = dalloc<int>(vr::UMAX); V.upair = dalloc<int>(vr::UMAX * vr::RMAX); V.nu = dalloc<int>(1);
+        auto smem_attr = [](auto nr) {
+            constexpr int NR = decltype(nr)::value;
+            CK(cudaFuncSetAttribute(vr::k_vr_attn_s<NR>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) vr::attn_s_smem(NR)));
+            CK(cudaFuncSetAttribute(vr::k_vr_attn_x<NR>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) vr::attn_x_smem(NR)));
+        };
+        smem_attr(std::integral_constant<int, 2>{}); smem_attr(std::integral_constant<int, 4>{}); smem_attr(std::integral_constant<int, 8>{});
         printf("verify rows: %.1f MiB per-row scratch x %d\n", off / 1048576.0, vr::RMAX);
     }
 
@@ -69,6 +81,7 @@ struct Verify {
     void enqueue_nr(int R, int part) {
         using namespace mv;
         V.R = R;
+        V.xmin = vr_attn == 2 && R > 1 ? vr_xmin : 0;
         cudaStream_t st = e.st;
         const long rs = V.rs;
         const Scr& s = V.b;
@@ -137,7 +150,12 @@ struct Verify {
             AttnL al{e.K[v.slot], e.V[v.slot], L.rel_bias, L.q_clip, L.rel_clip, L.k_conv, L.v_conv, swa, v.slot, cl.kconv, cl.vconv, cl.v};
             vr::k_vr_kv<<<dim3(HKV, R), 32, 0, st>>>(V, al);
             if (vr_attn_m) vr::k_vr_attn_m<<<dim3(HKV, NSPLIT), 128, 0, st>>>(V, al);
-            else vr::k_vr_attn<<<dim3(HKV, NSPLIT, R), 128, 0, st>>>(V, al);
+            else if (vr_attn == 0 || R == 1) vr::k_vr_attn<<<dim3(HKV, NSPLIT, R), 128, 0, st>>>(V, al);
+            else if (vr_attn == 1) vr::k_vr_attn_s<NR><<<dim3(HKV, NSPLIT), 128 * R, vr::attn_s_smem(R), st>>>(V, al);
+            else {   // short key ranges: the per-row kernel is faster there (one tile, little to share)
+                vr::k_vr_attn<<<dim3(HKV, NSPLIT, R), 128, 0, st>>>(V, al);
+                vr::k_vr_attn_x<NR><<<dim3(HKV, NSPLIT), 128 * R, vr::attn_x_smem(R), st>>>(V, al);
+            }
             {
                 FQ8<QD> f{L.o.codes, L.o.scales};
                 vr::k_vr_mv<FQ8<QD>, QD, 1, 8, NR><<<E / 8, 256, 0, st>>>(f, E, E, E, s.actO, s.actO, s.actO, s.oout, rs, R);
@@ -349,6 +367,9 @@ struct Drafter {
     uint8_t* hq = nullptr; half* hd = nullptr;   // 4-bit copy of the target head (drafting)
     bool head4 = getenv("ORINFER_DRAFT_HEAD8") == nullptr;
     int nct = getenv("ORINFER_DRAFT_NC") ? atoi(getenv("ORINFER_DRAFT_NC")) : 2048;
+    // attention: tensor-core kernel with depth-dependent splits (k_ds_fa); ORINFER_DRAFT_ATTN_OLD=1: the per-warp
+    // key walk with 8 splits (k_ds_attn) for A/B
+    bool attn_old = getenv("ORINFER_DRAFT_ATTN_OLD") != nullptr;
     cudaGraphExec_t g[ds::KMAX + 1] = {};   // draft graph per number of draft positions
     size_t gnodes = 0;
 
@@ -434,7 +455,8 @@ struct Drafter {
         br.aact = (int8_t*) (barena + o_aact); br.o = (float*) (barena + o_o); br.gu = (float*) (barena + o_gu); br.fact = (int8_t*) (barena + o_fact);
         br.hid = (float*) (barena + o_hid); br.hact = (int8_t*) (barena + o_hact);
         for (int l = 0; l < ds::NL; ++l) { bk[l] = dalloc<half>(ds::B * ds::DKVD); bv[l] = dalloc<half>(ds::B * ds::DKVD); }
-        part = dalloc<float>((size_t) ds::NSPL * ds::B * ds::DH * ds::DPART);
+        part = dalloc<float>((size_t) std::max(ds::NSPL, ds::FA_NSPL) * ds::B * ds::DH * ds::DPART);
+        CK(cudaFuncSetAttribute(ds::k_ds_fa, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) ds::FA_SMEM));
         mpart = dalloc<float>((size_t) 8 * ds::B * ds::QKV_ROWS);
         base = dalloc<float>((size_t) ds::KMAX * VOCAB_ROWS);
         js = dalloc<float>(ds::KMAX * ds::NJ); state = dalloc<float>(ds::RANK); mk = dalloc<float>(ds::RANK); jd = dalloc<float>(ds::NJ);
@@ -511,8 +533,13 @@ struct Drafter {
             const ds::BP p = bp(d.ffn_norm);
             mma<0, E>(d.qkv_c, d.qkv_s, ds::QKV_ROWS, br.act, br.qkv, 2);
             ds::k_ds_qk<<<ds::B, 1024, 0, st>>>(p, d.q_norm, d.k_norm, bk[l], bv[l]);
-            ds::k_ds_attn<<<dim3(ds::DKV, ds::NSPL), 256, 0, st>>>(p, d.K, d.V, bk[l], bv[l], l != 1, part);
-            ds::k_ds_attn_merge<<<ds::B, GT, 0, st>>>(p, part);
+            if (attn_old) {
+                ds::k_ds_attn<<<dim3(ds::DKV, ds::NSPL), 256, 0, st>>>(p, d.K, d.V, bk[l], bv[l], l != 1, part);
+                ds::k_ds_attn_merge<<<ds::B, GT, 0, st>>>(p, part);
+            } else {
+                ds::k_ds_fa<<<dim3(ds::DKV, ds::FA_NSPL), 256, ds::FA_SMEM, st>>>(p, d.K, d.V, bk[l], bv[l], l != 1, part);
+                ds::k_ds_fa_merge<<<ds::B, GT, 0, st>>>(p, part, l != 1);
+            }
             mma<0, ds::DQ>(d.o_c, d.o_s, E, br.aact, br.o, 8);
             ds::k_ds_resid<<<ds::B, GT, 0, st>>>(p, br.o, 0);
             mma<0, E>(d.gu_c, d.gu_s, 2 * ds::DFF, br.act, br.gu, 1);
@@ -561,6 +588,15 @@ struct Drafter {
         capture(nk);
         CK(cudaGraphLaunch(g[nk], e.st));
     }
+    // timing only (Spec::fill_depth): context rows [0, P) replicated up to D
+    void fill_depth(int P, int D) {
+        for (int l = 0; l < ds::NL; ++l)
+            for (int p = P; p < D; p += P) {
+                const size_t n = (size_t) std::min(P, D - p) * ds::DKVD * 2;
+                CK(cudaMemcpyAsync(L[l].K + (size_t) p * ds::DKVD, L[l].K, n, cudaMemcpyDeviceToDevice, e.st));
+                CK(cudaMemcpyAsync(L[l].V + (size_t) p * ds::DKVD, L[l].V, n, cudaMemcpyDeviceToDevice, e.st));
+            }
+    }
     const int* drafts() const { return h_out; }
     float conf(int i) const { float v; memcpy(&v, h_out + ds::KMAX + i, 4); return v; }
 };
@@ -596,13 +632,14 @@ struct SpecCfg {
     bool wallclock_gate = false;   // A/B only: the gate on measured times (decisions depend on timing: not reproducible)
 };
 // Gate cost model: ms of the plain decode step, the draft graph (incl. injection of one position) and verify calls of
-// R rows at the context depths CM_DEPTH (linear in between, constant beyond the last; the costs are not linear in
-// depth: they rise fastest up to the 1,024-position sliding window). Fixed per weights file (measured with
+// R rows at the context depths CM_DEPTH (linear in between and, from the last two columns, beyond the last: past the
+// 1,024-position sliding window every cost grows linearly with the full-attention cache; the costs are not linear in
+// depth below it). Fixed per weights file (measured with
 // `orinfer M scal` under gpu-run bench, MAXN + jetson_clocks), so that the gate's decisions are a function of the
 // token history, the drafter's confidences and the acceptance outcomes only: two runs (or two server starts) with the
 // same seed give the same text. Unknown files use the costs `calibrate()` measures (fixed for the process).
-constexpr int CM_ND = 9;
-constexpr int CM_DEPTH[CM_ND] = {0, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768};
+constexpr int CM_ND = 11;
+constexpr int CM_DEPTH[CM_ND] = {0, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072};
 struct CostModel {
     const char* file;   // basename of the weights file
     double plain[CM_ND], draft[CM_ND];
@@ -611,7 +648,7 @@ struct CostModel {
         if (pos <= 0) return y[0];
         for (int i = 1; i < CM_ND; ++i)
             if (pos <= CM_DEPTH[i]) return y[i - 1] + (y[i] - y[i - 1]) * (pos - CM_DEPTH[i - 1]) / (double) (CM_DEPTH[i] - CM_DEPTH[i - 1]);
-        return y[CM_ND - 1];
+        return y[CM_ND - 1] + (y[CM_ND - 1] - y[CM_ND - 2]) * (pos - CM_DEPTH[CM_ND - 1]) / (double) (CM_DEPTH[CM_ND - 1] - CM_DEPTH[CM_ND - 2]);
     }
 };
 #include "spec_calib.h"
@@ -906,9 +943,30 @@ struct Spec {
             }
         }
     }
+    // timing at depth without a deep prefill (a deep prefill is slow: ~3.5 min at 126k): after a real prefill of
+    // positions [0, P), the full-attention K/V rows and the drafter's context rows [0, P) are replicated up to D and
+    // the position is set to D. The SWA ring, the conv ring and the feature ring hold real rows of the prefill
+    // (P >= SWA_RING). For timing only: attention reads the same bytes as at a real depth D; the values are real
+    // rows, so routing stays plausible.
+    void fill_depth(int P, int D) {
+        if (D <= P) return;
+        for (int sl = 0; sl < NSLOT; ++sl) {
+            const int il = sl < NPHYS ? sl : CORE0 + (sl - NPHYS) % (CORE1 - CORE0);
+            if (is_swa(il)) continue;
+            for (int p = P; p < D; p += P) {
+                const size_t n = (size_t) std::min(P, D - p) * KVD * 2;
+                CK(cudaMemcpyAsync(e.K[sl] + (size_t) p * KVD, e.K[sl], n, cudaMemcpyDeviceToDevice, e.st));
+                CK(cudaMemcpyAsync(e.V[sl] + (size_t) p * KVD, e.V[sl], n, cudaMemcpyDeviceToDevice, e.st));
+            }
+        }
+        dr.fill_depth(P, D);
+        pf::k_setpos<<<1, 1, 0, e.st>>>(e.s.pos, D);
+        inj_upto = D;
+        CK(cudaStreamSynchronize(e.st));
+    }
     // cost table of this file at the given depths (default CM_DEPTH); prints a kCostTables entry (spec_costs.h) whose
-    // columns are those depths
-    void measure_costs(const char* name, const std::vector<int>& text, std::vector<int> depths = {}) {
+    // columns are those depths. fill > 0: depths beyond `fill` by fill_depth() after a prefill of `fill` positions
+    void measure_costs(const char* name, const std::vector<int>& text, std::vector<int> depths = {}, int fill = 0) {
         if (depths.empty()) depths.assign(CM_DEPTH, CM_DEPTH + CM_ND);
         const int ND = (int) depths.size();
         std::vector<std::vector<double>> y(vr::RMAX + 2, std::vector<double>(ND, 0.0));   // [0] plain, [1] draft, [1 + R] verify R
@@ -917,7 +975,8 @@ struct Spec {
         for (int di = 0; di < ND; ++di) {
             const int d = depths[di];
             e.reset(); reset_gate();
-            if (d > 0) prefill(text.data(), d, 0);
+            if (fill > 0 && d > fill) { prefill(text.data(), fill, 0); fill_depth(fill, d); }
+            else if (d > 0) prefill(text.data(), d, 0);
             // verify cost depends on the tokens (expert union): mean over 6 token windows of the best of 5
             constexpr int NW = 6;
             for (int R = 1; R <= vr::RMAX; ++R) y[1 + R][di] = 0;
@@ -1170,7 +1229,56 @@ int scal_main(const char* model, int argc, char** argv) {
     eng.capture();
     Spec sp(eng, arg(argc, argv, "--drafter", "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf"), dmax + 256, model);
     const char* b = strrchr(model, '/');
-    sp.measure_costs(b ? b + 1 : model, text, depths);
+    sp.measure_costs(b ? b + 1 : model, text, depths, atoi(arg(argc, argv, "--fill", "0")));
+    return 0;
+}
+
+// phase marker for nsys (tools/prof_depth.py splits the kernel timeline at these; gridX = phase code)
+__global__ void k_mark() {}
+// dprof: plain step, verify calls of R rows and the draft graph at given depths (fill_depth beyond --fill), each
+// phase between k_mark kernels (code: 1 plain, 10 + R verify R, 20 draft + 1-position injection), timed per call.
+//   orinfer M dprof --depths 32768,131072 [--fill 4096] [--rows 2,3,4] [--calls 8] [--text tokens.i32]
+int dprof_main(const char* model, int argc, char** argv) {
+    auto list = [&](const char* k, const char* def) { std::vector<int> v; std::string l = arg(argc, argv, k, def); size_t p = 0;
+        while (p < l.size()) { size_t q = l.find(',', p); if (q == std::string::npos) q = l.size(); v.push_back(atoi(l.substr(p, q - p).c_str())); p = q + 1; } return v; };
+    const std::vector<int> depths = list("--depths", "32768"), rows = list("--rows", "2,3,4");
+    const int fill = atoi(arg(argc, argv, "--fill", "4096")), calls = atoi(arg(argc, argv, "--calls", "8"));
+    const int dmax = *std::max_element(depths.begin(), depths.end());
+    std::vector<int> text;
+    if (const char* tf = arg(argc, argv, "--text")) text = read_i32(tf);
+    if (text.empty()) { uint32_t r = 777u; text.resize(4096); for (auto& t : text) { r = r * 1664525u + 1013904223u; t = (int) (r % VOCAB); } }
+    while ((int) text.size() < std::max(dmax, fill) + vr::RMAX) { const size_t n = text.size(); text.resize(2 * n); std::copy(text.begin(), text.begin() + n, text.begin() + n); }
+    Engine eng(model, dmax + 256, false);
+    eng.alloc_prefill(ink::PF_TMAX, 1, false);
+    eng.reset();
+    eng.capture();
+    Spec sp(eng, arg(argc, argv, "--drafter", "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf"), dmax + 256, model);
+    auto mark = [&](int code) { k_mark<<<code, 1, 0, eng.st>>>(); CK(cudaStreamSynchronize(eng.st)); };
+    auto timed = [&](const char* what, int code, auto fn) {
+        mark(code);
+        double best = 1e9, sum = 0;
+        for (int c = 0; c < calls; ++c) {
+            auto t0 = std::chrono::steady_clock::now(); fn(); CK(cudaStreamSynchronize(eng.st));
+            const double t = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            best = std::min(best, t); sum += t;
+        }
+        mark(code);
+        printf("  %-10s best %7.2f ms  mean %7.2f ms\n", what, best, sum / calls);
+    };
+    for (int d : depths) {
+        eng.reset(); sp.reset_gate();
+        if (d > fill) { sp.prefill(text.data(), fill, 0); sp.fill_depth(fill, d); } else sp.prefill(text.data(), d, 0);
+        printf("depth %d%s\n", d, d > fill ? " (filled)" : "");
+        timed("plain", 1, [&] { CK(cudaGraphLaunch(sp.graph_tap, eng.st)); pf::k_setpos<<<1, 1, 0, eng.st>>>(eng.s.pos, d); });
+        for (int R : rows) {
+            for (int r = 0; r < vr::RMAX; ++r) sp.h_io[r] = text[(d + r) % text.size()];
+            CK(cudaMemcpy(sp.ver.d_tok, sp.h_io, vr::RMAX * 4, cudaMemcpyHostToDevice));
+            char nm[16]; snprintf(nm, sizeof nm, "verify %d", R);
+            timed(nm, 10 + R, [&] { sp.ver.run(R); });
+        }
+        const int anchor = text[d % text.size()];
+        timed("draft", 20, [&] { sp.dr.inject(d, 1); sp.dr.draft(anchor, d, sp.h_io + 32); });
+    }
     return 0;
 }
 

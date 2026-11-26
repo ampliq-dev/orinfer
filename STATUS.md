@@ -31,6 +31,99 @@ Since leg 7 the server and the CLI generate through speculative decoding (`auto`
 - costs: 1.38 GiB of memory and ~2.5 % prefill speed.
 `e2e_real.py` now passes on AD too. Details in the next section.
 
+## Speculative decoding at depth (branch `deep`, worktree `/data/orinfer-deep`)
+
+Goal: verify calls whose depth-dependent cost is one cache read per call instead of one per row (rows stay
+bit-identical to decode steps), a drafter whose cost does not grow 8x with depth, cost tables and gate rules for
+contexts beyond 32k. Logs and binaries: `/data/orinfer-deep-ref/`.
+
+### How to measure
+
+- `orinfer M dprof --depths D1,D2 [--fill 4096] [--rows 2,3,4] [--calls N]`: plain step, verify calls and the draft
+  graph (+ one-position injection, as in the cost table) timed at each depth, each phase between `k_mark` kernels.
+  Depths beyond `--fill` are reached by `Spec::fill_depth`: a real prefill of 4,096 positions, then the
+  full-attention K/V rows and the drafter's context rows replicated up to the depth and the position set there
+  (the SWA, conv and feature rings hold real rows). Attention reads the same bytes as at a real depth; at 32k the
+  filled timings under nsys are within 0.1-2.6 % of the cost table's real-prefill ones [M].
+- `tools/prof_depth.sh {ud|ad} D1,D2 tag [binary]` (under `gpu-run bench`): nsys + per-phase kernel budget
+  (`tools/prof_depth.py`), output `/data/orinfer-deep-ref/prof/<tag>.budget.txt`.
+- `orinfer M scal --fill 4096 --depths ...`: cost-table columns beyond the fill depth the same way.
+
+### Budget before (UD, nsys, kernel ms per call, `prof/base_ud.budget.txt`) [M]
+
+| | depth 4,096 | 32,768 (filled) | 131,072 (filled) |
+|---|---|---|---|
+| plain step, total | 29.4 | 35.0 | 53.9 |
+| of which `k_attn` (48 visits) | 2.76 | 8.32 | 27.17 |
+| verify 2 / 3 / 4, total | 40.6 / 52.7 / 63.8 | 52.0 / 67.6 / 81.9 | 97.1 / 129.0 / 160.1 |
+| of which `k_vr_attn` | 5.30 / 7.10 / 9.02 | 18.10 / 24.86 / 31.77 | 62.88 / 86.36 / 110.58 |
+| draft + injection, total | 5.95 | 12.66 | 35.84 |
+| of which `k_ds_attn` (3 layers) | 1.49 | 8.24 | 31.39 |
+
+- All depth-dependent time is in three kernels: `k_attn` (plain), `k_vr_attn` (verify), `k_ds_attn` (draft). Every
+  other kernel is flat in depth (the expert kernels vary only with the tokens' expert union).
+- Plain attention runs at the DRAM roof: 32 KB per position per token (8 full-attention visits x 4 KB), and from
+  32k to 128k `k_attn` grows by 18.85 ms for 98,304 positions = 167 GB/s.
+- Verify attention costs R times the plain step's: `k_vr_attn` at 128k = 2.31 / 3.18 / 4.07 x `k_attn` for
+  R = 2 / 3 / 4. Every row reads the whole cache again; there is no reuse through L2 (4 MB against 128 MB per visit at
+  32k). Even at 4k the SWA windows (40 visits x 1,024 positions x 4 KB = 168 MB per row) cost 2.1 ms per extra row.
+- The drafter's `k_ds_attn` is not bandwidth-bound: layer 1 is a global layer (the config's `local_layer_ids` are
+  [0, 2], so the 1,024 window applies to layers 0 and 2 only) and reads 4 KB per context position, which is 0.54 GB at
+  128k = 3.2 ms at the roof, but takes ~30 ms. The kernel has 64 blocks (8 kv heads x 8 splits); each warp walks
+  1/8 of the context key by key (16k dependent iterations at 128k), so it is latency-bound.
+
+### Plan (in order)
+
+1. Shared-read verify attention (`k_vr_attn_s`): one block per (kv head, split) for all rows, 4 warps per row. Each
+   warp is exactly the decode kernel's warp for that row (same split bounds from the row's position, same keys in the
+   same order, same per-key code, same merges), so bit-identity holds by construction; the block stages the union of
+   the rows' key ranges in shared memory (cp.async tiles), so each key comes from DRAM once per call. For all 48
+   visits (SWA too). Expected floor: the per-row arithmetic stays (it is what bit-identity fixes), so the kernel
+   becomes compute-bound when R x (arithmetic per row) exceeds one cache read; to be measured.
+2. Drafter attention: more parallel work per key range (split count following the depth, keys staged in shared
+   memory, the 8 block rows sharing each key) so the global layer runs near the roof. Draft numerics may change in
+   the last bits (proposals only, never the verified output); acceptance re-checked.
+3. Drafter memory: layers 0 and 2 only need the last 1,024 context rows (ring instead of full context: 8 KB per
+   position less).
+4. Cost tables to 131,072 (and beyond if memory allows) for both files with the new costs; re-tune the depth rules of
+   the gate (pause threshold) against measured end-to-end runs at 8k / 32k / 65k / 128k on needle extraction and free
+   prose, greedy and T=1.
+5. Server context: memory arithmetic for 65,536 / 131,072.
+
+### Progress log (newest last)
+
+- **Drafter attention on the tensor cores** (`ds::k_ds_fa` + `k_ds_fa_merge`, default; `ORINFER_DRAFT_ATTN_OLD=1`
+  = the old kernel): draft graph + injection 4.59 -> 4.39 ms at depth 256, 5.87 -> 4.77 at 4k, 12.58 -> 6.05 at 32k,
+  35.64 -> 8.83 at 128k [M, `dprof`, wall clock, `dprof_s1.txt` vs `dprof_x1.txt`]. Acceptance not yet re-checked.
+- **`k_vr_attn_s`** (shared read, the decode instruction stream per row): bit-identical (`vtest` UD depth 300 / 1,300:
+  0 differing rows) but only 12-14 ms faster per call at 128k (verify 2 / 3 / 4: 97.5 / 129.6 / 160.4 -> 83.2 / 110.0 /
+  143.8 ms) and 0.4-1.0 ms slower at 256-4k. Finding: one row's attention costs ~22-24 ms at 128k in that instruction
+  stream, about what the whole decode kernel takes (27 ms), so the decode kernel is itself bound by its arithmetic
+  (per key and row: 3 butterfly sums = 15 shuffles + 15 adds, 6 exponentials whose results are warp-uniform, ~106
+  instructions), not by DRAM. Sharing the read cannot help while each row repeats that stream.
+- **`k_vr_attn_x`** (shared read, same values computed once each: one lane per key for the score with the butterfly's
+  tree order, a lane scan for the running maxima, the exponentials once per key; contraction order taken from
+  `k_attn`'s SASS): bit-identical (`vtest` 0 differing rows) on the first version, which was slower (occupancy: 142
+  registers, one warp per row doing the scores while three waited). Reworked (K / V tiles f16 in shared memory by
+  cp.async, the 4 warps of a row each computing half of the score tree for 32 keys and 3 heads, 64 registers):
+  still bit-identical, and the first kernel whose cost per extra row is well below a cache read.
+- `bench/attnbench.cu` (new): the three verify attention kernels on random K/V for one visit, outside the model;
+  compares s and x bit for bit with the per-row kernel (all equal) and times them. One full-attention visit, ms
+  [M, `attnbench_final.txt`]:
+
+  | keys | one read (R = 1) | row R = 2 / 3 / 4 | s R = 2 / 3 / 4 | x R = 2 / 3 / 4 |
+  |---|---|---|---|---|
+  | 131,072 | 4.88 | 7.54 / 10.30 / 13.11 | 5.68 / 7.88 / 10.62 | 3.92 / 5.40 / 7.17 |
+  | 32,768 | 1.18 | 1.86 / 2.57 / 3.29 | 1.47 / 2.11 / 2.62 | 0.96 / 1.37 / 1.74 |
+
+  Where x's time goes at 131,072 keys, R = 4 (variants with a phase compiled out): loads and barriers only 3.20 ms
+  (= one read at ~170 GB/s), + phase A (scores) only 4.18, + phase B (recurrence) only 4.24, both 7.17. Below ~1,500
+  keys the per-row kernel is faster (one tile, little to share), so `x` mode launches both and each returns at once
+  for the other's calls (`VP::xmin`, `ORINFER_VR_XMIN`, default 1,536); SWA visits (<= 1,023 keys) use the per-row
+  kernel.
+- Incident: an Nsight Compute kernel-replay run on a 25 GB process exhausted host memory (ncu backs device memory up
+  in system memory) and the machine had to be power-cycled. No ncu on this box.
+
 ## Speculative decoding on `main` (leg 7)
 
 `spec` (821cc7b) merged at 24ab7b8 (conflicts: the mode dispatch in `orinfer.cu`, this file). On top of it:

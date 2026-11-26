@@ -132,6 +132,97 @@ image-rejection test, plus one image-overflow test and 5 image tests. The image 
 `input_image`, Anthropic blocks and tool results, the cache and reuse counters, streaming usage, and every error
 path. `check_template.py`: 10/10 conversations token-identical to llama.cpp.
 
+# Prefill tuning (branch `prefill`, worktree `/data/orinfer-prefill`)
+
+Started 2026-11-26 from `main` 1bfd432. Tags: **[M]** measured on this box on this branch, **[I]** inferred.
+Profiles, sweeps and scratch files: `/data/orinfer-prefill-ref/` (`prof/`, `sweep_*.log`, `text.i32` = the
+16,397 ids of `orinfer-ref/text.ids` as int32; `text.ids` is a whitespace text file, `read_i32` cannot read it).
+
+## How to measure (all new tools, all under `gpu-run`)
+
+    /data/locks/gpu-run bench tools/prof_pp.sh ud TAG [rand|text] ["39 256 1024 2048"]   # nsys, one capture per size
+    python3 tools/pp_budget.py /data/orinfer-prefill-ref/prof/TAG_ud_text_256.sqlite 256 [--kernels]  # (after nsys export)
+    /data/locks/gpu-run bench tools/pp_sweep.sh ud 39,256,1024,2048 "ENV=a;ENV=b"   # one process per setting, rand + text
+    tools/pf_bitcmp.sh {ud|ad} build_base/orinfer build/orinfer   # chunk-path logits bit-identity (S1 forced, S2 700 in 300s)
+    ORINFER_PF_EAGER=1 ORINFER_PF_STATS=1 orinfer M bench --pp N --chunk N     # distinct experts per visit (diagnostic)
+
+`bench --pp 39,256,...` (comma list) runs every size in one process (chunk = size), one warm-up + `--reps` timed.
+
+## Interim report (budget before the big changes, and the plan)
+
+### Random ids are not the worst case for expert spread [M]
+
+`ORINFER_PF_STATS`, distinct experts summed over the 48 visits of one chunk (UD file; 128 × 48 = 6,144 max):
+
+| Chunk | random ids | real text (`text.i32` from its start) |
+|---|---|---|
+| 39 | 2,282 (47.5 per visit) | 2,678 (55.8) |
+| 256 | 3,219 (67.1) | 4,704 (98.0) |
+| 1,024 | 3,761 (78.4) | 5,479 (114.1) |
+| 2,048 | 4,052 (84.4) | 5,864 (122.2) |
+
+Random token ids route into a narrower set of experts than text does, so text is the slower case at every length
+(baseline pp39 156 vs 176 tok/s, pp256 487 vs 575). The "~117 experts per visit at 39 tokens" of the earlier
+STATUS was inferred from independent uniform picks and is wrong by 2×. Tables below therefore give both.
+
+### Baseline budget (main 1bfd432 = this branch's start; UD file; nsys `--cuda-graph-trace=node`, one chunk)
+
+ms per chunk, random / text. Expert bytes = distinct experts × 4.48 MB (NVFP4 gate_up 2.99 + down 1.49); FLOP
+per token: experts 6.11 G, attention-input projections 1.87 G, o-proj 0.68 G, controllers 0.11 G.
+
+| Class | T=39 | T=256 | T=1024 | T=2048 |
+|---|---|---|---|---|
+| **wall** | 222 / 250 | 445 / 525 | 1191 / 1256 | 2237 / 2282 |
+| experts gate_up | 112 / 131 | 205 / 260 | 463 / 505 | 806 / 839 |
+| experts down | 56 / 65 | 102 / 128 | 226 / 246 | 388 / 406 |
+| experts, effective | 61 / 61 GB/s | 47 / 54 GB/s | 9.0 / 8.3 TFLOP/s | 10.4 / 10.0 TFLOP/s |
+| dense attn-in (concat segments) | 17.6 (56 GB/s) | 38.5 | 144 | 290 (13.2 TFLOP/s) |
+| o-proj | 5.5 | 13.7 | 50 | 99 (14 TFLOP/s) |
+| controller GEMMs | 9.8 | 12.8 | 25 | 48 |
+| attention | 2.1 | 10.3 | 62 | 163 |
+| glue (glue_a, glue_c, ctrl, router, group, combine, qkv, ring, final) | 14 | 58 | 217 | 438 |
+| head (1 row, `k_rows` Q6_K) | 2.1 | 2.1 | 2.1 | 2.1 |
+
+Findings [M unless marked]:
+1. **Expert GEMMs were not memory-bound at any length**: 47–61 GB/s at 39–256 tokens against 177. The weight-tile
+   dequant was issue-bound on int→float conversions: SASS of `k_gemm<NVFP4>` has one `I2F.U8` per weight
+   (the conversion pipe does 16/clk/SM, 1/8 of FP32), `k_gemm<Q8_0>` 0.75 per weight. At T=39 the 64-token tile is
+   also >90 % padding (5.6 tokens per job on text), so the tensor-core work is that of a 64-token GEMM anyway.
+2. At 1,024–2,048 tokens every GEMM runs at 9–14 TFLOP/s (≈ 25–33 % of the ~42 TFLOP/s f16 tensor peak [I, spec]).
+3. Single-block GEMMs: every weight with ≤ 128 rows (BF16 sink/conv projections, the 64-row controller down
+   projections) is one block streaming its whole K: 160 launches × 69 µs = 11 ms per chunk at T=39 (5 %).
+4. `k_pf_group` is one 128-thread block scanning all 8T ids twice: 0.95 ms per visit at T=2048 (46 ms, 2 %).
+5. Router: 4 tokens per block, each block streams the whole 1.2 MB router: 71 ms at T=2048, 10 ms at 256.
+6. The glue kernels at T=2048 move f32 [T][2304] arrays through DRAM: `k_pf_ctrl` 1.46 ms per visit against
+   ~1.36 ms of DRAM traffic at 177 GB/s, `k_pf_combine` 0.89 vs ~0.96, `glue_a`/`glue_c` within ~1.7× [I, byte
+   counts from the kernels' loads and stores]. Little to gain there without changing intermediate precision.
+7. Floors [I]: memory-bound chunk = (expert bytes + 1.85 GB dense) / 177 GB/s = 78 ms at T=39 text (68 random),
+   130 ms at T=256 text. Compute-bound T=2048 ≈ 9.4 GFLOP/token × 2048 / 42.5 TFLOP/s = 0.45 s (tensor peak; a
+   mma.sync kernel with on-the-fly dequant will not reach it).
+
+### Plan, in order of measured payoff
+
+1. Conversion-free f16 dequant of the weight tiles (done, below).
+2. Token tile matched to the tokens per job / chunk length (16 / 32 / 64 / 128), so small chunks stop paying for
+   64-token tensor-core tiles and large ones dequantize each weight tile half as often.
+3. Run the independent small GEMMs (attention-input segments, the 3 controllers) concurrently as graph branches.
+4. Parallel `k_pf_group`; register-tiled router.
+5. Then re-profile: GEMM efficiency at large T (pipeline depth, cp.async), attention at large T, chunk-size policy.
+
+## Changes so far (each bit-identical to `main` on `tools/pf_bitcmp.sh`: S1 forced logits and S2 700 tokens in chunks of 300)
+
+| Step | pp39 | pp256 | pp1024 | pp2048 | (UD, random ids, tok/s [M]) |
+|---|---|---|---|---|---|
+| main 1bfd432 | 176 | 575 | 860 | 915 | |
+| 1. conversion-free f16 dequant (8542f74) | 216 | 681 | 972 | 1029 | +23 / +18 / +13 / +12 % |
+
+Step 1: Q8_0 codes → f16 via `prmt` into `0x64xx` (= 1024 + byte), `HSUB2`, `HMUL2` by the block scale; NVFP4 via a
+`prmt` table of the f16 high bytes of the doubled E2M1 values plus a sign-replicating `prmt`; Q5_0 5th bits spread
+with one integer multiply; IQ4_NL through its int8 table then as Q8_0. Scale × code is exact in f32 and rounded once
+either way, so the tiles are bit-identical (checked on both files). Q4_K already compiled to the fast `I2FP`; the
+small formats (Q5_K, Q6_K, IQ4_XS, BF16) keep the generic path.
+
+
 # Handover: branch `vision` (image input)
 
 The text below is the vision branch's status as handed over. Its numbers were measured on that branch with the

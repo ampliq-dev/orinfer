@@ -133,6 +133,21 @@ $(B)/tok/%.o: engine/tok/%.cpp engine/tok/tok.h engine/tok/pretok.h engine/tok/u
    the result ("" in the native backend).
 6. Thread safety is unspecified; the native backend needs no lock (serve's `g_tok_mu` can stay or go).
 
+### Switching the engine over
+
+1. On `core`: copy `engine/tok/` (this branch), add the `TOKENIZER=native` Makefile branch above, `make
+   TOKENIZER=native`; check with `tools/tok/corecheck` (both backends through `core::Tokenizer`) and the core's own
+   `build/tok_dump` contract; then the end-to-end greedy comparison the core checklist asks for.
+2. Nothing else changes for Inkling: same ids, pieces, EOG set; `serve.cuh` keeps its `Utf8` rule
+   (`otok::StreamDecoder` is the same rule) and may drop `g_tok_mu`. Exception: the libmtmd reference vision encoder
+   (`--vision-encoder mtmd`) needs a libllama model (`native_handle()` is nullptr in the native backend), so that
+   path must keep linking libllama or load its own vocab-only model; the native vision tower is unaffected.
+3. GigaChat4 and Ornith load with the same backend (no PR tree needed). The GigaChat4 server wants `add_bos` in the
+   `ready` event: expose the vocabulary flag through the interface (note 3 above) or `otok::Tokenizer::add_bos()`.
+4. Owner's decision, not made here: whether Inkling should follow the publisher's case-aware split
+   (`LoadOptions::publisher_split`, differs from today's ids on ~0.5 % of all-caps mixed words) and whether Ornith
+   should NFC-normalize like its `tokenizer.json` (not implemented).
+
 ## Exactness: how it is checked (`tools/tok/`)
 
 | Tool | What |
@@ -145,7 +160,9 @@ $(B)/tok/%.o: engine/tok/%.cpp engine/tok/tok.h engine/tok/pretok.h engine/tok/u
 | `hf_compare.py` | llama.cpp (via the native dump) vs the publisher's `tokenizer.json` (HF `tokenizers` 0.23.3) and, for Inkling, tiktoken 0.14.0 with the original `tiktoken/tokenizer.model` |
 | `chat_check.py` | drop-in: chat prompts of both servers / the CLI, native ids vs the stable front ends' |
 | `tokbench` | load time, memory, throughput, concurrency |
-| `run_check.sh` | vocab + corpus + specials (+ fuzz) for one model, logged; run under `gpu-run mem` |
+| `run_check.sh`, `run_fuzz.sh`, `run_hf.sh` | vocab + corpus + specials (+ fuzz) for one model / one fuzz run / the HF comparison, logged; run under `gpu-run mem` |
+| `case_probe.py` | Inkling: llama.cpp vs HF / tiktoken on words that change letter case |
+| `gguf_vocab_variant.py` | tensor-less copy of a GGUF's metadata with keys replaced (another pre-tokenizer over a real vocabulary) |
 
 Reproduce (on the Jetson, from the worktree):
 
@@ -202,13 +219,15 @@ produced with `add_special` and `parse_special` on. Every tokenize comparison co
 | corpus: tokenize / detokenize (54,568 cases) / stream (steps) mismatches | 0 / 0 / 0 (12.55 M steps) | 0 / 0 / 0 (12.91 M) | 0 / 0 / 0 (13.04 M) |
 | specials: generated inputs (special/added texts) | 32,180 (60) | 8,288 (18) | 16,136 (33) |
 | specials: tokenize / detokenize / stream mismatches | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
-| fuzzer (seed, budget): rounds, mismatches | FUZZ_INK | FUZZ_GIGA | FUZZ_ORN |
+| fuzzer (seed, budget): rounds, mismatches | seed 1001, 1,800 s: 123,132 texts (109 MB, 42.9 M tokens) + 123,132 random id sequences; 0 mismatches (tokenize, 985,056 detokenize cases, 45.4 M stream steps) | seed 2002, 1,800 s: 440,170 texts (406 MB, 169 M tokens) + 440,170 id sequences; 0 (3.52 M detokenize cases, 178 M stream steps) | seed 5005, 1,832 s: 443,068 texts (403 MB, 170 M tokens) + 443,068 id sequences; 0 (3.54 M detokenize cases, 179 M stream steps) |
 | chat prompts (`chat_check.py`) | 36 / 36 identical (10 server conversations vs llama.cpp's template + tokenizer, 24 CLI `chat_turn` texts, `text.txt` ×2) | 33 / 33 (25 server-worker conversations vs `lltmpl-giga`, 8 recorded prompts also = llama-server's `prompt_tokens`) | 10 / 10 (llama.cpp-rendered conversations) |
-| `core::Tokenizer` side by side with `tok_llama.cpp` (`corecheck`, sample of 600 records + all ids) | 608,097 comparisons, 0 differences | — (tok_llama links beb9d49, which cannot load gigachat4) | — |
+| `core::Tokenizer` side by side with `tok_llama.cpp` (`corecheck`: whole corpus, every id, `find` on all control tokens) | 648,163 comparisons, 0 differences | — (tok_llama links beb9d49, which cannot load gigachat4) | — |
 
 Extra coverage: the `qwen35` splitter also runs over Inkling's vocabulary (a tensor-less copy of the Inkling GGUF
 with `tokenizer.ggml.pre = qwen35`, `gguf_vocab_variant.py`): vocab, corpus (6,573,361 tokens), specials: 0
-mismatches. `test_pretok`: the closed-form `O200K_COLLAPSED` splitter equals `std::regex` on 220,000 random strings.
+mismatches, fuzzer seed 3003 for 600 s (169,070 texts, 150 MB): 0; and the `gpt-4o` name (same splitter as
+`inkling2`, without `ignore_merges`) over Inkling's vocabulary: vocab, corpus, specials, fuzzer seed 4004 600 s
+(41,300 texts): 0. `test_pretok`: the closed-form `O200K_COLLAPSED` splitter equals `std::regex` on 220,000 random strings.
 `orinfer-ref/text.ids` (16,397 ids) is not the tokenization of `text.txt` as a file: it was made with llama.cpp's
 escape processing (`\x64` read as `d`); with that processing applied the native ids are identical, and on the raw
 file they equal llama.cpp's (16,404 ids).
@@ -247,14 +266,14 @@ with the original `tiktoken/tokenizer.model` for Inkling), both with and without
 
 | | Inkling | GigaChat4 | Ornith |
 |---|---|---|---|
-| load, native (llama.cpp vocab-only) | 0.29 s (0.55 s) | 0.09 s (0.28 s) | 0.48 s (0.58 s) |
+| load, native (llama.cpp vocab-only) | 0.29 s (0.55 s) | 0.09 s (0.28 s) | 0.43–0.48 s (0.58 s; inferred: much of it rebuilds llama.cpp's hash-map order to break a tie between `<|im_end|>` and `<|endoftext|>` for the EOT role exactly as llama.cpp does) |
 | header bytes read | 12.6 MB | 6.3 MB | 11.5 MB |
-| RSS added by the load, native (llama.cpp) | +28 MB (+93 MB, on top of 176 MB of libllama/ggml/CUDA libraries) | +12 MB (+47 MB) | ORN_RSS |
-| throughput, 1 MB inputs, native | 10.5 MB/s, 3.5 M tokens/s | 9.4 MB/s, 3.4 M tokens/s | ORN_TP |
-| same inputs, llama.cpp | 0.9–1.5 MB/s (native 7.5–11× faster) | 0.7–1.7 MB/s (5–14×) | ORN_LL |
-| fixed cost per call, llama.cpp | ~1.1 ms (17-byte input; the std::regex is built per call) | ~0.013 ms | ORN_FIX |
-| 100k-token prompt (≈ 335 KB of prose) | tokenize 33.5 ms, detokenize 1.7 ms | 37.0 ms, 1.5 ms | ORN_100K |
-| concurrency: 8 threads, tokenize + detokenize + stream, 292 records each | 0 differences | 0 differences | ORN_CONC |
+| RSS added by the load, native (llama.cpp) | +28 MB (+93 MB, on top of 176 MB of libllama/ggml/CUDA libraries) | +12 MB (+47 MB) | +37 MB (+88 MB) |
+| throughput, 1 MB inputs, native | 10.5 MB/s, 3.5 M tokens/s | 9.4 MB/s, 3.4 M tokens/s | 9.7 MB/s, 3.5 M tokens/s |
+| same inputs, llama.cpp | 0.9–1.5 MB/s (native 7.5–11× faster) | 0.7–1.7 MB/s (5–14×) | 0.9–2.8 MB/s (3.5–12.5×) |
+| fixed cost per call, llama.cpp | ~1.1 ms (17-byte input; the std::regex is built per call) | ~0.013 ms | ~0.008 ms |
+| 100k-token prompt (≈ 335 KB of prose) | tokenize 33.5 ms, detokenize 1.7 ms | 37.0 ms, 1.5 ms | 37.0 ms, 1.6 ms |
+| concurrency: 8 threads, tokenize + detokenize + stream, 292 records each | 0 differences | 0 differences | 0 differences |
 
 A 100k-token prompt costs ~35 ms of CPU before prefill (llama.cpp: ~0.3 s); short chat segments cost microseconds.
 Timings were taken under `gpu-run mem` while other jobs ran (fuzzers on other cores); best of 3.

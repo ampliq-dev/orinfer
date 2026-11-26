@@ -59,7 +59,7 @@ constexpr int MLA_P_QA = 0, MLA_P_KVA = MLA_QR, MLA_P_GATE = MLA_P_KVA + MLA_KV,
               MLA_P_IW = MLA_P_IK + IDX_D;
 constexpr int MLA_PROJ = MLA_P_IW + IDX_H;  // 6400
 
-constexpr int q8_bytes(int K) { return K + K / 8; }
+__host__ __device__ constexpr int q8_bytes(int K) { return K + K / 8; }
 
 // ------------------------------------------------------------------------------------------ GatedNorm weights
 // y = rms(x) * w;  g = sigmoid(down · silu(up · y));  out = 2 * y * g      (spec §2; eps 1e-6)

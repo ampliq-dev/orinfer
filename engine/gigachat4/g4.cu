@@ -104,10 +104,12 @@ struct Engine {
     int sel_T = 0;
     int max_ctx = 4096;
     Dumper* D = nullptr;
+    bool out_q8 = false;                 // attention output projections from the q8_1 block output (old path)
     cudaGraphExec_t graph = nullptr;     // full token (logits + argmax), feed = 0
     cudaGraphExec_t graph_pf = nullptr;  // prompt position without the head (pos += 1 only)
 
-    void init(const char* path, int max_ctx_) {
+    void init(const char* path, int max_ctx_);
+    void init_impl(const char* path, int max_ctx_) {
         max_ctx = max_ctx_;
         load_model(path, m, TRUNK_LAYERS, true);
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
@@ -199,7 +201,7 @@ struct Engine {
             // attention block
             if (!L.mla) {
 #ifdef G4_GDN_REAL
-                GdnIO io; io.pos = s.pos; io.proj = s.proj; io.out_q8 = s.actV; io.out_f32 = D ? s.vf : nullptr; io.scratch = gdn_scr; io.layer = il;
+                GdnIO io; io.pos = s.pos; io.proj = s.proj; io.out_q8 = s.actV; io.out_f32 = s.vf; io.scratch = gdn_scr; io.layer = il;
                 gdn_enqueue(L.gdn, gst[il], io, st);
 #else
                 stub_enqueue(il, s.pos, s.actV, s.vf, st);
@@ -207,7 +209,7 @@ struct Engine {
             } else {
 #ifdef G4_MLA_REAL
                 if (sel_all[il]) k_sel_pick<<<1, 256, 0, st>>>(sel_all[il], s.pos, sel_T, sel_fixed[il]);
-                MlaIO io; io.pos = s.pos; io.proj = s.proj; io.out_q8 = s.actV; io.out_f32 = D ? s.vf : nullptr;
+                MlaIO io; io.pos = s.pos; io.proj = s.proj; io.out_q8 = s.actV; io.out_f32 = s.vf;
                 io.force_sel = sel_all[il] ? sel_fixed[il] : nullptr; io.sel_out = D ? sel_out[il] : nullptr; io.scratch = mla_scr; io.layer = il;
                 mla_enqueue(L.mla_w, mst[il], io, st);
 #else
@@ -218,12 +220,14 @@ struct Engine {
 #ifdef G4_MLA_REAL
             if (D && L.mla) D->puti("sel", il, sel_out[il], IDX_TOPK, st);
 #endif
-            // output projection + partials of post_attention_norm
-            {
+            // output projection + partials of post_attention_norm; f32 activation by default (--out-q8: q8_1 / dp4a)
+            if (out_q8) {
                 auto f = mv::FQ4K<GDN_VD>::mk(L.out.p[0], L.out.p[1], 0, 0);
                 k_mv_part<mv::FQ4K<GDN_VD>, GDN_VD, 8><<<E / 8, 256, 0, st>>>(f, s.actV, s.m, L.post_attn_norm, s.partB);
-                CK(cudaGetLastError());
+            } else {
+                k_mv_part_q4kf<GDN_VD, 8><<<E / 8, 256, 0, st>>>(L.out, s.vf, s.m, L.post_attn_norm, s.partB);
             }
+            CK(cudaGetLastError());
             dump("attn_out", il, s.m, E);
             post(s.m, s.partB, E / 8, L.post_attn_norm, L.ffn_norm);
             dump("attn_post_norm", il, ypost, E);
@@ -325,7 +329,9 @@ struct Args {
 };
 
 // --rope hf32 (default, the publisher's convention) | f64 (the FP64 reference's default) | ggml32 (llama.cpp CUDA)
+static bool g_out_q8 = false;
 static void apply_rope_flag(const Args& a) {
+    g_out_q8 = a.has("out-q8");
 #ifdef G4_MLA_REAL
     const std::string r = a.str("rope", "hf32");
     mla::mla_rope_mode() = r == "f64" ? 1 : r == "ggml32" ? 2 : 0;
@@ -408,6 +414,8 @@ static void load_forced(Engine& e, const std::string& dir, int T) {
 #endif
     printf("forced routing: %d layers%s\n", nl, ns ? (", selection: " + std::to_string(ns) + " layers").c_str() : "");
 }
+
+void Engine::init(const char* path, int max_ctx_) { out_q8 = g_out_q8; init_impl(path, max_ctx_); }
 
 static int cmd_run(const Args& a) {
     apply_rope_flag(a);

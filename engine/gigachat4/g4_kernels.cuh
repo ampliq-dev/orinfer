@@ -236,6 +236,63 @@ __global__ void __launch_bounds__(NW * 32) k_mv_part(F f, const int8_t* a, float
     }
 }
 
+// Q4_K matvec (E output rows, K inputs) against an f32 activation (no q8_1 rounding of the input), with the
+// partials of GatedNorm g. Used for the attention output projections: q8_1 of the MLA block output cost 1.4-1.6e-2
+// rel. RMS on attn_out (unit test, layers 11/15) against 6e-3 for the weights alone.
+// Chunk kc = 16 qs bytes of superblock kc/8: low nibbles = values 64j+16h+l, high = 64j+32+16h+l (j = (kc&7)/2,
+// h = kc&1), scales of sub-blocks 2j / 2j+1 (as mv::FQ4K::dot).
+template <int K, int NW>
+__global__ void __launch_bounds__(NW * 32) k_mv_part_q4kf(WQ w, const float* __restrict__ x, float* __restrict__ y, GNW g, float* parts) {
+    constexpr int CPR = K / 32, IT = CPR / 32;
+    static_assert(CPR % 32 == 0, "K multiple of 1024");
+    __shared__ float xs[K];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * NW + warp;
+    const uint8_t* qs = (const uint8_t*) w.p[0];
+    const uint8_t* meta = (const uint8_t*) w.p[1];
+    int4 c[IT], mm[IT];
+#pragma unroll
+    for (int it = 0; it < IT; ++it) {
+        const int kc = lane + 32 * it;
+        c[it] = mv::ldg_stream(reinterpret_cast<const int4*>(qs + (size_t) row * (K / 2)) + kc);
+        mm[it] = __ldg(reinterpret_cast<const int4*>(meta + (size_t) row * (K / 256) * 16) + (kc >> 3));
+    }
+    for (int i = threadIdx.x; i < K; i += NW * 32) xs[i] = x[i];
+    __syncthreads();
+    float acc = 0.f;
+#pragma unroll
+    for (int it = 0; it < IT; ++it) {
+        const int kc = lane + 32 * it, sb = kc >> 3, j = (kc & 7) >> 1, h = kc & 1;
+        const uint8_t* sc = reinterpret_cast<const uint8_t*>(&mm[it]) + 4;
+        int s0, m0, s1, m1;
+        mv::q4k_sm(2 * j, sc, s0, m0);
+        mv::q4k_sm(2 * j + 1, sc, s1, m1);
+        const float2 dm = __half22float2(*reinterpret_cast<const half2*>(&mm[it].x));
+        const float* xl = xs + sb * 256 + 64 * j + 16 * h;
+        const float* xh = xl + 32;
+        const uint32_t cw[4] = {(uint32_t) c[it].x, (uint32_t) c[it].y, (uint32_t) c[it].z, (uint32_t) c[it].w};
+        float dl = 0.f, dh = 0.f, sl = 0.f, sh = 0.f;
+#pragma unroll
+        for (int b = 0; b < 16; ++b) {
+            const uint32_t byte = (cw[b >> 2] >> (8 * (b & 3))) & 0xFF;
+            dl += (float) (byte & 0xF) * xl[b]; dh += (float) (byte >> 4) * xh[b];
+            sl += xl[b]; sh += xh[b];
+        }
+        acc += dm.x * ((float) s0 * dl + (float) s1 * dh) - dm.y * ((float) m0 * sl + (float) m1 * sh);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[row] = acc;
+    __shared__ float shp[NW][NP];
+    if (lane < NP) shp[warp][lane] = lane < 16 ? bf2f(g.up[lane * E + row]) * (g.w[row] * acc) : acc * acc;
+    __syncthreads();
+    if (threadIdx.x < NP) {
+        float p = 0.f;
+#pragma unroll
+        for (int ww = 0; ww < NW; ++ww) p += shp[ww][threadIdx.x];
+        parts[blockIdx.x * NP + threadIdx.x] = p;
+    }
+}
+
 // ------------------------------------------------------------------------------------------ router
 // 192 x 2560 BF16 (exact copy of the F32 tensor), f32 activation; sigmoid; the last block picks the top 8 by
 // p + bias (ties: lower id), weights p / (sum + 1e-20) * 2.5. Forced ids (by position) replace the choice.

@@ -130,7 +130,7 @@ static void test_layer(const Model& m, int il, Bufs& b) {
     std::vector<double> blk = rd(L.mla ? "mla_gated" : "lin_gated", il, GDN_VD);
     Err e_emb{"embedding (vs embd)"}, e_an{"attn_norm GatedNorm"}, e_p0{L.mla ? "proj q_a" : "proj qkv"}, e_p1{L.mla ? "proj kv_a" : "proj z"},
         e_p2{L.mla ? "proj gate" : "proj beta (sigmoid)"}, e_p3{L.mla ? "proj idx_k" : "proj alpha"}, e_p4{"proj idx_w (scaled)"},
-        e_ao{"attn_out (out proj)"}, e_apn{"attn_post_norm"}, e_ar{"attn_residual"}, e_fn{"ffn_norm (pre finish after post)"},
+        e_ao{"attn_out (out proj)"}, e_aof{"attn_out, f32 activation"}, e_apn{"attn_post_norm"}, e_ar{"attn_residual"}, e_fn{"ffn_norm (pre finish after post)"},
         e_rl{"router logits"}, e_tw{"topk weights (forced = ref ids)"}, e_fo{"ffn_out (experts + shared)"}, e_fpn{"ffn_post_norm"},
         e_lo{"l_out"}, e_fo_free{"ffn_out with own routing"};
     int topk_eq = 0, topk_rows = 0;
@@ -191,6 +191,8 @@ static void test_layer(const Model& m, int il, Bufs& b) {
         auto fo = mv::FQ4K<GDN_VD>::mk(L.out.p[0], L.out.p[1], 0, 0);
         k_mv_part<mv::FQ4K<GDN_VD>, GDN_VD, 8><<<E / 8, 256>>>(fo, b.s.actV, b.s.m, L.post_attn_norm, b.s.partB);
         e_ao.add(down(b.s.m, E).data(), &attn_out[(size_t) t * E], E);
+        k_mv_part_q4kf<GDN_VD, 8><<<E / 8, 256>>>(L.out, b.in, b.s.m, L.post_attn_norm, b.s.partB);
+        e_aof.add(down(b.s.m, E).data(), &attn_out[(size_t) t * E], E);
         // post-norm on the reference attn_out (isolates the norm from the projection)
         up(b.s.m, &attn_out[(size_t) t * E], E);
         k_parts<<<GN_B, GN_T>>>(b.s.m, L.post_attn_norm, b.s.partB);
@@ -268,7 +270,7 @@ static void test_layer(const Model& m, int il, Bufs& b) {
     }
     if (il == 0 && e_emb.sr > 0) e_emb.print();
     e_an.print(); e_p0.print(); e_p1.print(); e_p2.print(); e_p3.print(); if (L.mla) e_p4.print();
-    e_ao.print(); e_apn.print(); e_ar.print(); e_fn.print();
+    e_ao.print(); e_aof.print(); e_apn.print(); e_ar.print(); e_fn.print();
     if (!L.dense) { e_rl.print(); e_tw.print(); }
     e_fo.print();
     if (!L.dense) { e_fo_free.print(); printf("  %-34s %d / %d tokens\n", "own top-8 == reference top-8", topk_eq, topk_rows); }

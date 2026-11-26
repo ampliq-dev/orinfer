@@ -64,6 +64,23 @@ DESIGN §8 bars are given in brackets.
 | Greedy S3 (16 tokens after S2) vs llama.cpp | 9 of 16 identical; at step 10 llama.cpp's top-2 gap is 0.103 (277 vs 3292) | 8/8, or first difference at a gap < 0.05: **miss** (first 8 are equal; the divergence is at a gap of 0.10). llama.cpp's own S3 vs S4 decode rows reach 15/16 |
 | Determinism: two graph runs; eager vs graph | bit-identical, bit-identical | **met** |
 
+**Against FP64 on 512 tokens of s2** (`/data/orinfer-gref-out/s2_512`, rope f64, q8_1 output projections). This
+reference has no batch-shape noise of its own. Bars are DESIGN §8 "Logits": KLD ≤ 3e-3, top-1 ≥ 98.5 %, NLL ±0.5 %.
+
+| Run | KLD mean (max) | top-1 | NLL vs FP64 | Verdict |
+|---|---|---|---|---|
+| engine, routing + selection forced to FP64's | 4.33e-4 (1.2e-2) | 98.83 % | +0.13 % | **met**; per-layer l_out worst 2.35e-2 (≤ 2.5e-2, met) |
+| engine, free | 1.67e-2 (4.1) | 97.85 % | +2.29 % | **miss** (all three) |
+| llama.cpp, free (its s2 rows 0..511) | 1.23e-2 (2.4) | 97.85 % | +1.91 % | llama.cpp misses the same bars against FP64 |
+
+Free-running disagreement comes from expert-choice flips that build up along the sequence. The reference author
+saw the same for llama.cpp vs FP64; with routing forced the engine is at 4e-4.
+
+HTTP end to end [M] (`tools/g4/http_test.sh`):
+- The server came up with `g4_full` at ctx 32768. Engine VmRSS was 23.0 GB, VmHWM 23.2 GB; the load took 14 s.
+- en and ru chat completions were correct. Reasoning is on by default in the profile.
+- Streaming worked with timings: prompt 69 tok/s, decode 60 tok/s. Multi-turn and `/status.json` worked.
+
 Speed, both blocks real: **62.8 tok/s** (15.92 ms/token, tg128, 3 runs ±0.02 %). Exclusive hold, jetson_clocks,
 387 kernels per token in one graph. llama.cpp on this box: 31.7 tok/s.
 

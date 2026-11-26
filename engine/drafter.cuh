@@ -359,9 +359,9 @@ constexpr int FA_TK = 64, FA_LD = DHD + 8, FA_NSPL = 128, FA_KPB = 128;   // key
 __host__ __device__ __forceinline__ int fa_lo(int pos0, int swa) { return swa ? max(0, pos0 - SWA_W) : 0; }
 __host__ __device__ __forceinline__ int fa_nspl(int n) { return max(1, min(FA_NSPL, (n + FA_KPB - 1) / FA_KPB)); }
 constexpr size_t FA_SMEM = (size_t) 2 * 2 * FA_TK * FA_LD * sizeof(half);   // [buf][K|V][FA_TK][FA_LD]; Q and the merge reuse it
-__device__ __forceinline__ void fa_cp16(void* dst, const void* src) {
+__device__ __forceinline__ void fa_cp16(void* dst, const void* src, bool ok = true) {   // !ok: 16 zero bytes
     const unsigned a = (unsigned) __cvta_generic_to_shared(dst);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(a), "l"(src));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(src), "r"(ok ? 16 : 0));
 }
 __device__ __forceinline__ void fa_ldm4(unsigned* r, const half* p) {
     const unsigned a = (unsigned) __cvta_generic_to_shared(p);
@@ -416,10 +416,9 @@ __global__ void __launch_bounds__(256) k_ds_fa(BP P, const half* K, const half* 
         for (int c = threadIdx.x; c < FA_TK * 16 * 2; c += 256) {
             const int isv = c >= FA_TK * 16, cc = isv ? c - FA_TK * 16 : c, key = cc >> 4, part16 = cc & 15;
             const int v = v0 + key;
-            if (v < nkeys) {
-                const half* src = v < nctx ? (isv ? V : K) + (size_t) (j0 + v) * DKVD : (isv ? bv : bk) + (size_t) (v - nctx) * DKVD;
-                fa_cp16((isv ? dv : dk) + key * FA_LD + part16 * 8, src + kvh * DHD + part16 * 8);
-            }
+            // keys past the end are zero-filled: their p is 0, and stale shared memory could hold NaN / Inf (0 * Inf)
+            const half* src = v >= nkeys ? bk : v < nctx ? (isv ? V : K) + (size_t) (j0 + v) * DKVD : (isv ? bv : bk) + (size_t) (v - nctx) * DKVD;
+            fa_cp16((isv ? dv : dk) + key * FA_LD + part16 * 8, src + kvh * DHD + part16 * 8, v < nkeys);
         }
         asm volatile("cp.async.commit_group;");
     };

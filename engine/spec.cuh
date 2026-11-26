@@ -150,7 +150,10 @@ struct Verify {
             AttnL al{e.K[v.slot], e.V[v.slot], L.rel_bias, L.q_clip, L.rel_clip, L.k_conv, L.v_conv, swa, v.slot, cl.kconv, cl.vconv, cl.v};
             vr::k_vr_kv<<<dim3(HKV, R), 32, 0, st>>>(V, al);
             if (vr_attn_m) vr::k_vr_attn_m<<<dim3(HKV, NSPLIT), 128, 0, st>>>(V, al);
-            else if (vr_attn == 0 || R == 1) vr::k_vr_attn<<<dim3(HKV, NSPLIT, R), 128, 0, st>>>(V, al);
+            else if (vr_attn == 0 || R == 1 || (vr_attn == 2 && swa)) {   // SWA visits read <= 1,023 keys: below xmin
+                vr::VP Vr = V; Vr.xmin = 0;
+                vr::k_vr_attn<<<dim3(HKV, NSPLIT, R), 128, 0, st>>>(Vr, al);
+            }
             else if (vr_attn == 1) vr::k_vr_attn_s<NR><<<dim3(HKV, NSPLIT), 128 * R, vr::attn_s_smem(R), st>>>(V, al);
             else {   // short key ranges: the per-row kernel is faster there (one tile, little to share)
                 vr::k_vr_attn<<<dim3(HKV, NSPLIT, R), 128, 0, st>>>(V, al);
@@ -704,11 +707,13 @@ struct Spec {
     // pauses, the first pause length (doubles while probes fail), the margin a width must beat plain steps by
     double g_decay = getenv("ORINFER_GATE_DECAY") ? atof(getenv("ORINFER_GATE_DECAY")) : 0.85;
     double g_lo = getenv("ORINFER_GATE_LO") ? atof(getenv("ORINFER_GATE_LO")) : 0.85;
-    // deep contexts: a draft costs a growing share of a plain step (16 % at depth 0, 37 % at 32k: the drafter's middle
-    // layer attends to the whole context), so the tolerance tuned up to 8k (above) is too loose there: beyond
-    // g_lo_d0 positions the pause threshold rises linearly to 1.0 (break-even with plain decoding) at g_lo_d1.
-    // Measured on main (UD, 30k-token prompt, T=1 prose): 0.9865 x plain with the flat threshold.
-    int g_lo_d0 = getenv("ORINFER_GATE_LO_D0") ? atoi(getenv("ORINFER_GATE_LO_D0")) : 8192;
+    // deep contexts: optional rise of the pause threshold beyond g_lo_d0 positions, linearly to 1.0 (break-even with
+    // plain decoding) at g_lo_d1. It was on (8k -> 32k) while a draft cost a growing share of a plain step (16 % at
+    // depth 0, 37 % at 32k: the drafter's global layer was latency-bound). With the tensor-core drafter attention the
+    // share stays 16-18 % at every depth (cost tables: 4.35 / 26.41 ms at 0, 6.15 / 33.96 at 32k, 7.08 / 40.23 at
+    // 64k), and verify costs keep their shallow ratio to a plain step, so the shallow tuning holds at depth: off by
+    // default (ORINFER_GATE_LO_D0=8192 restores the old rule).
+    int g_lo_d0 = getenv("ORINFER_GATE_LO_D0") ? atoi(getenv("ORINFER_GATE_LO_D0")) : 1 << 30;
     int g_lo_d1 = getenv("ORINFER_GATE_LO_D1") ? atoi(getenv("ORINFER_GATE_LO_D1")) : 32768;
     double lo_at(int pos) const {
         if (pos <= g_lo_d0 || g_lo >= 1.0) return g_lo;
@@ -1230,6 +1235,42 @@ int scal_main(const char* model, int argc, char** argv) {
     Spec sp(eng, arg(argc, argv, "--drafter", "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf"), dmax + 256, model);
     const char* b = strrchr(model, '/');
     sp.measure_costs(b ? b + 1 : model, text, depths, atoi(arg(argc, argv, "--fill", "0")));
+    return 0;
+}
+
+// dscmp: the drafter's head logits (rows 1..7) with the tensor-core attention vs the old kernel, same state; prints the
+// largest absolute difference relative to the logits' range and the top-1 agreement per row.
+//   orinfer M dscmp [--depth 3000] [--text tokens.i32]
+int dscmp_main(const char* model, int argc, char** argv) {
+    const int depth = atoi(arg(argc, argv, "--depth", "3000"));
+    std::vector<int> text;
+    if (const char* tf = arg(argc, argv, "--text")) text = read_i32(tf);
+    if (text.empty()) { uint32_t r = 777u; text.resize(4096); for (auto& t : text) { r = r * 1664525u + 1013904223u; t = (int) (r % VOCAB); } }
+    while ((int) text.size() < depth + 8) { const size_t n = text.size(); text.resize(2 * n); std::copy(text.begin(), text.begin() + n, text.begin() + n); }
+    Engine eng(model, depth + 256, false);
+    eng.alloc_prefill(ink::PF_TMAX, 1, false);
+    eng.reset();
+    eng.capture();
+    Spec sp(eng, arg(argc, argv, "--drafter", "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf"), depth + 256, model);
+    sp.prefill(text.data(), depth, 0);
+    std::vector<float> a((size_t) ds::KMAX * VOCAB_ROWS), b(a.size());
+    for (int pass = 0; pass < 2; ++pass) {
+        sp.dr.attn_old = pass == 1;
+        for (auto& g : sp.dr.g) if (g) { CK(cudaGraphExecDestroy(g)); g = nullptr; }
+        sp.dr.draft(text[depth], depth, sp.h_io + 32);
+        CK(cudaStreamSynchronize(eng.st));
+        CK(cudaMemcpy((pass ? b : a).data(), sp.dr.base, a.size() * 4, cudaMemcpyDeviceToHost));
+    }
+    for (int r = 0; r < ds::KMAX; ++r) {
+        double md = 0, lo = 1e30, hi = -1e30; int ia = 0, ib = 0;
+        for (int i = 0; i < VOCAB; ++i) {
+            const float x = a[(size_t) r * VOCAB_ROWS + i], y = b[(size_t) r * VOCAB_ROWS + i];
+            md = std::max(md, (double) fabsf(x - y)); lo = std::min(lo, (double) y); hi = std::max(hi, (double) y);
+            if (x > a[(size_t) r * VOCAB_ROWS + ia]) ia = i;
+            if (y > b[(size_t) r * VOCAB_ROWS + ib]) ib = i;
+        }
+        printf("row %d: max |new - old| %.4g (old range %.3g .. %.3g), top-1 new %d old %d\n", r + 1, md, lo, hi, ia, ib);
+    }
     return 0;
 }
 

@@ -4,6 +4,8 @@
 cd "$(dirname "$0")/.."
 [ "$1" = "ud" ] && M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf || M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf
 B=${2:-./build/orinfer}
-tools/guard.sh 24 timing || exit 3
-$B $M scal --text /data/orinfer-ref/s3/tokens.i32 --fill 32768 > /data/orinfer-deep-ref/scal_$1.txt 2>&1
-grep -A20 "// depths" /data/orinfer-deep-ref/scal_$1.txt
+ALONE=1 tools/guard.sh ${NEED:-23} timing || exit 3
+export WD_STOP=/tmp/wd_stop_scal_$$; tools/watchdog.sh $(readlink -f $B) 3600 & WD=$!
+$B $M scal --text /data/orinfer-ref/s3/tokens.i32 --fill 32768 ${DEPTHS:+--depths $DEPTHS} > /data/orinfer-deep-ref/scal_$1${TAG}.txt 2>&1
+touch $WD_STOP; wait $WD
+grep -A20 "// depths" /data/orinfer-deep-ref/scal_$1${TAG}.txt

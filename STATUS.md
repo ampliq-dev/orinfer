@@ -94,7 +94,19 @@ contexts beyond 32k. Logs and binaries: `/data/orinfer-deep-ref/`.
 
 - **Drafter attention on the tensor cores** (`ds::k_ds_fa` + `k_ds_fa_merge`, default; `ORINFER_DRAFT_ATTN_OLD=1`
   = the old kernel): draft graph + injection 4.59 -> 4.39 ms at depth 256, 5.87 -> 4.77 at 4k, 12.58 -> 6.05 at 32k,
-  35.64 -> 8.83 at 128k [M, `dprof`, wall clock, `dprof_s1.txt` vs `dprof_x1.txt`]. Acceptance not yet re-checked.
+  35.64 -> 8.83 at 128k [M, `dprof`, wall clock, `dprof_s1.txt` vs `dprof_x1.txt`].
+  - Why the old kernel grew with depth: the drafter's middle layer is global by design (`mtp_config.local_layer_ids`
+    = [0, 2]; the 1,024 window is for layers 0 and 2 only), so 4 KB per context position per draft is inherent
+    (0.54 GB at 128k, ~3.2 ms at the roof). What was not inherent: 64 blocks, each warp walking 1/8 of the context
+    one dependent key at a time (~0.64 us per key), i.e. latency-bound at ~17 GB/s.
+  - First version had a bug: keys past the end of a split's last tile were left as stale shared memory, and
+    p = 0 times a stale NaN / Inf in P V poisoned rows (acceptance with 1 draft fell from 0.81 to 0.57 on code).
+    Fixed by zero-filling those rows (cp.async with source size 0).
+  - Draft quality after the fix (`draftq5.log`, seval greedy, fixed 3 drafts and fixed 1 draft per round, so the
+    acceptance does not depend on the gate; same text both ways) [M]: UD new / old acceptance code 0.53 / 0.53 and
+    0.81 / 0.81, essay 0.30 / 0.30 and 0.52 / 0.52, facts 0.40 / 0.40 and 0.66 / 0.66; AD code 0.54 / 0.54 and
+    0.80 / 0.80, essay 0.31 / 0.31 and 0.55 / 0.55, facts 0.41 / 0.41 and 0.67 / 0.67 (the AD "old" figures are
+    from the first draftq run, `draftq.log`, same binary otherwise). Tokens per round equal or within 0.01 (UD essay, 3 drafts: 135 vs 134 rounds); the draft numerics differ in rounding only.
 - **`k_vr_attn_s`** (shared read, the decode instruction stream per row): bit-identical (`vtest` UD depth 300 / 1,300:
   0 differing rows) but only 12-14 ms faster per call at 128k (verify 2 / 3 / 4: 97.5 / 129.6 / 160.4 -> 83.2 / 110.0 /
   143.8 ms) and 0.4-1.0 ms slower at 256-4k. Finding: one row's attention costs ~22-24 ms at 128k in that instruction
@@ -121,6 +133,37 @@ contexts beyond 32k. Logs and binaries: `/data/orinfer-deep-ref/`.
   keys the per-row kernel is faster (one tile, little to share), so `x` mode launches both and each returns at once
   for the other's calls (`VP::xmin`, `ORINFER_VR_XMIN`, default 1,536); SWA visits (<= 1,023 keys) use the per-row
   kernel.
+- `vtest` with the final kernels (`vtest_deep1.log`): UD and AD at depths 300 (random ids), 1,300 and 40,000
+  (text; the 40,000 runs go through `k_vr_attn_x` for every full-attention visit): 6 of 6 PASS, 0 differing rows,
+  0 argmax mismatches [M].
+- **Cost tables** (`engine/spec_costs.h`, both files, 11 columns 0 ... 131,072, linear extrapolation beyond; `tools/scal_deep.sh`,
+  logs `scal_{ud,ad}_x7.txt` and `scal_{ud,ad}_131k.txt`) [M]. UD, ms, before (main's table; 131,072 from
+  `prof/base_ud`, under nsys) -> after:
+
+  | depth | plain | draft + inject | verify 2 | verify 3 | verify 4 |
+  |---|---|---|---|---|---|
+  | 0 | 26.37 -> 26.41 | 4.39 -> 4.35 | 35.96 -> 35.98 | 44.58 -> 44.55 | 51.43 -> 51.42 |
+  | 8,192 | 29.15 -> 29.20 | 6.79 -> 5.08 | 41.02 -> 39.50 | 51.32 -> 49.08 | 60.84 -> 58.13 |
+  | 32,768 | 33.91 -> 33.96 | 12.56 -> 6.15 | 52.45 -> 45.94 | 67.82 -> 58.60 | 81.48 -> 70.25 |
+  | 65,536 | (not in table) -> 40.23 | -> 7.08 | -> 52.54 | -> 67.19 | -> 82.66 |
+  | 131,072 | 53.68 -> 52.78 | 36.11 -> 8.86 | 97.53 -> 67.55 | 129.60 -> 88.38 | 160.43 -> 111.01 |
+
+  Depth-dependent part (cost at depth minus cost at 0) in units of the plain step's: at 32,768 verify 2 / 3 / 4 went
+  from 2.19 / 3.08 / 3.99 to 1.32 / 1.86 / 2.49, at 131,072 from ~2.3 / ~3.1 / ~4.0 (nsys) to 1.20 / 1.66 / 2.26;
+  the draft's from 1.08 to 0.24 (32k) and 0.17 (128k). Shallow columns unchanged within 0.1 %.
+- **Server context (question 5)**, from the allocation code [I], checked against the 126k bench server's log below:
+  - per context position: engine K/V of the 8 full-attention visits 32 KiB (8 x K + V x 1,024 x f16) plus the
+    drafter's context cache 12 KiB (3 layers x 4 KiB; all three are allocated for the whole context although layers 0
+    and 2 only read the last 1,024 positions);
+  - fixed: SWA rings 480 MiB, prompt checkpoints 166 MiB each (the SWA window + conv ring + logits; `SNAP_ROWS =
+    NSWA`, so **checkpoints do not grow with the context**), decode checkpoints 5 MiB each, verify / drafter scratch;
+  - so relative to today's 32,768: 65,536 costs +1.38 GiB (engine +1.0, drafter +0.375), 131,072 +4.1 GiB (+3.0,
+    +1.125): the service would go from ~21 GB RSS to ~22.4 / ~25.1 GB.
+  - What has to change: only `--ctx` in `serve/orinfer.json`. Cost tables now cover 131,072 (and extrapolate beyond),
+    the gate's depth rule no longer depends on 32k, the feature ring (2,048 positions) is independent of the context.
+    Not changed: the default stays 32,768 as asked. Optional saving, not done: a 1,024-row ring for the drafter's layers
+    0 and 2 (8 KiB per position, 1 GiB at 131k) needs the server's rewind / checkpoint paths to restore those rows,
+    as the main SWA ring's snapshots do.
 - Incident: an Nsight Compute kernel-replay run on a 25 GB process exhausted host memory (ncu backs device memory up
   in system memory) and the machine had to be power-cycled. No ncu on this box.
 

@@ -1,0 +1,5 @@
+The following text describes a small shop's new products for the autumn.
+
+The autumn range starts with the Alder desk lamp, a brass lamp with a linen shade that sells for 89 euros and comes in two finishes; 40 units are in stock. Next to it is the Birch reading chair, upholstered in green wool, priced at 420 euros, with only 6 units in stock because the workshop makes them to order. The Cedar side table, in oiled oak, costs 145 euros and there are 18 in stock. For the kitchen, the shop added the Dune stoneware set, four plates and four bowls glazed in sand colour, for 64 euros, with 55 sets in stock, and the Elm bread board, cut from a single piece of walnut, for 39 euros, with 70 in stock. The Fern wall shelf, a pine shelf with brass brackets, sells for 75 euros and 22 are available. Finally, the Grove wool blanket, woven in Portugal in rust and grey, costs 110 euros, and the shop has 30 of them.
+
+Extract every product into a JSON array. Each element must be an object with exactly these keys: "name", "category", "material", "price_eur", "stock". Use "lighting", "furniture", "kitchen" or "textiles" for "category". Output only the JSON array.

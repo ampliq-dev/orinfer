@@ -1,0 +1,17 @@
+Read the following article.
+
+The Observatory on Kessel Hill
+
+When the Kessel Hill observatory opened in 1897, it was one of the few research telescopes in Europe built by a town rather than by a university or a wealthy patron. The town council had raised the money over eleven years, partly through a tax on the local brewery and partly through public subscriptions, and the main instrument, a 40-centimetre refracting telescope, was ordered from a workshop in Munich that took four years to grind and test the lens.
+
+For its first three decades the observatory was run by a single astronomer, Helene Varga, who had trained in Vienna and who was appointed at the age of twenty-six. Varga concentrated on variable stars, stars whose brightness changes over days or weeks, because the work could be done with a modest instrument and because it needed patient, regular observation rather than expensive equipment. Over thirty-one years she recorded more than 60,000 brightness estimates, and her catalogue of 212 variable stars in the constellation Cygnus was used by professional astronomers well into the 1950s.
+
+Varga also opened the observatory to the public on the first Friday of every month, a tradition that has continued with only two interruptions, during the wars. Schoolchildren from the surrounding villages were brought by train, and the observatory kept a guest book in which visitors wrote what they had seen. The books, now in the town archive, contain about 40,000 entries and have become a source for historians studying how ordinary people understood astronomy in the early twentieth century.
+
+After Varga retired in 1928, the observatory went into a long decline. The town could no longer afford a full-time astronomer, the growing town lights made faint stars harder to see, and the refractor was overtaken by the large reflecting telescopes built in America. From 1935 to 1962 the building was used mainly by an amateur society, whose members kept the instrument in working order and continued Varga's public evenings.
+
+The revival began in 1963, when the regional university took over the building as a teaching observatory. Students used the old refractor to learn observing techniques, and in 1971 the university added a second dome with a 60-centimetre reflecting telescope. In the 1990s a group of students rediscovered Varga's notebooks in the attic and digitised them, which allowed modern astronomers to extend the light curves of several variable stars by more than a century. One of these stars turned out to have a slowly lengthening period, a result published in 2004 that drew international attention to the observatory.
+
+Today Kessel Hill is a protected monument and a working site at the same time. Light pollution has been reduced since the town replaced its street lamps with shielded, warm-coloured lights in 2015, a change that also cut the town's electricity bill by a third. The refractor is used for public evenings and school visits, the reflector for student projects, and a small automated telescope installed in 2019 observes variable stars every clear night, continuing the programme Varga started more than a hundred years ago. About 9,000 people visit the observatory each year.
+
+Summarize the article in five bullet points.

@@ -1,0 +1,17 @@
+Read the following incident report.
+
+Incident report: checkout outage on the evening of 3 May
+
+Summary. Between 19:42 and 20:51 local time, about 38 percent of attempts to pay for an order failed with an error message. No payments were taken twice and no card data was exposed. The cause was a configuration change to the database connection pool of the payment service, combined with the evening traffic peak.
+
+Timeline. At 18:55 an engineer deployed a configuration change that lowered the maximum number of database connections per payment-service instance from 50 to 20. The change was part of a plan to reduce the load on the database before a planned upgrade, and it had been tested in the staging environment at normal daytime load. Traffic began to rise at 19:30, as it does every evening. At 19:42 the first instances ran out of connections and requests began to queue. Queued requests timed out after ten seconds and the checkout page showed an error. At 19:49 the on-call engineer was paged by the error-rate alert. She first suspected the payment provider, because the provider had had an outage the previous week, and spent fifteen minutes checking the provider's status and logs. At 20:12 a second engineer noticed the connection pool warnings in the service logs. The configuration change was rolled back at 20:31, and error rates returned to normal by 20:51 as the queued requests drained.
+
+Impact. About 2,100 customers saw at least one failed payment. Roughly 60 percent of them retried successfully within an hour. Customer support received 340 contacts during the evening, and the support team stayed an hour late to answer them.
+
+What went well. The error-rate alert fired within seven minutes. The rollback procedure worked as documented and took less than five minutes once the cause was known. No data was lost.
+
+What went wrong. The staging test did not reproduce evening traffic. The deployment happened shortly before the daily peak, against the team's own guideline. The connection-pool warnings were logged but did not trigger any alert, and the dashboard used by the on-call engineer did not show pool usage.
+
+Actions. The team will add an alert on connection-pool usage above 80 percent, add pool usage to the on-call dashboard, run load tests at peak traffic for every change to connection limits, and block configuration deployments to the payment service between 18:00 and 22:00 unless they fix an ongoing incident. The database upgrade will go ahead next month with a different load-reduction plan.
+
+Summarize the report in five bullet points.

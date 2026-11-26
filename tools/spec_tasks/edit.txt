@@ -1,0 +1,102 @@
+Here is a Python module:
+
+```python
+"""Small inventory helper: loads stock records from CSV, reports low stock and writes reorder lists."""
+import csv
+import datetime
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Item:
+    sku: str
+    name: str
+    quantity: int
+    unit_price: float
+    supplier: str
+    tags: list = field(default_factory=list)
+
+    def value(self):
+        """Total value of the stock held for this item."""
+        return self.quantity * self.unit_price
+
+
+def load_items(path):
+    """Read items from a CSV file with the columns sku, name, quantity, unit_price, supplier, tags."""
+    items = []
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            tags = [t.strip() for t in row.get("tags", "").split(";") if t.strip()]
+            items.append(Item(
+                sku=row["sku"].strip(),
+                name=row["name"].strip(),
+                quantity=int(row["quantity"]),
+                unit_price=float(row["unit_price"]),
+                supplier=row["supplier"].strip(),
+                tags=tags,
+            ))
+    return items
+
+
+def low_stock(items, threshold=5):
+    """Items whose quantity is below the threshold, lowest first."""
+    found = [it for it in items if it.quantity < threshold]
+    found.sort(key=lambda it: (it.quantity, it.sku))
+    return found
+
+
+def total_value(items):
+    """Value of the whole stock."""
+    return sum(it.value() for it in items)
+
+
+def by_supplier(items):
+    """Group items by supplier name."""
+    groups = {}
+    for it in items:
+        groups.setdefault(it.supplier, []).append(it)
+    return groups
+
+
+def reorder_list(items, threshold=5, target=20):
+    """For every low item, the quantity to order so that the stock reaches the target."""
+    orders = []
+    for it in low_stock(items, threshold):
+        orders.append((it.sku, it.name, target - it.quantity, it.supplier))
+    return orders
+
+
+def write_reorder_csv(orders, path):
+    """Write the reorder list with a header and today's date in the first line."""
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        f.write(f"# reorder list {datetime.date.today().isoformat()}\n")
+        writer = csv.writer(f)
+        writer.writerow(["sku", "name", "order_quantity", "supplier"])
+        for sku, name, qty, supplier in orders:
+            writer.writerow([sku, name, qty, supplier])
+
+
+def summary(path, threshold=5):
+    """A short text report for the CSV file at path."""
+    items = load_items(path)
+    lines = [f"{len(items)} items, total value {total_value(items):.2f}"]
+    for supplier, group in sorted(by_supplier(items).items()):
+        lines.append(f"  {supplier}: {len(group)} items, value {total_value(group):.2f}")
+    low = low_stock(items, threshold)
+    if low:
+        lines.append(f"{len(low)} items below {threshold}:")
+        for it in low:
+            lines.append(f"  {it.sku} {it.name} ({it.quantity} left)")
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    import sys
+    print(summary(sys.argv[1]))
+    orders = reorder_list(load_items(sys.argv[1]))
+    if len(sys.argv) > 2:
+        write_reorder_csv(orders, sys.argv[2])
+```
+
+Rename the function `load_items` to `read_inventory` everywhere (its definition and every call), and change the default low-stock threshold from 5 to 10 in every function that has one. Output the complete updated module in one code block, with no explanation.

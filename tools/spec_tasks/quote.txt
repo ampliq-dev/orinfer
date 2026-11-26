@@ -1,0 +1,23 @@
+Read the following project report.
+
+Harbor District Water Main Renewal: Final Report
+
+The Harbor District water main renewal began in March of last year and was completed in October, three weeks later than planned. The project replaced 4.2 kilometres of cast-iron pipe laid between 1931 and 1954 with ductile-iron pipe of the same diameter, and it added eleven new isolation valves so that future repairs can be carried out without shutting off whole streets.
+
+The original budget approved by the city council was 6.8 million dollars, including a contingency reserve of 600,000 dollars. Work started on Pier Road, where the old main had failed four times in the previous two winters. The contractor, Bellweather Civil, used open trenching on Pier Road and on the lower half of Canal Street, and pipe bursting on the residential streets north of the market, where trenching would have closed driveways for weeks.
+
+The pipe-bursting method proved faster than expected. Crews replaced an average of 61 metres per day on the residential streets, against 38 metres per day with open trenching. Residents reported fewer complaints about noise and access than in the 2019 sewer project, and the district's small businesses stayed open throughout, with temporary ramps installed in front of the bakery and the two pharmacies.
+
+Two problems caused most of the delay. In June, crews on Canal Street found an unrecorded brick culvert one metre below the road surface, which had to be surveyed by the heritage office before work could continue. In August, a shipment of 300-millimetre valves was held at the port for nineteen days because of a customs paperwork error. The culvert survey and the redesign of the pipe route around it cost 412,000 dollars, which was paid from the contingency reserve.
+
+Material prices rose during the project. Ductile-iron pipe cost 14 percent more than the price assumed in the tender, which added 290,000 dollars to the cost of materials. The city negotiated a fixed price for the remaining pipe in July, which limited further increases. Fuel surcharges added a further 38,000 dollars.
+
+Water quality was monitored throughout. Every new section was flushed, disinfected and sampled before it was connected, and all 146 samples met the drinking-water standard on the first test. Customers on the affected streets were supplied through temporary above-ground pipes for an average of nine days each.
+
+The final cost of the project was 7.1 million dollars, which is 300,000 dollars above the approved budget once the contingency reserve is included. The council approved the overrun in November. The cost per metre of renewed main was 1,690 dollars, compared with an average of 1,850 dollars for the four comparable projects completed in the region since 2020.
+
+Leak detection data from the first two months after completion show night-time flows in the district down by 23 percent, which suggests that a significant share of the old main's losses has been eliminated. The utility estimates that the reduced losses will save about 95,000 dollars per year in treatment and pumping costs.
+
+The project team recommends three changes for future renewals: survey for unrecorded structures with ground-penetrating radar before the design is finished, order long-lead items such as large valves before the construction contract is signed, and use pipe bursting wherever the soil conditions allow it. The next renewal, of the Old Town mains, is scheduled to start in April and has a provisional budget of 9.4 million dollars.
+
+Quote, word for word, every sentence of the report that mentions a cost, a price or a budget figure in dollars. Put each quoted sentence on its own line, in the order in which they appear, with nothing else.

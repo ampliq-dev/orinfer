@@ -1,0 +1,90 @@
+Here is a JavaScript module:
+
+```javascript
+// Rate limiter for an HTTP API: a token bucket per client key, with a periodic cleanup of idle buckets.
+const DEFAULT_RATE = 10;      // tokens added per second
+const DEFAULT_BURST = 20;     // bucket capacity
+const IDLE_MS = 5 * 60 * 1000;
+
+class Bucket {
+  constructor(rate, burst, now) {
+    this.rate = rate;
+    this.burst = burst;
+    this.tokens = burst;
+    this.updated = now;
+  }
+
+  refill(now) {
+    const elapsed = (now - this.updated) / 1000;
+    this.tokens = Math.min(this.burst, this.tokens + elapsed * this.rate);
+    this.updated = now;
+  }
+
+  take(cost, now) {
+    this.refill(now);
+    if (this.tokens >= cost) {
+      this.tokens -= cost;
+      return true;
+    }
+    return false;
+  }
+}
+
+class RateLimiter {
+  constructor({ rate = DEFAULT_RATE, burst = DEFAULT_BURST, clock = Date.now } = {}) {
+    this.rate = rate;
+    this.burst = burst;
+    this.clock = clock;
+    this.buckets = new Map();
+  }
+
+  bucketFor(key) {
+    let b = this.buckets.get(key);
+    if (!b) {
+      b = new Bucket(this.rate, this.burst, this.clock());
+      this.buckets.set(key, b);
+    }
+    return b;
+  }
+
+  allow(key, cost = 1) {
+    return this.bucketFor(key).take(cost, this.clock());
+  }
+
+  remaining(key) {
+    const b = this.bucketFor(key);
+    b.refill(this.clock());
+    return Math.floor(b.tokens);
+  }
+
+  cleanup() {
+    const now = this.clock();
+    let removed = 0;
+    for (const [key, b] of this.buckets) {
+      if (now - b.updated > IDLE_MS) {
+        this.buckets.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+}
+
+function middleware(limiter, keyOf = (req) => req.ip) {
+  return (req, res, next) => {
+    const key = keyOf(req);
+    if (limiter.allow(key)) {
+      res.setHeader("X-RateLimit-Remaining", String(limiter.remaining(key)));
+      next();
+    } else {
+      res.statusCode = 429;
+      res.setHeader("Retry-After", "1");
+      res.end("Too Many Requests");
+    }
+  };
+}
+
+module.exports = { Bucket, RateLimiter, middleware };
+```
+
+Add an optional `onReject` callback to `middleware` (a third parameter, default `null`) that is called with the request and the key before the 429 response is sent, and change `IDLE_MS` to ten minutes. Output the complete updated module in one code block, with no explanation.

@@ -1,0 +1,21 @@
+Here are the minutes of a team meeting.
+
+Minutes of the release planning meeting, platform team
+
+Present: Johanna, Ravi, Mei, Oskar, Felipe. Apologies: Sandra.
+
+1. Status of version 4.2. Ravi reported that all planned features are merged except the new export dialog, which is waiting for a design review. The test suite passes on all supported systems apart from one intermittent failure in the network tests on the oldest macOS version. Mei said the failure is caused by a timeout that is too short for the slow build machine. Action: Mei will raise the timeout to thirty seconds and mark the test as flaky until the build machine is replaced.
+
+2. Documentation. Johanna said the user guide still describes the old settings screen in three chapters. The screenshots were taken before the redesign and are misleading. Action: Johanna will update the three chapters and replace the screenshots by Friday. Oskar offered to review the changes.
+
+3. Export dialog. Felipe presented two options for the dialog: a single page with all settings, or a two-step wizard. The team preferred the single page because most users export with the default settings and the wizard adds a click for everyone. The design review is booked for Wednesday. Action: Felipe will update the mock-up with the single-page layout before the review and send it to the whole team.
+
+4. Release date. The team discussed whether to release on the 14th as planned or to wait a week. Ravi pointed out that the export dialog is the only blocker and that it is small. Oskar said the translation teams need five working days after the last string change. The team agreed to freeze all user-visible strings on the 8th and release on the 14th if the dialog is merged by then. Action: Ravi will announce the string freeze on the mailing list today.
+
+5. Support load. Oskar reported that support tickets about failed synchronisation doubled after the last update, mostly from users behind corporate proxies. Mei suspects the new connection pool ignores the proxy settings in some cases. Action: Mei will reproduce the problem with a test proxy and report back at the next meeting. Action: Oskar will collect the proxy configurations from the ten most recent tickets.
+
+6. Any other business. Felipe asked whether the team still needs the weekly call with the design group now that the redesign is finished. The team agreed to make it fortnightly from next month.
+
+Next meeting: Tuesday at ten.
+
+Quote, word for word, every sentence that begins with "Action:". Put each quoted sentence on its own line, with nothing else.

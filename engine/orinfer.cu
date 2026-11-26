@@ -895,16 +895,21 @@ int main(int argc, char** argv) {
         eng.prefetch = !nopf; eng.gprefetch = !nogpf; eng.pf_bytes = (size_t) pf_kb << 10;
         eng.pf_router = flag(argc, argv, "--pf-router");
         if (!eager) eng.capture();
+        // context fill through the chunk path (seconds; filling 8192 tokens by decode steps held the exclusive lock
+        // for ~4 min per rep), then greedy decode from the argmax of the last fill token
+        std::vector<int> fill(depth);
+        { uint32_t rr = 4242u; for (auto& t : fill) { rr = rr * 1664525u + 1013904223u; t = (int) (rr % VOCAB); } }
+        if (depth > 0) eng.alloc_prefill(std::min(depth, ink::PF_TMAX), 1, false);
         int tok0 = 1000;
         for (int r = 0; r < reps + 1; ++r) {
             eng.reset();
             CK(cudaMemcpy(eng.s.tok, &tok0, 4, cudaMemcpyHostToDevice));
-            if (r == 0 && depth > 0) {  // warm-up without the (slow) context fill
+            if (r == 0 && depth > 0) {  // warm-up without the context fill
                 for (int i = 0; i < 16; ++i) eng.step(eager);
                 CK(cudaStreamSynchronize(eng.st));
                 continue;
             }
-            for (int i = 0; i < depth; ++i) eng.step(eager);  // fill context (greedy tokens)
+            if (depth > 0) eng.prefill(fill.data(), depth, 0, std::min(depth, ink::PF_TMAX), nullptr);
             CK(cudaStreamSynchronize(eng.st));
             lock(LOCK_EX);
             auto t0 = std::chrono::steady_clock::now();

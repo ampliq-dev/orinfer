@@ -7,7 +7,7 @@ cd /data/orinfer-scratch
 B=${3:-./build/orinfer}
 run() { echo "== $*"; $B $M bench "$@" 2>&1 | grep -vE "loaded layer|^arena|kv cache|prefill scratch|^warmup"; }
 case "$2" in
-    dec) run --tg 128; run --tg 128 --depth 8192 ;;
+    dec) run --tg 128; run --tg 128 --depth 8192 --reps 2 ;;
     pp) run --pp 39 --chunk 39; run --pp 256 --chunk 256; run --pp 1024 --chunk 1024; run --pp 2048 --chunk 2048; run --pp 256 --chunk 256 --depth 8192 ;;
     rows) for r in 1 2 4 8; do run --rows $r; done ;;
 esac

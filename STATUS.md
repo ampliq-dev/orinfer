@@ -101,15 +101,17 @@ Reference dumps for this file (lldump, beb9d49) are in `/data/orinfer-scratch-re
 
 | Check | Decode path | Chunk (prefill) path |
 |---|---|---|
-| S1 forced, per visit vs FP64 | 2.85e-2 (bar 2.5e-2: **miss**, see below) | **8.5e-4** |
-| S1 forced, per visit vs llama.cpp | 2.31e-2 | — |
-| S1 forced logits vs llama.cpp | KLD 7.7e-4, top-1 13/13 | — |
-| S2, 1,100 tokens | KLD 1.91e-3, top-1 98.91 %, NLL +0.20 % | chunks of 512: KLD 1.50e-3, top-1 99.18 %, NLL +0.24 % |
+| S1 forced, per visit vs FP64 | 2.51e-2 (bar 2.5e-2: **marginal miss**, see below) | **8.5e-4** |
+| S1 forced, per visit vs llama.cpp | 1.97e-2 (passes) | — |
+| S1 forced logits vs llama.cpp | KLD 5.7e-4, top-1 13/13 | — |
+| S2, 1,100 tokens | KLD 1.85e-3, top-1 98.73 %, NLL +0.04 % | chunks of 512: KLD 1.50e-3, top-1 99.18 %, NLL +0.24 % |
 | S3 greedy (8 tokens) | 8/8 = llama.cpp | 8/8 (prefill 512 + decode) |
-| S5, 3,000 tokens | KLD 1.81e-3, NLL −0.03 %, **top-1 98.67 %** | chunks of 512: KLD 1.61e-3, NLL −0.18 %, **top-1 98.57 %** |
-| Few-row, S2 as 8-row calls | TBD | |
+| S5, 3,000 tokens (final binary) | KLD 1.81e-3, NLL −0.12 %, **top-1 98.80 %** | chunks of 512: KLD 1.61e-3, NLL −0.18 %, **top-1 98.57 %** |
+| Few-row (q8_1 rows), S2 as 8-row calls | KLD 1.94e-3, top-1 99.18 %, NLL +0.09 %, greedy 8/8; chunks of 1 vs 2 bit-identical | |
 
-**The S1 decode-path miss is amplified q8_1 noise, not a format bug.** Evidence:
+**The S1 decode-path miss is amplified q8_1 noise, not a format bug.** The value moves with every change of
+float summation order: 2.85e-2 in the first build, 2.51e-2 in the final one (vectorized controller dot).
+Evidence:
 - The chunk path computes every weight through `deq32` with f16 activations and stays ≤ 8.5e-4 vs FP64 at all 48
   visits. That covers every format of this file.
 - A debug build (`-DMV_DOTREF`) recomputes each new format's decode `dot()` from `deq32` with the same q8_1
@@ -121,7 +123,7 @@ Reference dumps for this file (lldump, beb9d49) are in `/data/orinfer-scratch-re
 - The F32 loop controllers take f32 activations (`k_mvf`, `tile_dotf`) like llama.cpp. With q8_1 activations
   they gave 3.2e-2.
 - The free-running checks that matter for output (S2, S3, S5) are in family with the AD file. S5 decode top-1
-  (98.67 %) is above the 98.5 % bar.
+  (98.80 %) is above the 98.5 % bar.
 
 **Quality note.** These checks measure agreement with a reference that runs the *same file*. They do not measure
 quality against the original release. Two facts point the same way, but neither is a quality measurement:
@@ -133,19 +135,22 @@ A quality-vs-release measurement would need a forward pass on the native checkpo
 
 ### AD file still passes (measured, `tools/check.sh`)
 
-S1 forced 2.03e-2 vs llama.cpp / 1.28e-2 vs FP64; S2 KLD 1.73e-3, top-1 99.09 %, NLL +0.24 %; S3 8/8. Identical to leg 5.
+S1 forced 2.03e-2 vs llama.cpp / 1.28e-2 vs FP64; S2 KLD 1.73e-3, top-1 99.09 %, NLL +0.24 %; S3 8/8. Identical to leg 5
+(final binary). S5 (reported every leg): decode KLD 1.83e-3, NLL +0.21 %, **top-1 98.30 %**; prefill (chunks of 512)
+KLD 1.49e-3, NLL +0.12 %, **top-1 98.47 %**. Both are unchanged from leg 5, so still the known marginal miss of the
+98.5 % bar from near-ties. Few-row (q8_1 rows), S2 as 8-row calls: KLD 1.61e-3, top-1 99.18 %, NLL −0.01 %; chunks of 1 vs 2 bit-identical.
 
 ## Speed (measured, exclusive lock, MAXN + jetson_clocks, random token ids)
 
 | Test | AD-Q4_K | UD-IQ4_XS | llama.cpp AD / UD |
 |---|---|---|---|
-| tg128 | TBD | TBD | 22.8 / 18.5 |
-| tg128 @ depth 8192 | TBD | TBD | 20.2 / — |
-| pp39 (one short prompt) | 185.8 tok/s (210 ms) | TBD | — |
-| pp256 | 602.7 | TBD | 298 / 252 |
-| pp1024 | 892.8 | TBD | 238 / — |
-| pp2048 | 950.2 | TBD | 169 / — |
-| pp256 @ depth 8192 | 591.8 | TBD | 125 / — |
+| tg128 | **36.6 tok/s** (27.32 ms) | **37.8 tok/s** (26.43 ms) | 22.8 / 18.5 |
+| tg128 @ depth 8192 | 33.4 | 34.4 | 20.2 / — |
+| pp39 (one short prompt) | 186.1 tok/s (210 ms) | 178.2 (219 ms) | — |
+| pp256 | 603.2 | 580.2 | 298 / 252 |
+| pp1024 | 889.0 | 861.7 | 238 / — |
+| pp2048 | 949.9 | 919.2 | 169 / — |
+| pp256 @ depth 8192 | 590.7 | 572.7 | 125 / — |
 
 ### Decode bytes per token (`tools/bytes_per_token.py`)
 
@@ -168,18 +173,26 @@ How the totals are built:
 - So NVFP4 saves 2.65 MB per visit, ×44 visits = 117 MB. The Q6_K head saves 112 MB. The BF16 controllers cost
   53 MB more. Net −187 MB.
 
-**Achieved bandwidth:** AD TBD, UD TBD.
+Leg 5 measured AD decode at 36.9–37.0. The 36.6 here may be a ~1 % regression or machine noise: four agents
+share the box and jtop was running. No A/B was done *(unverified)*.
 
-**Expert kernels (nsys, decode, per call of 8 experts):**
+The depth-8192 decode bench now fills its context through the chunk path. Filling by decode steps held the
+exclusive lock for ~12 min.
 
-| Kernel | Bytes | Before tuning | After tuning |
+**Achieved bandwidth:** AD 3.827 GB / 27.32 ms = **140 GB/s**; UD 3.639 GB / 26.43 ms = **138 GB/s** (of ~177 measured peak).
+
+**Weight kernels** (nsys `--cuda-graph-trace=node`, final binary, `tools/prof_dec.sh`; budgets in
+`/data/orinfer-scratch-ref/prof/dec_{ud,ad}_final.budget.txt`):
+
+| Kernel | Bytes per call | UD | AD |
 |---|---|---|---|
-| gate_up NVFP4 | 23.9 MB | 188 µs = 127 GB/s (78 → 64 regs) | TBD with `minb=2` |
-| gate_up Q4_K (AD) | 23.9 MB | 152 µs = 157 GB/s | — |
-| down NVFP4 | 11.9 MB | 80.5 µs = 148 GB/s | — |
-| down Q5_0 (AD) | 14.6 MB | 95.9 µs = 152 GB/s | — |
-| head Q6_K | 378 MB | 2.16 ms = 175 GB/s | — |
-| head Q8_0 (AD) | 490 MB | 2.82 ms = 174 GB/s | — |
+| experts gate_up, 8 experts | 23.9 MB (4.5 bit, both files) | NVFP4 149.7 µs = **160 GB/s** (was 188 µs = 127 GB/s at first) | Q4_K 154.8 µs = 154 GB/s |
+| experts down, 8 experts | NVFP4 11.9 MB / Q5_0 14.6 MB | NVFP4 80.5 µs = **148 GB/s** | Q5_0 96.1 µs = 152 GB/s |
+| head | Q6_K 378 MB / Q8_0 490 MB | Q6_K 2.155 ms = 175 GB/s | Q8_0 2.795 ms = 175 GB/s |
+| attention in (SWA layer, typical) | ~21 MB | 124.6 µs | 124.9 µs |
+
+The remaining UD-only overhead is the BF16 loop controllers: `k_ctrl_gf` takes 43 µs × 24 per token
+(the Q8_0 version takes 31 µs).
 
 UD decode history (all measured):
 - 29.9 tok/s at first;
@@ -191,12 +204,13 @@ UD decode history (all measured):
 
 | Rows | leg 5 (eager, f16 skinny) | graphs + f16 skinny | graphs + q8_1 rows | llama.cpp | ninfer-all port (GPU ms) |
 |---|---|---|---|---|---|
-| 1 | 56.6 | 27.5 (decode graph) | 27.5 | 44.0 | 29.8 |
-| 2 | 73.2 | 70.4 | TBD | 64.3 | 41.3 |
-| 4 | 108.9 | 106.2 | TBD | 87.5 | 59.5 |
-| 8 | 180.4 | 178.0 | TBD | 133.9 | 95.7 |
+| 1 | 56.6 | 27.5 (decode graph) | 27.6 | 44.0 | 29.8 |
+| 2 | 73.2 | 70.4 | **48.7** | 64.3 | 41.3 |
+| 4 | 108.9 | 106.2 | **61.1** | 87.5 | 59.5 |
+| 8 | 180.4 | 178.0 | **99.9** | 133.9 | 95.7 |
 
-(AD file; UD: TBD.) The graphs alone removed almost nothing: the time is GPU time in the skinny kernels
+Table: AD file. UD file with q8_1 rows: 26.7 / 56.6 / 70.4 / 111.7 ms (earlier, with graphs and f16 skinny
+kernels: 31.5 / 99.0 / 136.6 / 206.6). The ninfer-all column is GPU time only. The graphs alone removed almost nothing: the time is GPU time in the skinny kernels
 (scalar f32 dequant + FMA per weight, compute-bound). The q8_1 row kernels dot each staged weight chunk against
 every row with dp4a, as decode does.
 
@@ -259,7 +273,7 @@ Behaviour changes:
 
 ## Next
 
-1. **Prefill speed on the UD file** (pp256 TBD vs AD 603). Profile the NVFP4 GEMM tile dequant
+1. **Prefill speed on the UD file** (pp256 580 vs AD 603). Profile the NVFP4 GEMM tile dequant
    (`deq32` → f16 per element) against the Q4_K special path; give NVFP4 a direct f16 dequant (`prmt` → half2).
 2. **Item 3 of this leg, not started:**
    - a `cp.async` multi-stage pipeline for raw expert weight bytes (pp256 is expert-streaming bound at ~92 GB/s);

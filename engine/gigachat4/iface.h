@@ -86,6 +86,8 @@ struct GdnW {
 struct GdnState {
     float* S = nullptr;
     float* conv = nullptr;
+    void* spec = nullptr;  // per-layer speculation stash of gdn_spec_bytes(R_max) (verify rows awaiting commit),
+                           // persistent across calls; nullptr = no speculation (one-token decode does not use it)
 };
 constexpr size_t GDN_S_BYTES = (size_t) GDN_NV * GDN_D * GDN_D * 4;      // 2 MiB
 constexpr size_t GDN_CONV_BYTES = (size_t) GDN_CONV * GDN_QKV * 4;       // 128 KiB

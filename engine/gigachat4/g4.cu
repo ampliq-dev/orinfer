@@ -277,7 +277,14 @@ struct Engine {
         CK(cudaGetLastError());
     }
 
+    bool warmed = false;
     cudaGraphExec_t capture_one(int feed, bool head) {
+        if (!warmed) {  // one eager token first: the MLA block sets kernel attributes on its first call
+            enqueue_token(feed, head);
+            CK(cudaStreamSynchronize(st));
+            reset();
+            warmed = true;
+        }
         cudaGraph_t g;
         cudaGraphExec_t ex;
         CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
@@ -316,6 +323,18 @@ struct Args {
     std::string str(const char* k, const std::string& d = "") const { auto it = kv.find(k); return it == kv.end() ? d : it->second; }
     long num(const char* k, long d) const { auto it = kv.find(k); return it == kv.end() ? d : atol(it->second.c_str()); }
 };
+
+// --rope hf32 (default, the publisher's convention) | f64 (the FP64 reference's default) | ggml32 (llama.cpp CUDA)
+static void apply_rope_flag(const Args& a) {
+#ifdef G4_MLA_REAL
+    const std::string r = a.str("rope", "hf32");
+    mla::mla_rope_mode() = r == "f64" ? 1 : r == "ggml32" ? 2 : 0;
+    if (r != "hf32" && r != "f64" && r != "ggml32") { fprintf(stderr, "--rope: hf32 | f64 | ggml32\n"); exit(1); }
+    fprintf(stderr, "rope: %s\n", r.c_str());
+#else
+    (void) a;
+#endif
+}
 
 static std::vector<double> read_f64(const std::string& p) {
     auto v = read_file(p);
@@ -391,11 +410,13 @@ static void load_forced(Engine& e, const std::string& dir, int T) {
 }
 
 static int cmd_run(const Args& a) {
+    apply_rope_flag(a);
     auto tv = read_file(a.str("tokens"));
     std::vector<int> toks(tv.size() / 4);
     memcpy(toks.data(), tv.data(), toks.size() * 4);
     int T = (int) std::min<long>(toks.size(), a.num("n", (long) toks.size()));
     const int G = (int) a.num("gen", 0);
+    if (T + G > a.num("max-ctx", 4096)) { fprintf(stderr, "tokens + gen exceed --max-ctx\n"); return 1; }
     Engine e;
     e.init(a.str("model", DEF_MODEL).c_str(), (int) a.num("max-ctx", 4096));
     if (a.has("ref")) load_stub_refs(a.str("ref"), T);
@@ -434,6 +455,7 @@ static int cmd_run(const Args& a) {
 }
 
 static int cmd_bench(const Args& a) {
+    apply_rope_flag(a);
     const int N = (int) a.num("tg", 128);
     Engine e;
     e.init(a.str("model", DEF_MODEL).c_str(), (int) a.num("max-ctx", 4096));

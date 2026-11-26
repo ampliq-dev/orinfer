@@ -50,6 +50,7 @@ static int cmd_gen(const Args& a) {
     FILE* txt = fdopen(dup(1), "w");
     dup2(2, 1);
     const std::string model = a.str("model", DEF_MODEL);
+    apply_rope_flag(a);
     if (!g4fe::init(model.c_str())) { fprintf(stderr, "tokenizer: cannot load %s\n", model.c_str()); return 1; }
     std::string text = a.str("p", a.str("prompt"));
     if (a.has("prompt-file")) { auto v = read_file(a.str("prompt-file")); text.assign(v.begin(), v.end()); }
@@ -283,6 +284,7 @@ static int cmd_serve(const std::string& model, const Args& a) {
     dup2(2, 1);
     FILE* out = fdopen(proto, "w");
     auto t0 = std::chrono::steady_clock::now();
+    apply_rope_flag(a);
     if (!g4fe::init(model.c_str())) { fprintf(stderr, "tokenizer: cannot load %s\n", model.c_str()); return 1; }
     Engine e;
     e.init(model.c_str(), (int) a.num("ctx", 32768));

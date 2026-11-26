@@ -292,6 +292,8 @@ prefilled.
 | `serve/tests/test_server.py` | 32 API tests against the mock engine (6 for images) |
 | `serve/tests/engine_vision_check.py` | images on the real engine: layout and greedy parity with the vision CLI, image prefix reuse vs cold, cached vs fresh embeddings, image across a chunk boundary |
 | `serve/tests/e2e_real.py` | end-to-end checks against the real engine |
+| `serve/tests/e2e_lan.py`, `serve/tests/webui_test.py` | live LAN checks incl. images and error paths; the web chat driven in headless Firefox (geckodriver) |
+| `serve/tests/bench_server.py` | server-path decode speed and TTFT (text, images), under `gpu-run bench` |
 | `serve/tests/engine_reuse_check.py` | prefix-reuse correctness vs cold runs |
 | `serve/tests/bench_ttft.py` | time to first token, reused vs cold |
 | `serve/tests/check_template.py`, `serve/tools/lltmpl.cpp` | template check against llama.cpp |

@@ -14,14 +14,15 @@ The three source worktrees are untouched.
 
 ## State in one paragraph
 
-Everything from the three branches works on both weights files:
-- the text CLI, the image CLI and the engine regression checks;
-- the server, including images through the OpenAI and Anthropic endpoints and the web chat.
+Everything from the three branches works on `main` on both weights files [M]:
+- the text CLI, the image CLI, the engine regression checks and the vision checks against llama.cpp;
+- the server test suites;
+- live image requests through the OpenAI and Anthropic endpoints, and the web chat driven in a real browser.
 
-Status of this section's checks:
-- **Done:** the merge, image serving, the web UI and the LAN tests.
-- **In progress:** the merge verification batch (check.sh, S5, vision verify, engine serve checks) and the speed
-  runs. Results are filled in below as they land.
+The engine numbers equal scratch's, including the two known marginal misses (S1 decode-path vs FP64 on UD 2.513e-2;
+S5 top-1 on AD 98.30 / 98.47 %). Speed is unchanged within noise. The service and scripts point at this worktree;
+the service is stopped and disabled.
+**Not run:** `e2e_real.py` on the AD file (UD only).
 
 ## Merge notes (how the conflicts were resolved)
 
@@ -124,6 +125,161 @@ images" case: 343 positions, 316 image rows, chunks of 64 (3 mixed, 3 all-image)
 | text prompt on graphs **captured by the image prompt** | identical | identical |
 
 Within one prompt, the T = 64 graph captured on the first (mixed) chunk is also reused by the all-image chunks.
+
+### Engine regression on `main`, both files [M]
+
+Logs are in `/data/orinfer-main-ref/logs/`. The bars are unchanged.
+
+| Check | AD (main) | AD (scratch STATUS) | UD (main) | UD (scratch STATUS) |
+|---|---|---|---|---|
+| S1 forced, per visit vs llama.cpp | 2.029e-2 | 2.03e-2 | 1.966e-2 | 1.97e-2 |
+| S1 forced, per visit vs FP64 (bar 2.5e-2) | 1.282e-2 | 1.28e-2 | **2.513e-2 (marginal miss, known)** | 2.51e-2 |
+| S1 forced logits vs llama.cpp | KLD 3.7e-4, top-1 13/13 | — | KLD 5.7e-4, top-1 13/13 | KLD 5.7e-4, 13/13 |
+| S2, 1,100 tokens | KLD 1.732e-3, top-1 99.09 %, NLL +0.244 % | 1.73e-3, 99.09 %, +0.24 % | KLD 1.845e-3, top-1 98.73 %, NLL +0.038 % | 1.85e-3, 98.73 %, +0.04 % |
+| S3 greedy, 8 tokens | 8/8 | 8/8 | 8/8 | 8/8 |
+| S5 decode, 3,000 tokens (bar 98.5 %) | KLD 1.831e-3, NLL +0.210 %, **top-1 98.30 % (miss, known)** | same | KLD 1.808e-3, NLL −0.117 %, top-1 98.80 % | same |
+| S5 prefill, chunks of 512 | KLD 1.491e-3, NLL +0.119 %, **top-1 98.47 % (miss, known)** | same | KLD 1.613e-3, NLL −0.180 %, top-1 98.57 % | same |
+
+Every number equals scratch's to the printed digits. The two misses are the two documented in the scratch
+handover; nothing new missed.
+
+Commands: `tools/check.sh`, `FILE=ud tools/check.sh`, `FILE=ad tools/s5.sh`, `FILE=ud tools/s5.sh`.
+`tools/s5.sh` is new on `main`: it is the procedure scratch ran by hand, as a script.
+
+### Speed on `main` vs scratch [M]
+
+Measured with `gpu-run bench tools/bench_all.sh {ud|ad} {dec|pp}`, MAXN + jetson_clocks, random token ids. The
+scratch reference numbers were taken by the owner the same day.
+
+| Test | UD main | UD scratch | AD main | AD scratch |
+|---|---|---|---|---|
+| tg128 | **37.67** tok/s | 37.71 | **36.42** | 36.44 |
+| tg128 @ depth 8192 | 34.31 | 34.36 | 33.23 | 33.30 |
+| pp256 | 580.4 | 581 | 603.6 | 604 |
+| pp1024 | 860.6 | 863 | 893.5 | 892 |
+| pp2048 | 919.6 | 921 | 952.4 | 952 |
+| pp256 @ depth 8192 | 572.9 | — | 592.9 | — |
+| pp39 | 178.4 | — | 186.3 | — |
+
+All within −0.3 % … +0.2 %, i.e. run-to-run noise. **No regression from the merge.** The per-chunk host scan for
+image ids costs nothing measurable.
+
+### Server path speed [M]
+
+Command: `gpu-run bench serve/tests/bench_server.py --weights {ud|ad}`. It starts server and engine in-process
+and sends streaming HTTP requests on localhost.
+- TTFT is client-side: request sent → first streamed token. It includes the server's JSON handling and, for
+  images, the base64 transfer.
+- Every prompt is cold. "cached" means a new prompt whose image embeddings come from the cache.
+
+| | UD | AD |
+|---|---|---|
+| decode, 512-token generations | **37.2** tok/s | 36.0 |
+| short text (~25-token prompt), TTFT | **275 ms** (engine side 233–247) | 265 ms |
+| image 640×320 (128 tok), TTFT, first seen / cached | 484 / 460 ms (encode 40 ms) | 465 / 446 |
+| image 1000×600 (375 tok) | 824 / 733 ms (encode 104 ms) | 798 / 707 |
+| photo 3000×3002, 6.5 MB JPEG (4,032 tok) | 7.47 / 4.96 s (encode 2.48 s incl. JPEG decode + resize; prefill 880 tok/s) | 7.31 / 4.81 s |
+| decode after the 4,059-position image prompt | 35.2 tok/s | 34.1 |
+
+The server's decode speed equals the CLI bench: UD 37.2 at 512 tokens vs 37.7 for tg128, with the difference
+being depth. Two serving costs for large images were found and fixed during this measurement:
+1. the engine read stdin through `getline` on a stdio-synced `cin`, one character at a time. That cost about
+   600 ms per 8.7 MB request line; it now reads 64 KB blocks;
+2. the JSON string parser appended per character; it now appends runs in bulk.
+
+The remaining server overhead for the 6.5 MB photo is about 0.2 s: Python JSON, base64 validation, SHA-256,
+and the tokenize RPC. The image bytes still go to the engine twice (tokenize, then generate). That is a possible
+future saving of about 0.1 s.
+
+### Vision vs llama.cpp on `main`, both files [M]
+
+Command: `FILE={ad|ud} tools/vision/verify_all.sh`. It runs the vision branch's five cases, 64 greedy tokens each,
+effort 0.9.
+- "hook": the engine fed llama.cpp's own image embeddings, compared with llama.cpp. For UD, the reference was
+  regenerated with llama.cpp (vref) on the UD file.
+- "e2e": the engine with its native encoder, end to end.
+
+| Case (image tokens) | AD hook: greedy, KLD | AD e2e greedy | UD hook: greedy, KLD | UD e2e greedy |
+|---|---|---|---|---|
+| shapes (128) | 64/64, 4.75e-4 | 64/64 | 64/64, 1.02e-3 | 64/64 |
+| photo (208) | 64/64, 3.06e-3 | 60/64 | 38/64*, 1.94e-3 | 38/64 |
+| terminal (375) | 64/64, 1.26e-3 | 7/64 | 64/64, 1.19e-3 | 7/64 |
+| two images (316) | 64/64, 2.31e-3 | 64/64 | 64/64, 2.11e-3 | 50/64 |
+| Earth 3000×3002 (4,032) | 24/64*, 2.01e-3 | 11/64 | 29/64*, 1.74e-3 | 11/64 |
+
+- The prompt layout is identical to llama.cpp's in all 10 runs.
+- **AD equals the vision branch's table exactly** (the [B] table below).
+- \* All divergences are near-ties:
+  - AD Earth at step 24: llama.cpp log-probs −0.785 / −0.867;
+  - UD photo at step 38: −0.996 / −1.139, where the engine's own two candidates are −1.067 / −1.037;
+  - UD Earth at step 29: −0.902 / −0.912.
+- The KLD band (1e-3 … 3e-3) is the same as the text path's.
+
+Chat case (`tools/vision/chat_case.sh`, image then a follow-up, effort 0.2, vs llama-server `--mmproj`): **both
+answers are token-identical (47 and 51 tokens) on both files.** The UD llama-server reference was generated on
+`main` with `FILE=ud tools/vision/server_ref.sh`.
+
+### Server on the real engine [M]
+
+- `engine_vision_check.py` (new), **9/9 on both UD and AD**:
+  - the server's prompt layout equals the CLI's for 3 cases;
+  - 64 greedy tokens through serve mode equal the CLI's (64/64 ×3);
+  - an image turn 2 from the prompt checkpoint equals cold: KLD 0, max |Δlogit| 0, 16/16; prefill 0.19 s vs 0.42 s;
+  - cached embeddings equal a fresh encode: max |Δlogit| 0;
+  - an image across the 2048 chunk boundary (rows 2017–2144) is answered correctly.
+- `engine_reuse_check.py --long`, all paths pass on both files:
+  - prompt checkpoint (ring and snapshot): bit-identical to cold;
+  - live extension: KLD ~1e-11;
+  - decode checkpoint: KLD 2.9e-3 (UD) / 3.6e-3 (AD), top-1 same. Greedy agreement is 6/16 on UD and 16/16 on AD.
+    This is the documented decode-path (q8_1) vs prefill (f16) numerics difference, in the KLD class of the serve
+    handover's 3.4e-3.
+- `e2e_real.py` (UD, the server default): **all 15 checks pass** — chat, stream, multi-turn reuse, cancel, Anthropic,
+  completions, tools, stop sequence, overflow, status. **Not run on AD**; the AD server path is covered by
+  `engine_vision_check`, `engine_reuse_check` and `bench_server`.
+- `check_template.py`: 10/10 identical to llama.cpp. `test_server.py` (mock): 32/32.
+
+### Live tests over the LAN, through the systemd service [M]
+
+These were run from the local machine against `http://192.168.0.84:8080`, on the final code, with the service
+started by `orinfer-on` and stopped by `orinfer-off`. The whole service lifetime was held inside one
+`gpu-run model` slot. **16/16 pass**:
+
+| Test | Result |
+|---|---|
+| text completion | "Paris", decode 37.6 tok/s, TTFT 248 ms |
+| streaming | client TTFT 0.40 s, 546 chunks, usage chunk |
+| image via OpenAI (shapes, 128 tok) | correct description ("Red circle, green triangle, yellow rectangle… ORIN 2048"), `image_tokens` 128 |
+| image via Anthropic (photo, 208 tok) | "A vintage New York Times front page… MEN WALK ON MOON" |
+| two-turn chat, image in turn 1 | turn 1 TTFT 436 ms (cold, encode 27 ms); **turn 2 prompt_ckpt, 136 of 151 reused, 15 prefilled, `images_encoded` 0, `images_in_reused_prefix` 1, TTFT 212 ms** |
+| same chat, changed effort (cold prompt) | **`images_cached` 1, `images_encoded` 0**, encode 0 ms |
+| oversized image (10000×8000 px) | 400 "image too large: … 80.0 megapixels; the limit is 50" |
+| large photo (3000×3002, 6.5 MB) | accepted, 4,032 tokens (downscaled), correct ("Blue Marble"), TTFT 7.2 s |
+| 9 × 4,096-token images > ctx | 400 `context_length_exceeded`, "36908 prompt tokens (36864 of them for images…)" |
+| malformed base64 (OpenAI, Anthropic) | 400 "the image data is not valid base64" |
+| valid base64, not an image | 400 "cannot decode image" |
+| remote URL (OpenAI, Anthropic) | 400 `remote_image_url_disabled`, tells the client to send a `data:` URL |
+
+Script: `serve/tests/e2e_lan.py BASE_URL IMGDIR` (stdlib only; run from any machine; the images are the vision test images
+from `/data/orinfer-vision-ref/img`, with the Earth photo saved as `earth.jpg`).
+
+### Web chat, driven in a real browser [M]
+
+The page was exercised in headless Firefox 160 through geckodriver (plain WebDriver), against the service through
+an SSH tunnel on localhost. The tunnel is needed because the async clipboard API requires a secure context.
+**16/16 pass**:
+- the file picker, through WebDriver send-keys on the file input;
+- **a real clipboard paste**: a PNG written to the system clipboard, then Ctrl+V;
+- drag-and-drop: overlay shown, files attached; a non-image file is refused;
+- thumbnails in messages, a lightbox with the full image, stats with image tokens and "(cached)";
+- the second turn reuses the prefix;
+- after a reload, messages and thumbnails persist and the full images are read back from IndexedDB, and the next
+  turn reuses 514 positions.
+
+Script: `serve/tests/webui_test.py BASE_URL IMGDIR OUTDIR` (needs geckodriver on port 4444; run it against
+`http://127.0.0.1:PORT` for the clipboard test).
+
+One limitation: drag-and-drop was dispatched as a synthetic `DragEvent` with a real `DataTransfer` holding the
+files. That runs the same handlers, but no OS-level drag was performed.
 
 ### Server API tests, mock engine [M]
 

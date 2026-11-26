@@ -9,7 +9,7 @@ orinfer is a from-scratch CUDA inference engine for **Inkling-2-Mini**, a 26.4B 
 
 Branch `main` (worktree `/data/orinfer-main`) merges the three development branches: `scratch` (engine),
 `vision` (images) and `serve` (server). `STATUS.md` holds the detailed state, with measured numbers and what
-is still open. This file is the short version.
+is still open. Everything below was re-verified on `main` on both weights files (see "Verified on `main`" in `STATUS.md`). This file is the short version.
 
 Everything runs on the Jetson (`ssh orin@192.168.0.84`). The box is shared with other agents. Any run that
 loads a model goes through `/data/locks/gpu-run` (see "Shared machine" below).
@@ -31,7 +31,7 @@ Both files work with every command.
 
 | File | Experts | Decode (tg128) | Prefill (pp2048) |
 |---|---|---|---|
-| `/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf` (**server default**) | the publisher's NVFP4 codes, losslessly re-laid out | 37.7 tok/s | 921 tok/s |
+| `/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf` (**server default**) | the publisher's NVFP4 codes, losslessly re-laid out | 37.7 tok/s | 920 tok/s |
 | `/data/models/Inkling-2-Mini-AD-Q4_K.gguf` | Q4_K / Q5_0, re-quantized from the release | 36.4 tok/s | 952 tok/s |
 
 Images also need `/data/models/mmproj-Inkling-2-Mini-Q8_0.gguf`. It is picked up automatically from next to

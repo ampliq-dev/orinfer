@@ -30,6 +30,7 @@ struct VP {
     Scr b;          // row 0 scratch; b.conv / b.pos are the engine's shared conv ring / position
     long rs;        // row stride (bytes)
     float* yraw;    // row 0 [E]: expert sum (raw input of the FFN-out conv)
+    float* gub;     // row 0 [TOPK][FF]: SiTU values before quantization (k_vr_gu2)
     float* raw;     // [RMAX][NSLOT][C_TOT] raw conv inputs per row and slot (ring layout), for the commit
     const int* tok; // [RMAX] tokens of the call
     float* feat;    // [NRING][NTAP][E] feature ring or nullptr
@@ -64,6 +65,162 @@ __device__ __forceinline__ float conv_val(float x, float h0, float h1, float h2,
 }
 
 
+// ------------------------------------------------------------------------------------------ prepared dots
+// PD<F>: f.dot(r, a, kc) split into prep(r, kc) (weight decoding, once per chunk) and dot(p, a, kc) (per activation
+// row). The integer sums are the same exact integers (signed int8 weight words, dp4a), the float expression is
+// token for token the format's own, so dot(prep(r, kc), a, kc) == f.dot(r, a, kc) bit for bit.
+template <class F> struct PD {
+    using P = typename F::R;
+    static __device__ __forceinline__ P prep(const F&, const typename F::R& r, int) { return r; }
+    template <int K> static __device__ __forceinline__ float dot(const F& f, const P& p, mv::Act<K> a, int kc) { return f.dot(p, a, kc); }
+};
+template <int K0> struct PD<mv::FNV4<K0>> {
+    struct P { int w[8]; float s0, s1; };
+    static __device__ __forceinline__ P prep(const mv::FNV4<K0>&, const typename mv::FNV4<K0>::R& r, int) {
+        P p;
+        const unsigned w[4] = {(unsigned) r.c.x, (unsigned) r.c.y, (unsigned) r.c.z, (unsigned) r.c.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const unsigned sel = w[i] >> (16 * h);
+                const unsigned pos = mv::prmt(mv::pk4(0, 1, 2, 3), mv::pk4(4, 6, 8, 12), sel), neg = mv::prmt(mv::pk4(0, 1, 2, 3), mv::pk4(4, 6, 8, 12), sel & 0x7777u) ^ pos;
+                p.w[4 * h + i] = (int) __vsub4(pos, neg);
+            }
+        p.s0 = mv::ue4m3(r.s & 0xFF); p.s1 = mv::ue4m3(r.s >> 8);
+        return p;
+    }
+    template <int K> static __device__ __forceinline__ float dot(const mv::FNV4<K0>&, const P& p, mv::Act<K> a, int kc) {
+        const int4* ap = reinterpret_cast<const int4*>(a.qs + kc * 32);
+        const int4 x0 = ap[0], x1 = ap[1];
+        const int lo[4] = {x0.x, x0.y, x0.z, x0.w}, hi[4] = {x1.x, x1.y, x1.z, x1.w};
+        int i0 = 0, i1 = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { i0 = __dp4a(p.w[i], lo[i], i0); i1 = __dp4a(p.w[4 + i], hi[i], i1); }
+        return __low2float(a.ds()[kc]) * (p.s0 * (float) i0 + p.s1 * (float) i1);
+    }
+};
+template <int K0> struct PD<mv::FQ4K<K0>> {
+    struct P { int wl[4], wh[4]; int sc0, m0, sc1, m1; float dx, dy; };
+    static __device__ __forceinline__ P prep(const mv::FQ4K<K0>&, const typename mv::FQ4K<K0>::R& r, int kc) {
+        P p;
+        const int g = (kc & 7) >> 1;
+        const unsigned A = (unsigned) r.m.y, B = (unsigned) r.m.z, C = (unsigned) r.m.w;
+        const int t0 = (2 * g) & 3, sh0 = 8 * t0, sh1 = sh0 + 8;
+        const unsigned a0 = (A >> sh0) & 0xFF, b0 = (B >> sh0) & 0xFF, c0 = (C >> sh0) & 0xFF;
+        const unsigned a1 = (A >> sh1) & 0xFF, b1 = (B >> sh1) & 0xFF, c1 = (C >> sh1) & 0xFF;
+        const bool lo = g < 2;
+        p.sc0 = lo ? (a0 & 63) : ((c0 & 0xF) | ((a0 >> 6) << 4));
+        p.m0  = lo ? (b0 & 63) : ((c0 >> 4) | ((b0 >> 6) << 4));
+        p.sc1 = lo ? (a1 & 63) : ((c1 & 0xF) | ((a1 >> 6) << 4));
+        p.m1  = lo ? (b1 & 63) : ((c1 >> 4) | ((b1 >> 6) << 4));
+        const float2 dmf = __half22float2(*reinterpret_cast<const half2*>(&r.m.x));
+        p.dx = dmf.x; p.dy = dmf.y;
+        const int w[4] = {r.c.x, r.c.y, r.c.z, r.c.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { p.wl[i] = w[i] & 0x0F0F0F0F; p.wh[i] = (w[i] >> 4) & 0x0F0F0F0F; }
+        return p;
+    }
+    template <int K> static __device__ __forceinline__ float dot(const mv::FQ4K<K0>&, const P& p, mv::Act<K> a, int kc) {
+        const int sb = kc >> 3, g = (kc & 7) >> 1, h = kc & 1;
+        const int blo = sb * 8 + 2 * g;
+        const int4* ap = reinterpret_cast<const int4*>(a.qs + blo * 32 + h * 16);
+        const int4 xl = ap[0], xh = ap[2];
+        const int al[4] = {xl.x, xl.y, xl.z, xl.w}, ah[4] = {xh.x, xh.y, xh.z, xh.w};
+        int dl = 0, dh = 0, sl = 0, sh = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            dl = __dp4a(p.wl[i], al[i], dl); dh = __dp4a(p.wh[i], ah[i], dh);
+            sl = __dp4a(0x01010101, al[i], sl); sh = __dp4a(0x01010101, ah[i], sh);
+        }
+        const float d8l = __low2float(a.ds()[blo]), d8h = __low2float(a.ds()[blo + 1]);
+        return p.dx * (d8l * (float) (dl * p.sc0) + d8h * (float) (dh * p.sc1)) -
+               p.dy * (d8l * (float) (sl * p.m0) + d8h * (float) (sh * p.m1));
+    }
+};
+// 5-bit formats: the 32 values as 8 words of unsigned bytes 0..31
+__device__ __forceinline__ void q5_words(const int4& c, unsigned h, int (&v)[8]) {
+    const int w[4] = {c.x, c.y, c.z, c.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int vh0 = h >> (4 * i), vh1 = h >> (16 + 4 * i);
+        int v0 = w[i] & 0x0F0F0F0F;
+        v0 |= (vh0 << 4) & 0x00000010; v0 |= (vh0 << 11) & 0x00001000;
+        v0 |= (vh0 << 18) & 0x00100000; v0 |= (vh0 << 25) & 0x10000000;
+        int v1 = (w[i] >> 4) & 0x0F0F0F0F;
+        v1 |= (vh1 << 4) & 0x00000010; v1 |= (vh1 << 11) & 0x00001000;
+        v1 |= (vh1 << 18) & 0x00100000; v1 |= (vh1 << 25) & 0x10000000;
+        v[i] = v0; v[4 + i] = v1;
+    }
+}
+__device__ __forceinline__ int dot8(const int (&v)[8], const int8_t* x) {
+    const int4* ap = reinterpret_cast<const int4*>(x);
+    const int4 x0 = ap[0], x1 = ap[1];
+    const int lo[4] = {x0.x, x0.y, x0.z, x0.w}, hi[4] = {x1.x, x1.y, x1.z, x1.w};
+    int s = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { s = __dp4a(v[i], lo[i], s); s = __dp4a(v[4 + i], hi[i], s); }
+    return s;
+}
+template <int K0> struct PD<mv::FQ50<K0>> {
+    struct P { int v[8]; float d; };
+    static __device__ __forceinline__ P prep(const mv::FQ50<K0>&, const typename mv::FQ50<K0>::R& r, int) { P p; q5_words(r.c, r.h, p.v); p.d = __half2float(r.d); return p; }
+    template <int K> static __device__ __forceinline__ float dot(const mv::FQ50<K0>&, const P& p, mv::Act<K> a, int kc) {
+        const int s = dot8(p.v, a.qs + kc * 32);
+        const float2 ds = __half22float2(a.ds()[kc]);
+        return p.d * (ds.x * (float) s - 16.f * ds.y);
+    }
+};
+template <int K0> struct PD<mv::FQ5K<K0>> {
+    struct P { int v[8]; float d, mn; };
+    static __device__ __forceinline__ P prep(const mv::FQ5K<K0>&, const typename mv::FQ5K<K0>::R& r, int kc) { P p; q5_words(r.c, r.h, p.v); mv::FQ5K<K0>::scmin(r, kc, p.d, p.mn); return p; }
+    template <int K> static __device__ __forceinline__ float dot(const mv::FQ5K<K0>&, const P& p, mv::Act<K> a, int kc) {
+        const int s = dot8(p.v, a.qs + kc * 32);
+        const float2 ds = __half22float2(a.ds()[kc]);
+        return p.d * ds.x * (float) s - p.mn * ds.y;
+    }
+};
+__device__ __forceinline__ void nl_words(const int4& c, int (&v)[8]) {
+    const int w[4] = {c.x, c.y, c.z, c.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { v[i] = mv::lut16((unsigned) w[i] & 0x0F0F0F0Fu, mv::pk4(-127, -104, -83, -65), mv::pk4(-49, -35, -22, -10), mv::pk4(1, 13, 25, 38), mv::pk4(53, 69, 89, 113)); v[4 + i] = mv::lut16(((unsigned) w[i] >> 4) & 0x0F0F0F0Fu, mv::pk4(-127, -104, -83, -65), mv::pk4(-49, -35, -22, -10), mv::pk4(1, 13, 25, 38), mv::pk4(53, 69, 89, 113)); }
+}
+template <int K0> struct PD<mv::FIQ4NL<K0>> {
+    struct P { int v[8]; float d; };
+    static __device__ __forceinline__ P prep(const mv::FIQ4NL<K0>&, const typename mv::FIQ4NL<K0>::R& r, int) { P p; nl_words(r.c, p.v); p.d = __half2float(r.d); return p; }
+    template <int K> static __device__ __forceinline__ float dot(const mv::FIQ4NL<K0>&, const P& p, mv::Act<K> a, int kc) {
+        const int s = dot8(p.v, a.qs + kc * 32);
+        return p.d * __low2float(a.ds()[kc]) * (float) s;
+    }
+};
+template <int K0> struct PD<mv::FIQ4XS<K0>> {
+    struct P { int v[8]; float d; };
+    static __device__ __forceinline__ P prep(const mv::FIQ4XS<K0>&, const typename mv::FIQ4XS<K0>::R& r, int kc) { P p; nl_words(r.c, p.v); p.d = mv::FIQ4XS<K0>::scale(r, kc); return p; }
+    template <int K> static __device__ __forceinline__ float dot(const mv::FIQ4XS<K0>&, const P& p, mv::Act<K> a, int kc) {
+        const int s = dot8(p.v, a.qs + kc * 32);
+        return p.d * __low2float(a.ds()[kc]) * (float) s;
+    }
+};
+template <int K0> struct PD<mv::FQ6K<K0>> {
+    struct P { int v[8]; int sc0, sc1; float d; };
+    static __device__ __forceinline__ P prep(const mv::FQ6K<K0>&, const typename mv::FQ6K<K0>::R& r, int) {
+        P p;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) mv::FQ6K<K0>::codes(r, i, p.v[i], p.v[4 + i]);
+        p.sc0 = (int8_t) (r.s & 0xFF); p.sc1 = (int8_t) ((r.s >> 8) & 0xFF); p.d = __half2float(r.d);
+        return p;
+    }
+    template <int K> static __device__ __forceinline__ float dot(const mv::FQ6K<K0>&, const P& p, mv::Act<K> a, int kc) {
+        const int4* ap = reinterpret_cast<const int4*>(a.qs + kc * 32);
+        const int4 x0 = ap[0], x1 = ap[1];
+        const int lo[4] = {x0.x, x0.y, x0.z, x0.w}, hi[4] = {x1.x, x1.y, x1.z, x1.w};
+        int s0 = 0, s1 = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { s0 = __dp4a(p.v[i], lo[i], s0); s1 = __dp4a(p.v[4 + i], hi[i], s1); }
+        return p.d * __low2float(a.ds()[kc]) * (float) (p.sc0 * s0 + p.sc1 * s1);
+    }
+};
+
 // mv::tile_dot / tile_dotf for NR activations at once (the first nr used), chunk loop outside, row loop inside:
 // each chunk's registers die after its dots (the tile need not stay resident), and row r accumulates exactly as
 // tile_dot does (same chunk order, same masked adds, same butterfly), so its result is bit-identical
@@ -80,10 +237,11 @@ __device__ __forceinline__ void tile_dot_rows(const F& f, const mv::Tile<F, RPW>
         const int c = lane + 32 * it;
         const int rl = c / CPR;
         const int lo = (32 * it) / CPR, hi = (32 * it + 31) / CPR;
+        const typename PD<F>::P pp = PD<F>::prep(f, t.r[it], c % CPR);
 #pragma unroll
         for (int r = 0; r < NR; ++r) {
             if (r < nr) {
-                const float v = f.dot(t.r[it], mv::Act<K>{a[r]}, c % CPR);
+                const float v = PD<F>::template dot<K>(f, pp, mv::Act<K>{a[r]}, c % CPR);
 #pragma unroll
                 for (int i = 0; i < RPW; ++i)
                     if (i >= lo && i <= hi) out[i][r] += (rl == i) ? v : 0.f;
@@ -507,35 +665,26 @@ __global__ void __launch_bounds__(NW * 32) k_vr_ctrl_gf(F f, int c0, int nc, VP 
             }
         }
     }
-    __shared__ int last;
-    __threadfence();
-    __syncthreads();
-    if (threadIdx.x == 0) last = atomicAdd(V.b.ticket + 2, 1) == (int) gridDim.x - 1;
-    __syncthreads();
-    if (!last) return;
-    __threadfence();
-    static_assert(NW * 32 == GT, "last block runs the GT-thread glue helpers");
+}
+// controller outputs -> RMS norm (weights w[j]) -> q8_1 (decode k_ctrl_gf's last block), one block per row
+__global__ void __launch_bounds__(GT) k_vr_ctrl_fin(VP V, int c0, int nc, const float* w0, const float* w1, const float* w2) {
     __shared__ float sh[25 * 3];
     const float* ws[3] = {w0, w1, w2};
-    for (int r = 0; r < R; ++r) {
-        const Scr s = rowS(V, r);
-        float x[3][3], ss[3] = {0.f, 0.f, 0.f};
-        for (int j = 0; j < nc; ++j) {
+    const Scr s = rowS(V, blockIdx.x);
+    float x[3][3], ss[3] = {0.f, 0.f, 0.f};
+    for (int j = 0; j < nc; ++j) {
 #pragma unroll
-            for (int k = 0; k < 3; ++k) { x[j][k] = __ldcg(s.ctl + (c0 + j) * E + threadIdx.x + GT * k); ss[j] += x[j][k] * x[j][k]; }
-        }
-        bsum<3>(ss, sh);
-        for (int j = 0; j < nc; ++j) {
-            const float rr = rsqrtf(ss[j] / E + EPS);
-            float y[3];
-#pragma unroll
-            for (int k = 0; k < 3; ++k) y[k] = x[j][k] * rr * ws[j][threadIdx.x + GT * k];
-            if (c0 == 3) { store3(s.xf, y); q8_store3(s.actX, y); }
-            else q8_store3(s.actA + j * ACT_E, y);
-        }
-        __syncthreads();
+        for (int k = 0; k < 3; ++k) { x[j][k] = __ldcg(s.ctl + (c0 + j) * E + threadIdx.x + GT * k); ss[j] += x[j][k] * x[j][k]; }
     }
-    if (threadIdx.x == 0) V.b.ticket[2] = 0;
+    bsum<3>(ss, sh);
+    for (int j = 0; j < nc; ++j) {
+        const float rr = rsqrtf(ss[j] / E + EPS);
+        float y[3];
+#pragma unroll
+        for (int k = 0; k < 3; ++k) y[k] = x[j][k] * rr * ws[j][threadIdx.x + GT * k];
+        if (c0 == 3) { store3(s.xf, y); q8_store3(s.actX, y); }
+        else q8_store3(s.actA + j * ACT_E, y);
+    }
 }
 
 // ------------------------------------------------------------------------------------------ router + union
@@ -602,20 +751,21 @@ __global__ void __launch_bounds__(192) k_vr_router(const float* __restrict__ W, 
             for (int k = 0; k < TOPK; ++k) { s.ids[k] = ids[k]; s.wts[k] = w8[k] / (sum + 1e-20f) * W_SCALE; sids[r][k] = ids[k]; }
         }
     }
+    __shared__ int slot_of[NEXP], nus;
+    for (int e = threadIdx.x; e < NEXP; e += 192) slot_of[e] = 0;
+    if (threadIdx.x == 0) nus = 0;
     __syncthreads();
-    if (threadIdx.x == 0) {
-        int n = 0;
-        for (int r = 0; r < R; ++r)
-            for (int k = 0; k < TOPK; ++k) {
-                const int ex = sids[r][k];
-                int u = 0;
-                while (u < n && V.uexp[u] != ex) ++u;
-                if (u == n) { V.uexp[n] = ex; V.ucnt[n] = 0; ++n; }
-                V.upair[u * RMAX + V.ucnt[u]++] = r * TOPK + k;
-            }
-        *V.nu = n;
-        V.b.ticket[0] = 0;
+    if (threadIdx.x < R * TOPK) slot_of[sids[threadIdx.x / TOPK][threadIdx.x % TOPK]] = 1;
+    __syncthreads();
+    for (int e = threadIdx.x; e < NEXP; e += 192)
+        if (slot_of[e]) { const int u = atomicAdd(&nus, 1); V.uexp[u] = e; V.ucnt[u] = 0; slot_of[e] = u; }
+    __syncthreads();
+    if (threadIdx.x < R * TOPK) {
+        const int r = threadIdx.x / TOPK, k = threadIdx.x % TOPK, u = slot_of[sids[r][k]];
+        const int p = atomicAdd(&V.ucnt[u], 1);
+        V.upair[u * RMAX + p] = r * TOPK + k;
     }
+    if (threadIdx.x == 0) { *V.nu = nus; V.b.ticket[0] = 0; }
 }
 
 // ------------------------------------------------------------------------------------------ experts
@@ -661,6 +811,52 @@ __global__ void __launch_bounds__(GU_NW * 32, MINB) k_vr_gu(F f, const int8_t* _
         dst[blockIdx.x * 32 + lane] = (int8_t) q;
         if (lane == 0) reinterpret_cast<half2*>(dst + FF)[blockIdx.x] = __floats2half2_rn(d, d * sum);
     }
+}
+
+// gate_up with small blocks: NW warps (2 activations each) per block, SiTU values in f32 to gub[row][slot][FF];
+// k_vr_q8act then quantizes each 32-group exactly as k_exp_gu's warp 0 does
+template <class F, int NW, int NR>
+__global__ void __launch_bounds__(NW * 32) k_vr_gu2(F f, const int8_t* __restrict__ actX0, float* gub0, long rs, const int* __restrict__ uexp,
+                                                    const int* __restrict__ ucnt, const int* __restrict__ upair, const int* __restrict__ nu,
+                                                    const float* es) {
+    constexpr int RPW = 4;
+    static_assert(mv::rpw_for(F::CPR) == 4, "gate_up rows are [g g u u] per warp");
+    const int u = blockIdx.y;
+    if (u >= *nu) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int wg = blockIdx.x * NW + warp;
+    const int ex = uexp[u], np = ucnt[u];
+    const long row0 = (long) ex * 2 * FF + wg * RPW;
+    const int8_t* ar[NR];
+#pragma unroll
+    for (int p = 0; p < NR; ++p) ar[p] = actX0 + (long) (upair[u * RMAX + (p < np ? p : 0)] / TOPK) * rs;
+    mv::Tile<F, RPW> t;
+    mv::tile_load<F, E, RPW>(f, row0, t);
+    float out[RPW][NR];
+    tile_dot_rows<F, E, RPW, NR>(f, t, ar, np, out);
+    const float sc = es ? es[ex] : 1.f;
+#pragma unroll
+    for (int p = 0; p < NR; ++p) {
+        if (p >= np) break;
+        if (lane < 2) {
+            const int pr = upair[u * RMAX + p];
+            const float g = sc * (lane ? out[1][p] : out[0][p]), uu = sc * (lane ? out[3][p] : out[2][p]);
+            gub0[(long) (pr / TOPK) * (rs / 4) + (pr % TOPK) * FF + 2 * wg + lane] =
+                SITU_B * tanhf(g / SITU_B) / (1.f + __expf(-g)) * SITU_LB * tanhf(uu / SITU_LB);
+        }
+    }
+}
+// grid (FF / 32, R * TOPK), 32 threads
+__global__ void __launch_bounds__(32) k_vr_q8act(const float* gub0, int8_t* actD0, long rs) {
+    const int r = blockIdx.y / TOPK, slot = blockIdx.y % TOPK, lane = threadIdx.x;
+    const float x = gub0[(long) r * (rs / 4) + slot * FF + blockIdx.x * 32 + lane];
+    const float amax = warp_max(fabsf(x));
+    const float d = amax / 127.f;
+    const int q = amax == 0.f ? 0 : (int) roundf(x / d);
+    const float sum = warp_sum((float) q);
+    int8_t* dst = actD0 + (long) r * rs + slot * ACT_D;
+    dst[blockIdx.x * 32 + lane] = (int8_t) q;
+    if (lane == 0) reinterpret_cast<half2*>(dst + FF)[blockIdx.x] = __floats2half2_rn(d, d * sum);
 }
 
 template <class F, int NW, int NR>

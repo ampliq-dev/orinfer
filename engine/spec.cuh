@@ -19,6 +19,7 @@ struct Verify {
     cudaGraphExec_t g[vr::RMAX + 1] = {};
     size_t nodes[vr::RMAX + 1] = {};
     int vr_gu_minb = getenv("ORINFER_VR_GU_MINB") ? atoi(getenv("ORINFER_VR_GU_MINB")) : 1;
+    int vr_gu_nw = getenv("ORINFER_VR_GU_NW") ? atoi(getenv("ORINFER_VR_GU_NW")) : 4;  // 4 / 8: small-block gate_up; 16: the decode block shape
 
     explicit Verify(Engine& eng, float* feat = nullptr) : e(eng) {
         size_t off = 0;
@@ -31,7 +32,7 @@ struct Verify {
         const size_t o_probs = take(NEXP * 4), o_ids = take(TOPK * 4), o_wts = take(TOPK * 4), o_tick = take(16 * 4);
         const size_t o_actD = take(TOPK * ACT_D), o_dn = take(TOPK * E * 4), o_actH = take(ACT_E), o_rn = take(E * 4);
         const size_t o_lg = take((size_t) VOCAB_ROWS * 4), o_pred = take(4), o_bmax = take(AM_BLOCKS * 4), o_bidx = take(AM_BLOCKS * 4);
-        const size_t o_yraw = take(E * 4);
+        const size_t o_yraw = take(E * 4), o_gub = take(TOPK * FF * 4);
         V.rs = (long) off;
         CK(cudaMalloc(&arena, (size_t) vr::RMAX * off));
         CK(cudaMemset(arena, 0, (size_t) vr::RMAX * off));
@@ -47,7 +48,7 @@ struct Verify {
         b.resnorm = (float*) (arena + o_rn); b.logits = (float*) (arena + o_lg); b.pred = (int*) (arena + o_pred);
         b.bmax = (float*) (arena + o_bmax); b.bidx = (int*) (arena + o_bidx);
         b.dump = nullptr; b.forced = nullptr; b.conv = e.s.conv; b.pos = e.s.pos; b.tok = nullptr;
-        V.yraw = (float*) (arena + o_yraw);
+        V.yraw = (float*) (arena + o_yraw); V.gub = (float*) (arena + o_gub);
         V.raw = dalloc<float>((size_t) vr::RMAX * NSLOT * C_TOT);
         d_tok = dalloc<int>(vr::RMAX);
         V.tok = d_tok;
@@ -99,9 +100,10 @@ struct Verify {
                     else vr::k_vr_mv<F, 2 * E, RP, 8, NR><<<192 / RP / 8, 256, 0, st>>>(f, 192, 64, 128, s.actC, s.actC + ACT_C, s.actC + 2 * ACT_C, s.cd, rs, R);
                 });
                 with_fmt<CTRL_R, M_CTRL>(L.ctrl_gf, [&](auto f, auto) {
-                    using F = decltype(f); constexpr int RP = mv::rpw_for(F::CPR), G = RP == 8 ? 4 : 2;
-                    vr::k_vr_ctrl_gf<F, 24, G, NR><<<3 * 2 * E / RP / 24 / G, GT, 0, st>>>(f, 0, 3, V, ga.norm_w[0], ga.norm_w[1], ga.norm_w[2]);
+                    using F = decltype(f); constexpr int RP = mv::rpw_for(F::CPR);
+                    vr::k_vr_ctrl_gf<F, 24, 1, NR><<<3 * 2 * E / RP / 24, GT, 0, st>>>(f, 0, 3, V, ga.norm_w[0], ga.norm_w[1], ga.norm_w[2]);
                 });
+                vr::k_vr_ctrl_fin<<<R, GT, 0, st>>>(V, 0, 3, ga.norm_w[0], ga.norm_w[1], ga.norm_w[2]);
             }
             const CatLayout cl = cat_layout(v.il);
             {
@@ -151,14 +153,21 @@ struct Verify {
                     } else vr::k_vr_mv<F, 2 * E, RP, 8, NR><<<64 / RP / 8, 256, 0, st>>>(f, 64, 64, 64, s.actC + 3 * ACT_C, s.actC + 3 * ACT_C, s.actC + 3 * ACT_C, s.cd + 192, rs, R);
                 });
                 with_fmt<CTRL_R, M_CTRL>(L.ctrl_gf, [&](auto f, auto) {
-                    using F = decltype(f); constexpr int RP = mv::rpw_for(F::CPR), G = RP == 8 ? 2 : 1;
-                    vr::k_vr_ctrl_gf<F, 24, G, NR><<<2 * E / RP / 24 / G, GT, 0, st>>>(f, 3, 1, V, L.ffn_norm, nullptr, nullptr);
+                    using F = decltype(f); constexpr int RP = mv::rpw_for(F::CPR);
+                    vr::k_vr_ctrl_gf<F, 24, 1, NR><<<2 * E / RP / 24, GT, 0, st>>>(f, 3, 1, V, L.ffn_norm, nullptr, nullptr);
                 });
+                vr::k_vr_ctrl_fin<<<R, GT, 0, st>>>(V, 3, 1, L.ffn_norm, nullptr, nullptr);
             }
             vr::k_vr_router<<<ROUTER_BLOCKS, 192, 0, st>>>(L.router, L.exp_b, V);
             with_fmt<E, M_GU>(L.gu, [&](auto f, auto) {
                 const dim3 g(2 * FF / 4 / GU_NW, R * TOPK);
-                if (vr_gu_minb == 2) vr::k_vr_gu<decltype(f), 2, NR><<<g, GU_NW * 32, 0, st>>>(f, s.actX, s.actD, rs, V.uexp, V.ucnt, V.upair, V.nu, L.gu.es);
+                if (vr_gu_nw == 4) {
+                    vr::k_vr_gu2<decltype(f), 4, NR><<<dim3(2 * FF / 4 / 4, R * TOPK), 128, 0, st>>>(f, s.actX, V.gub, rs, V.uexp, V.ucnt, V.upair, V.nu, L.gu.es);
+                    vr::k_vr_q8act<<<dim3(FF / 32, R * TOPK), 32, 0, st>>>(V.gub, s.actD, rs);
+                } else if (vr_gu_nw == 8) {
+                    vr::k_vr_gu2<decltype(f), 8, NR><<<dim3(2 * FF / 4 / 8, R * TOPK), 256, 0, st>>>(f, s.actX, V.gub, rs, V.uexp, V.ucnt, V.upair, V.nu, L.gu.es);
+                    vr::k_vr_q8act<<<dim3(FF / 32, R * TOPK), 32, 0, st>>>(V.gub, s.actD, rs);
+                } else if (vr_gu_minb == 2) vr::k_vr_gu<decltype(f), 2, NR><<<g, GU_NW * 32, 0, st>>>(f, s.actX, s.actD, rs, V.uexp, V.ucnt, V.upair, V.nu, L.gu.es);
                 else vr::k_vr_gu<decltype(f), 1, NR><<<g, GU_NW * 32, 0, st>>>(f, s.actX, s.actD, rs, V.uexp, V.ucnt, V.upair, V.nu, L.gu.es);
             });
             with_fmt<FF, M_DN>(L.dn, [&](auto f, auto) {
@@ -318,6 +327,7 @@ struct Drafter {
     char* barena = nullptr; long brs = 0; ds::BRow br{};
     half *bk[ds::NL], *bv[ds::NL];
     float *part, *base, *js, *state, *mk, *jd, *score, *frnn;
+    float* mpart = nullptr;   // split-K partials of the tensor-core matvecs [8][B][QKV_ROWS]
     int *cand, *ncand, *ticket;
     int *d_anchor, *d_pos0, *d_draft; float* d_conf;
     float *d_u, *d_itemp; int* qid; float* qp;   // sampled drafting: uniforms, 1/T (0 = greedy), drawn-from distributions
@@ -326,7 +336,10 @@ struct Drafter {
     char* iarena = nullptr; long irs = 0; int imax = 256;
     float* feat;
     int cap;
-    cudaGraphExec_t g = nullptr;
+    uint8_t* hq = nullptr; half* hd = nullptr;   // 4-bit copy of the target head (drafting)
+    bool head4 = getenv("ORINFER_DRAFT_HEAD8") == nullptr;
+    int nct = getenv("ORINFER_DRAFT_NC") ? atoi(getenv("ORINFER_DRAFT_NC")) : 2048;
+    cudaGraphExec_t g[ds::KMAX + 1] = {};   // draft graph per number of draft positions
     size_t gnodes = 0;
 
     template <class T> T* up(const std::vector<T>& v) { T* d; CK(cudaMalloc(&d, v.size() * sizeof(T))); CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); return d; }
@@ -347,6 +360,20 @@ struct Drafter {
             auto b = raw(t); std::vector<uint16_t> v(cnt); memcpy(v.data(), b.data(), cnt * 2); return up(v);
         };
         // Q8_0 [rows][K] tensors appended to code / scale host planes
+        // interleaved (ds::q8i_addr) codes for the tensor-core matvecs; rows appended
+        auto q8i = [&](const std::string& n, int rows, int K, std::vector<int8_t>& c, std::vector<half>& s) {
+            const auto& t = gf.get(n);
+            if (t.type != gguf::Q8_0 || t.ne.size() != 2 || (int) t.ne[0] != K || (int) t.ne[1] != rows) { fprintf(stderr, "drafter: %s: unexpected shape/type\n", n.c_str()); exit(1); }
+            auto b = raw(t);
+            const size_t c0 = c.size();
+            c.resize(c0 + (size_t) rows * K);
+            for (long r = 0; r < rows; ++r)
+                for (int kb = 0; kb < K / 32; ++kb) {
+                    const uint8_t* p = b.data() + ((size_t) r * (K / 32) + kb) * 34;
+                    half h; memcpy(&h, p, 2); s.push_back(h);
+                    for (int j = 0; j < 32; ++j) c[c0 + ds::q8i_addr(r, K, kb, j)] = (int8_t) p[2 + j];
+                }
+        };
         auto q8 = [&](const std::string& n, int rows, int K, std::vector<int8_t>& c, std::vector<half>& s) {
             const auto& t = gf.get(n);
             if (t.type != gguf::Q8_0 || t.ne.size() != 2 || (int) t.ne[0] != K || (int) t.ne[1] != rows) { fprintf(stderr, "drafter: %s: unexpected shape/type\n", n.c_str()); exit(1); }
@@ -370,11 +397,11 @@ struct Drafter {
             d.k_ctx_norm = f32(p + "attn_k_ctx_norm.weight", ds::DHD);
             d.ctx_mix = f32(p + "ctx_mix.weight", 4); d.ctx_norm = f32(p + "ctx_norm.weight", E);
             std::vector<int8_t> c; std::vector<half> s;
-            q8(p + "attn_q.weight", ds::DQ, E, c, s); q8(p + "attn_k.weight", ds::DKVD, E, c, s); q8(p + "attn_v.weight", ds::DKVD, E, c, s);
+            q8i(p + "attn_q.weight", ds::DQ, E, c, s); q8i(p + "attn_k.weight", ds::DKVD, E, c, s); q8i(p + "attn_v.weight", ds::DKVD, E, c, s);
             d.qkv_c = up(c); d.qkv_s = up(s); c.clear(); s.clear();
-            q8(p + "attn_output.weight", E, ds::DQ, c, s); d.o_c = up(c); d.o_s = up(s); c.clear(); s.clear();
-            q8(p + "ffn_gate.weight", ds::DFF, E, c, s); q8(p + "ffn_up.weight", ds::DFF, E, c, s); d.gu_c = up(c); d.gu_s = up(s); c.clear(); s.clear();
-            q8(p + "ffn_down.weight", E, ds::DFF, c, s); d.dn_c = up(c); d.dn_s = up(s);
+            q8i(p + "attn_output.weight", E, ds::DQ, c, s); d.o_c = up(c); d.o_s = up(s); c.clear(); s.clear();
+            q8i(p + "ffn_gate.weight", ds::DFF, E, c, s); q8i(p + "ffn_up.weight", ds::DFF, E, c, s); d.gu_c = up(c); d.gu_s = up(s); c.clear(); s.clear();
+            q8i(p + "ffn_down.weight", E, ds::DFF, c, s); d.dn_c = up(c); d.dn_s = up(s);
             q8(p + "attn_k_ctx.weight", ds::DKVD, E, cc, cs); q8(p + "attn_v_ctx.weight", ds::DKVD, E, cc, cs);
             d.K = dalloc<half>((size_t) cap * ds::DKVD); d.V = dalloc<half>((size_t) cap * ds::DKVD);
         }
@@ -398,6 +425,7 @@ struct Drafter {
         br.hid = (float*) (barena + o_hid); br.hact = (int8_t*) (barena + o_hact);
         for (int l = 0; l < ds::NL; ++l) { bk[l] = dalloc<half>(ds::B * ds::DKVD); bv[l] = dalloc<half>(ds::B * ds::DKVD); }
         part = dalloc<float>((size_t) ds::NSPL * ds::B * ds::DH * ds::DPART);
+        mpart = dalloc<float>((size_t) 8 * ds::B * ds::QKV_ROWS);
         base = dalloc<float>((size_t) ds::KMAX * VOCAB_ROWS);
         js = dalloc<float>(ds::KMAX * ds::NJ); state = dalloc<float>(ds::RANK); mk = dalloc<float>(ds::RANK); jd = dalloc<float>(ds::NJ);
         score = dalloc<float>(ds::NCMAX); frnn = dalloc<float>(E);
@@ -407,7 +435,15 @@ struct Drafter {
         CK(cudaMallocHost(&h_out, 2 * ds::KMAX * 4));
         irs = (long) (((size_t) 3 * ACT_E + ds::NL * ds::CTX_ROWS * 4 + 255) & ~(size_t) 255);
         CK(cudaMalloc(&iarena, (size_t) imax * irs));
-        printf("drafter: %s, context cache %d positions\n", path, cap);
+        if (head4) {
+            CK(cudaMalloc(&hq, (size_t) VOCAB_ROWS * E / 2)); CK(cudaMalloc(&hd, (size_t) VOCAB_ROWS * E / 32 * 2));
+            with_fmt<E, M_HEAD>(e.m.head, [&](auto f, auto) {
+                const long warps = (long) VOCAB_ROWS * (E / 32);
+                ds::k_ds_q40<<<(unsigned) ((warps * 32 + 255) / 256), 256>>>(f, VOCAB_ROWS, hq, hd);
+            });
+            CK(cudaDeviceSynchronize());
+        }
+        printf("drafter: %s, context cache %d positions, %s head, %d Markov candidates\n", path, cap, head4 ? "4-bit copy of the" : "the target", nct);
     }
 
     ds::BP bp(const float* norm) const {
@@ -449,34 +485,42 @@ struct Drafter {
         CK(cudaGetLastError());
     }
 
-    void enqueue_draft() {
+    // block-row matvec on the tensor cores, K split S ways (partials summed in split order)
+    template <int WF, int K>
+    void mma(const void* w, const half* d, int M, const int8_t* act, float* y, int S) {
+        if (S == 1) { ds::k_ds_mma<WF, K><<<dim3(M / 64, 1), 128, 0, e.st>>>(w, d, M, act, brs, ds::B, y, brs / 4, 0); return; }
+        const long ps = (long) ds::B * M;
+        ds::k_ds_mma<WF, K><<<dim3(M / 64, S), 128, 0, e.st>>>(w, d, M, act, brs, ds::B, mpart, M, ps);
+        ds::k_ds_sum<<<dim3((M + 255) / 256, ds::B), 256, 0, e.st>>>(mpart, M, ps, S, M, y, brs / 4);
+    }
+    void enqueue_draft(int nk) {
         cudaStream_t st = e.st;
         ds::k_ds_embed<<<ds::B, GT, 0, st>>>(bp(L[0].attn_norm));
         for (int l = 0; l < ds::NL; ++l) {
             const ds::DLayer& d = L[l];
             const ds::BP p = bp(d.ffn_norm);
-            vr::k_vr_mv<mv::FQ8<E>, E, 2, 8, 8><<<ds::QKV_ROWS / 16, 256, 0, st>>>(mv::FQ8<E>{d.qkv_c, d.qkv_s}, ds::QKV_ROWS, ds::QKV_ROWS, ds::QKV_ROWS,
-                                                                           br.act, br.act, br.act, br.qkv, brs, ds::B);
+            mma<0, E>(d.qkv_c, d.qkv_s, ds::QKV_ROWS, br.act, br.qkv, 2);
             ds::k_ds_qk<<<ds::B, 1024, 0, st>>>(p, d.q_norm, d.k_norm, bk[l], bv[l]);
             ds::k_ds_attn<<<dim3(ds::DKV, ds::NSPL), 256, 0, st>>>(p, d.K, d.V, bk[l], bv[l], l != 1, part);
             ds::k_ds_attn_merge<<<ds::B, GT, 0, st>>>(p, part);
-            vr::k_vr_mv<mv::FQ8<ds::DQ>, ds::DQ, 1, 8, 8><<<E / 8, 256, 0, st>>>(mv::FQ8<ds::DQ>{d.o_c, d.o_s}, E, E, E, br.aact, br.aact, br.aact, br.o, brs, ds::B);
+            mma<0, ds::DQ>(d.o_c, d.o_s, E, br.aact, br.o, 8);
             ds::k_ds_resid<<<ds::B, GT, 0, st>>>(p, br.o, 0);
-            vr::k_vr_mv<mv::FQ8<E>, E, 2, 8, 8><<<2 * ds::DFF / 16, 256, 0, st>>>(mv::FQ8<E>{d.gu_c, d.gu_s}, 2 * ds::DFF, 2 * ds::DFF, 2 * ds::DFF,
-                                                                          br.act, br.act, br.act, br.gu, brs, ds::B);
+            mma<0, E>(d.gu_c, d.gu_s, 2 * ds::DFF, br.act, br.gu, 1);
             ds::k_ds_silu<<<ds::B, GT, 0, st>>>(p);
-            vr::k_vr_mv<mv::FQ8<ds::DFF>, ds::DFF, 1, 8, 8><<<E / 8, 256, 0, st>>>(mv::FQ8<ds::DFF>{d.dn_c, d.dn_s}, E, E, E, br.fact, br.fact, br.fact, br.o, brs, ds::B);
+            mma<0, ds::DFF>(d.dn_c, d.dn_s, E, br.fact, br.o, 8);
             ds::k_ds_resid<<<ds::B, GT, 0, st>>>(bp(l + 1 < ds::NL ? L[l + 1].attn_norm : out_norm), br.o, l + 1 == ds::NL);
         }
         const ds::BP p = bp(nullptr);
-        with_fmt<E, M_HEAD>(e.m.head, [&](auto f, auto) {
+        if (head4) {  // rows 1..KMAX of the block, int8 tensor cores
+            ds::k_ds_mma<1, E><<<dim3(VOCAB_ROWS / 64, 1), 128, 0, st>>>(hq, hd, VOCAB_ROWS, (const int8_t*) ((const char*) br.hact + brs), brs, ds::KMAX, base, VOCAB_ROWS, 0);
+        } else with_fmt<E, M_HEAD>(e.m.head, [&](auto f, auto) {
             using F = decltype(f); constexpr int RP = mv::rpw_for(F::CPR);
             ds::k_ds_head<F, 8><<<VOCAB_ROWS / RP / 8, 256, 0, st>>>(f, p, base);
         });
         ds::k_ds_jst<<<ds::NJ / 8, 256, 0, st>>>(p, jp, jb, frnn, js);
-        ds::k_ds_topc<<<ds::KMAX, 1024, 0, st>>>(base, cand, ncand);
+        ds::k_ds_topc<<<nk, 1024, 0, st>>>(base, cand, ncand, nct);
         const ds::MkP mp = mkp();
-        for (int i = 0; i < ds::KMAX; ++i) {
+        for (int i = 0; i < nk; ++i) {
             ds::k_ds_step_a<<<ds::NJ / 8, 256, 0, st>>>(mp, i);
             ds::k_ds_step_b<<<64, 256, 0, st>>>(mp, i);
         }
@@ -484,12 +528,13 @@ struct Drafter {
         CK(cudaMemcpyAsync(h_out + ds::KMAX, d_conf, ds::KMAX * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaGetLastError());
     }
-    void capture() {
+    void capture(int nk = ds::KMAX) {
+        if (g[nk]) return;
         cudaGraph_t gr;
         CK(cudaStreamBeginCapture(e.st, cudaStreamCaptureModeThreadLocal));
-        enqueue_draft();
+        enqueue_draft(nk);
         CK(cudaStreamEndCapture(e.st, &gr));
-        CK(cudaGraphInstantiate(&g, gr, 0));
+        CK(cudaGraphInstantiate(&g[nk], gr, 0));
         CK(cudaGraphGetNodes(gr, nullptr, &gnodes));
         CK(cudaGraphDestroy(gr));
     }
@@ -497,14 +542,14 @@ struct Drafter {
     void set_temp(float t) { const float it = t > 0.f ? 1.f / t : 0.f; CK(cudaMemcpy(d_itemp, &it, 4, cudaMemcpyHostToDevice)); }
     // KMAX drafts for the block anchored at (anchor, pos0); results in h_out after the stream syncs.
     // h_in: pinned scratch [2 + KMAX]; u: KMAX uniforms for sampled drafting or nullptr
-    void draft(int anchor, int pos0, int* h_in, const float* u = nullptr) {
+    void draft(int anchor, int pos0, int* h_in, const float* u = nullptr, int nk = ds::KMAX) {
         h_in[0] = anchor; h_in[1] = pos0;
         if (u) memcpy(h_in + 2, u, ds::KMAX * 4);
         CK(cudaMemcpyAsync(d_anchor, h_in, 4, cudaMemcpyHostToDevice, e.st));
         CK(cudaMemcpyAsync(d_pos0, h_in + 1, 4, cudaMemcpyHostToDevice, e.st));
         if (u) CK(cudaMemcpyAsync(d_u, h_in + 2, ds::KMAX * 4, cudaMemcpyHostToDevice, e.st));
-        if (!g) capture();
-        CK(cudaGraphLaunch(g, e.st));
+        capture(nk);
+        CK(cudaGraphLaunch(g[nk], e.st));
     }
     const int* drafts() const { return h_out; }
     float conf(int i) const { float v; memcpy(&v, h_out + ds::KMAX + i, 4); return v; }
@@ -575,6 +620,9 @@ struct Spec {
         CK(cudaMemcpyAsync(out, d_acc, 8, cudaMemcpyDeviceToHost, e.st));
     }
 
+    void reset_gate() {
+        inj_upto = 0; plain_left = 0; backoff = 8; ratio_ema = 1.0;
+    }
     static float* ring_alloc() { return dalloc<float>((size_t) vr::NRING * vr::NTAP * E); }
     Spec(Engine& eng, const char* drafter_path, int ctx) : e(eng), feat(ring_alloc()), ver(eng, feat), dr(eng, drafter_path, feat, ctx) {
         stage_f = dalloc<float>((size_t) PF_TMAX * E); stage_h = dalloc<half>((size_t) PF_TMAX * E);
@@ -638,6 +686,13 @@ struct Spec {
             best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         }
         cplain = best;
+        // drafter: injection of 1 and 4 rows, the draft graph (features in the ring are whatever is there)
+        auto tm = [&](auto fn) { double b = 1e9; for (int rep = 0; rep < 3; ++rep) { auto t0 = std::chrono::steady_clock::now(); fn(); CK(cudaStreamSynchronize(e.st));
+                                  b = std::min(b, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()); } return b; };
+        const double ti1 = tm([&] { dr.inject(16, 1); }), ti4 = tm([&] { dr.inject(16, 4); });
+        const double tdg = tm([&] { dr.draft(t, 20, h_io + 32); });
+        cdraft = tdg + ti4;
+        printf("spec calibration: inject 1 row %.2f ms, 4 rows %.2f ms; draft graph %.2f ms\n", ti1, ti4, tdg);
         e.reset();
         printf("spec calibration: plain %.2f ms; verify", cplain);
         for (int R = 1; R <= vr::RMAX; ++R) printf(" %d:%.2f", R, cv[R]);
@@ -700,7 +755,7 @@ struct Spec {
                 const auto t0 = clk::now();
                 if (inj_upto < pos) { dr.inject(inj_upto, pos - inj_upto); inj_upto = pos; }
                 if (samp) for (int j = 0; j < ds::KMAX; ++j) du[j] = uni();
-                dr.draft(tok, pos, h_io + 32, samp ? du : nullptr);
+                dr.draft(tok, pos, h_io + 32, samp ? du : nullptr, std::min(c.k, ds::KMAX));
                 CK(cudaStreamSynchronize(e.st));
                 const auto t1 = clk::now();
                 t_draft = ms(t0, t1);
@@ -821,4 +876,218 @@ int sgen_main(const char* model, int argc, char** argv) {
     st.print(stderr);
     if (show_ids) { printf("\n[ids]"); for (int t : ids) printf(" %d", t); printf("\n"); }
     return 0;
+}
+
+// ================================================================================================ sampling tests
+// chi-square upper tail p-value (Wilson-Hilferty approximation; fine for df >= 3)
+static double chi2_pvalue(double x, int df) {
+    if (df <= 0) return 1.0;
+    const double k = df, z = (std::cbrt(x / k) - (1.0 - 2.0 / (9.0 * k))) / std::sqrt(2.0 / (9.0 * k));
+    return 0.5 * std::erfc(z / std::sqrt(2.0));
+}
+// host copy of smp::k_dist: p over the vocabulary (zeros outside the kept set)
+static std::vector<double> host_dist(const float* l, const SpecCfg& c) {
+    std::vector<double> p(VOCAB, 0.0);
+    const double it = 1.0 / c.temp;
+    if (c.top_k == 0 && c.top_p >= 1.f) {
+        double m = -1e30; for (int i = 0; i < VOCAB; ++i) m = std::max(m, (double) l[i]);
+        double z = 0; for (int i = 0; i < VOCAB; ++i) { p[i] = std::exp(((double) l[i] - m) * it); z += p[i]; }
+        for (auto& v : p) v /= z;
+        return p;
+    }
+    const int K = c.top_k > 0 ? std::min(c.top_k, smp::KC) : smp::KC;
+    std::vector<int> idx(VOCAB); for (int i = 0; i < VOCAB; ++i) idx[i] = i;
+    std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) { return l[a] > l[b] || (l[a] == l[b] && a < b); });
+    std::vector<double> q(K); double z = 0;
+    for (int j = 0; j < K; ++j) { q[j] = std::exp(((double) l[idx[j]] - l[idx[0]]) * it); z += q[j]; }
+    double cum = 0; int keep = K;
+    for (int j = 0; j < K; ++j) { cum += q[j] / z; if (cum >= c.top_p) { keep = j + 1; break; } }
+    double s = 0; for (int j = 0; j < keep; ++j) s += q[j];
+    for (int j = 0; j < keep; ++j) p[idx[j]] = q[j] / s;
+    return p;
+}
+// goodness of fit of counts (n samples) against probabilities p: bins with expected >= 5, the rest pooled
+static void gof(const std::map<int, long>& cnt, long n, const std::vector<double>& p, const char* what) {
+    double x2 = 0, epool = 0; long opool = 0; int bins = 0;
+    for (int t = 0; t < VOCAB; ++t) {
+        const double ex = p[t] * n;
+        auto it = cnt.find(t);
+        const long o = it == cnt.end() ? 0 : it->second;
+        if (ex >= 5) { x2 += (o - ex) * (o - ex) / ex; ++bins; } else { epool += ex; opool += o; }
+    }
+    if (epool >= 5) { x2 += (opool - epool) * (opool - epool) / epool; ++bins; }
+    printf("%s: %ld samples, %d bins, chi2 %.1f, df %d, p-value %.3f\n", what, n, bins, x2, bins - 1, chi2_pvalue(x2, bins - 1));
+}
+// two-sample homogeneity of two token histograms
+static void homog(const std::map<int, long>& a, long na, const std::map<int, long>& b, long nb, const char* what) {
+    std::map<int, std::pair<long, long>> u;
+    for (auto& kv : a) u[kv.first].first += kv.second;
+    for (auto& kv : b) u[kv.first].second += kv.second;
+    double x2 = 0; int bins = 0; long pa = 0, pb = 0;
+    auto add = [&](long oa, long ob) {
+        const double tot = oa + ob, ea = tot * na / (double) (na + nb), eb = tot * nb / (double) (na + nb);
+        x2 += (oa - ea) * (oa - ea) / ea + (ob - eb) * (ob - eb) / eb; ++bins;
+    };
+    for (auto& kv : u) { if (kv.second.first + kv.second.second >= 10) add(kv.second.first, kv.second.second); else { pa += kv.second.first; pb += kv.second.second; } }
+    if (pa + pb >= 10) add(pa, pb);
+    printf("%s: %ld vs %ld samples, %d bins, chi2 %.1f, df %d, p-value %.3f\n", what, na, nb, bins, x2, bins - 1, chi2_pvalue(x2, bins - 1));
+}
+
+// stest: (1) kernel level, (2) end to end. See STATUS.md, "Sampling correctness".
+//   orinfer M stest -p PROMPT [--temp 1 --top-k 0 --top-p 1] [--n1 200000] [--seeds 1000] [--m 6] [--k 3]
+int stest_main(const char* model, int argc, char** argv) {
+    if (!fe::init(model)) { fprintf(stderr, "tokenizer load failed\n"); return 1; }
+    SpecCfg c;
+    c.temp = (float) atof(arg(argc, argv, "--temp", "1"));
+    c.top_k = atoi(arg(argc, argv, "--top-k", "0"));
+    c.top_p = (float) atof(arg(argc, argv, "--top-p", "1"));
+    const long n1 = atol(arg(argc, argv, "--n1", "200000"));
+    const int seeds = atoi(arg(argc, argv, "--seeds", "1000")), M = atoi(arg(argc, argv, "--m", "6")), K = atoi(arg(argc, argv, "--k", "3"));
+    const std::string prompt = arg(argc, argv, "-p", "Tell me a short story about a fox.");
+    const char* dpath = arg(argc, argv, "--drafter", "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf");
+    Engine eng(model, 4096, false);
+    eng.alloc_prefill(ink::PF_TMAX, 1, false);
+    eng.reset();
+    eng.capture();
+    Spec sp(eng, dpath, 4096);
+    auto toks = fe::tokenize(fe::chat_turn(prompt, true, "", "0.9"), true);
+    const int n = (int) toks.size();
+    sp.prefill(toks.data(), n, 0);
+    // snapshot of the state after the prompt
+    const size_t convb = (size_t) NSLOT * CONV_RING * C_TOT * 4;
+    float *conv0, *lg0, *frnn0;
+    CK(cudaMalloc(&conv0, convb)); CK(cudaMalloc(&lg0, VOCAB * 4)); CK(cudaMalloc(&frnn0, E * 4));
+    CK(cudaMemcpy(conv0, eng.s.conv, convb, cudaMemcpyDeviceToDevice));
+    CK(cudaMemcpy(lg0, eng.s.logits, VOCAB * 4, cudaMemcpyDeviceToDevice));
+    CK(cudaMemcpy(frnn0, sp.dr.frnn, E * 4, cudaMemcpyDeviceToDevice));
+    auto restore = [&]() {
+        CK(cudaMemcpy(eng.s.conv, conv0, convb, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(eng.s.logits, lg0, VOCAB * 4, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(sp.dr.frnn, frnn0, E * 4, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(eng.s.pos, &n, 4, cudaMemcpyHostToDevice));
+        sp.inj_upto = n;
+    };
+    printf("stest: prompt %d tokens, temp %.2f top-k %d top-p %.2f\n", n, c.temp, c.top_k, c.top_p);
+    // (1) kernel level: a real verify call of 2 rows after the prompt, the drafter's real q for row 0
+    {
+        restore();
+        sp.seed(7);
+        const int x0 = sp.first_token(c);
+        float du[ds::KMAX]; for (auto& u : du) u = sp.uni();
+        sp.dr.set_temp(c.temp);
+        sp.dr.draft(x0, n, sp.h_io + 32, du);
+        CK(cudaStreamSynchronize(eng.st));
+        std::vector<int> qid(64); std::vector<float> qp(64);
+        CK(cudaMemcpy(qid.data(), sp.dr.qid, 64 * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(qp.data(), sp.dr.qp, 64 * 4, cudaMemcpyDeviceToHost));
+        int tk[2] = {x0, sp.dr.drafts()[0]};
+        CK(cudaMemcpy(sp.ver.d_tok, tk, 8, cudaMemcpyHostToDevice));
+        sp.ver.run(2);
+        CK(cudaStreamSynchronize(eng.st));
+        std::vector<float> l(VOCAB);
+        CK(cudaMemcpy(l.data(), sp.ver.logits(0), VOCAB * 4, cudaMemcpyDeviceToHost));
+        const auto p = host_dist(l.data(), c);
+        double overlap = 0; for (int j = 0; j < 64; ++j) if (qid[j] >= 0) overlap += std::min((double) qp[j], p[qid[j]]);
+        printf("(1) row-0 target vs draft distribution: sum min(p, q) = %.3f (the expected acceptance)\n", overlap);
+        std::mt19937_64 g(11);
+        std::discrete_distribution<int> qd(qp.begin(), qp.end());
+        std::map<int, long> cnt; long acc = 0;
+        int* out = sp.h_io + 40;
+        for (long i = 0; i < n1; ++i) {
+            const int d = qid[qd(g)];
+            CK(cudaMemcpyAsync(sp.dr.d_draft, &d, 4, cudaMemcpyHostToDevice, eng.st));
+            sp.sample_rows(c, sp.ver.logits(0), sp.ver.V.rs / 4, 1, out);
+            CK(cudaStreamSynchronize(eng.st));
+            const int t = out[0] == 1 ? d : out[1];
+            acc += out[0];
+            ++cnt[t];
+        }
+        printf("(1) acceptance %.3f\n", acc / (double) n1);
+        gof(cnt, n1, p, "(1) token after accept/residual vs p");
+    }
+    // (2) end to end: M tokens after the prompt, plain vs speculative (k drafts every round), `seeds` runs each
+    std::vector<std::map<int, long>> hp(M), hs(M);
+    for (int mode = 0; mode < 2; ++mode) {
+        SpecCfg cc = c; cc.mode = mode == 0 ? SPEC_OFF : SPEC_FIXED; cc.k = K;
+        SpecStats st;
+        for (int sd = 0; sd < seeds; ++sd) {
+            restore();
+            sp.seed(1000003ull * sd + 17 + mode * 7919ull);
+            int pos = n, tok = sp.first_token(cc), j = 0;
+            sp.generate(tok, pos, M, cc, [&](int t) { (mode ? hs : hp)[j++][t]++; return true; }, st);
+        }
+        if (mode) printf("(2) speculative: %d rounds, acceptance %.3f\n", st.rounds, st.drafted ? st.accepted / (double) st.drafted : 0.0);
+    }
+    for (int j = 0; j < M; ++j) { char w[64]; snprintf(w, sizeof w, "(2) position %d, plain vs speculative", j); homog(hp[j], seeds, hs[j], seeds, w); }
+    return 0;
+}
+
+// ================================================================================================ evaluation
+// seval: the ninfer-all DSpark eval prompts (orinfer/tools/ninfer_all/spec_eval.sh) through one loaded engine.
+//   orinfer M seval [--prompts essay,code,facts] [--modes greedy,t1] [--configs off,auto,1,3] [--n 256] [--effort 0.9]
+// t1 = temperature 1, top-k 0, top-p 1, seed 1 (as the ninfer-all table). Greedy runs are compared token for token
+// with the `off` run of the same prompt (plain decode steps).
+static std::vector<std::string> split(const std::string& l) { std::vector<std::string> v; size_t p = 0; while (p <= l.size()) { size_t q = l.find(',', p); if (q == std::string::npos) q = l.size(); if (q > p) v.push_back(l.substr(p, q - p)); p = q + 1; } return v; }
+static const char* eval_prompt(const std::string& id) {
+    if (id == "essay") return "Write a short essay about the history of the printing press and its effect on science.";
+    if (id == "code") return "Write a Python function that merges overlapping intervals, with a docstring and three unit tests.";
+    if (id == "facts") return "List ten facts about the planet Mars, one per line.";
+    return id.c_str();
+}
+int seval_main(const char* model, int argc, char** argv) {
+    if (!fe::init(model)) { fprintf(stderr, "tokenizer load failed\n"); return 1; }
+    const auto prompts = split(arg(argc, argv, "--prompts", "essay,code,facts"));
+    const auto modes = split(arg(argc, argv, "--modes", "greedy,t1"));
+    const auto cfgs = split(arg(argc, argv, "--configs", "off,auto,1,3"));
+    const int n_gen = atoi(arg(argc, argv, "--n", "256"));
+    const std::string effort = arg(argc, argv, "--effort", "0.9");
+    const char* dpath = arg(argc, argv, "--drafter", "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf");
+    const char* tag = arg(argc, argv, "--tag", "");
+    const bool show = flag(argc, argv, "--show");
+    Engine eng(model, 4096, false);
+    eng.alloc_prefill(ink::PF_TMAX, 1, false);
+    eng.reset();
+    eng.capture();
+    Spec sp(eng, dpath, 4096);
+    if (!flag(argc, argv, "--no-calib")) sp.calibrate();
+    int fails = 0, runs = 0;
+    for (const auto& pid : prompts) {
+        const auto toks = fe::tokenize(fe::chat_turn(eval_prompt(pid), true, "", effort), true);
+        const int n = (int) toks.size();
+        for (const auto& md : modes) {
+            std::vector<int> ref;
+            for (const auto& cf : cfgs) {
+                SpecCfg c;
+                if (cf == "off") c.mode = SPEC_OFF; else if (cf == "auto") c.mode = SPEC_AUTO;
+                else if (cf.rfind("auto", 0) == 0) { c.mode = SPEC_AUTO; c.k = atoi(cf.c_str() + 4); }
+                else { c.mode = SPEC_FIXED; c.k = atoi(cf.c_str()); }
+                if (md == "t1") { c.temp = 1.f; c.top_k = 0; c.top_p = 1.f; }
+                else if (md != "greedy") { fprintf(stderr, "mode %s?\n", md.c_str()); return 1; }
+                eng.reset();
+                sp.reset_gate();
+                sp.seed(1);
+                sp.prefill(toks.data(), n, 0);
+                int pos = n, tok = sp.first_token(c);
+                std::vector<int> ids;
+                SpecStats st;
+                const auto t0 = std::chrono::steady_clock::now();
+                sp.generate(tok, pos, n_gen, c, [&](int t) { ids.push_back(t); return !fe::is_eog(t); }, st);
+                const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                std::string same = "-";
+                if (cf == "off") ref = ids;
+                else if (md == "greedy" && !ref.empty()) { same = ids == ref ? "IDENTICAL" : "DIFFER"; if (ids != ref) ++fails; ++runs; }
+                const int verified = (int) ids.size() - st.plain;
+                printf("%s %s %s %-6s %6.2f tok/s  %3zu tokens  rounds %3d  tok/round %.2f  acc %.2f  plain %3d  discarded %3d  widths", tag, pid.c_str(), md.c_str(), cf.c_str(),
+                       ids.size() / s, ids.size(), st.rounds, st.rounds ? (double) verified / st.rounds : 0.0,
+                       st.drafted ? (double) st.accepted / st.drafted : 0.0, st.plain, st.wasted_drafts);
+                for (int r = 2; r <= vr::RMAX; ++r) printf(" %d", st.width[r]);
+                printf("  ms/round draft %.1f verify %.1f | plain %.1f ms/step  %s\n", st.rounds + st.wasted_drafts ? st.ms_draft / (st.rounds + st.wasted_drafts) : 0.0,
+                       st.rounds ? st.ms_verify / st.rounds : 0.0, st.plain ? st.ms_plain / st.plain : 0.0, same.c_str());
+                fflush(stdout);
+                if (show) { std::string t; for (int x : ids) t += fe::piece(x); fprintf(stderr, "---- %s %s %s\n%s\n", pid.c_str(), md.c_str(), cf.c_str(), t.c_str()); }
+            }
+        }
+    }
+    printf("%s greedy identity: %d of %d speculative runs identical to plain\n", tag, runs - fails, runs);
+    return fails ? 1 : 0;
 }

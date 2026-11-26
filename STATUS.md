@@ -1,3 +1,48 @@
+# STATUS — orinfer-spec (speculative decoding, branch `spec` from `scratch` 38dcc29)
+
+**Work in progress (2026-11-26).** This top section is the speculative-decoding leg; everything below the line is
+the `scratch` STATUS as it was at 38dcc29.
+
+## Speculative decoding with the DSpark drafter — state
+
+New files (mergeable onto `main`): `engine/spec_rows.cuh` (verify-row kernels), `engine/drafter.cuh` (DSpark
+drafter kernels), `engine/spec_sample.cuh` (GPU sampler + lossless accept/residual), `engine/spec.cuh` (host:
+`Verify`, `Drafter`, `Spec`, test/bench/eval modes). Edits to existing files are listed under "Touched files".
+
+### Greedy identity: decided by construction (verify rows use the decode arithmetic)
+
+The chunk path cannot verify rows bit-identically to decode (f16 glue copies, tensor-core attention, f16 BF16 GEMMs,
+a different router and expert-sum kernel). Instead of changing decode (which would change `check.sh` numbers and
+decode speed), the verify path (`Verify`, `spec_rows.cuh`) runs **decode's arithmetic per row**: same q8_1
+activations quantized from f32, same `mv.cuh` tiles and dp4a dots, same reduction trees, same glue helpers, same
+split attention; weights are loaded once per call and dotted against every row. Rows read earlier rows' conv inputs
+from per-row buffers; the conv ring is written only for accepted rows (`commit(n)`); K/V of rejected rows stay in
+the cache but are never read (overwritten when the position is reached again).
+
+`orinfer M vtest` checks it: a greedy trajectory by decode steps, then the same trajectory through verify calls of
+random width R (1..8) accepting a random n <= R rows (junk tokens after row n), every accepted row's logits compared
+**bit for bit** (memcmp of the 200,058 floats) with the decode step. Measured: 0 differing rows in every run so far
+(UD and AD; depth 40 / 256 / 300 / 1,300 incl. past the 1,024 SWA window; random ids and real text; ~600 rows).
+
+### Verify cost by width (ms per call incl. commit, depth 256, real-text tokens, UD file) [measured]
+
+| R | before (chunk few-row path, random ids) | verify rows v1 | + prepared dots | + 4-warp gate_up |
+|---|---|---|---|---|
+| 1 | 26.8 (decode graph) | 29.8 | 29.9 | — |
+| 2 | 56.5 | 41.3 | 39.8 | 36.7 |
+| 4 | 70.4 | 67.3 | 60.3 | 54.5 |
+| 8 | 111.5 | 143.6 | 118.8 | 111.8 |
+
+(Byte floor at 160 GB/s with the measured expert union 12.9 / 20.3 / 30.9 experts per visit: ~31 / ~41 / ~54 ms.)
+Why the chunk few-row call was slow (nsys, UD, 2 rows): 160 one-block BF16 GEMMs per call (10.6 ms), a one-block
+router (4.9 ms), plus the expert union.
+
+### First end-to-end numbers (UD, code prompt, greedy, 128 tokens) [measured, early]
+plain 37.5 tok/s; fixed 1 draft: 36.5 (1.71 tok/round); fixed 3 drafts: 37.8 -> 41.4 after the gate_up change
+(2.51 tok/round). Output identical to plain in every run. Draft ~7.5 ms per round is the next target.
+
+---
+
 # STATUS — orinfer-scratch (from-scratch track)
 
 Updated 2026-11-26, leg 6. Branch `scratch`, local commits only.

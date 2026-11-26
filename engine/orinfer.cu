@@ -645,6 +645,8 @@ int main(int argc, char** argv) {
     const int ctx = atoi(arg(argc, argv, "--ctx", "4096"));
     if (mode == "vtest") return vtest_main(model, argc, argv);
     if (mode == "sgen") return sgen_main(model, argc, argv);
+    if (mode == "stest") return stest_main(model, argc, argv);
+    if (mode == "seval") return seval_main(model, argc, argv);
     if (mode == "bench" && arg(argc, argv, "--vrows")) return vbench_main(model, argc, argv);
 
     if (mode == "gen" || mode == "chat") {

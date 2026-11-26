@@ -19,6 +19,7 @@
 #include "kernels.cuh"
 #include "spec_rows.cuh"
 #include "gguf.h"
+#include <type_traits>
 
 namespace ink {
 namespace ds {
@@ -55,6 +56,119 @@ struct DLayer {
     const int8_t* dn_c; const half* dn_s;       // [E][DFF]
     half *K, *V;                                // context cache [cap][DKVD]
 };
+
+
+// drafter head: a 4-bit copy of the target head (symmetric, 32-value blocks, half scale: value = d * (q - 8)), code
+// byte j of a chunk = value j | value j+16 << 4. Requantized from the target head at load; drafting only.
+__host__ __device__ __forceinline__ long q8i_addr(long row, int K, int kb, int b) { return row * K + (long) (kb >> 1) * 64 + (b >> 3) * 16 + (kb & 1) * 8 + (b & 7); }
+__host__ __device__ __forceinline__ long q4i_addr(long row, int K, int kb, int j) { return row * (K / 2) + (long) (kb >> 2) * 64 + (j >> 2) * 16 + (kb & 3) * 4 + (j & 3); }
+// rows of the target head -> FQ40 (one warp per (row, chunk)); src deq: 32 floats of chunk kc of row
+template <class F>
+__global__ void k_ds_q40(F f, int rows, uint8_t* qs, half* d) {
+    const long w = (blockIdx.x * (long) blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (w >= (long) rows * (E / 32)) return;
+    const long row = w / (E / 32); const int kc = (int) (w % (E / 32));
+    float x;
+    {
+        if constexpr (std::is_same<F, mv::FQ8<E>>::value) {
+            const int8_t c = f.codes[row * E + kc * 32 + lane];
+            x = __half2float(f.scales[row * (E / 32) + kc]) * (float) c;
+        } else {
+            typename F::R r; f.template load<false>(row, kc, r);
+            float v[32]; F::deq32(r, kc, v);
+            x = 0.f;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) if (j == lane) x = v[j];
+        }
+    }
+    // llama.cpp quantize_row_q4_0: d = max / -8 (max = the value of largest magnitude), q = round(x / d + 8.5) clamp 15
+    float amax = fabsf(x), mx = x;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        const float oa = __shfl_xor_sync(0xffffffffu, amax, o), om = __shfl_xor_sync(0xffffffffu, mx, o);
+        if (oa > amax) { amax = oa; mx = om; }
+    }
+    const float dd = mx / -8.f, id = dd != 0.f ? 1.f / dd : 0.f;
+    const int q = min(15, (int) (x * id + 8.5f));
+    const int qo = __shfl_down_sync(0xffffffffu, q, 16);
+    if (lane < 16) qs[q4i_addr(row, E, kc, lane)] = (uint8_t) (q | (qo << 4));
+    if (lane == 0) d[row * (E / 32) + kc] = __float2half(dd);
+}
+
+
+
+// ------------------------------------------------------------------------------------------ int8 tensor-core matvec
+// Drafter matvecs (proposals only, no bit-identity requirement): Y[n][m] = W[m] . A[n] for up to 8 q8_1 activation
+// rows on mma.m16n8k32.s8 (M = 16 weight rows, N = 8 activation rows, K = one 32-value quant block; per block the
+// int32 result is scaled by d_w[m] * d_a[n] and accumulated in f32). One warp per 16 rows, 4 warps per block, the
+// K blocks split over gridDim.y (partials y0 + split * ys, summed by the consumer in split order).
+// Weight layouts (built at load), so that one 16-byte load gives a thread its fragment data of several blocks:
+//   WF 0 (Q8_0i): row-major, per pair of blocks 64 bytes = 4 x 16 B, part t = (block 0 bytes 8t..8t+7, block 1 bytes
+//                 8t..8t+7); the MMA k order inside a block is permuted the same way on the activation side.
+//   WF 1 (Q4i):   per quad of blocks 64 bytes = 4 x 16 B, part t = code bytes 4t..4t+3 of blocks 0..3 (byte j = value j
+//                 | value j+16 << 4, value = d * (q - 8)).
+// Scales: half [row][K/32].
+__device__ __forceinline__ void mma_s8(int (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+template <int WF, int K>
+__global__ void __launch_bounds__(128) k_ds_mma(const void* __restrict__ wq, const half* __restrict__ wd, int M, const int8_t* __restrict__ a0, long ars,
+                                               int nr, float* __restrict__ y0, long yrs, long ys) {
+    constexpr int KB = K / 32, G = WF == 0 ? 2 : 4;  // blocks per 16-byte load
+    const int warp = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const int m0 = warp * 16;
+    if (m0 >= M) return;
+    const int g = lane >> 2, tg = lane & 3;
+    const int ngr = KB / G, per = (ngr + gridDim.y - 1) / gridDim.y;
+    const int q0 = blockIdx.y * per, q1 = min(ngr, q0 + per);
+    const int8_t* an = a0 + (long) (g < nr ? g : 0) * ars;
+    const half2* d0 = reinterpret_cast<const half2*>(a0 + (long) (2 * tg < nr ? 2 * tg : 0) * ars + K);
+    const half2* d1 = reinterpret_cast<const half2*>(a0 + (long) (2 * tg + 1 < nr ? 2 * tg + 1 : 0) * ars + K);
+    const long r0 = m0 + g, r1 = m0 + g + 8;
+    const int4* w0 = reinterpret_cast<const int4*>((const int8_t*) wq + (WF == 0 ? r0 * K : r0 * (K / 2))) + tg;
+    const int4* w1 = reinterpret_cast<const int4*>((const int8_t*) wq + (WF == 0 ? r1 * K : r1 * (K / 2))) + tg;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 2
+    for (int q = q0; q < q1; ++q) {
+        const int4 x0 = mv::ldg_stream(w0 + q * 4), x1 = mv::ldg_stream(w1 + q * 4);
+        const int u0[4] = {x0.x, x0.y, x0.z, x0.w}, u1[4] = {x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            const int kb = q * G + h;
+            unsigned a[4], b0, b1;
+            if (WF == 0) {
+                a[0] = u0[2 * h]; a[2] = u0[2 * h + 1]; a[1] = u1[2 * h]; a[3] = u1[2 * h + 1];
+                const uint2 bb = *reinterpret_cast<const uint2*>(an + kb * 32 + 8 * tg);
+                b0 = bb.x; b1 = bb.y;
+            } else {
+                a[0] = __vsub4((unsigned) u0[h] & 0x0F0F0F0Fu, 0x08080808u); a[2] = __vsub4(((unsigned) u0[h] >> 4) & 0x0F0F0F0Fu, 0x08080808u);
+                a[1] = __vsub4((unsigned) u1[h] & 0x0F0F0F0Fu, 0x08080808u); a[3] = __vsub4(((unsigned) u1[h] >> 4) & 0x0F0F0F0Fu, 0x08080808u);
+                b0 = *reinterpret_cast<const unsigned*>(an + kb * 32 + 4 * tg);
+                b1 = *reinterpret_cast<const unsigned*>(an + kb * 32 + 16 + 4 * tg);
+            }
+            int c[4] = {0, 0, 0, 0};
+            mma_s8(c, a, b0, b1);
+            const float dw0 = __half2float(__ldg(wd + r0 * KB + kb)), dw1 = __half2float(__ldg(wd + r1 * KB + kb));
+            const float da0 = __low2float(d0[kb]), da1 = __low2float(d1[kb]);
+            acc[0] += (float) c[0] * dw0 * da0; acc[1] += (float) c[1] * dw0 * da1;
+            acc[2] += (float) c[2] * dw1 * da0; acc[3] += (float) c[3] * dw1 * da1;
+        }
+    }
+    float* y = y0 + blockIdx.y * ys;
+    if (2 * tg < nr) { y[(long) (2 * tg) * yrs + r0] = acc[0]; y[(long) (2 * tg) * yrs + r1] = acc[2]; }
+    if (2 * tg + 1 < nr) { y[(long) (2 * tg + 1) * yrs + r0] = acc[1]; y[(long) (2 * tg + 1) * yrs + r1] = acc[3]; }
+}
+// dst[n][m] = sum over splits s (in order) of part[s][n][m]; grid (.., rows)
+__global__ void k_ds_sum(const float* part, long prs, long ps, int S, int M, float* dst, long drs) {
+    const int n = blockIdx.y;
+    for (int m = blockIdx.x * blockDim.x + threadIdx.x; m < M; m += gridDim.x * blockDim.x) {
+        float v = part[(long) n * prs + m];
+        for (int s = 1; s < S; ++s) v += part[s * ps + (long) n * prs + m];
+        dst[(long) n * drs + m] = v;
+    }
+}
 
 // ------------------------------------------------------------------------------------------ helpers
 __device__ __forceinline__ float bf16f(uint16_t u) { return __uint_as_float((unsigned) u << 16); }
@@ -326,41 +440,47 @@ __global__ void __launch_bounds__(256) k_ds_jst(BP P, const uint16_t* jp, const 
 // candidates: the (at least) NC largest raw logits of each draft row, by a 2-level radix histogram on the
 // order-preserving key; grid KMAX, 1024 threads. cand[r][NCMAX], ncand[r]
 __device__ __forceinline__ unsigned fkey(float f) { const unsigned u = __float_as_uint(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
-__global__ void __launch_bounds__(1024) k_ds_topc(const float* base, int* cand, int* ncand) {
+// candidates: the (at least) nct largest raw logits of each draft row; histogram of 4096 value bins of width 1/32
+// over [-64, 64) (clamped), refined by a second pass inside the boundary bin when it is crowded. grid KMAX, 1024
+__device__ __forceinline__ int vbin(float x) { return min(4095, max(0, (int) ((x + 64.f) * 32.f))); }
+__global__ void __launch_bounds__(1024) k_ds_topc(const float* base, int* cand, int* ncand, int nct) {
     const int r = blockIdx.x;
     const float* x = base + (size_t) r * VOCAB_ROWS;
     __shared__ int hist[4096];
-    __shared__ unsigned thr_hi; __shared__ int above, cnt;
+    __shared__ int bsel, above, cnt;
+    __shared__ float lo_v;
     for (int i = threadIdx.x; i < 4096; i += 1024) hist[i] = 0;
     __syncthreads();
-    for (int i = threadIdx.x; i < VOCAB; i += 1024) atomicAdd(&hist[fkey(x[i]) >> 20], 1);
+    for (int i = threadIdx.x; i < VOCAB; i += 1024) atomicAdd(&hist[vbin(x[i])], 1);
     __syncthreads();
     if (threadIdx.x == 0) {
         int c = 0, b = 4095;
-        for (; b > 0; --b) { if (c + hist[b] >= NC) break; c += hist[b]; }
-        thr_hi = (unsigned) b; above = c;
+        for (; b > 0; --b) { if (c + hist[b] >= nct) break; c += hist[b]; }
+        bsel = b; above = c;
     }
     __syncthreads();
-    const unsigned bh = thr_hi;
-    unsigned thr = bh << 20;
-    if (above + hist[bh] > NCMAX) {  // refine within the boundary bin on the next 12 bits
+    const int b0 = bsel;
+    float thr = b0 == 0 ? -INFINITY : (b0 / 32.f - 64.f);
+    if (above + hist[b0] > NCMAX && b0 > 0 && b0 < 4095) {  // refine: 4096 sub-bins of the boundary bin
+        const int a0 = above;
         __syncthreads();
         for (int i = threadIdx.x; i < 4096; i += 1024) hist[i] = 0;
         __syncthreads();
-        for (int i = threadIdx.x; i < VOCAB; i += 1024) { const unsigned k = fkey(x[i]); if ((k >> 20) == bh) atomicAdd(&hist[(k >> 8) & 4095], 1); }
+        const float base_v = b0 / 32.f - 64.f;
+        for (int i = threadIdx.x; i < VOCAB; i += 1024) if (vbin(x[i]) == b0) atomicAdd(&hist[min(4095, max(0, (int) ((x[i] - base_v) * 32.f * 4096.f)))], 1);
         __syncthreads();
         if (threadIdx.x == 0) {
-            int c = above, b = 4095;
-            for (; b > 0; --b) { if (c + hist[b] >= NC) break; c += hist[b]; }
-            thr_hi = (bh << 20) | ((unsigned) b << 8);
+            int c = a0, b = 4095;
+            for (; b > 0; --b) { if (c + hist[b] >= nct) break; c += hist[b]; }
+            lo_v = base_v + b / (32.f * 4096.f);
         }
         __syncthreads();
-        thr = thr_hi;
+        thr = lo_v;
     }
     if (threadIdx.x == 0) cnt = 0;
     __syncthreads();
     for (int i = threadIdx.x; i < VOCAB; i += 1024)
-        if (fkey(x[i]) >= thr) { const int p = atomicAdd(&cnt, 1); if (p < NCMAX) cand[r * NCMAX + p] = i; }
+        if (x[i] >= thr) { const int p = atomicAdd(&cnt, 1); if (p < NCMAX) cand[r * NCMAX + p] = i; }
     __syncthreads();
     if (threadIdx.x == 0) ncand[r] = min(cnt, NCMAX);
 }

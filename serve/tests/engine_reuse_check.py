@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prefix-reuse correctness against cold runs, on the real engine (Jetson, loads the model).
 
-    /data/locks/gpu-run model /data/venv/bin/python serve/tests/engine_reuse_check.py [--long]
+    /data/locks/gpu-run model /data/venv/bin/python serve/tests/engine_reuse_check.py [--long] [--file ud|ad]
 
 For every reuse path the engine has (prompt checkpoint with the SWA window still in the ring, prompt
 checkpoint with the SWA window restored from its snapshot (--long: needs the ring to wrap past the checkpoint window), live-state
@@ -23,7 +23,7 @@ import chat  # noqa: E402
 from engine import EngineProcess  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(HERE))
-MODEL = "/data/models/Inkling-2-Mini-AD-Q4_K.gguf"
+MODELS = {"ud": "/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf", "ad": "/data/models/Inkling-2-Mini-AD-Q4_K.gguf"}
 TEMPLATE = "/data/models/inkling2-mini-orig/chat_template.jinja"
 SCR = os.path.join(ROOT, ".scratch")
 VOCAB = 200058
@@ -79,7 +79,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--long", action="store_true", help="also the SWA-snapshot path (> 3072 positions, ~100 s)")
     ap.add_argument("--bin", default=os.path.join(ROOT, "build", "orinfer"))
+    ap.add_argument("--file", default="ud", choices=sorted(MODELS), help="weights file (default ud, as the server)")
     args = ap.parse_args()
+    MODEL = MODELS[args.file]
     os.makedirs(SCR, exist_ok=True)
     eng = EngineProcess([args.bin, MODEL, "serve", "--ctx", "16384"], log_path=os.path.join(SCR, "engine_check.log"))
     eng.start()

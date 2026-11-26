@@ -2,7 +2,9 @@
 # Timings for the vision work. Takes no lock itself: run each part as ONE exclusive batch, from the repo root:
 #   /data/locks/gpu-run bench tools/vision/bench_vision.sh vision         (~4 min)
 #   /data/locks/gpu-run bench tools/vision/bench_vision.sh text [BASE]    (BASE: pre-vision build, A/B)
-M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf; I=/data/orinfer-vision-ref/img
+FILE=${FILE:-ad}  # ad = Inkling-2-Mini-AD-Q4_K.gguf, ud = Inkling-2-Mini-UD-IQ4_XS.gguf
+[ "$FILE" = ud ] && M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf || M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf
+I=/data/orinfer-vision-ref/img
 if [ "$1" = vision ]; then
     echo "== encode (3 reps; first = cold)"
     for img in shapes.png test-1.jpeg terminal.png dl/The_Earth_seen_from_Apollo_17.jpg; do

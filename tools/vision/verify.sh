@@ -1,6 +1,6 @@
 #!/bin/bash
 # Vision verification against llama.cpp for one case (run on the Jetson from the repo root):
-#   [ENC=native|mtmd] [SKIP_REF=1] tools/vision/verify.sh NAME NGEN "QUESTION" IMG [IMG...]
+#   [FILE=ad|ud] [ENC=native|mtmd] [SKIP_REF=1] [OUT=DIR] tools/vision/verify.sh NAME NGEN "QUESTION" IMG [IMG...]
 # 1. vref (llama.cpp + libmtmd): image embeddings, the mixed prompt, greedy continuation + logits;
 # 2. engine on vref's embeddings (the embedding-input hook alone): greedy + logits vs 1.;
 # 3. engine end to end with encoder ENC (default native): prompt layout and embeddings vs 1., greedy vs 1.
@@ -8,8 +8,10 @@
 set -e
 NAME=$1; NGEN=$2; Q=$3; shift 3
 ENC=${ENC:-native}
-M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf; MP=/data/models/mmproj-Inkling-2-Mini-Q8_0.gguf
-OUT=${OUT:-/data/orinfer-vision-ref/verify}; D=$OUT/$NAME; X=$D/e2e_$ENC; mkdir -p $D $X
+FILE=${FILE:-ad}  # ad = Inkling-2-Mini-AD-Q4_K.gguf, ud = Inkling-2-Mini-UD-IQ4_XS.gguf
+[ "$FILE" = ud ] && M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf || M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf
+MP=/data/models/mmproj-Inkling-2-Mini-Q8_0.gguf
+OUT=${OUT:-/data/orinfer-main-ref/vision/$FILE/verify}; D=$OUT/$NAME; X=$D/e2e_$ENC; mkdir -p $D $X
 G="/data/locks/gpu-run model"
 P="<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
 IA=(); for i in "$@"; do P+="<|message_user|><__media__><|end_message|>"; IA+=(--image "$i"); done

@@ -1,9 +1,11 @@
 #!/bin/bash
 # llama-server (--mmproj) reference run for the vision cases: start it under a model slot, send the prompts
-# (server_cmp.py), shut it down. usage: tools/vision/server_ref.sh OUTDIR [case...]
+# (server_cmp.py), shut it down. usage: [FILE=ad|ud] tools/vision/server_ref.sh [OUTDIR [case...]]
 set -e
-OUT=${1:-/data/orinfer-vision-ref/server}; shift || true
-M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf; MP=/data/models/mmproj-Inkling-2-Mini-Q8_0.gguf
+FILE=${FILE:-ad}  # ad = Inkling-2-Mini-AD-Q4_K.gguf, ud = Inkling-2-Mini-UD-IQ4_XS.gguf
+[ "$FILE" = ud ] && M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf || M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf
+OUT=${1:-/data/orinfer-main-ref/vision/$FILE/server}; shift || true
+MP=/data/models/mmproj-Inkling-2-Mini-Q8_0.gguf
 IMG=/data/orinfer-vision-ref/img; PORT=18093
 mkdir -p $OUT
 setsid nohup /data/locks/gpu-run model /data/llama.cpp/build/bin/llama-server -m $M --mmproj $MP -ngl 99 -fa on \

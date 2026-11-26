@@ -22,6 +22,16 @@ $(B)/vision.o: engine/vision.cpp engine/vision.h engine/vision_enc.h engine/mm.h
 $(B)/orinfer: $(B)/orinfer.o $(B)/model.o $(B)/frontend.o $(B)/vision.o $(B)/vision_enc.o
 	$(NVCC) $(NVFLAGS) $^ -o $@ $(LLLIB)
 
+# llama.cpp + libmtmd vision reference (tools/vision/verify.sh): make vref
+vref: tools/vref/vref
+tools/vref/vref: tools/vref/vref.cpp
+	g++ -O2 -std=c++17 $(LLINC) -I$(LLAMA)/tools/mtmd $< -o $@ -L$(LLAMA)/build/bin -lmtmd -lllama -lggml -lggml-base -Wl,-rpath,$(LLAMA)/build/bin
+
+# llama.cpp template/tokenizer reference for serve/tests/check_template.py: make lltmpl
+lltmpl: $(B)/lltmpl
+$(B)/lltmpl: serve/tools/lltmpl.cpp | $(B)
+	g++ -O2 -std=c++17 $(LLINC) -I$(LLAMA)/common -I$(LLAMA)/vendor $< -o $@ -L$(LLAMA)/build/bin -lllama-common -lllama -lggml -lggml-base -Wl,-rpath,$(LLAMA)/build/bin
+
 $(B)/mvbench: bench/mvbench.cu engine/mv.cuh | $(B)
 	$(NVCC) $(NVFLAGS) -Iengine $< -o $@
 

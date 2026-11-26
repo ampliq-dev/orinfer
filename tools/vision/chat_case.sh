@@ -1,11 +1,13 @@
 #!/bin/bash
 # Image-then-follow-up chat through `orinfer chat`, compared per turn with llama-server's greedy ids
 # (server_cmp.py case "chat"; the server's prompt stops before <|message_model|>, which it then generates,
-# so its ids are compared from the second one on). usage: [ENC=native|mtmd] tools/vision/chat_case.sh SERVERDIR
+# so its ids are compared from the second one on). usage: [FILE=ad|ud] [ENC=native|mtmd] tools/vision/chat_case.sh [SERVERDIR]
 set -e
-S=${1:-/data/orinfer-vision-ref/server}; ENC=${ENC:-native}
-M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf; IMG=/data/orinfer-vision-ref/img
-D=/data/orinfer-vision-ref/chat_$ENC; mkdir -p $D
+FILE=${FILE:-ad}  # ad = Inkling-2-Mini-AD-Q4_K.gguf, ud = Inkling-2-Mini-UD-IQ4_XS.gguf
+[ "$FILE" = ud ] && M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf || M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf
+S=${1:-/data/orinfer-main-ref/vision/$FILE/server}; ENC=${ENC:-native}
+IMG=/data/orinfer-vision-ref/img
+D=/data/orinfer-main-ref/vision/$FILE/chat_$ENC; mkdir -p $D
 printf "/image %s\nWhich fruit sold the most? Answer briefly.\nAnd which sold the least?\n\n" $IMG/chart.png |
     /data/locks/gpu-run model ./build/orinfer $M chat --effort 0.2 --n 1500 --ids --vision-encoder $ENC --dump-seq $D > $D/out.txt 2> $D/err.txt
 grep -h '^\[image\|^\[prefill' $D/err.txt

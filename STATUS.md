@@ -1,143 +1,204 @@
 # STATUS — orinfer-scratch (from-scratch track)
 
-Updated 2026-11-26, leg 5 (front end done; NVFP4 file, few-row graphs and prefill tuning not started).
-Branch `scratch`, local commits only.
+Updated 2026-11-26, leg 6. Branch `scratch`, local commits only.
+
+This leg:
+1. Second weights file `Inkling-2-Mini-UD-IQ4_XS.gguf` (NVFP4 experts): works in decode, few-row and prefill. It is
+   verified against llama.cpp and the FP64 reference.
+2. Prefill chunks and few-row calls run as cached CUDA graphs, with the position read from device memory.
+   Few-row calls (≤ 8 rows) use the decode arithmetic: q8_1 activations and dp4a.
+3. Prefill tuning (deeper expert-GEMM pipeline, batched glue): **not started**.
+
+## Shared-machine rules (changed this leg)
+
+Every run that loads a model goes through `/data/locks/gpu-run` (see `/data/locks/README.txt`, UPDATE 2):
+- `gpu-run bench <cmd>`: timings you report (exclusive, taken **before** the model loads);
+- `gpu-run model <cmd>`: correctness runs, servers;
+- `gpu-run build <cmd>`: builds (`make -j6`).
+
+**Do not use `bench --lock`** (it loads, then waits for the lock with 16 GB resident). Batch timings into one
+script under a single `gpu-run bench`:
+
+    /data/locks/gpu-run bench tools/bench_all.sh {ad|ud} {dec|pp|rows} [binary]
+
+`tools/check.sh` already uses `gpu-run model`.
 
 ## How to run it by hand
 
-Build on the Jetson: `cd /data/orinfer-scratch && flock -s /data/locks/gpu.lock make -j6`.
+Build on the Jetson: `cd /data/orinfer-scratch && /data/locks/gpu-run build make -j6`.
 `build/orinfer` links libllama from `/data/llama.cpp/build/bin` for the tokenizer only.
+Either weights file works with every command. The loader prints the formats it found.
 
-    M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf
-    # one prompt, chat-formatted, greedy, streamed; prefill/decode tok/s printed at the end (stderr)
-    ./build/orinfer $M gen -p "Give three tips for writing clear technical documentation."
-    # sampling
-    ./build/orinfer $M gen -p "Write a haiku about Jetson." --temp 0.8 --top-k 40 --top-p 0.95 --seed 7
-    # interactive chat (one line per turn, empty line quits; state carries over between turns)
-    ./build/orinfer $M chat --effort 0.2
-    # raw text (no chat format), prompt from a file, print generated token ids
-    ./build/orinfer $M gen --raw --prompt-file prompt.txt --n 64 --ids
+    M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf        # Q4_K / Q5_0 experts (re-quantized from the release)
+    M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf      # the publisher's NVFP4 experts, bit-exact
+    G="/data/locks/gpu-run model"
+    $G ./build/orinfer $M gen -p "Give three tips for writing clear technical documentation."
+    $G ./build/orinfer $M gen -p "Write a haiku about Jetson." --temp 0.8 --top-k 40 --top-p 0.95 --seed 7
+    $G ./build/orinfer $M chat --effort 0.2
+    $G ./build/orinfer $M gen --raw --prompt-file prompt.txt --n 64 --ids
 
 Options:
 - `--n` max new tokens (default 1024);
-- `--ctx` context (default 8192);
-- `--effort` the template's "Thinking effort level" (default 0.9);
+- `--ctx` (default 8192);
+- `--effort` the template's thinking effort (default 0.9);
 - `--system TEXT`.
 
-The model always streams its reasoning (`<|content_thinking|>…`) first, then
-`<|message_model|><|content_text|>answer`. That output is shown as produced.
+The model streams `<|content_thinking|>…`, then `<|message_model|><|content_text|>answer`.
 
-Prompts are prefilled in chunks of min(length, 2048), the measured best. Short prompts (<100 tokens)
-show low prefill tok/s because of ~0.2 s fixed overhead: about 1,060 eagerly launched kernels per chunk.
+Other modes:
+- `run --tokens f.i32 [--n N] [--prefill C] [--gen G] [--logits out] [--dump dir] [--force lldumpdir]`.
+  - Without `--logits`, the chunk path computes only the last row's final norm. A `--dump` of the last visit
+    then holds only that row; compare dumps from runs with `--logits`.
+- `bench --tg 128 [--depth D]`, `bench --pp N --chunk C [--depth D]`, `bench --rows R [--depth 256] [--eager]`.
 
-**Greedy agreement with llama.cpp** (same text, `gen --raw` vs `lldump decode:`, 64 tokens; `/data/orinfer-scratch-ref/greedy/`):
-
-| Prompt | Identical tokens | First divergence |
-|---|---|---|
-| chat-formatted question | 31 of 64 | near-tie: llama.cpp log-probs −0.868 vs −0.898 |
-| English prose | 64 of 64 | — |
-| Python code | 64 of 64 | — |
-
-DESIGN.md §3.5 covers the decode design as built; this file covers the prefill design as built (below).
+Environment switches for A/B tests:
+- `ORINFER_PF_EAGER=1`: chunk path without graphs;
+- `ORINFER_FEW_F16=1`: the earlier f16 skinny few-row kernels;
+- `ORINFER_GU_MINB=1|2|3`: register cap of the decode gate_up kernel (default 2);
+- `ORINFER_SIMT_ATTN=1`: SIMT chunk attention.
 
 ## What exists
 
 | Path | What |
 |---|---|
-| `engine/mv.cuh` | decode matvec core: Q8_0 / Q4_K / Q5_0 plane layouts, q8_1 activations, dp4a |
-| `engine/gguf.h`, `engine/model.{h,cu}` | GGUF reader, loader into one arena (O_DIRECT, GPU re-layout, no re-quantization) |
-| `engine/kernels.cuh` | decode (1 token) kernels |
-| `engine/prefill.cuh` | chunk path: f16 tensor-core GEMMs over dequantized GGUF tiles (dense + grouped experts), tensor-core flash attention with in-kernel relative bias, per-token glue, chunk short-convs, router, grouping, combine; skinny matvec kernels for 1–8 rows |
-| `engine/orinfer.cu` | engine, CUDA-graph decode, `prefill()` / `prefill_chunk()`, CLI |
-| `tools/check.sh`, `tools/cmp_s2.py` | correctness regression (decode path); free-running logits check |
-| `tools/prof_budget.py`, `tools/prof_pp.py` | decode / prefill kernel budgets from nsys sqlite |
+| `engine/mv.cuh` | Weight formats. Each has a dp4a `dot` against q8_1 activations and a `deq32` dequantizer (32 floats, for the f16 prefill GEMMs). Formats: Q8_0, Q4_K, Q5_0 (as before) and NVFP4, Q5_K, Q6_K, IQ4_XS, IQ4_NL, BF16 (new). The tile core (`tile_load` / `tile_dot` / `tile_dotf`) is unchanged. |
+| `engine/gguf.h`, `engine/model.{h,cu}` | GGUF reader. Per-tensor device format (`WQ`: format + 4 plane pointers + per-expert scale). One generic relayout kernel moves blocks into planes and never re-quantizes. F32 tensors whose values are exactly bf16 (the loop controllers of the UD file) are stored as BF16; the loader checks every value and refuses otherwise. |
+| `engine/kernels.cuh` | Decode kernels. The attention input projection runs as per-format row segments (`k_mv_seg<SET>`, compiled per format set). Head, controllers and experts are templated on the format. Experts apply the per-expert NVFP4 scale in the epilogue. |
+| `engine/prefill.cuh` | Chunk path: f16 tensor-core GEMMs over any format (`GW` → `deq32`), attention, glue. Position comes from `*P.dpos` (= `s.pos`); `k_advance` moves it at the end of a chunk. Few-row kernels `k_q8rows` + `k_rows<F,K,RPW,NW,NR>`. |
+| `engine/orinfer.cu` | Engine, decode graph, chunk graphs (`run_chunk`, cache keyed by (T, logit rows), ≤ 48 graphs), `rows_call(R)`, `prefill()`, CLI, benches. |
+| `tools/check.sh` | Correctness regression. `FILE=ud` selects the UD file and its references; `BIN=` selects the binary. |
+| `tools/bench_all.sh`, `tools/prof_dec.sh` | Batched timings and nsys decode budget. Run them under one `gpu-run bench`. |
+| `tools/bytes_per_token.py` | Decode weight bytes per token from the GGUF types. |
+| `tools/ref/inkling2_ref.py` | FP64 reference. It now applies the per-expert `ffn_*_exps.scale` tensors (gguf-py dequantizes NVFP4 / Q5_K / Q6_K / IQ4 itself). |
 
-CLI:
-- `run --tokens f.i32 [--n N] [--prefill C] [--gen G] [--logits out] [--dump dir] [--force lldumpdir]`.
-  With `--prefill C`, the prompt goes through the chunk path in chunks of C. Then G greedy decode steps.
-  `--logits` writes all prompt rows, then the decode rows.
-- `bench --tg 128 [--depth D]`, `bench --pp N --chunk C [--depth D]`, `bench --rows R [--depth 256]`.
-  Add `--lock /data/locks/gpu.lock` to hold the lock shared while loading/filling and exclusive only
-  while timing.
-- `ORINFER_SIMT_ATTN=1` uses the earlier SIMT chunk attention, for A/B.
+## The UD-IQ4_XS file
 
-## Verified (measured)
+Formats by role, as the loader reports them:
+- experts: NVFP4 + per-expert F32 scale in layers 0–19;
+- gate_up: Q5_K (layers 20, 21), Q4_K (22), IQ4_XS (23);
+- down: Q5_0 (20–22), IQ4_NL (23);
+- attention input projections: Q8_0 ×101 tensors, Q6_K ×18, Q5_K ×1, BF16 ×32 (sink projection everywhere, conv projections on full layers);
+- `attn_output` and `token_embd`: Q8_0;
+- head: Q6_K;
+- loop controllers: F32, exactly bf16, held as BF16.
 
-### Correctness
+### Is llama.cpp beb9d49 a valid reference for this file? Yes (measured)
 
-Decode path (unchanged from leg 3, re-run this leg):
-- S1 forced per visit ≤ 2.03e-2 vs llama.cpp;
-- S2 KLD 1.73e-3, top-1 99.09 %, NLL +0.24 %;
-- S3 greedy 8/8;
-- S5 KLD 1.83e-3, NLL +0.21 %, **top-1 98.30 %**.
+The README warning is that, without PR #32704, the per-expert NVFP4 scales are lost on loop passes 2–3 and
+perplexity is ~130 instead of ~7.65.
+- **Source:** beb9d49 keys weight scales by tensor pointer (`llama_model::w_scales`, filled for every `<name>.scale` whose
+  shape is {n_expert}). The loop passes reuse the same tensor pointers (`post_arch_tensors`), so `build_lora_mm_id`
+  scales all three passes.
+- **Perplexity:** `llama-perplexity -c 2048` over the 8 chunks of `orinfer-ref/text.txt` gives **UD 3.3391 ± 0.078, AD 3.3383 ± 0.078**.
+  Logs are in `/data/orinfer-scratch-ref/nvfp4/`.
+- **FP64:** with llama.cpp's routing forced, the extended FP64 reference agrees with llama.cpp on every visit
+  (max rel. RMS 1.38e-2, the usual q8_1 level).
 
-Chunk (prefill) path:
+Reference dumps for this file (lldump, beb9d49) are in `/data/orinfer-scratch-ref/ud/`:
+`s1` (13 tokens), `s2` (1,100), `s3` (1,100 + 8 greedy), `s5` (3,000 in 2 × 1,500), `ref64_s1_forced` (FP64).
 
-| Check | Result |
-|---|---|
-| S1 forced, per visit vs FP64 arbiter | max rel. RMS **5.5e-4** (llama.cpp 2.16e-2, decode path 1.28e-2): f16 activations instead of q8_1 |
-| S1 forced, vs llama.cpp / vs the engine's own single-token path | 2.11e-2 / 1.29e-2 (that is the q8_1 noise of the other two) |
-| S2, 1,100 tokens, chunks of 512 (boundaries at 512, 1024; crosses the 1,024 window) | KLD 1.25e-3, top-1 99.00 %, NLL +0.155 % |
-| S2 chunk 512 vs chunk 1024 | identical to 5 digits (chunk-invariant) |
-| S3: prefill 1,100, then 8 greedy decode steps | tokens = llama.cpp's 8/8; decode-row logits vs all-single-token run: KLD ≤ 1.2e-3 per row, top-1 8/8 |
-| S5, 3,000 tokens, chunks of 1,024 (SIMT attention) | KLD 1.52e-3, NLL +0.188 %, top-1 98.57 % |
-| S5, chunks of 512 (tensor-core attention, final) | KLD 1.49e-3, NLL +0.119 %, **top-1 98.47 %** |
-| Few-row path: S2 fed as 8-row calls (all weight products through the skinny kernels) | KLD 1.41e-3, top-1 99.00 %, NLL +0.091 %, greedy 8/8 |
+### Correctness on the UD file (measured)
 
-S5 top-1 sits in a 98.30–98.57 % band across paths. It is not loosened. All low-margin cases seen so far
-are near-ties (leg 3 analysis).
-
-### Speed
-
-Exclusive lock, random token ids, MAXN + jetson_clocks.
-
-**Prefill:**
-
-| Test | orinfer-scratch | ninfer-all port | llama.cpp |
-|---|---|---|---|
-| pp256 (chunk 256) | **580 tok/s** | 404 | 298 |
-| pp1024 (chunk 1024) | **877 tok/s** | — | 238 |
-| pp2048 (chunk 2048) | **940 tok/s** | 633 | 169 |
-| pp256 @ depth 8192 | **573–584 tok/s** | — | 125 |
-
-Chunk-size sweep for pp2048 (before the tensor-core attention): chunk 2048 655, chunk 1024 618, chunk 512
-552 tok/s. **The biggest chunk wins.** At chunk 2048 every visit streams the expert banks once for 2,048
-tokens.
-
-**Budget, pp2048** (nsys, `tools/prof_pp.py`, 2,207 ms):
-- expert GEMMs 1,165 ms (53 %; 12.5 TFLOP in 1.17 s = 10.7 TFLOP/s on f16 tensor cores; compute/dequant-bound);
-- dense projection GEMMs ~390 ms (~13 TFLOP/s);
-- attention 161 ms (7 %; was 1,089 ms with the SIMT kernel);
-- per-token glue (router, glue_a/c, ctrl, qkv, combine, group) ~470 ms (21 %).
-
-**Budget, pp256** (446 ms):
-- expert GEMMs 308 ms (69 %). The 28 GB of expert weights a chunk reads stream at only ~92 GB/s, so this
-  is the bound: latency/dequant per block, one k-tile in flight;
-- dense GEMMs ~55 ms;
-- attention 10 ms;
-- glue ~60 ms.
-
-**Budget, pp256 @ depth 8192** (438 ms):
-- attention 43.6 ms (was 10 ms at depth 0: 8 full-attention visits over 8,448 keys);
-- expert GEMMs 269 ms vs 308 ms at depth 0. Their cost depends on the routing (job count) and the routing
-  differs at depth;
-- the two effects cancel, which is why the total is flat. Checked with nsys: not a missing-depth bug.
-
-**Decode (unchanged):** tg128 37.0 tok/s (27.0 ms), tg128 @ depth 8192 33.7 tok/s.
-
-**Few-row decode** (`bench --rows R --depth 256`, logits for every row; chunk machinery + skinny kernels,
-eager launches):
-
-| Rows | orinfer ms/call | llama.cpp ms/call |
+| Check | Decode path | Chunk (prefill) path |
 |---|---|---|
-| 1 | 56.6 (the graph-captured decode path does 27.0) | 44.0 |
-| 2 | 73.2 | 64.3 |
-| 3 | 91.1 | — |
-| 4 | 108.9 | 87.5 |
-| 8 | 180.4 (the tensor-core GEMM path did 124.1) | 133.9 |
+| S1 forced, per visit vs FP64 | 2.85e-2 (bar 2.5e-2: **miss**, see below) | **8.5e-4** |
+| S1 forced, per visit vs llama.cpp | 2.31e-2 | — |
+| S1 forced logits vs llama.cpp | KLD 7.7e-4, top-1 13/13 | — |
+| S2, 1,100 tokens | KLD 1.91e-3, top-1 98.91 %, NLL +0.20 % | chunks of 512: KLD 1.50e-3, top-1 99.18 %, NLL +0.24 % |
+| S3 greedy (8 tokens) | 8/8 = llama.cpp | 8/8 (prefill 512 + decode) |
+| S5, 3,000 tokens | KLD 1.81e-3, NLL −0.03 %, **top-1 98.67 %** | chunks of 512: KLD 1.61e-3, NLL −0.18 %, **top-1 98.57 %** |
+| Few-row, S2 as 8-row calls | TBD | |
 
-**Not competitive yet.** The 1-row figure against the 27 ms graph decode suggests the ~1,000 eagerly
-launched kernels per call dominate *(inferred, not profiled)*.
+**The S1 decode-path miss is amplified q8_1 noise, not a format bug.** Evidence:
+- The chunk path computes every weight through `deq32` with f16 activations and stays ≤ 8.5e-4 vs FP64 at all 48
+  visits. That covers every format of this file.
+- A debug build (`-DMV_DOTREF`) recomputes each new format's decode `dot()` from `deq32` with the same q8_1
+  activation. It is bit-identical to the dp4a path through visit 18. The first difference (4.4e-4) appears at
+  visit 19, where a float rounding flips one q8_1 code, and grows to 1.2e-2 by visit 46.
+- The loop passes amplify such flips about 30×. That spread equals the gap between the realizations: engine
+  2.85e-2, the deq32-dot variant 2.47e-2, llama.cpp 1.38e-2. On the AD file the same check gives engine 1.28e-2
+  and llama.cpp 2.16e-2.
+- The F32 loop controllers take f32 activations (`k_mvf`, `tile_dotf`) like llama.cpp. With q8_1 activations
+  they gave 3.2e-2.
+- The free-running checks that matter for output (S2, S3, S5) are in family with the AD file. S5 decode top-1
+  (98.67 %) is above the 98.5 % bar.
+
+**Quality note.** These checks measure agreement with a reference that runs the *same file*. They do not measure
+quality against the original release. Two facts point the same way, but neither is a quality measurement:
+- the NVFP4 expert codes and scales are the publisher's own, losslessly re-laid out
+  (`/data/orinfer-weights/NATIVE_WEIGHTS.md`), where the AD file's experts carry 7 % / 4 % extra relative weight error;
+- llama.cpp's perplexity on this text is the same for both files (3.339 vs 3.338).
+
+A quality-vs-release measurement would need a forward pass on the native checkpoint (`/data/models/inkling2-mini-orig`) as the reference.
+
+### AD file still passes (measured, `tools/check.sh`)
+
+S1 forced 2.03e-2 vs llama.cpp / 1.28e-2 vs FP64; S2 KLD 1.73e-3, top-1 99.09 %, NLL +0.24 %; S3 8/8. Identical to leg 5.
+
+## Speed (measured, exclusive lock, MAXN + jetson_clocks, random token ids)
+
+| Test | AD-Q4_K | UD-IQ4_XS | llama.cpp AD / UD |
+|---|---|---|---|
+| tg128 | TBD | TBD | 22.8 / 18.5 |
+| tg128 @ depth 8192 | TBD | TBD | 20.2 / — |
+| pp39 (one short prompt) | 185.8 tok/s (210 ms) | TBD | — |
+| pp256 | 602.7 | TBD | 298 / 252 |
+| pp1024 | 892.8 | TBD | 238 / — |
+| pp2048 | 950.2 | TBD | 169 / — |
+| pp256 @ depth 8192 | 591.8 | TBD | 125 / — |
+
+### Decode bytes per token (`tools/bytes_per_token.py`)
+
+| Part | AD MB | UD MB |
+|---|---|---|
+| experts gate_up | 1,146.6 (Q4_K) | 1,051.1 (NVFP4) + 58.4 (Q5_K) + 23.9 (Q4_K) + 22.6 (IQ4_XS) |
+| experts down | 700.7 (Q5_0) | 525.5 (NVFP4) + 43.8 (Q5_0) + 11.9 (IQ4_NL) |
+| attention in | 1,011.8 | 993.1 |
+| attention out | 361.0 | 361.0 |
+| head | 489.8 (Q8_0) | 378.1 (Q6_K) |
+| controllers | 60.2 (Q8_0) | 113.2 (BF16) |
+| router (F32) | 56.6 | 56.6 |
+| **total** | **3,826.6** | **3,639.2** (−4.9 %) |
+
+How the totals are built:
+- 8 of 128 experts per visit, 48 visits (layers 6–17 three times).
+- One expert's gate_up: 2,304 × 2,304 weights. At 4.5 bit (NVFP4 or Q4_K) that is 2.99 MB, so 23.9 MB per visit
+  for 8 experts.
+- One expert's down: 2,304 × 1,152 weights. NVFP4 at 4.5 bit is 1.49 MB; Q5_0 at 5.5 bit is 1.82 MB.
+- So NVFP4 saves 2.65 MB per visit, ×44 visits = 117 MB. The Q6_K head saves 112 MB. The BF16 controllers cost
+  53 MB more. Net −187 MB.
+
+**Achieved bandwidth:** AD TBD, UD TBD.
+
+**Expert kernels (nsys, decode, per call of 8 experts):**
+
+| Kernel | Bytes | Before tuning | After tuning |
+|---|---|---|---|
+| gate_up NVFP4 | 23.9 MB | 188 µs = 127 GB/s (78 → 64 regs) | TBD with `minb=2` |
+| gate_up Q4_K (AD) | 23.9 MB | 152 µs = 157 GB/s | — |
+| down NVFP4 | 11.9 MB | 80.5 µs = 148 GB/s | — |
+| down Q5_0 (AD) | 14.6 MB | 95.9 µs = 152 GB/s | — |
+| head Q6_K | 378 MB | 2.16 ms = 175 GB/s | — |
+| head Q8_0 (AD) | 490 MB | 2.82 ms = 174 GB/s | — |
+
+UD decode history (all measured):
+- 29.9 tok/s at first;
+- 33.8 after the NVFP4 2-prmt dot and the per-format-set projection kernel;
+- 36.4 after the controller fixes (`k_mvf` one warp per block instead of 12 blocks, which had taken 65 µs; a
+  short-row group reduction in `tile_dotf`) and the gate_up register cap.
+
+### Few-row calls (`bench --rows R --depth 256`, logits for every row, random tokens)
+
+| Rows | leg 5 (eager, f16 skinny) | graphs + f16 skinny | graphs + q8_1 rows | llama.cpp | ninfer-all port (GPU ms) |
+|---|---|---|---|---|---|
+| 1 | 56.6 | 27.5 (decode graph) | 27.5 | 44.0 | 29.8 |
+| 2 | 73.2 | 70.4 | TBD | 64.3 | 41.3 |
+| 4 | 108.9 | 106.2 | TBD | 87.5 | 59.5 |
+| 8 | 180.4 | 178.0 | TBD | 133.9 | 95.7 |
+
+(AD file; UD: TBD.) The graphs alone removed almost nothing: the time is GPU time in the skinny kernels
+(scalar f32 dequant + FMA per weight, compute-bound). The q8_1 row kernels dot each staged weight chunk against
+every row with dp4a, as decode does.
 
 **Expert union on real text** (llama.cpp routing of S2, 1,100 tokens × 48 visits, offline):
 
@@ -149,39 +210,61 @@ launched kernels per call dominate *(inferred, not profiled)*.
 | 4 | 20.3 (25) | 29.1 |
 | 8 | 30.9 (39) | 51.6 |
 
+### Short prompts: the "0.2 s fixed cost" is weight streaming, not launches
+
+A 39-token prompt (AD) took about 260 ms eager. With the chunk graph it takes 210 ms; capture costs 7.8 ms,
+once per distinct chunk length.
+
+The remaining time is expert weight streaming. 39 tokens × 8 picks touch about 117 of 128 experts per visit
+(random ids; real text is fewer). That is about 117 × 4.8 MB × 48 ≈ 27 GB per chunk, plus 2 GB of dense
+weights. Even at 177 GB/s that is ≥ 160 ms. *(Inferred from the expert-union arithmetic; not profiled per kernel.)*
+
+Lowering it needs faster expert GEMMs for small T (item 3 below), not launch work.
+
 ## Prefill design as built (deviations from DESIGN §4)
 
-- **f16 tensor cores, not int8.** Weight tiles (128 rows × 64 k) are dequantized from the GGUF blocks into
-  shared memory (bit-exact codes, f16 products) and multiplied by f16 activations (`mma.m16n8k16`, f32
-  accumulate). No per-32-block scale epilogue, and no q8_1 activation noise: 20× closer to FP64 than q8_1.
-- **Experts:** a deterministic device grouping (thread per expert, token order) builds a job list of
-  ≤ 64 pairs. The grouped GEMMs gather their rows. gate_up applies SiTU in the epilogue. down writes
-  per-(token, slot) rows, which a combine kernel sums in fixed slot order.
-- **Attention:** FA2-style on the tensor cores, block = (head, 64 queries).
-  - The relative bias for each query tile × key tile is G = R · table[d]ᵀ over the 127 distances the pair
-    spans: one more small MMA, with R and the table split hi+lo (3 MMAs, ~f32 precision). Each score then
-    gathers G[i][i−j].
-  - Sink logit, causal and window masks are in-kernel. Key tiles outside the query tile's window are skipped.
-- **SWA KV ring is 3,072** (= window + max chunk), so a chunk never overwrites keys its own queries still need.
-- **Short convs:** each token reads earlier chunk tokens from the raw-input buffers and older ones from
-  the 4-entry ring. `k_ring` writes the last 3 positions after all readers of that part have run.
-- **Glue:** per-token, one 768-thread block per token, reusing the decode helpers. The loop controllers
-  run as GEMMs (K=4608, K=64) plus a per-token elementwise/norm kernel.
-- Prefill launches are eager (about 1,060 kernels per chunk). The graph is only used for decode.
+- **f16 tensor cores, not int8.** Weight tiles (128 rows × 64 k) are dequantized from the blocks into shared
+  memory and multiplied by f16 activations (`mma.m16n8k16`, f32 accumulate). New formats dequantize through
+  `deq32`. NVFP4 values (E2M1 × UE4M3) are exact in f16. The per-expert scale is applied to the f32 accumulators.
+- **Experts:** device grouping → job list; grouped GEMMs gather rows; SiTU epilogue; per-(token, slot) rows
+  summed in slot order.
+- **Attention:** FA2-style tensor-core kernel with in-kernel relative bias (hi/lo split MMAs), sink, masks.
+  SWA KV ring 3,072.
+- **Short convs** read earlier chunk tokens from raw-input buffers and older ones from the ring. `k_ring` updates it.
+- **Position on the device:**
+  - every chunk kernel reads `*P.dpos` (= `s.pos`); the chunk's last kernel adds T;
+  - `prefill()` sets the start once (`k_setpos`);
+  - a chunk is therefore one cached CUDA graph per (T, logit rows), about 1,060 nodes, capture ≈ 8 ms.
+- **Few rows (T ≤ 8):** `k_q8rows` quantizes the f16 inputs to q8_1, and `k_rows` runs the decode formats' dp4a
+  dots for all rows on each staged tile.
+  - BF16 tensors still go through the GEMM.
+  - A row's arithmetic does not depend on the number of rows in the call (2–8).
+  - **Caveat:** 1-row `rows_call` uses the decode graph. Its glue quantizes from f32 rather than from the chunk
+    path's f16 copies, so a 1-row result is close to, but not bit-identical with, the same row inside a multi-row
+    call. That matters for speculative verify. Fixing it means having the chunk path quantize from f32.
+
+## For the serve merge
+
+Function signatures the CLI and front end use are unchanged:
+- `Engine(path, ctx, dump)`, `load_model`, `prefill(toks, n, pos0, chunk, lg)`, `step(eager)`, `reset()`, `capture()`;
+- `frontend.cpp` untouched.
+
+Behaviour changes:
+- **`prefill_chunk(T, pos0, tl_first)`** still exists. It now writes `pos0` into `s.pos` (`k_setpos`) and runs the
+  chunk as a graph, so `s.pos == pos0 + T` afterwards. Previously only `prefill()` updated `s.pos`.
+- **New:** `run_chunk(T, tl_first)` (position from `s.pos`), `rows_call(R)`, `enqueue_chunk()`.
+- **`Model::head`** and `Layer::{gu, dn, ctrl_down, ctrl_gf}` are now `WQ` (format-tagged). `Layer::cat` is still the
+  Q8_0 plane block, but projections go through `Layer::seg[]`.
+- **Locks:** `bench --lock` must no longer be used (see the rules above).
 
 ## Next
 
-1. **Few-row decode:**
-   - Capture the chunk path per row count in CUDA graphs, with the chunk position read from device memory.
-   - Profile the skinny kernels: per-row f32 FMAs plus per-row f16 loads; try half2 math.
-   - Target: below llama.cpp's 64 / 88 / 134 ms at 2 / 4 / 8 rows.
-2. **Expert GEMM:**
-   - A `cp.async` multi-stage pipeline for the raw weight bytes (more bytes in flight → pp256).
-   - BN = 128 for chunk 2048, to halve dequant per FLOP.
-   - Or an int8 MMA path on the raw codes (no dequant).
-3. Per-token glue at pp2048 (~470 ms): merge router + group, batch the glue over tokens.
-4. **NVFP4-expert GGUF** (`Inkling-2-Mini-UD-IQ4_XS.gguf`): not started. It needs NVFP4, Q5_K, IQ4_XS, IQ4_NL
-   and Q6_K in both paths.
-   - Whether llama.cpp beb9d49 contains PR #32704 is **not established**: `git log` has no commit
-     mentioning 32704 or NVFP4, but the history may be shallow or squashed. Run a sanity generation or
-     perplexity first.
+1. **Prefill speed on the UD file** (pp256 TBD vs AD 603). Profile the NVFP4 GEMM tile dequant
+   (`deq32` → f16 per element) against the Q4_K special path; give NVFP4 a direct f16 dequant (`prmt` → half2).
+2. **Item 3 of this leg, not started:**
+   - a `cp.async` multi-stage pipeline for raw expert weight bytes (pp256 is expert-streaming bound at ~92 GB/s);
+   - batch the per-token glue at pp2048 (~21 % of time).
+3. **Few rows:**
+   - make the chunk path's glue quantize from f32 so 1-row and multi-row results are identical;
+   - launch the first graph nodes separately (ninfer-all measured 1.4 → 0.2 ms CPU per verify round).
+4. **Router:** F32 weights are exactly bf16 in both files. Storing them as BF16 saves 28 MB/token (0.7 %).

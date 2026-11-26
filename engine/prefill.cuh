@@ -1179,5 +1179,105 @@ __global__ void __launch_bounds__(NW * 32) k_skinny(F f, SkP p) {
         }
 }
 
+// ------------------------------------------------------------------------------------------ few-row path, q8_1
+// The decode path's arithmetic for calls of up to 8 rows: activations quantized to q8_1 per row (as decode
+// does), weights through the formats' dp4a dot(); every staged weight tile is dotted against all rows of the
+// call. A row's result is computed the same way whatever the number of rows in the call.
+// q8_1 row stride, padded to 16 B (K = 64 gives 72 B otherwise: misaligned int4 loads)
+__host__ __device__ constexpr int act_bytes(int K) { return (K + K / 8 + 15) / 16 * 16; }
+// rows of f16 X [n][ldx] (row r at X + map(r) * ldx) -> q8_1 rows A [n][act_bytes(K)]; grid (n, K/32), 32 threads
+__global__ void k_q8rows(const half* __restrict__ X, int ldx, int K, int8_t* __restrict__ A) {
+    const int r = blockIdx.x, g = blockIdx.y, lane = threadIdx.x;
+    const float v = __half2float(X[(long) r * ldx + g * 32 + lane]);
+    const float amax = warp_max(fabsf(v));
+    const float d = amax / 127.f;
+    const int q = amax == 0.f ? 0 : (int) roundf(v / d);
+    const float sum = warp_sum((float) q);
+    int8_t* a = A + (long) r * act_bytes(K);
+    a[g * 32 + lane] = (int8_t) q;
+    if (lane == 0) reinterpret_cast<half2*>(a + K)[g] = __floats2half2_rn(d, d * sum);
+}
+struct RowP {
+    long row0; int M;               // weight row offset (dense) and rows
+    const int8_t* A; const int* gather; int nr;  // q8_1 activation rows (act_bytes(K) apart), gu: gather[p] = row
+    float* Y; int ldy; half* act; int epi;
+    const int4* jobs; const int* njobs; int rows_per_exp;
+    const float* es;
+};
+template <class F, int K, int RPW, int NW, int NR>
+__global__ void __launch_bounds__(NW * 32) k_rows(F f, RowP p) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int wg = blockIdx.x * NW + warp;
+    if (wg * RPW >= p.M) return;
+    long wbase = p.row0; int nr = p.nr, out0 = 0;
+    float esc = 1.f;
+    if (p.jobs) {
+        if ((int) blockIdx.y >= *p.njobs) return;
+        const int4 j = p.jobs[blockIdx.y];
+        wbase += (long) j.x * p.rows_per_exp; nr = j.z; out0 = j.y;
+        if (p.es) esc = p.es[j.x];
+    }
+    const int8_t* ar[NR];
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        const int src = r < nr ? (p.gather ? p.gather[out0 + r] : out0 + r) : 0;
+        ar[r] = p.A + (long) src * act_bytes(K);
+    }
+    constexpr int CPR = F::CPR, ITER = RPW * CPR / 32;
+    mv::Tile<F, RPW> t;
+    mv::tile_load<F, K, RPW>(f, wbase + (long) wg * RPW, t);
+    float acc[RPW][NR];
+#pragma unroll
+    for (int i = 0; i < RPW; ++i)
+#pragma unroll
+        for (int r = 0; r < NR; ++r) acc[i][r] = 0.f;
+#pragma unroll
+    for (int it = 0; it < ITER; ++it) {
+        const int c = lane + 32 * it, rl = c / CPR;
+        const int lo = (32 * it) / CPR, hi = (32 * it + 31) / CPR;
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            if (r >= nr) break;
+            const float v = f.dot(t.r[it], mv::Act<K>{ar[r]}, c % CPR);
+#pragma unroll
+            for (int i = 0; i < RPW; ++i)
+                if (i >= lo && i <= hi) acc[i][r] += (rl == i) ? v : 0.f;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < RPW; ++i)
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            if (r >= nr) break;
+#pragma unroll
+            for (int o = 16; o; o >>= 1) acc[i][r] += __shfl_xor_sync(0xffffffffu, acc[i][r], o);
+            acc[i][r] *= esc;
+        }
+    const int row0 = wg * RPW;
+    if (p.epi == EPI_SITU) {  // rows [g g u u]: 2 activations per warp per row of the call
+        if (lane < 2 * NR) {
+            const int r = lane >> 1, hlf = lane & 1;
+            if (r < nr) {
+                float g = 0.f, u = 0.f;
+#pragma unroll
+                for (int rr = 0; rr < NR; ++rr) if (rr == r) { g = hlf ? acc[1][rr] : acc[0][rr]; u = hlf ? acc[3 % RPW][rr] : acc[2 % RPW][rr]; }
+                p.act[(long) (out0 + r) * FF + 2 * wg + hlf] = __float2half(SITU_B * tanhf(g / SITU_B) / (1.f + __expf(-g)) * SITU_LB * tanhf(u / SITU_LB));
+            }
+        }
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < RPW; ++i)
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            if (r >= nr) break;
+            if (lane == (i * NR + r) % 32) {
+                const int m = row0 + i;
+                if (p.epi == EPI_SOFTCAP) { if (m < VOCAB) p.Y[(long) r * p.ldy + m] = SOFTCAP * tanhf(acc[i][r] / SOFTCAP); }
+                else if (m < p.M) p.Y[(long) (out0 + r) * p.ldy + m] = acc[i][r];
+            }
+        }
+}
+
 }  // namespace pf
 }  // namespace ink

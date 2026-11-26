@@ -421,7 +421,7 @@ __global__ void __launch_bounds__(NW * 32) k_ctrl_gf(F f, int c0, int nc, Scr s,
                                                      const float* w2) {
     constexpr int RPW = mv::rpw_for(F::CPR), AB = 80;  // 64 + 8, padded to 16 B
     __shared__ __align__(16) int8_t act[4][AB];
-    __shared__ float actf[4][CTRL_R];
+    __shared__ __align__(16) float actf[4][CTRL_R];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int t = warp; t < nc * 2; t += NW) {  // 2 groups of 32 per controller
         const int c = t >> 1, gidx = t & 1;
@@ -493,8 +493,8 @@ __global__ void __launch_bounds__(NW * 32) k_ctrl_gf(F f, int c0, int nc, Scr s,
 // activations (one q8_1 group) and writes them quantized: actD[slot] = q8_1 of the down input (FF).
 constexpr int ACT_D = FF + FF / 8;
 constexpr int GU_NW = 16;
-template <class F>
-__global__ void __launch_bounds__(GU_NW * 32) k_exp_gu(F f, const int8_t* a, const int* ids, int8_t* actD, const float* es) {
+template <class F, int MINB = 1>
+__global__ void __launch_bounds__(GU_NW * 32, MINB) k_exp_gu(F f, const int8_t* a, const int* ids, int8_t* actD, const float* es) {
     constexpr int RPW = 4;
     static_assert(mv::rpw_for(F::CPR) == 4, "gate_up rows are [g g u u] per warp");
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;

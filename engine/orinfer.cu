@@ -74,6 +74,8 @@ struct Engine {
     bool prefetch = false;      // big-matrix L2 prefetch during glue (measured: no net gain)
     bool gprefetch = true;      // glue-input prefetch during the expert stream
     bool pf_router = false;     // also the next router's weights
+    // min blocks/SM of k_exp_gu (register cap): 2 measured best for NVFP4 (33.8 vs 32.1 tok/s at 1; 3 spills: 25.0)
+    int gu_minb = getenv("ORINFER_GU_MINB") ? atoi(getenv("ORINFER_GU_MINB")) : 2;
     size_t pf_bytes = 3u << 20;
 
     cudaEvent_t next_ev() { if (evi == ev.size()) { cudaEvent_t e; CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming)); ev.push_back(e); } return ev[evi++]; }
@@ -205,8 +207,8 @@ struct Engine {
             if (looped) {
                 with_fmt<2 * E, M_CTRL>(L.ctrl_down, [&](auto f, auto) {
                     using F = decltype(f); constexpr int R = mv::rpw_for(F::CPR);
-                    if constexpr (mv::F32Act<F>::value)
-                        k_mvf<F, 2 * E, R, 8><<<192 / R / 8, 256, 0, st>>>(f, 192, 64, 128, s.ctlf, s.ctlf + 2 * E, s.ctlf + 4 * E, s.cd);
+                    if constexpr (mv::F32Act<F>::value)  // one warp per block: 96 blocks (8 warps per block left 12 blocks: 65 us)
+                        k_mvf<F, 2 * E, R, 1><<<192 / R, 32, 0, st>>>(f, 192, 64, 128, s.ctlf, s.ctlf + 2 * E, s.ctlf + 4 * E, s.cd);
                     else k_mv<F, 2 * E, R, 8><<<192 / R / 8, 256, 0, st>>>(f, 192, 64, 128, s.actC, s.actC + ACT_C, s.actC + 2 * ACT_C, s.cd);
                 });
                 with_fmt<CTRL_R, M_CTRL>(L.ctrl_gf, [&](auto f, auto) {
@@ -221,8 +223,12 @@ struct Engine {
                 SegP sp{};
                 sp.nseg = L.nseg;
                 int blk = 0; unsigned set = 0;
-                for (int i = 0; i < L.nseg; ++i) {
-                    const CatSeg& c = L.seg[i];
+                int order[MAX_SEG], no = 0;  // BF16 segments (slow one-row-per-warp path) get the first blocks: no tail
+                for (int i = 0; i < L.nseg; ++i) if (L.seg[i].w.fmt == F_BF16) order[no++] = i;
+                for (int i = 0; i < L.nseg; ++i) if (L.seg[i].w.fmt != F_BF16) order[no++] = i;
+                for (int k = 0; k < L.nseg; ++k) {
+                    const int i = k;
+                    const CatSeg& c = L.seg[order[k]];
                     const int per = seg_rpw(c.w.fmt, E) * 8;
                     sp.blk0[i] = blk; sp.row0[i] = c.row0; sp.act[i] = c.act; sp.w[i] = c.w;
                     blk += (c.rows + per - 1) / per;
@@ -258,7 +264,7 @@ struct Engine {
                     using F = decltype(f); constexpr int R = mv::rpw_for(F::CPR);
                     if constexpr (mv::F32Act<F>::value) {
                         const float* a = s.ctlf + 6 * E;
-                        k_mvf<F, 2 * E, R, 8><<<64 / R / 8, 256, 0, st>>>(f, 64, 64, 64, a, a, a, s.cd + 192);
+                        k_mvf<F, 2 * E, R, 1><<<64 / R, 32, 0, st>>>(f, 64, 64, 64, a, a, a, s.cd + 192);
                     } else k_mv<F, 2 * E, R, 8><<<64 / R / 8, 256, 0, st>>>(f, 64, 64, 64, s.actC + 3 * ACT_C, s.actC + 3 * ACT_C, s.actC + 3 * ACT_C, s.cd + 192);
                 });
                 with_fmt<CTRL_R, M_CTRL>(L.ctrl_gf, [&](auto f, auto) {
@@ -270,7 +276,10 @@ struct Engine {
             k_router<<<ROUTER_BLOCKS, 192, 0, st>>>(L.router, L.exp_b, s, v.slot);
             if (gprefetch && vi + 1 < visits.size()) fork_any(glue_inputs(vi + 1), 4);
             with_fmt<E, M_GU>(L.gu, [&](auto f, auto) {
-                k_exp_gu<decltype(f)><<<dim3(2 * FF / 4 / GU_NW, TOPK), GU_NW * 32, 0, st>>>(f, s.actX, s.ids, s.actD, L.gu.es);
+                const dim3 g(2 * FF / 4 / GU_NW, TOPK);
+                if (gu_minb == 2) k_exp_gu<decltype(f), 2><<<g, GU_NW * 32, 0, st>>>(f, s.actX, s.ids, s.actD, L.gu.es);
+                else if (gu_minb == 3) k_exp_gu<decltype(f), 3><<<g, GU_NW * 32, 0, st>>>(f, s.actX, s.ids, s.actD, L.gu.es);
+                else k_exp_gu<decltype(f)><<<g, GU_NW * 32, 0, st>>>(f, s.actX, s.ids, s.actD, L.gu.es);
             });
             with_fmt<FF, M_DN>(L.dn, [&](auto f, auto) {
                 k_exp_dn<decltype(f), 4><<<dim3(E / 8 / 4, TOPK), 128, 0, st>>>(f, s.ids, s.actD, s.dn, L.dn.es);
@@ -330,10 +339,21 @@ struct Engine {
         P.toks = d_pftoks;
         CK(cudaFuncSetAttribute(pf::k_pf_attn_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::FA_SMEM));
         P.dpos = s.pos;
+        q8x = dalloc<int8_t>((size_t) pf::SR * pf::act_bytes(2 * E));
+        q8act = dalloc<int8_t>((size_t) pf::SR * TOPK * pf::act_bytes(FF));
         prep_gemms();
         printf("prefill scratch for chunks of %d tokens (%d logit rows)\n", tmax, tlog);
     }
 
+    // few-row calls (T <= 8): q8_1 activations + the decode formats' dp4a dots (ORINFER_FEW_F16=1: the earlier f16 kernels)
+    bool fewq8 = getenv("ORINFER_FEW_F16") == nullptr;
+    int8_t *q8x = nullptr, *q8act = nullptr;  // [8][act_bytes(2E)], [64][act_bytes(FF)]
+    template <class F, int K, int RPW, int NW>
+    void launch_rows(const F& f, const pf::RowP& p, int T, dim3 grid) {
+        if (T <= 2) pf::k_rows<F, K, RPW, NW, 2><<<grid, NW * 32, 0, st>>>(f, p);
+        else if (T <= 4) pf::k_rows<F, K, RPW, NW, 4><<<grid, NW * 32, 0, st>>>(f, p);
+        else pf::k_rows<F, K, RPW, NW, 8><<<grid, NW * 32, 0, st>>>(f, p);
+    }
     template <int FMT, int K>
     static void gemm_attr() {
         static bool attr = false;  // per instantiation: > 48 KiB dynamic shared memory
@@ -368,6 +388,14 @@ struct Engine {
             using F = decltype(f);
             constexpr int FMT = decltype(tag)::value;
             if constexpr (FMT != F_BF16) {  // BF16 (small tensors) always takes the GEMM
+                if (T <= pf::SR && fewq8) {
+                    constexpr int R = mv::rpw_for(F::CPR), NW = 4;
+                    pf::k_q8rows<<<dim3(T, K / 32), 32, 0, st>>>(X, ldx, K, q8x);
+                    pf::RowP p{};
+                    p.M = M; p.A = q8x; p.nr = T; p.Y = Y; p.ldy = ldy; p.epi = epi;
+                    launch_rows<F, K, R, NW>(f, p, T, dim3((M / R + NW - 1) / NW));
+                    return;
+                }
                 if (T <= pf::SR) {
                     constexpr int R = mv::rpw_for(F::CPR), NW = 4;
                     pf::SkP p{};
@@ -503,7 +531,18 @@ struct Engine {
             k_pf_router<<<(T + RT - 1) / RT, 256, 0, st>>>(P, L.router, L.exp_b, v.slot);
             k_pf_group<<<1, NEXP, 0, st>>>(P);
             const int maxjobs = T * TOPK / BN + NEXP;
-            if (T <= SR) {
+            if (T <= SR && fewq8) {
+                k_q8rows<<<dim3(T, E / 32), 32, 0, st>>>(P.xhf, E, E, q8x);
+                RowP g{};
+                g.M = 2 * FF; g.A = q8x; g.gather = P.perm; g.act = P.act; g.epi = EPI_SITU;
+                g.jobs = P.jobs; g.njobs = P.njobs; g.rows_per_exp = 2 * FF; g.es = L.gu.es;
+                with_fmt<E, M_GU>(L.gu, [&](auto f, auto) { launch_rows<decltype(f), E, 4, 4>(f, g, T, dim3(2 * FF / 16, maxjobs)); });
+                k_q8rows<<<dim3(T * TOPK, FF / 32), 32, 0, st>>>(P.act, FF, FF, q8act);
+                RowP d{};
+                d.M = E; d.A = q8act; d.Y = P.dout; d.ldy = E; d.epi = EPI_F32;
+                d.jobs = P.jobs; d.njobs = P.njobs; d.rows_per_exp = E; d.es = L.dn.es;
+                with_fmt<FF, M_DN>(L.dn, [&](auto f, auto) { launch_rows<decltype(f), FF, 8, 4>(f, d, T, dim3(E / 32, maxjobs)); });
+            } else if (T <= SR) {
                 SkP g{};
                 g.M = 2 * FF; g.X = P.xhf; g.ldx = E; g.gather = P.perm; g.act = P.act; g.epi = EPI_SITU;
                 g.jobs = P.jobs; g.njobs = P.njobs; g.rows_per_exp = 2 * FF; g.es = L.gu.es;
@@ -838,7 +877,8 @@ int main(int argc, char** argv) {
             auto t1 = std::chrono::steady_clock::now();
             lock(LOCK_SH);
             const double sec = std::chrono::duration<double>(t1 - t0).count();
-            printf("%spp%d @ depth %d (chunk %d): %.1f ms = %.1f tok/s\n", rep == 0 ? "warmup " : "", pp, depth, chunk, sec * 1e3, pp / sec);
+            printf("%spp%d @ depth %d (chunk %d): %.1f ms = %.1f tok/s (%s; graph captures so far %d, %.1f ms)\n", rep == 0 ? "warmup " : "", pp, depth,
+                   chunk, sec * 1e3, pp / sec, eng.pf_graphs ? "graphs" : "eager", eng.captures, eng.capture_ms);
         }
         return 0;
     }

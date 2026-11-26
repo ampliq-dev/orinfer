@@ -196,14 +196,18 @@ __device__ __forceinline__ float ue4m3(unsigned x) {
 __device__ __forceinline__ int4 ldg_plain(const int4* p) { return __ldg(p); }
 template <bool S> __device__ __forceinline__ int4 ldw(const int4* p) { return S ? ldg_stream(p) : ldg_plain(p); }
 
-// 32 values of a chunk from 16 code bytes through a 16-entry table, times scales (s0: values 0..15, s1: 16..31)
+// 32 values of a chunk from 16 code bytes (byte j = value j | value j+16 << 4) through a 16-entry int8 table
+// (lut16: 2 prmt per 4 values), times scales (s0: values 0..15, s1: 16..31)
 __device__ __forceinline__ void deq_lut(const int4& c, float s0, float s1, unsigned t0, unsigned t1, unsigned t2, unsigned t3, float (&w)[32]) {
-    const int cw[4] = {c.x, c.y, c.z, c.w};
+    const unsigned cw[4] = {(unsigned) c.x, (unsigned) c.y, (unsigned) c.z, (unsigned) c.w};
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const int b = (cw[j >> 2] >> (8 * (j & 3))) & 0xFF;
-        w[j] = s0 * lut_val(b & 0xF, t0, t1, t2, t3);
-        w[j + 16] = s1 * lut_val(b >> 4, t0, t1, t2, t3);
+    for (int i = 0; i < 4; ++i) {
+        const int lo = lut16(cw[i] & 0x0F0F0F0Fu, t0, t1, t2, t3), hi = lut16((cw[i] >> 4) & 0x0F0F0F0Fu, t0, t1, t2, t3);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            w[4 * i + k] = s0 * (float) (int8_t) ((lo >> (8 * k)) & 0xFF);
+            w[16 + 4 * i + k] = s1 * (float) (int8_t) ((hi >> (8 * k)) & 0xFF);
+        }
     }
 }
 
@@ -253,9 +257,13 @@ struct FNV4 {
 #pragma unroll
         for (int i = 0; i < 4; ++i)
 #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                w[4 * i + k] = s0 * lut_val((c[i] >> (4 * k)) & 0xF, MV_LUT_FP4);
-                w[16 + 4 * i + k] = s1 * lut_val((c[i] >> (16 + 4 * k)) & 0xF, MV_LUT_FP4);
+            for (int h = 0; h < 2; ++h) {  // h = 0: values 4i.., h = 1: values 16+4i..
+                const unsigned sel = c[i] >> (16 * h);
+                const unsigned pos = prmt(MV_MAG_FP4, sel), neg = prmt(MV_MAG_FP4, sel & 0x7777u) ^ pos;
+                const float sc = h ? s1 : s0;
+#pragma unroll
+                for (int k = 0; k < 4; ++k)
+                    w[16 * h + 4 * i + k] = sc * ((float) ((pos >> (8 * k)) & 0xFF) - (float) ((neg >> (8 * k)) & 0xFF));
             }
     }
 };
@@ -446,10 +454,14 @@ struct FBF16 {
         const unsigned u = (unsigned) ((j & 7) < 2 ? q.x : (j & 7) < 4 ? q.y : (j & 7) < 6 ? q.z : q.w);
         return __uint_as_float((j & 1) ? (u & 0xFFFF0000u) : (u << 16));
     }
-    __device__ __forceinline__ float dotf(const R& r, const float* x, int kc) const {  // f32 activation
+    __device__ __forceinline__ float dotf(const R& r, const float* x, int kc) const {  // f32 activation (16 B aligned)
+        const float4* xp = reinterpret_cast<const float4*>(x + kc * 32);
         float s = 0.f;
 #pragma unroll
-        for (int j = 0; j < 32; ++j) s += bf(r, j) * x[kc * 32 + j];
+        for (int q = 0; q < 8; ++q) {
+            const float4 v = xp[q];
+            s += bf(r, 4 * q) * v.x + bf(r, 4 * q + 1) * v.y + bf(r, 4 * q + 2) * v.z + bf(r, 4 * q + 3) * v.w;
+        }
         return s;
     }
     __device__ __forceinline__ float dot(const R& r, Act<K> a, int kc) const {
@@ -547,6 +559,20 @@ template <class F, int K, int RPW>
 __device__ __forceinline__ void tile_dotf(const F& f, const Tile<F, RPW>& t, const float* x, float (&out)[RPW]) {
     constexpr int CPR = F::CPR;
     const int lane = threadIdx.x & 31;
+    if constexpr (CPR < 32 && 32 % CPR == 0) {  // short rows: a row's chunks sit in CPR consecutive lanes
+#pragma unroll
+        for (int it = 0; it < Tile<F, RPW>::ITER; ++it) {
+            float v = f.dotf(t.r[it], x, (lane + 32 * it) % CPR);
+#pragma unroll
+            for (int o = CPR / 2; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+#pragma unroll
+            for (int j = 0; j < 32 / CPR; ++j) {
+                const int i = it * (32 / CPR) + j;
+                if (i < RPW) out[i] = __shfl_sync(0xffffffffu, v, j * CPR);
+            }
+        }
+        return;
+    }
 #pragma unroll
     for (int i = 0; i < RPW; ++i) out[i] = 0.f;
 #pragma unroll

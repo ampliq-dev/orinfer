@@ -319,14 +319,14 @@ void load_model(const char* path, Model& m, uint64_t mask, bool globals, int ver
     std::vector<TensorRec> recs;
     Planner P{g, A, recs};
     // sizing pass
-    m.rope_freq = A.take<float>(32 * 4);
+    m.rope_freq = A.take<double>(32 * 8);
     plan_model(P, m, mask, globals);
     const size_t need = A.off + 256;
     CK(cudaMalloc(&m.arena, need));
     m.arena_bytes = need;
     A.base = (uint8_t*) m.arena; A.off = 0; A.cap = need;
     recs.clear();
-    m.rope_freq = A.take<float>(32 * 4);
+    m.rope_freq = A.take<double>(32 * 8);
     plan_model(P, m, mask, globals);
     m.recs = recs;
     if (verbose) printf("arena: %.3f GiB\n", need / 1073741824.0);
@@ -350,13 +350,13 @@ void load_model(const char* path, Model& m, uint64_t mask, bool globals, int ver
         const double base = 1e5, factor = 32, orig = 32768, dim = 64;
         auto corr = [&](double nrot) { return dim * std::log(orig / (nrot * 2 * M_PI)) / (2 * std::log(base)); };
         const double low = std::max(std::floor(corr(32.0)), 0.0), high = std::min(std::ceil(corr(1.0)), dim - 1);
-        float f[32];
+        double f[32];
         for (int i = 0; i < 32; ++i) {
             const double pf = std::pow(base, (2.0 * i) / dim);
             const double extra = 1.0 / pf, inter = 1.0 / (factor * pf);
             double ramp = (i - low) / (high - low); ramp = ramp < 0 ? 0 : ramp > 1 ? 1 : ramp;
             const double ext = 1 - ramp;
-            f[i] = (float) (inter * (1 - ext) + extra * ext);
+            f[i] = inter * (1 - ext) + extra * ext;
         }
         CK(cudaMemcpy(m.rope_freq, f, sizeof f, cudaMemcpyHostToDevice));
     }

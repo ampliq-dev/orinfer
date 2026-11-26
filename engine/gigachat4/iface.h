@@ -117,7 +117,7 @@ struct MlaW {
     ink::WQ k_b;            // 16384 x 128 (Q5_0): row (h*512 + c) = k_b[h][c][0..128)   q_abs_h[c] = sum_d q_nope_h[d] * row
     ink::WQ v_b;            // 4096 x 512 (Q4_K): row (h*128 + d) = v_b[h][d][0..512)    o_h[d] = sum_c lat_h[c] * row
     const float* ik_norm = nullptr;    // [128] indexer key RMSNorm weight
-    const float* rope_freq = nullptr;  // [32] YaRN frequencies f_i (spec §6.1), computed in FP64 and rounded to f32;
+    const double* rope_freq = nullptr; // [32] YaRN frequencies f_i (spec §6.1) in FP64, as the FP64 reference uses them;
                                        // the same for the main rope (interleaved pairs) and the indexer (NEOX, first 64)
 };
 

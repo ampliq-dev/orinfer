@@ -58,7 +58,7 @@ struct Model {
     // MTP extras
     WQ mtp_eh, mtp_head, mtp_embd;
     GNW mtp_enorm, mtp_hnorm, mtp_shead_norm;
-    float* rope_freq = nullptr;   // [32]
+    double* rope_freq = nullptr;  // [32] FP64 YaRN frequencies
     std::vector<TensorRec> recs;
     void* arena = nullptr;
     size_t arena_bytes = 0, file_tensor_bytes = 0;

@@ -12,6 +12,13 @@ ADEF = $(if $(filter real,$(GDN)),-DG4_GDN_REAL) $(if $(filter real,$(MLA)),-DG4
 
 all: $(B)/g4 $(B)/g4test
 
+# variant with the real GDN block and the MLA stub (until mla.cuh is merged)
+gdn: $(B)/g4_gdn
+$(B)/g4_gdn.o: $(D)/g4.cu $(HDR) | $(B)
+	$(NVCC) $(NVFLAGS) -DG4_GDN_REAL -c $< -o $@
+$(B)/g4_gdn: $(B)/g4_gdn.o $(B)/g4_model.o
+	$(NVCC) $(NVFLAGS) $^ -o $@
+
 $(B)/g4_model.o: $(D)/g4_model.cu $(D)/g4_model.h $(D)/iface.h engine/model.h engine/gguf.h | $(B)
 	$(NVCC) $(NVFLAGS) -c $< -o $@
 

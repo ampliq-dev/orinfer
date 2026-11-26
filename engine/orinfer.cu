@@ -367,6 +367,7 @@ struct Engine {
         q8x = dalloc<int8_t>((size_t) pf::SR * pf::act_bytes(2 * E));
         q8act = dalloc<int8_t>((size_t) pf::SR * TOPK * pf::act_bytes(FF));
         prep_gemms();
+        CK(cudaDeviceSynchronize());  // dalloc zeroes on the legacy stream; the chunk kernels run on the non-blocking st
         printf("prefill scratch for chunks of %d tokens (%d logit rows)\n", tmax, tlog);
     }
 

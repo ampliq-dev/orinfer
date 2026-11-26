@@ -14,11 +14,12 @@ wall = sel[-1][1] - sel[0][0]; busy = sum(r[1] - r[0] for r in sel)
 ceil = lambda a, b: (a + b - 1) // b
 
 def cls(n, gx, gy):
-    m = re.search(r"k_gemm<(?:\(int\))?(\d+), (?:\(int\))?(\d+)>", n) or re.search(r"k_gemmILi(\d+)ELi(\d+)E", n)
+    m = re.search(r"k_gemm(?:_fd)?<(?:\(int\))?(\d+), (?:\(int\))?(\d+)", n) or re.search(r"k_gemm(?:_fd)?ILi(\d+)ELi(\d+)E", n)
     if m:
         K = int(m.group(2))
         if K == 2304:
-            if gy == 18 and gx > ceil(T, 64): return "gemm experts gate_up"
+            if gy == 18 and gx >= T * 8 // 128 + 128: return "gemm experts gate_up"
+            if gy == 18 and gx > (T + 15) // 16: return "gemm experts gate_up"
             if gy > 1000: return "gemm head"
             return "gemm dense attn-in (concat)"
         if K == 1152: return "gemm experts down"

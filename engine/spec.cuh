@@ -580,6 +580,29 @@ struct SpecCfg {
     float temp = 0.f; int top_k = 0; float top_p = 1.f;
     uint64_t seed = 1;
     bool verbose = false;
+    bool wallclock_gate = false;   // A/B only: the gate on measured times (decisions depend on timing: not reproducible)
+};
+// Gate cost model: ms of the plain decode step, the draft graph (incl. injection of one position) and verify calls of
+// R rows at the context depths CM_DEPTH (linear in between, constant beyond the last; the costs are not linear in
+// depth: they rise fastest up to the 1,024-position sliding window). Fixed per weights file (measured with
+// `orinfer M scal` under gpu-run bench, MAXN + jetson_clocks), so that the gate's decisions are a function of the
+// token history, the drafter's confidences and the acceptance outcomes only: two runs (or two server starts) with the
+// same seed give the same text. Unknown files use the costs `calibrate()` measures (fixed for the process).
+constexpr int CM_ND = 7;
+constexpr int CM_DEPTH[CM_ND] = {0, 256, 512, 1024, 2048, 4096, 8192};
+struct CostModel {
+    const char* file;   // basename of the weights file
+    double plain[CM_ND], draft[CM_ND];
+    double ver[vr::RMAX + 1][CM_ND];   // [R][depth]
+    static double at(const double* y, int pos) {
+        if (pos <= 0) return y[0];
+        for (int i = 1; i < CM_ND; ++i)
+            if (pos <= CM_DEPTH[i]) return y[i - 1] + (y[i] - y[i - 1]) * (pos - CM_DEPTH[i - 1]) / (double) (CM_DEPTH[i] - CM_DEPTH[i - 1]);
+        return y[CM_ND - 1];
+    }
+};
+static const CostModel kCostTables[] = {
+#include "spec_costs.h"
 };
 struct SpecStats {
     int rounds = 0, plain = 0, wasted_drafts = 0;   // verify rounds, plain steps, drafts thrown away by the gate
@@ -587,6 +610,8 @@ struct SpecStats {
     int width[vr::RMAX + 1] = {};                   // verify calls per width
     double ms_draft = 0, ms_verify = 0, ms_plain = 0, ms_inject = 0, ms_total = 0;
     double ms_launch_v = 0, ms_launch_d = 0;        // host time inside the verify / draft graph launch calls
+    uint64_t dhash = 1469598103934665603ull;         // FNV-1a over the gate's decisions (0 = plain step, R*16+a = round)
+    void decide(int v) { dhash = (dhash ^ (uint64_t) (v + 1)) * 1099511628211ull; }
     void print(FILE* f) const {
         fprintf(f, "spec: %ld tokens, %d verify rounds (%.2f tokens/round), %d plain steps, %d drafts discarded by the gate\n", emitted, rounds,
                 rounds ? (double) (emitted - plain) / rounds : 0.0, plain, wasted_drafts);
@@ -605,15 +630,28 @@ struct Spec {
     float* stage_f = nullptr; half* stage_h = nullptr;
     cudaGraphExec_t graph_tap = nullptr;
     int* h_io = nullptr;   // pinned scratch
-    // gate: costs (ms, EMA) and confidence calibration
+    // gate: cost model (fixed) and confidence calibration. cv / cdraft / cplain: measured times (calibrate(), then
+    // EMAs of the measured round times); used by the gate only with ORINFER_GATE_WALLCLOCK=1 (the old, timing-
+    // dependent gate, kept for A/B: not reproducible)
     double cv[vr::RMAX + 1] = {}, cdraft = 6.0, cplain = 27.0;
+    CostModel cm{};
+    bool cm_fixed = false;              // cm from kCostTables (else from calibrate())
+    bool wallclock = false;             // set per generate(): cfg.wallclock_gate or ORINFER_GATE_WALLCLOCK
+    const bool calkeep = getenv("ORINFER_GATE_CALKEEP") != nullptr;   // keep the confidence calibration across requests
+    double c_plain(int pos) const { return wallclock ? cplain : CostModel::at(cm.plain, pos); }
+    double c_draft(int pos) const { return wallclock ? cdraft : CostModel::at(cm.draft, pos); }
+    double c_ver(int R, int pos) const { return wallclock ? cv[R] : CostModel::at(cm.ver[R], pos); }
     static constexpr int NBIN = 10;
     double cal_n[NBIN], cal_a[NBIN];
     double ratio_ema = 1.0;
     // gate tuning (env for A/B): EMA decay of the realized round/plain throughput ratio, the ratio below which drafting
     // pauses, the first pause length (doubles while probes fail), the margin a width must beat plain steps by
     double g_decay = getenv("ORINFER_GATE_DECAY") ? atof(getenv("ORINFER_GATE_DECAY")) : 0.85;
-    double g_lo = getenv("ORINFER_GATE_LO") ? atof(getenv("ORINFER_GATE_LO")) : 0.95;
+    double g_lo = getenv("ORINFER_GATE_LO") ? atof(getenv("ORINFER_GATE_LO")) : 0.85;
+    // pause also after this many consecutive drafts the per-round gate threw away (their ratio, plain / (draft +
+    // plain) ~ 0.85, sits at the EMA threshold, so the EMA alone would not stop a run of useless drafts); 0 = off
+    int g_waste = getenv("ORINFER_GATE_WASTE") ? atoi(getenv("ORINFER_GATE_WASTE")) : 3;
+    int waste_run = 0;
     int g_backoff = getenv("ORINFER_GATE_BACKOFF") ? atoi(getenv("ORINFER_GATE_BACKOFF")) : 8;
     double g_margin = getenv("ORINFER_GATE_MARGIN") ? atof(getenv("ORINFER_GATE_MARGIN")) : 1.0;
     double cal_ns[NBIN], cal_as[NBIN];   // the same for sampled drafts (acceptance min(1, p/q))
@@ -637,11 +675,21 @@ struct Spec {
         CK(cudaMemcpyAsync(out, d_acc, 8, cudaMemcpyDeviceToHost, e.st));
     }
 
+    // per request: the gate starts from the same state every time (the confidence calibration from its prior,
+    // unless ORINFER_GATE_CALKEEP is set), so a seeded request is reproducible
     void reset_gate() {
-        inj_upto = 0; plain_left = 0; backoff = g_backoff; ratio_ema = 1.0;
+        inj_upto = 0; plain_left = 0; backoff = g_backoff; ratio_ema = 1.0; waste_run = 0;
+        if (!calkeep) cal_prior();
+    }
+    void cal_prior() { for (int i = 0; i < NBIN; ++i) { cal_n[i] = cal_ns[i] = 4.0; cal_a[i] = cal_as[i] = 4.0 * (i + 0.5) / NBIN; } }  // acceptance = confidence
+    // the fixed cost table of this weights file, if there is one
+    void costs_for(const char* model_path) {
+        const char* b = strrchr(model_path, '/'); b = b ? b + 1 : model_path;
+        for (const auto& t : kCostTables) if (!strcmp(t.file, b)) { cm = t; cm_fixed = true; return; }
     }
     static float* ring_alloc() { return dalloc<float>((size_t) vr::NRING * vr::NTAP * E); }
-    Spec(Engine& eng, const char* drafter_path, int ctx) : e(eng), feat(ring_alloc()), ver(eng, feat), dr(eng, drafter_path, feat, ctx) {
+    Spec(Engine& eng, const char* drafter_path, int ctx, const char* model_path = nullptr)
+        : e(eng), feat(ring_alloc()), ver(eng, feat), dr(eng, drafter_path, feat, ctx) {
         stage_f = dalloc<float>((size_t) PF_TMAX * E); stage_h = dalloc<half>((size_t) PF_TMAX * E);
         CK(cudaMallocHost(&h_io, 64 * 4));
         CK(cudaMallocHost(&h_u, 64 * 4));
@@ -672,11 +720,14 @@ struct Spec {
         CK(cudaStreamSynchronize(e.st));
         for (auto& kv : e.chunk_graphs) CK(cudaGraphExecDestroy(kv.second));
         e.chunk_graphs.clear(); e.chunk_order.clear();
-        for (int i = 0; i < NBIN; ++i) { cal_n[i] = cal_ns[i] = 4.0; cal_a[i] = cal_as[i] = 4.0 * (i + 0.5) / NBIN; }  // prior: acceptance = confidence
+        cal_prior();
         for (int r = 1; r <= vr::RMAX; ++r) cv[r] = cplain * (1.0 + 0.35 * (r - 1));
+        cm = kCostTables[0]; cm.file = "default";   // until calibrate() or costs_for()
         dr.capture();
         for (int r = 1; r <= vr::RMAX; ++r) ver.capture(r);
-        printf("spec: verify graphs %zu..%zu nodes, draft graph %zu nodes\n", ver.nodes[1], ver.nodes[vr::RMAX], dr.gnodes);
+        if (model_path) costs_for(model_path);
+        printf("spec: verify graphs %zu..%zu nodes, draft graph %zu nodes; gate costs: %s%s\n", ver.nodes[1], ver.nodes[vr::RMAX], dr.gnodes,
+               cm_fixed ? "fixed table for " : "", cm_fixed ? cm.file : "measured at calibrate() (no table for this file)");
     }
 
     // time verify widths and a plain step at the current state (then reset): priors of the gate's cost table
@@ -714,6 +765,49 @@ struct Spec {
         printf("spec calibration: plain %.2f ms; verify", cplain);
         for (int R = 1; R <= vr::RMAX; ++R) printf(" %d:%.2f", R, cv[R]);
         printf(" ms\n");
+        if (cm_fixed) {  // the table is what the gate uses; report how far today's machine is from it
+            double worst = std::fabs(cplain / cm.plain[0] - 1);
+            for (int R = 2; R <= 4; ++R) worst = std::max(worst, std::fabs(cv[R] / cm.ver[R][0] - 1));
+            printf("spec calibration: largest deviation from the cost table (plain, verify 2-4) %.1f %%%s\n", 100 * worst,
+                   worst > 0.05 ? "  WARNING: the GPU is shared or clocks differ; the gate stays on the table" : "");
+        } else {  // no table: the default table scaled to the costs measured at position 0
+            for (int i = 0; i < CM_ND; ++i) {
+                cm.plain[i] = kCostTables[0].plain[i] * cplain / kCostTables[0].plain[0];
+                cm.draft[i] = kCostTables[0].draft[i] * cdraft / kCostTables[0].draft[0];
+                for (int R = 1; R <= vr::RMAX; ++R) cm.ver[R][i] = kCostTables[0].ver[R][i] * cv[R] / kCostTables[0].ver[R][0];
+            }
+        }
+    }
+    // cost table of this file at the CM_DEPTH depths; prints a kCostTables entry (spec_costs.h)
+    void measure_costs(const char* name, const std::vector<int>& text) {
+        double y[vr::RMAX + 2][CM_ND];   // [0] plain, [1] draft, [1 + R] verify R
+        auto best = [&](auto fn) { double b = 1e9; for (int rep = 0; rep < 5; ++rep) { auto t0 = std::chrono::steady_clock::now(); fn(); CK(cudaStreamSynchronize(e.st));
+                                   b = std::min(b, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()); } return b; };
+        for (int di = 0; di < CM_ND; ++di) {
+            const int d = CM_DEPTH[di];
+            e.reset(); reset_gate();
+            if (d > 0) prefill(text.data(), d, 0);
+            // verify cost depends on the tokens (expert union): mean over 6 token windows of the best of 5
+            constexpr int NW = 6;
+            for (int R = 1; R <= vr::RMAX; ++R) y[1 + R][di] = 0;
+            for (int w = 0; w < NW; ++w) {
+                for (int r = 0; r < vr::RMAX; ++r) h_io[r] = text[(d + 8 * w + r) % text.size()];
+                CK(cudaMemcpy(ver.d_tok, h_io, vr::RMAX * 4, cudaMemcpyHostToDevice));
+                for (int R = 1; R <= vr::RMAX; ++R) y[1 + R][di] += best([&] { ver.run(R); }) / NW;
+            }
+            for (int r = 0; r < vr::RMAX; ++r) h_io[r] = text[(d + r) % text.size()];
+            y[1][di] = best([&] { dr.inject(d, 1); dr.draft(h_io[0], d, h_io + 32); });
+            y[0][di] = best([&] { CK(cudaGraphLaunch(graph_tap, e.st)); pf::k_setpos<<<1, 1, 0, e.st>>>(e.s.pos, d); });
+            fprintf(stderr, "scal depth %5d: plain %.2f draft %.2f verify", d, y[0][di], y[1][di]);
+            for (int R = 1; R <= vr::RMAX; ++R) fprintf(stderr, " %.2f", y[1 + R][di]);
+            fprintf(stderr, "\n");
+        }
+        for (int j = 0; j < vr::RMAX + 2; ++j) for (int i = 1; i < CM_ND; ++i) y[j][i] = std::max(y[j][i], y[j][i - 1]);  // monotone in depth
+        auto row = [&](const double* v) { printf("{"); for (int i = 0; i < CM_ND; ++i) printf("%s%.2f", i ? ", " : "", v[i]); printf("}"); };
+        printf("    {\"%s\",\n     ", name); row(y[0]); printf(",\n     "); row(y[1]); printf(",\n     {{0}");
+        for (int R = 1; R <= vr::RMAX; ++R) { printf(",\n      "); row(y[1 + R]); }
+        printf("}},\n");
+        e.reset(); reset_gate();
     }
 
     // prompt of n tokens at positions pos0.. (as Engine::prefill), features into the drafter context
@@ -740,15 +834,15 @@ struct Spec {
 
     static int bin(float c) { return std::min(NBIN - 1, std::max(0, (int) (c * NBIN))); }
     // expected committed tokens per round for k drafts given the drafter's confidences
-    int pick_width(const SpecCfg& c, double& best_val) {
+    int pick_width(const SpecCfg& c, int pos, double& best_val) {
         double ek = 1.0, run = 1.0;
-        int best = 0; best_val = 1.0 / cplain;
+        int best = 0; best_val = 1.0 / c_plain(pos);
         const double* cn = c.temp > 0.f ? cal_ns : cal_n; const double* ca = c.temp > 0.f ? cal_as : cal_a;
         for (int k = 1; k <= std::min(c.k, ds::KMAX); ++k) {
             const int b = bin(dr.conf(k - 1));
             run *= ca[b] / cn[b];
             ek += run;
-            const double v = ek / cv[k + 1];
+            const double v = ek / c_ver(k + 1, pos);
             if (v > best_val * (best == 0 ? g_margin : 1.0)) { best_val = v; best = k; }
         }
         return best;
@@ -761,6 +855,7 @@ struct Spec {
         int emitted = 0;
         bool stop = false;
         const bool samp = c.temp > 0.f;
+        wallclock = c.wallclock_gate || getenv("ORINFER_GATE_WALLCLOCK") != nullptr;
         dr.set_temp(samp ? c.temp : 0.f);
         float du[ds::KMAX];
         while (emitted < n_max && !stop) {
@@ -782,7 +877,7 @@ struct Spec {
                 cdraft = 0.8 * cdraft + 0.2 * t_draft;
                 drafted = true;
                 double val;
-                k = c.mode == SPEC_FIXED ? std::min(c.k, ds::KMAX) : pick_width(c, val);
+                k = c.mode == SPEC_FIXED ? std::min(c.k, ds::KMAX) : pick_width(c, pos, val);
                 if (k == 0) ++S.wasted_drafts;
             }
             if (k == 0) {  // plain decode step
@@ -798,8 +893,10 @@ struct Spec {
                 const double tp = ms(t0, clk::now());
                 S.ms_plain += tp; ++S.plain;
                 cplain = 0.9 * cplain + 0.1 * tp;
-                if (drafted && c.mode == SPEC_AUTO) {  // the probe did not pay
-                    ratio_ema = g_decay * ratio_ema + (1 - g_decay) * (cplain / (t_draft + tp));
+                S.decide(0);
+                if (drafted && c.mode == SPEC_AUTO) {  // the probe did not pay: throughput of (draft + plain step) vs plain
+                    const double r = wallclock ? cplain / (t_draft + tp) : c_plain(pos) / (c_draft(pos) + c_plain(pos));
+                    ratio_ema = g_decay * ratio_ema + (1 - g_decay) * r;
                 }
                 ++emitted; ++pos;
                 if (!emit(tok)) stop = true;
@@ -842,11 +939,19 @@ struct Spec {
                 const double tv = ms(t0, clk::now());
                 S.ms_verify += tv; ++S.rounds; ++S.width[R]; S.drafted += k; S.accepted += a;
                 cv[R] = 0.8 * cv[R] + 0.2 * tv;
-                if (c.mode == SPEC_AUTO) ratio_ema = g_decay * ratio_ema + (1 - g_decay) * (kept * cplain / (t_draft + tv));
+                S.decide(R * 16 + a);
+                if (c.mode == SPEC_AUTO) {  // throughput of the round vs plain steps, from the cost model and the outcome
+                    const int p0 = pos - kept;
+                    const double r = wallclock ? kept * cplain / (t_draft + tv) : kept * c_plain(p0) / (c_draft(p0) + c_ver(R, p0));
+                    ratio_ema = g_decay * ratio_ema + (1 - g_decay) * r;
+                }
                 if (c.verbose) fprintf(stderr, "[R=%d a=%d %.1f+%.1f ms]", R, a, t_draft, tv);
             }
             if (c.mode == SPEC_AUTO && drafted) {  // macro gate: stop drafting when rounds do not beat plain steps
-                if (ratio_ema < g_lo) { plain_left = backoff; backoff = std::min(backoff * 2, 256); ratio_ema = 1.0; }
+                waste_run = k == 0 ? waste_run + 1 : 0;
+                if (ratio_ema < g_lo || (g_waste > 0 && waste_run >= g_waste)) {
+                    plain_left = backoff; backoff = std::min(backoff * 2, 256); ratio_ema = 1.0; waste_run = 0;
+                }
                 else if (ratio_ema > 1.05) backoff = g_backoff;
             }
         }
@@ -855,6 +960,24 @@ struct Spec {
         return emitted;
     }
 };
+
+// scal: the gate's cost table for this weights file (paste the printed line into spec_costs.inc). Under gpu-run bench.
+//   orinfer M scal [--text tokens.i32]
+int scal_main(const char* model, int argc, char** argv) {
+    const int dmax = CM_DEPTH[CM_ND - 1];
+    std::vector<int> text;
+    if (const char* tf = arg(argc, argv, "--text")) text = read_i32(tf);
+    if (text.empty()) { uint32_t r = 777u; text.resize(4096); for (auto& t : text) { r = r * 1664525u + 1013904223u; t = (int) (r % VOCAB); } }
+    while ((int) text.size() < dmax + vr::RMAX) { const size_t n = text.size(); text.resize(2 * n); std::copy(text.begin(), text.begin() + n, text.begin() + n); }
+    Engine eng(model, dmax + 256, false);
+    eng.alloc_prefill(ink::PF_TMAX, 1, false);
+    eng.reset();
+    eng.capture();
+    Spec sp(eng, arg(argc, argv, "--drafter", "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf"), dmax + 256, model);
+    const char* b = strrchr(model, '/');
+    sp.measure_costs(b ? b + 1 : model, text);
+    return 0;
+}
 
 // sgen: generation through the speculative engine (also --spec off = plain decode, for A/B with the same code)
 //   orinfer M sgen -p TEXT [--drafter F] [--spec auto|off|N] [--n 256] [--effort 0.9] [--raw] [--ids] [--temp T --top-k K --top-p P --seed S]
@@ -880,7 +1003,7 @@ int sgen_main(const char* model, int argc, char** argv) {
     eng.alloc_prefill(ink::PF_TMAX, 1, false);
     eng.reset();
     eng.capture();
-    Spec sp(eng, dpath, gctx);
+    Spec sp(eng, dpath, gctx, model);
     if (!flag(argc, argv, "--no-calib")) sp.calibrate();
     auto toks = fe::tokenize(raw ? prompt : fe::chat_turn(prompt, true, system, effort), true);
     const int n = (int) toks.size();
@@ -954,7 +1077,8 @@ static void homog(const std::map<int, long>& a, long na, const std::map<int, lon
     printf("%s: %ld vs %ld samples, %d bins, chi2 %.1f, df %d, p-value %.3f\n", what, na, nb, bins, x2, bins - 1, chi2_pvalue(x2, bins - 1));
 }
 
-// stest: (1) kernel level, (2) end to end. See STATUS.md, "Sampling correctness".
+static void reset_gate_keep_pos(Spec& sp, int n) { sp.reset_gate(); sp.inj_upto = n; }
+// stest: (1) kernel level, (2) end to end, (3) reproducibility. See STATUS.md, "Sampling correctness".
 //   orinfer M stest -p PROMPT [--raw] [--temp 1 --top-k 0 --top-p 1] [--n1 200000] [--seeds 1000] [--m 6] [--k 3] [--qflat]
 // --raw: the prompt without chat format (a broad next-token distribution); --qflat: in (1) replace the drafter's q by
 // the uniform distribution over the 64 most likely tokens of p, so that rejections and residual draws dominate.
@@ -972,7 +1096,7 @@ int stest_main(const char* model, int argc, char** argv) {
     eng.alloc_prefill(ink::PF_TMAX, 1, false);
     eng.reset();
     eng.capture();
-    Spec sp(eng, dpath, 4096);
+    Spec sp(eng, dpath, 4096, model);
     const bool raw = flag(argc, argv, "--raw"), qflat = flag(argc, argv, "--qflat");
     auto toks = fe::tokenize(raw ? prompt : fe::chat_turn(prompt, true, "", "0.9"), true);
     const int n = (int) toks.size();
@@ -1053,13 +1177,31 @@ int stest_main(const char* model, int argc, char** argv) {
         if (mode) printf("(2) speculative: %d rounds, acceptance %.3f\n", st.rounds, st.drafted ? st.accepted / (double) st.drafted : 0.0);
     }
     for (int j = 0; j < M; ++j) { char w[64]; snprintf(w, sizeof w, "(2) position %d, plain vs speculative", j); homog(hp[j], seeds, hs[j], seeds, w); }
+    {  // (3) reproducibility: the same seed twice, auto gate, 64 tokens (gate state reset as a server does per request)
+        int same = 0; const int NR = 8;
+        for (int sd = 0; sd < NR; ++sd) {
+            std::vector<int> o[2]; uint64_t dh[2];
+            for (int t = 0; t < 2; ++t) {
+                restore(); reset_gate_keep_pos(sp, n);
+                sp.seed(424242ull + sd);
+                SpecCfg cc = c; cc.mode = SPEC_AUTO;
+                SpecStats st;
+                int pos = n, tok = sp.first_token(cc);
+                sp.generate(tok, pos, 64, cc, [&](int x) { o[t].push_back(x); return true; }, st);
+                dh[t] = st.dhash;
+            }
+            same += o[0] == o[1] && dh[0] == dh[1];
+        }
+        printf("(3) same seed twice (auto gate, 64 tokens): %d of %d seeds identical tokens and gate decisions\n", same, NR);
+    }
     if (M >= 2) homog(jp, seeds, js, seeds, "(2) pair (position 0, 1), plain vs speculative");
     return 0;
 }
 
 // ================================================================================================ evaluation
 // seval: the ninfer-all DSpark eval prompts (orinfer/tools/ninfer_all/spec_eval.sh) through one loaded engine.
-//   orinfer M seval [--prompts essay,code,facts] [--modes greedy,t1] [--configs off,auto,1,3] [--n 256] [--effort 0.0]
+//   orinfer M seval [--prompts essay,code,facts] [--modes greedy,t1] [--configs off,auto,1,3] [--n 256] [--effort 0.0] [--reps N]
+// configs: off | auto | autoK (auto, at most K drafts) | K (fixed) | autow (auto on the old wall-clock gate, A/B only)
 // t1 = temperature 1, top-k 0, top-p 1, seed 1 (as the ninfer-all table). Greedy runs are compared token for token
 // with the `off` run of the same prompt (plain decode steps).
 static std::vector<std::string> split(const std::string& l) { std::vector<std::string> v; size_t p = 0; while (p <= l.size()) { size_t q = l.find(',', p); if (q == std::string::npos) q = l.size(); if (q > p) v.push_back(l.substr(p, q - p)); p = q + 1; } return v; }
@@ -1075,6 +1217,10 @@ int seval_main(const char* model, int argc, char** argv) {
     const auto modes = split(arg(argc, argv, "--modes", "greedy,t1"));
     const auto cfgs = split(arg(argc, argv, "--configs", "off,auto,1,3"));
     const int n_gen = atoi(arg(argc, argv, "--n", "256"));
+    // --reps N: every config N times with the same seed; all N must give the same tokens and gate decisions
+    const int reps = std::max(1, atoi(arg(argc, argv, "--reps", "1")));
+    // --seeds S: seeds 1..S (T > 0: different texts; the summary is over all seeds and reps)
+    const int nseeds = std::max(1, atoi(arg(argc, argv, "--seeds", "1")));
     // effort 0.0 = what ninfer-all's CLI renders for its default (reasoning_effort "none"), as in its DSpark table
     const std::string effort = arg(argc, argv, "--effort", "0.0");
     const char* dpath = arg(argc, argv, "--drafter", "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf");
@@ -1084,24 +1230,29 @@ int seval_main(const char* model, int argc, char** argv) {
     eng.alloc_prefill(ink::PF_TMAX, 1, false);
     eng.reset();
     eng.capture();
-    Spec sp(eng, dpath, 4096);
+    Spec sp(eng, dpath, 4096, model);
     if (!flag(argc, argv, "--no-calib")) sp.calibrate();
-    int fails = 0, runs = 0;
+    int fails = 0, runs = 0, rfails = 0, rruns = 0;
     for (const auto& pid : prompts) {
         const auto toks = fe::tokenize(fe::chat_turn(eval_prompt(pid), true, "", effort), true);
         const int n = (int) toks.size();
         for (const auto& md : modes) {
             std::vector<int> ref;
             for (const auto& cf : cfgs) {
+              std::vector<double> tps;
+              for (int sd = 1; sd <= nseeds; ++sd) {
+              std::vector<int> rep0; uint64_t dh0 = 0;
+              for (int rp = 0; rp < reps; ++rp) {
                 SpecCfg c;
                 if (cf == "off") c.mode = SPEC_OFF; else if (cf == "auto") c.mode = SPEC_AUTO;
+                else if (cf == "autow") { c.mode = SPEC_AUTO; c.wallclock_gate = true; }
                 else if (cf.rfind("auto", 0) == 0) { c.mode = SPEC_AUTO; c.k = atoi(cf.c_str() + 4); }
                 else { c.mode = SPEC_FIXED; c.k = atoi(cf.c_str()); }
                 if (md == "t1") { c.temp = 1.f; c.top_k = 0; c.top_p = 1.f; }
                 else if (md != "greedy") { fprintf(stderr, "mode %s?\n", md.c_str()); return 1; }
                 eng.reset();
                 sp.reset_gate();
-                sp.seed(1);
+                sp.seed(sd);
                 sp.prefill(toks.data(), n, 0);
                 int pos = n, tok = sp.first_token(c);
                 std::vector<int> ids;
@@ -1110,22 +1261,34 @@ int seval_main(const char* model, int argc, char** argv) {
                 sp.generate(tok, pos, n_gen, c, [&](int t) { ids.push_back(t); return !fe::is_eog(t); }, st);
                 const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 std::string same = "-";
-                if (cf == "off") ref = ids;
-                else if (md == "greedy" && !ref.empty()) { same = ids == ref ? "IDENTICAL" : "DIFFER"; if (ids != ref) ++fails; ++runs; }
+                if (cf == "off" && rp == 0 && sd == 1) ref = ids;
+                else if (md == "greedy" && !ref.empty() && cf != "off") { same = ids == ref ? "IDENTICAL" : "DIFFER"; if (ids != ref) ++fails; ++runs; }
+                uint64_t th = 1469598103934665603ull; for (int x : ids) th = (th ^ (uint64_t) x) * 1099511628211ull;
+                std::string rr = "";
+                if (rp == 0) { rep0 = ids; dh0 = st.dhash; }
+                else { const bool ok = ids == rep0 && st.dhash == dh0; rr = ok ? " REPRO" : (ids == rep0 ? " DECISIONS-DIFFER" : " TOKENS-DIFFER"); ++rruns; if (!ok) ++rfails; }
+                tps.push_back(ids.size() / s);
                 const int verified = (int) ids.size() - st.plain;
-                printf("%s %s %s %-6s %6.2f tok/s  %3zu tokens  rounds %3d  tok/round %.2f  acc %.2f  plain %3d  discarded %3d  widths", tag, pid.c_str(), md.c_str(), cf.c_str(),
+                printf("%s %s %s s%d %-6s %6.2f tok/s  %3zu tokens  rounds %3d  tok/round %.2f  acc %.2f  plain %3d  discarded %3d  widths", tag, pid.c_str(), md.c_str(), sd, cf.c_str(),
                        ids.size() / s, ids.size(), st.rounds, st.rounds ? (double) verified / st.rounds : 0.0,
                        st.drafted ? (double) st.accepted / st.drafted : 0.0, st.plain, st.wasted_drafts);
                 for (int r = 2; r <= vr::RMAX; ++r) printf(" %d", st.width[r]);
                 const int nd = st.rounds + st.wasted_drafts;
-                printf("  ms/round draft %.1f verify %.1f (launch cpu %.2f + %.2f) | plain %.1f ms/step  %s\n", nd ? st.ms_draft / nd : 0.0,
+                printf("  ms/round draft %.1f verify %.1f (launch cpu %.2f + %.2f) | plain %.1f ms/step  %s  tok %08x gate %08x%s\n", nd ? st.ms_draft / nd : 0.0,
                        st.rounds ? st.ms_verify / st.rounds : 0.0, nd ? st.ms_launch_d / nd : 0.0, st.rounds ? st.ms_launch_v / st.rounds : 0.0,
-                       st.plain ? st.ms_plain / st.plain : 0.0, same.c_str());
+                       st.plain ? st.ms_plain / st.plain : 0.0, same.c_str(), (unsigned) (th & 0xffffffffu), (unsigned) (st.dhash & 0xffffffffu), rr.c_str());
                 fflush(stdout);
                 if (show) { std::string t; for (int x : ids) t += fe::piece(x); fprintf(stderr, "---- %s %s %s\n%s\n", pid.c_str(), md.c_str(), cf.c_str(), t.c_str()); }
+              }
+              }
+              if (reps * nseeds > 1) {
+                  double mn = 1e9, mx = 0, sm = 0; for (double v : tps) { mn = std::min(mn, v); mx = std::max(mx, v); sm += v; }
+                  printf("%s %s %s %-6s SUMMARY mean %6.2f tok/s  range %6.2f .. %6.2f  over %d seeds x %d reps\n", tag, pid.c_str(), md.c_str(), cf.c_str(), sm / tps.size(), mn, mx, nseeds, reps);
+              }
             }
         }
     }
     printf("%s greedy identity: %d of %d speculative runs identical to plain\n", tag, runs - fails, runs);
-    return fails ? 1 : 0;
+    if (rruns) printf("%s reproducibility: %d of %d repeated runs gave the same tokens and gate decisions as the first\n", tag, rruns - rfails, rruns);
+    return fails || rfails ? 1 : 0;
 }

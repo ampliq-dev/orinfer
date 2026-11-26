@@ -3,8 +3,10 @@
 
     /data/locks/gpu-run bench /data/venv/bin/python serve/tests/bench_spec_server.py --weights ud --part eval|ttft|depth
 
-  eval   the spec branch's eval prompts (code / essay / facts, effort 0.0, 256 tokens, cold prompts) x {off, auto} x
-         {greedy, T=1 top-k 0 top-p 1 (seeds 1-3), server defaults T=1 top-k 40 top-p 0.95 (seeds 1-3)}
+  eval   the spec branch's eval prompts (code / essay / facts, 256 tokens, cold prompts) x {off, auto} x
+         {greedy, T=1 top-k 0 top-p 1 (seeds 1-3), server defaults T=1 top-k 40 top-p 0.95 (seeds 1-3)}, sent through
+         /v1/completions as the exact token sequence `orinfer M seval` uses ("Thinking effort level: 0.0"; the chat
+         template renders effort 0.0 as "0", a different prompt); --chat: through /v1/chat/completions instead
   ttft   time to first token of short requests (client side, streaming), off and auto, cold prompts
   depth  decode speed after a long document prompt (2k, 4k, 8k, 16k, 30k tokens), greedy 256 tokens, off then auto
          (auto restores the off run's prompt checkpoint: both decode from the same state); prefill speed of the off run
@@ -56,6 +58,30 @@ def stream(body):
     return {"ttft_s": first, "wall_s": time.time() - t0, "timings": tim, "usage": usage}
 
 
+def stream_completion(body):
+    """/v1/completions (raw prompt, no template), streaming; the same result shape as stream()"""
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=1800)
+    t0 = time.time()
+    c.request("POST", "/v1/completions", body=json.dumps(dict(body, stream=True, stream_options={"include_usage": True})).encode(),
+              headers={"Content-Type": "application/json"})
+    r = c.getresponse()
+    first, tim, usage = None, None, None
+    for raw in r:
+        line = raw.decode().strip()
+        if not line.startswith("data: ") or line == "data: [DONE]":
+            continue
+        j = json.loads(line[6:])
+        ch = j.get("choices") or []
+        if first is None and ch and ch[0].get("text"):
+            first = time.time() - t0
+        tim = j.get("timings") or tim
+        usage = j.get("usage") or usage
+    c.close()
+    if r.status != 200:
+        raise RuntimeError(r.status)
+    return {"ttft_s": first, "wall_s": time.time() - t0, "timings": tim, "usage": usage}
+
+
 def row(r):
     t = r["timings"]
     s = t.get("speculation") or {}
@@ -82,6 +108,7 @@ def main():
     ap.add_argument("--part", default="eval", choices=["eval", "ttft", "depth"])
     ap.add_argument("--depths", default="2048,4096,8192,16384,30000")
     ap.add_argument("--engine", help="engine binary (default: the config's)")
+    ap.add_argument("--chat", action="store_true", help="eval part: chat completions with reasoning_effort 0.0 instead of the seval prompt")
     ap.add_argument("--tasks", default="summary", help="depth part: summary (copies from the document: drafts work) and/or poem "
                     "(unrelated prose: drafts mostly fail)")
     ap.add_argument("--samples", default="greedy", help="depth part: greedy, t1 (temperature 1, top-k 0, seeds 1-3), hot (temperature 1.6)")
@@ -116,8 +143,13 @@ def main():
                     for mode in ("off", "auto"):
                         rows = []
                         for kw in kws:
-                            r = stream(dict(kw, messages=[{"role": "user", "content": q}], max_tokens=256, reasoning_effort=0.0,
-                                            speculation=mode, cache_prompt=False))
+                            if a.chat:
+                                r = stream(dict(kw, messages=[{"role": "user", "content": q}], max_tokens=256, reasoning_effort=0.0,
+                                                speculation=mode, cache_prompt=False))
+                            else:  # fe::chat_turn(q, true, "", "0.0"), as seval
+                                raw = ("<|message_system|><|content_text|>Thinking effort level: 0.0<|end_message|><|message_user|><|content_text|>"
+                                       + q + "<|end_message|><|message_model|>")
+                                r = stream_completion(dict(kw, prompt=raw, max_tokens=256, speculation=mode, cache_prompt=False))
                             rows.append(row(r))
                         key = "%s %s %s" % (pid, sname, mode)
                         res[key] = {"mean_tok_s": round(statistics.mean(x["tok_s"] for x in rows), 2), "runs": rows}

@@ -585,6 +585,9 @@ struct SpecCfg {
     float min_p = 0.f;                          // on the top-p prefix: keep p >= min_p * p_max (forces the truncated list)
     float presence = 0.f, frequency = 0.f;      // OpenAI presence / frequency penalties over the emitted tokens
     std::vector<std::pair<int, float>> bias;    // OpenAI logit_bias (token, added logit), at most Spec::MAX_BIAS
+    int plain_first = 0;                        // the first N tokens fed by plain steps: a chat reply starts with a
+                                                // control marker, so its first visible token is the second one, which a
+                                                // plain step delivers 27 ms after the first instead of a round's ~50 ms
     int align = 0;                              // > 0: no verify round crosses a multiple of `align` positions, so a
                                                 // round ends exactly on it (the server's decode checkpoints land on the
                                                 // same positions as with plain decode)
@@ -1023,7 +1026,7 @@ struct Spec {
             bool drafted = false;
             double t_draft = 0;
             const int kmax = std::min({c.k, ds::KMAX, c.align > 0 ? (pos / c.align + 1) * c.align - pos - 1 : ds::KMAX});
-            const bool want = more && kmax > 0 && (c.mode == SPEC_FIXED || (c.mode == SPEC_AUTO && plain_left == 0));
+            const bool want = more && kmax > 0 && emitted > c.plain_first && (c.mode == SPEC_FIXED || (c.mode == SPEC_AUTO && plain_left == 0));
             if (want && pos + ds::B + 1 < dr.cap && pos + vr::RMAX + 1 < e.max_ctx) {
                 const auto t0 = clk::now();
                 if (inj_upto < pos) { dr.inject(inj_upto, pos - inj_upto); inj_upto = pos; }

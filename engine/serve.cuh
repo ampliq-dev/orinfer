@@ -569,6 +569,7 @@ struct Server {
         const unsigned long long seed = r.get("seed").type == Value::NUM ? (unsigned long long) r.num("seed", 0) : std::random_device{}();
         c.seed = seed;
         c.align = snap_every;  // decode checkpoints land on multiples of snap_every in both modes (like-for-like reuse)
+        c.plain_first = 1;     // the first visible token of a chat reply (after its marker) as fast as with plain decoding
         const std::string logits_out = r.str("logits_out");
         const int logits_n = (int) r.num("logits_n", 1);
         std::string spec_fallback;

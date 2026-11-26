@@ -385,7 +385,7 @@ struct Engine {
         static bool attr = false;  // per instantiation: > 48 KiB dynamic shared memory
         if (!attr) {
             CK(cudaFuncSetAttribute(pf::k_gemm<FMT, K, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::gemm_smem(16)));
-            CK(cudaFuncSetAttribute(pf::k_gemm<FMT, K, 32>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::gemm_smem(32)));
+            CK(cudaFuncSetAttribute(pf::k_gemm32<FMT, K>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::gemm_smem(32)));
             CK(cudaFuncSetAttribute(pf::k_gemm<FMT, K, 64>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::gemm_smem(64)));
             CK(cudaFuncSetAttribute(pf::k_gemm<FMT, K, 128>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pf::gemm_smem(128)));
             attr = true;
@@ -453,7 +453,7 @@ struct Engine {
         dim3 grid(gx, (g.M + pf::BM - 1) / pf::BM);
         if (gemm_fd<FMT, K>(g, grid, bn)) return;
         if (bn == 16) pf::k_gemm<FMT, K, 16><<<grid, pf::GT_, pf::gemm_smem(16), ls()>>>(g);
-        else if (bn == 32) pf::k_gemm<FMT, K, 32><<<grid, pf::GT_, pf::gemm_smem(32), ls()>>>(g);
+        else if (bn == 32) pf::k_gemm32<FMT, K><<<grid, pf::GT_, pf::gemm_smem(32), ls()>>>(g);
         else if (bn == 128) pf::k_gemm<FMT, K, 128><<<grid, pf::GT_, pf::gemm_smem(128), ls()>>>(g);
         else pf::k_gemm<FMT, K, 64><<<grid, pf::GT_, pf::gemm_smem(64), ls()>>>(g);
     }
@@ -1233,12 +1233,25 @@ int main(int argc, char** argv) {
             const auto tt = read_i32(tf);
             for (size_t i = 0; i < toks.size(); ++i) toks[i] = tt[i % tt.size()];
         }
+        // --seq F --emb F: a mixed prompt (vision: ids < 0 are rows of the embeddings file) as the timed part;
+        // --pp must equal its length
+        std::vector<float> emb;
+        if (const char* sf = arg(argc, argv, "--seq")) {
+            const auto sq = read_i32(sf);
+            if ((int) sq.size() != pp) { fprintf(stderr, "--pp must be the --seq length (%zu)\n", sq.size()); return 1; }
+            std::copy(sq.begin(), sq.end(), toks.begin() + depth);
+            FILE* f = fopen(arg(argc, argv, "--emb"), "rb");
+            if (!f) { fprintf(stderr, "--seq needs --emb\n"); return 1; }
+            fseek(f, 0, SEEK_END); emb.resize(ftell(f) / 4); fseek(f, 0, SEEK_SET);
+            if (fread(emb.data(), 4, emb.size(), f) != emb.size()) return 1;
+            fclose(f);
+        }
         for (int rep = 0; rep <= reps; ++rep) {
             eng.reset();
             if (depth > 0) eng.prefill(toks.data(), depth, 0, chunk, nullptr);
             lock(LOCK_EX);
             auto t0 = std::chrono::steady_clock::now();
-            eng.prefill(toks.data() + depth, pp, depth, chunk, nullptr);
+            eng.prefill(toks.data() + depth, pp, depth, chunk, nullptr, emb.empty() ? nullptr : emb.data());
             auto t1 = std::chrono::steady_clock::now();
             lock(LOCK_SH);
             const double sec = std::chrono::duration<double>(t1 - t0).count();

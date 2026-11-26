@@ -209,19 +209,174 @@ Findings [M unless marked]:
 4. Parallel `k_pf_group`; register-tiled router.
 5. Then re-profile: GEMM efficiency at large T (pipeline depth, cp.async), attention at large T, chunk-size policy.
 
-## Changes so far (each bit-identical to `main` on `tools/pf_bitcmp.sh`: S1 forced logits and S2 700 tokens in chunks of 300)
+## Result (final binary, exclusive lock, MAXN; `tools/pp_final.sh`, logs `/data/orinfer-prefill-ref/final_*.log`) [M]
 
-| Step | pp39 | pp256 | pp1024 | pp2048 | (UD, random ids, tok/s [M]) |
-|---|---|---|---|---|---|
-| main 1bfd432 | 176 | 575 | 860 | 915 | |
-| 1. conversion-free f16 dequant (8542f74) | 216 | 681 | 972 | 1029 | +23 / +18 / +13 / +12 % |
+tok/s, one chunk of N tokens (256 @ 8192: 256 tokens after an 8,192-token context). `main` = `build_base/orinfer`
+(main 1bfd432) measured in the same session; random ids as in the earlier tables, text = `text.i32` from its start.
 
-Step 1: Q8_0 codes → f16 via `prmt` into `0x64xx` (= 1024 + byte), `HSUB2`, `HMUL2` by the block scale; NVFP4 via a
-`prmt` table of the f16 high bytes of the doubled E2M1 values plus a sign-replicating `prmt`; Q5_0 5th bits spread
-with one integer multiply; IQ4_NL through its int8 table then as Q8_0. Scale × code is exact in f32 and rounded once
-either way, so the tiles are bit-identical (checked on both files). Q4_K already compiled to the fast `I2FP`; the
-small formats (Q5_K, Q6_K, IQ4_XS, BF16) keep the generic path.
+| Test | UD main | UD prefill | | AD main | AD prefill | |
+|---|---|---|---|---|---|---|
+| pp39 random | 178 | **266** | +49 % | 186 | **218** | +17 % |
+| pp256 random | 580 | **685** | +18 % | 603 | **628** | +4 % |
+| pp1024 random | 863 | **1001** | +16 % | 893 | **960** | +7 % |
+| pp2048 random | 921 | **1060** | +15 % | 952 | **1024** | +8 % |
+| pp256 @ 8192 random | 571 | **657** | +15 % | 593 | **608** | +3 % |
+| pp39 text | 158 | **248** | +57 % | 166 | **203** | +22 % |
+| pp256 text | 490 | **613** | +25 % | 512 | **557** | +9 % |
+| pp1024 text | 820 | **954** | +16 % | 850 | **913** | +7 % |
+| pp2048 text | 899 | **1039** | +16 % | 930 | **1000** | +8 % |
+| pp256 @ 8192 text | 451 | **564** | +25 % | 470 | **517** | +10 % |
 
+AD gains less at 256 tokens because its gate_up is Q4_K, whose 32-token tile is the slowest of the formats
+(128 registers). Time to first token for a 39-token turn: 247 → 157 ms (text, UD); a 2,048-token paste 2.28 → 1.97 s. Decode unchanged [M, `bench_all.sh dec`]: UD 37.76 tok/s (34.36 @ 8192), AD 36.52 (33.34 @ 8192).
+
+### Budget after (UD, nsys, ms per chunk, random / text; `prof/s4_ud_*`)
+
+| Class | T=39 | T=256 | T=1024 | T=2048 |
+|---|---|---|---|---|
+| **wall** | 150 / 160 | 379 / 423 | 1055 / 1107 | 1983 / 2028 |
+| experts gate_up + down | 105 / 116 | 260 / 304 | 585 / 638 | 1021 / 1063 |
+| experts, effective | 97 / 104 GB/s | 55 / 69 GB/s | 10.7 / 9.8 TFLOP/s | 12.3 / 11.8 TFLOP/s |
+| dense attn-in (segments overlap on side streams) | 26* | 41 | 140 | 272 (14 TFLOP/s) |
+| o-proj | 6.2 | 12.2 | 45 | 89 |
+| controller GEMMs | 8.1 | 13.8 | 25 | 54 |
+| attention | 2.1 | 10.3 | 62 | 163 |
+| glue | 10.5 | 50.6 | 195 | 381 |
+| head (1 row) | 2.1 | 2.1 | 2.1 | 2.1 |
+
+\* kernel time summed; with the side streams the attention-input segments run concurrently (busy 171 ms > wall 160 ms
+at T=39).
+
+### What each change bought [M]
+
+1. **Conversion-free f16 tile dequant** (8542f74): +23 / +18 / +13 / +12 % at 39 / 256 / 1024 / 2048 (random).
+   Bit-identical tiles (above).
+2. **Token tile as a template (16 / 32 / 64 / 128) with a per-length policy** (38f489b, policy 3ff5d0d; sweeps
+   `sweep_bnx.log`, `sweep_mid.log`, `sweep_pol.log`). The expert job size follows the tile. At 39 tokens the
+   16-token tile takes the expert GEMMs from 104 + 50 ms to 80 + 38 ms (text); at ≥ 320 tokens 64 stays best (a
+   smaller tile splits an expert's tokens into more jobs, and each job re-reads and re-dequantizes the expert).
+   Policy: dense GEMMs 16 below 64 tokens else 64; experts 16 up to 160 tokens, 32 up to 320, else 64.
+3. **Parallel `k_pf_group`** (1,024 threads, `__match_any_sync` ranks, per-expert scan; same perm/jobs as before):
+   0.95 → 0.07 ms per visit at T=2048 (46 → 3.5 ms per chunk), 108 → 28 µs at 256.
+4. **Router as two kernels** (8 tokens × 16 experts register tiles + top-k; same per-dot arithmetic): 4.9 → 1.7,
+   10.4 → 7.6, 71 → 66 ms per chunk at 39 / 256 / 2048.
+5. **Concurrent small GEMMs** (attention-input segments of other formats and the 3 controllers' GEMMs on side streams,
+   joined by events, captured as graph branches; launch order and arithmetic unchanged). A/B with `ORINFER_PF_NOCONC=1` (`sweep_ab.log`):
+   pp39 153.8 → 146.7 ms random, 164.3 → 157.2 text (−4.5 %); pp256 −1.7 %; pp2048 unchanged. A/B of the router
+   (`ORINFER_PF_ROUTER1=1`): −2 % at 39, −0.7 % at 256, −0.2 % at 2048.
+6. **Fragment-direct GEMM `k_gemm_fd`** (e1c397b) for Q8_0 / NVFP4 / IQ4_NL / Q5_0 / Q4_K: raw weight bytes
+   global → shared by coalesced `cp.async` into a 4-stage ring, each warp dequantizes its mma A fragments from the
+   raw bytes into registers (no f16 A tile, no `ldmatrix` of A), 16-token tiles skip inactive columns. It halves the
+   L1/shared-memory traffic that limited `k_gemm` (ncu: l1tex 83 % → 32 %), but it is then issue-bound on the
+   dequant itself (≈ 4.3 instructions per weight, 51 % issue utilization). Used only for 16-token tiles, where it
+   wins by 3–6 %: `ORINFER_PF_FD=0` costs 148.5 vs 146.7 ms random and
+   160.6 vs 157.2 ms text at pp39 (−1.2 / −2.1 %), nothing at ≥ 256 where it is not used.
+7. **Graph cache** (3ff5d0d): measured per miss capture 2.1 ms + instantiate 6.3 ms. A miss for a chunk length whose
+   class (same token tiles, same kernel sequence) already holds 8 graphs, or with the cache full, updates the class's
+   oldest executable graph in place (`cudaGraphExecUpdate`, 1.6 ms) instead of instantiating: a never-seen length
+   now costs ≈ 3.7 ms instead of ≈ 8.4 ms once its class is warm (24 distinct lengths: 218 → 182 ms of host time,
+   `bench --pp` lists print the split). Updated graphs are bit-identical to fresh ones and to eager runs (checked:
+   659 tokens as 330 + 329 with a 1-graph cache).
+8. `alloc_prefill` now waits for `dalloc`'s memsets (they run on the legacy stream, the chunk kernels on the
+   non-blocking `st`). A kernel launched right after a `dalloc` raced with its zeroing (found when a precomputed
+   table came out zero); the existing buffers were not observed to be affected, the sync is one-time.
+
+9. **Register allocation of `k_gemm`** (last commit): launch-bound hints change it a lot. With
+   `__launch_bounds__(256, 1)` on every tile the Q4_K 64-token tile took 163 registers (1 block/SM) and AD lost 4–5 %
+   at 1024–2048; with no hint the 32-token tiles ran 10 % slower at pp256. The 32-token tile now has its own entry
+   point (`k_gemm32`, min-blocks 1), the others none. Same code, bit-identical.
+
+### Tried, did not help [M]
+
+- 128-token tiles in `k_gemm`: 172 registers → 1 block/SM; with `__launch_bounds__(256, 2)` still 845 vs 1060 tok/s
+  at pp2048 (random). The default 64 stays.
+- `k_gemm_fd` with 32/64-token tiles (also with 2 or 3 stages to fit 2 blocks/SM): 962 vs 1060 at pp2048, 677 vs
+  708 at pp256.
+- 16-token expert jobs beyond ~160 tokens (more jobs per expert: 497 vs 376 ms at pp256 random).
+- Precomputed f16 hi/lo split of the relative-bias table for the attention (removes 4,096 conversions per key tile
+  per block): 2,010 vs 2,012 ms at pp2048 text, reverted. The attention is bound by its synchronous K/V tile loads
+  (ncu: long-scoreboard stalls dominate, 2 blocks × 4 warps per SM, issue 29 %).
+
+### Floors and what is left (inferred from the measurements above unless marked)
+
+- **Short chunks (≤ 256):** the expert GEMMs reach 97–104 GB/s at 39 tokens and 55–69 GB/s at 256 against a
+  177 GB/s DRAM ceiling. The memory floor is 78 ms (text) / 68 ms (random) at 39 and 130 ms at 256 (text), against
+  160 / 423 ms. What stands between is the dequant instruction stream [M: ncu, 4.3 instructions per weight, issue
+  ~50 %] and, at 256, that an expert's ~21 tokens per visit cost a 64-token tensor-core tile in `k_gemm`.
+  A ~1.5× step here would need a dequant at ≤ 2 instructions per weight (not possible with f16 operands and these
+  formats' scale layouts as far as I can see; int8 tensor cores would need quantized activations, which changes the
+  numerics) or a variable-width A-tile kernel.
+- **Long chunks (2048):** GEMMs are 1.38 s of 2.03 s at 11.8–14 TFLOP/s, ~30 % of the 42.5 TFLOP/s f16 peak [spec];
+  `k_gemm` is bound by L1/shared-memory wavefronts (ncu: l1tex 78 %). Glue 381 ms is mostly DRAM traffic of f32
+  [T][2304] intermediates (k_pf_ctrl and k_pf_combine at their DRAM time). Attention 163 ms (8 %).
+- Remaining items each < ~4 %: router at 2048 (66 ms), attention pipelining (est. −50 ms at 2048), controller GEMMs.
+
+### Chunk-size policy [M]
+
+Per-chunk time on text (ms; `sweep_pol.log`): 16 → 102, 39 → 157, 128 → 291, 256 → 420, 384 → 545, 512 → 652,
+1024 → 1101, 2048 → 2018. Per token it falls monotonically to 0.99 ms at 2048, and the increment per extra token is
+0.88–0.90 ms from 512 up. So for long prompts 2048-token chunks plus the remainder are optimal or equal: 2048 + 16
+costs 2018 + 102 ms against 2 × ~1108 for an even split; 3072 costs 3119 either way. No change to the splitting
+(engine `prefill()` and `serve.cuh` keep `min(rest, PF_TMAX)`). Chunks larger than 2048 were not tried (PF_TMAX also
+sizes the decode SWA ring; est. ≤ 3–5 % from the per-token slope).
+Distinct lengths: handled by the graph-cache change (item 7). Nothing in the server changes.
+
+### Image rows
+
+Image rows go through the same chunk kernels; only `k_pf_glue_a` differs (it loads the embedding row instead of the
+Q8_0 token row and its norm). Measured with `bench --pp N --seq seq.i32 --emb emb.f32` on the vision cases' llama.cpp
+embeddings against text of the same length, same chunking (`tools/pf_img_bench.sh ud`, `img_bench.log`) [M]:
+
+| Prompt | positions (image rows) | image | text |
+|---|---|---|---|
+| two images | 343 (316) | 503.8 ms | 499.6 ms |
+| terminal screenshot | 406 (375) | 557.4 ms | 549.9 ms |
+| Earth photo | 4,057 (4,032), chunks 2048 + 2009 | 3,974 ms | 3,981 ms |
+
+Within 1.5 %: image chunks behave like text chunks (their expert spread is evidently similar to text's, not to random
+ids'). No separate policy needed.
+
+### Correctness [M]
+
+Every change was checked bit-identical to `main` with `tools/pf_bitcmp.sh` (S1 forced logits through one chunk and
+S2's first 700 tokens in chunks of 300; UD after every step, AD after the dequant and the fragment-direct steps).
+Final binary (`tools/pf_check.sh`, `tools/check.sh` with `O=/data/orinfer-prefill-ref/check/dec_*`):
+
+| Check | UD | AD | (main / earlier STATUS) |
+|---|---|---|---|
+| S1 forced, chunk path, per visit vs FP64 | **8.462e-04** | **5.530e-04** | UD 8.5e-4 (bar: not worse) |
+| S1 forced, chunk path, per visit vs llama.cpp | 1.339e-02 | 2.123e-02 | |
+| S1 forced chunk logits vs llama.cpp | KLD 4.06e-4, top-1 13/13 | KLD 4.65e-4, top-1 13/13 | |
+| S2 1,100 tokens, chunks of 512 | KLD 1.500e-3, top-1 99.18 %, NLL +0.237 %, greedy 8/8 | KLD 1.251e-3, top-1 99.00 %, NLL +0.155 %, greedy 8/8 | identical to STATUS |
+| S5 3,000 tokens, chunks of 512 | KLD 1.613e-3, NLL −0.180 %, **top-1 98.57 %** | KLD 1.491e-3, NLL +0.119 %, **top-1 98.47 %** | identical (AD: the known miss, unchanged) |
+| `tools/check.sh` (decode path) | S1 1.966e-2 / 2.513e-2 FP64; S2 KLD 1.845e-3, top-1 98.73 %, 8/8 | S1 2.029e-2 / 1.282e-2; S2 KLD 1.732e-3, top-1 99.09 %, 8/8 | identical |
+| Vision hook (5 cases, llama.cpp's embeddings, prefill 2048) | logits bit-identical to main in all 5 | bit-identical in all 5 | greedy vs llama.cpp as on main (UD 64/38/64/64/29, AD 64/64/64/64/24) |
+| Decode `bench_all.sh dec` | 37.76 tok/s, 34.36 @ 8192 | 36.52, 33.34 @ 8192 | 37.7 / 36.4 |
+
+The accumulation order is unchanged everywhere (same mma sequence per output, same f32 sums), so no before/after of
+numerics is needed beyond the bit-identity. The final checks above ran on the binary one commit before the last (item 9); that change only alters register
+allocation and was re-checked bit-identical on both files with `pf_bitcmp.sh`. The budget-after table is from the
+same earlier binary (its pp256 is 1.5 % slower than the final table).
+
+### Not checked
+
+- The server (`serve/`) and its tests were not run on this branch; the server path calls the same `prefill()`.
+- AD-file budget (nsys) after the changes; only its timings and correctness.
+- `ORINFER_PF_EAGER` and few-row (≤ 8) paths are unchanged code; the few-row path now uses the parallel group kernel
+  (same job list, checked only through S1's 13-token chunk, which is not a few-row call).
+
+### Files touched
+
+- `engine/prefill.cuh`: dequant helpers (`u8x4_h`, `s8x4_h`, `fp4x4_h`) and the Q8_0 / Q5_0 / NVFP4 / IQ4_NL stores;
+  `k_gemm` templated on the token tile (body `gemm_body`, entry points `k_gemm` / `k_gemm32`); `k_gemm_fd` (new) with `FD<>` traits; `Pre::rp`; `k_pf_router_p` +
+  `k_pf_topk` (new; `k_pf_router` kept for A/B); `k_pf_group` rewritten (takes the job size).
+- `engine/orinfer.cu` (chunk path only): `alloc_prefill` (`rp`, side streams, final sync), `gemm` / `gemm_fd` /
+  `bn_dense` / `bn_exp`, `run_chunk` graph cache, `enqueue_chunk` (side streams, router, group job size),
+  `count_experts` diagnostic, `bench --pp` comma lists and `--seq/--emb`. Decode and few-row code untouched.
+- New tools: `prof_pp.sh`, `pp_budget.py`, `pp_sweep.sh`, `pp_quick.sh`, `pp_final.sh`, `pf_bitcmp.sh`, `pf_check.sh`,
+  `pf_img_bench.sh`. Not touched: `serve.cuh`, `kernels.cuh`, `mv.cuh`, `model.*`, the decode and few-row kernels.
+- Switches: `ORINFER_PF_BN`, `ORINFER_PF_BNX` (tiles), `ORINFER_PF_FD` (0 off, 1 all tiles, 4 = 16 only, default),
+  `ORINFER_PF_NOCONC`, `ORINFER_PF_ROUTER1`, `ORINFER_PF_NOGUPD`, `ORINFER_PF_GCACHE`, `ORINFER_PF_STATS`.
 
 # Handover: branch `vision` (image input)
 

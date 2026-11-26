@@ -734,6 +734,8 @@ struct Server {
             .num("tokens_per_round", st.rounds ? (double) st.kept / st.rounds : 0.0).integer("plain_steps", st.plain)
             .integer("drafted", st.drafted).integer("accepted", st.accepted).num("accept_rate", st.drafted ? (double) st.accepted / st.drafted : 0.0)
             .integer("wasted_drafts", st.wasted_drafts).raw("drafts_per_round", widths).integer("capped_steps", st.capped)
+            .integer("lookup_rounds", st.rounds_l).integer("lookup_round_tokens", st.kept_l).integer("lookup_drafted", st.drafted_l)
+            .integer("lookup_accepted", st.accepted_l)
             .num("draft_ms", st.ms_draft).num("verify_ms", st.ms_verify).num("plain_ms", st.ms_plain).done();
         {
             std::lock_guard<std::mutex> g(mu);
@@ -891,6 +893,7 @@ int serve_main(int argc, char** argv) {
     spec.scale_unknown = false;  // decisions never depend on startup timing (seeded requests stay reproducible)
     if (atoi(arg(argc, argv, "--spec-calibrate", "1"))) spec.calibrate();
     Server srv(eng, spec, ctx, nbig, snap);
+    spec.ext_hist = &srv.kv;  // lookup drafting reads the live token sequence (image rows are negative: never matched)
     srv.drafter_path = dpath;
     srv.spec_default = std::string(arg(argc, argv, "--spec", "auto")) == "off" ? SPEC_OFF : SPEC_AUTO;
     // vision: --mmproj F (default: mmproj-Inkling-2-Mini-Q8_0.gguf next to the model; "none" = off),

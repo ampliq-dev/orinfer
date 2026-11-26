@@ -5,8 +5,10 @@
 #include "kernels.cuh"
 #include "prefill.cuh"
 #include "spec_rows.cuh"
+#include "spec_rows_wide.cuh"
 #include "drafter.cuh"
 #include "spec_sample.cuh"
+#include "lookup.h"
 #include "frontend.h"
 #include "mm.h"
 #include "vision.h"
@@ -813,6 +815,7 @@ bool flag(int argc, char** argv, const char* k) {
 }
 
 #include "spec.cuh"
+#include "spec_log.cuh"   // slog: per-position drafter log for offline gate design
 
 }  // namespace
 
@@ -833,6 +836,7 @@ int main(int argc, char** argv) {
     if (mode == "stest") return stest_main(model, argc, argv);
     if (mode == "seval") return seval_main(model, argc, argv);
     if (mode == "scal") return scal_main(model, argc, argv);
+    if (mode == "slog") return slog_main(model, argc, argv);
     if (mode == "bench" && arg(argc, argv, "--vrows")) return vbench_main(model, argc, argv);
 
     if (mode == "encode") {  // [vision] image -> embeddings only (no language model load): timing and dumps

@@ -1,6 +1,8 @@
 // spec.cuh — speculative decoding, host side. Included by orinfer.cu inside its anonymous namespace, after
 // struct Engine (uses Engine, Visit, with_fmt, the format masks). Kernels: spec_rows.cuh (verify), drafter.cuh.
+// Draft sources: the DSpark drafter (drafter.cuh, Drafter below) and lookup drafting from the context (lookup.h).
 #pragma once
+#include "lookup.h"   // (orinfer.cu includes it first, at global scope)
 
 // ================================================================================================ verify rows
 // fn(integral_constant<int, NR>) with NR >= R rows compiled in (2, 4 or 8)
@@ -21,6 +23,11 @@ struct Verify {
     int vr_gu_minb = getenv("ORINFER_VR_GU_MINB") ? atoi(getenv("ORINFER_VR_GU_MINB")) : 1;
     bool vr_attn_m = getenv("ORINFER_VR_ATTN_M") != nullptr;  // all rows in one block per (kv head, split)
     int vr_gu_nw = getenv("ORINFER_VR_GU_NW") ? atoi(getenv("ORINFER_VR_GU_NW")) : 4;  // 4 / 8: small-block gate_up; 16: the decode block shape
+    // calls of at least this many rows use the expert kernels that loop over each expert's rows PR at a time
+    // (spec_rows_wide.cuh) instead of NR-wide register tiles; ORINFER_VR_LOOP_PR = 2 or 4
+    int vr_loop = getenv("ORINFER_VR_LOOP") ? atoi(getenv("ORINFER_VR_LOOP")) : 5;
+    int vr_loop_pr = getenv("ORINFER_VR_LOOP_PR") ? atoi(getenv("ORINFER_VR_LOOP_PR")) : 2;
+    bool vr_sm = getenv("ORINFER_VR_SM") ? atoi(getenv("ORINFER_VR_SM")) != 0 : true;   // the shared-memory variants
 
     explicit Verify(Engine& eng, float* feat = nullptr) : e(eng) {
         size_t off = 0;
@@ -166,7 +173,16 @@ struct Verify {
             vr::k_vr_router<<<ROUTER_BLOCKS, 192, 0, st>>>(L.router, L.exp_b, V);
             with_fmt<E, M_GU>(L.gu, [&](auto f, auto) {
                 const dim3 g(2 * FF / 4 / GU_NW, R * TOPK);
-                if (vr_gu_nw == 4) {
+                using F = decltype(f);
+                if (R >= vr_loop && vr_sm && vr::sm_bytes_gu<F>() <= 48 * 1024) {   // (formats with larger chunk records: the loop kernel)
+                    if (vr_loop_pr == 4) vr::k_vr_gu_sm<F, 4><<<dim3(2 * FF / 16, R * TOPK), 128, vr::sm_bytes_gu<F>(), st>>>(f, s.actX, V.gub, rs, V.uexp, V.ucnt, V.upair, V.nu, L.gu.es);
+                    else vr::k_vr_gu_sm<F, 2><<<dim3(2 * FF / 16, R * TOPK), 128, vr::sm_bytes_gu<F>(), st>>>(f, s.actX, V.gub, rs, V.uexp, V.ucnt, V.upair, V.nu, L.gu.es);
+                    vr::k_vr_q8act<<<dim3(FF / 32, R * TOPK), 32, 0, st>>>(V.gub, s.actD, rs);
+                } else if (R >= vr_loop) {
+                    if (vr_loop_pr == 4) vr::k_vr_gu_loop<decltype(f), 4, 4><<<dim3(2 * FF / 4 / 4, R * TOPK), 128, 0, st>>>(f, s.actX, V.gub, rs, V.uexp, V.ucnt, V.upair, V.nu, L.gu.es);
+                    else vr::k_vr_gu_loop<decltype(f), 4, 2><<<dim3(2 * FF / 4 / 4, R * TOPK), 128, 0, st>>>(f, s.actX, V.gub, rs, V.uexp, V.ucnt, V.upair, V.nu, L.gu.es);
+                    vr::k_vr_q8act<<<dim3(FF / 32, R * TOPK), 32, 0, st>>>(V.gub, s.actD, rs);
+                } else if (vr_gu_nw == 4) {
                     vr::k_vr_gu2<decltype(f), 4, NR><<<dim3(2 * FF / 4 / 4, R * TOPK), 128, 0, st>>>(f, s.actX, V.gub, rs, V.uexp, V.ucnt, V.upair, V.nu, L.gu.es);
                     vr::k_vr_q8act<<<dim3(FF / 32, R * TOPK), 32, 0, st>>>(V.gub, s.actD, rs);
                 } else if (vr_gu_nw == 8) {
@@ -176,7 +192,13 @@ struct Verify {
                 else vr::k_vr_gu<decltype(f), 1, NR><<<g, GU_NW * 32, 0, st>>>(f, s.actX, s.actD, rs, V.uexp, V.ucnt, V.upair, V.nu, L.gu.es);
             });
             with_fmt<FF, M_DN>(L.dn, [&](auto f, auto) {
-                vr::k_vr_dn<decltype(f), 4, NR><<<dim3(E / 8 / 4, R * TOPK), 128, 0, st>>>(f, s.actD, s.dn, rs, V.uexp, V.ucnt, V.upair, V.nu, L.dn.es);
+                using F = decltype(f);
+                constexpr bool smok = vr::sm_bytes_dn<F>() <= 48 * 1024;
+                if (smok && R >= vr_loop && vr_sm && vr_loop_pr == 4) vr::k_vr_dn_sm<F, 4><<<dim3(E / 32, R * TOPK), 128, vr::sm_bytes_dn<F>(), st>>>(f, s.actD, s.dn, rs, V.uexp, V.ucnt, V.upair, V.nu, L.dn.es);
+                else if (smok && R >= vr_loop && vr_sm) vr::k_vr_dn_sm<F, 2><<<dim3(E / 32, R * TOPK), 128, vr::sm_bytes_dn<F>(), st>>>(f, s.actD, s.dn, rs, V.uexp, V.ucnt, V.upair, V.nu, L.dn.es);
+                else if (R >= vr_loop && vr_loop_pr == 4) vr::k_vr_dn_loop<decltype(f), 4, 4><<<dim3(E / 8 / 4, R * TOPK), 128, 0, st>>>(f, s.actD, s.dn, rs, V.uexp, V.ucnt, V.upair, V.nu, L.dn.es);
+                else if (R >= vr_loop) vr::k_vr_dn_loop<decltype(f), 4, 2><<<dim3(E / 8 / 4, R * TOPK), 128, 0, st>>>(f, s.actD, s.dn, rs, V.uexp, V.ucnt, V.upair, V.nu, L.dn.es);
+                else vr::k_vr_dn<decltype(f), 4, NR><<<dim3(E / 8 / 4, R * TOPK), 128, 0, st>>>(f, s.actD, s.dn, rs, V.uexp, V.ucnt, V.upair, V.nu, L.dn.es);
             });
         }
         if (part == 0) { CK(cudaGetLastError()); return; }
@@ -574,6 +596,8 @@ struct Drafter {
 // cfg.mode: SPEC_OFF = plain decode steps; SPEC_FIXED = cfg.k drafts verified every round; SPEC_AUTO = gate.
 // Greedy output is identical to plain greedy decode in every mode (verify rows = decode arithmetic).
 enum { SPEC_OFF = 0, SPEC_FIXED = 1, SPEC_AUTO = 2 };
+// draft sources (SpecCfg::src): the DSpark drafter, lookup drafting from the context, or both (the gate picks per round)
+enum { SRC_DSPARK = 1, SRC_LOOKUP = 2, SRC_BOTH = 3 };
 // return values of generate()'s emit callback
 enum { EMIT_STOP_UNFED = -1,   // stop; this token is not fed to the model (an end-of-generation token, a cancel)
        EMIT_STOP = 0,          // stop after this token; it is fed (the state includes it)
@@ -581,6 +605,8 @@ enum { EMIT_STOP_UNFED = -1,   // stop; this token is not fed to the model (an e
 struct SpecCfg {
     int mode = SPEC_AUTO;
     int k = 3;                 // fixed: drafts per round; auto: the most drafts the gate may verify (and the drafter computes)
+    int src = SRC_BOTH;        // draft sources (SPEC_AUTO); SPEC_FIXED with SRC_LOOKUP = k lookup drafts every round (stest)
+    int k_lookup = 7;          // the most lookup drafts per round (verify rows k_lookup + 1 <= vr::RMAX)
     float temp = 0.f; int top_k = 0; float top_p = 1.f;
     float min_p = 0.f;                          // on the top-p prefix: keep p >= min_p * p_max (forces the truncated list)
     float presence = 0.f, frequency = 0.f;      // OpenAI presence / frequency penalties over the emitted tokens
@@ -615,6 +641,7 @@ struct CostModel {
     }
 };
 #include "spec_calib.h"
+#include "spec_lookup_calib.h"
 static const CostModel kCostTables[] = {
 #include "spec_costs.h"
 };
@@ -624,6 +651,9 @@ struct SpecStats {
     long drafted = 0, accepted = 0, emitted = 0;
     long kept = 0;                                  // tokens committed by verify rounds (anchor + accepted drafts)
     int width[vr::RMAX + 1] = {};                   // verify calls per width
+    // the lookup rounds among them (rounds, drafted, accepted, kept count both sources; these the lookup share)
+    int rounds_l = 0; long drafted_l = 0, accepted_l = 0, kept_l = 0;
+    int width_l[vr::RMAX + 1] = {};
     double ms_draft = 0, ms_verify = 0, ms_plain = 0, ms_inject = 0, ms_total = 0;
     double ms_launch_v = 0, ms_launch_d = 0;        // host time inside the verify / draft graph launch calls
     uint64_t dhash = 1469598103934665603ull;         // FNV-1a over the gate's decisions (0 = plain step, R*16+a = round)
@@ -633,6 +663,9 @@ struct SpecStats {
                 rounds ? (double) (emitted - plain) / rounds : 0.0, plain, wasted_drafts);
         fprintf(f, "spec: drafted %ld accepted %ld (%.1f%%); widths:", drafted, accepted, drafted ? 100.0 * accepted / drafted : 0.0);
         for (int r = 2; r <= vr::RMAX; ++r) fprintf(f, " %d:%d", r, width[r]);
+        fprintf(f, "\nspec: lookup rounds %d (%.2f tokens/round), drafted %ld accepted %ld; widths:", rounds_l,
+                rounds_l ? (double) kept_l / rounds_l : 0.0, drafted_l, accepted_l);
+        for (int r = 2; r <= vr::RMAX; ++r) fprintf(f, " %d:%d", r, width_l[r]);
         fprintf(f, "\nspec: ms draft %.1f verify %.1f plain %.1f inject %.1f total %.1f\n", ms_draft, ms_verify, ms_plain, ms_inject, ms_total);
     }
 };
@@ -695,15 +728,76 @@ struct Spec {
         p.full = c.top_k == 0 && c.top_p >= 1.f && c.min_p <= 0.f; return p;
     }
     // sample rows 0..k (k drafts in dr.d_draft / dr.qid / dr.qp) of logits lg0 (row stride ld floats):
-    // out = {accepted, next token, capped} (pinned, 3 ints)
-    void sample_rows(const SpecCfg& c, const float* lg0, long ld, int k, int* out) {
+    // out = {accepted, next token, capped} (pinned, 3 ints). dd / qid / qp: another draft source's drafts and draft
+    // distributions (lookup: a point mass on each draft), default the drafter's
+    void sample_rows(const SpecCfg& c, const float* lg0, long ld, int k, int* out, const int* dd = nullptr, const int* qid = nullptr,
+                     const float* qp = nullptr) {
         const smp::SP sp = sparams(c);
         for (int i = 0; i <= k; ++i) h_u[i] = uni();
         CK(cudaMemcpyAsync(d_uacc, h_u, (k + 1) * 4, cudaMemcpyHostToDevice, e.st));
         smp::k_dist<<<k + 1, 1024, 0, e.st>>>(lg0, ld, sp, d_dist);
-        smp::AccP A{lg0, ld, sp, d_dist, k, dr.d_draft, dr.qid, dr.qp, d_uacc, d_acc};
+        smp::AccP A{lg0, ld, sp, d_dist, k, dd ? dd : dr.d_draft, qid ? qid : dr.qid, qp ? qp : dr.qp, d_uacc, d_acc};
         smp::k_accept<<<1, 1024, 0, e.st>>>(A);
         CK(cudaMemcpyAsync(out, d_acc, 12, cudaMemcpyDeviceToHost, e.st));
+    }
+
+    // ---- lookup drafting (lookup.h). The token history of the engine state: Spec::prefill / prefill_seq record their
+    // tokens, generate() its fed tokens; a server sets ext_hist to its own token list, synced at every generate().
+    lk::Lookup look;
+    const std::vector<int>* ext_hist = nullptr;
+    // acceptance by match-length bin, [greedy, sampled][M, A, D]: M = no DSpark draft this round; A / D = DSpark drafted
+    // and its draft agrees with the lookup draft up to this position / not (lookup.h)
+    enum { LT_M = 0, LT_A = 1, LT_D = 2 };
+    double lcal_n[2][3][lk::NBIN], lcal_a[2][3][lk::NBIN];
+    double lp(int t, int tb, int b) const { return lcal_a[t][tb][b] / lcal_n[t][tb][b]; }
+    int *d_ltok = nullptr, *d_lqid = nullptr; float* d_lqp = nullptr;   // lookup drafts, their point-mass q (sampling)
+    // a lookup round skips the DSpark draft when the first lookup token's acceptance (table M) is at least lk_tau;
+    // prior weight of the held-out calibration (pseudo-observations per bin)
+    double lk_tau = getenv("ORINFER_LOOKUP_TAU") ? atof(getenv("ORINFER_LOOKUP_TAU")) : 0.95;
+    double lk_w = getenv("ORINFER_LOOKUP_CALW") ? atof(getenv("ORINFER_LOOKUP_CALW")) : 32.0;
+    void lcal_prior() {
+        for (int t = 0; t < 2; ++t)
+            for (int tb = 0; tb < 3; ++tb)
+                for (int i = 0; i < lk::NBIN; ++i) {
+                    const double n = kLookupPrior[t][tb][i][0], a = kLookupPrior[t][tb][i][1];
+                    if (n >= 4 && lk_w > 0) { lcal_n[t][tb][i] = std::min(n, lk_w); lcal_a[t][tb][i] = lcal_n[t][tb][i] * a / n; }
+                    else { lcal_n[t][tb][i] = 4.0; lcal_a[t][tb][i] = 4.0 * kLookupPrior0[tb]; }
+                }
+    }
+    // expected tokens per ms of verifying k = 1..kl lookup drafts lt (match length m); the best k, or 0. nd > 0: the
+    // DSpark drafts d[0..nd) of this round give the agreement tables (A while they agree, else D; M beyond nd)
+    int pick_lookup(const SpecCfg& c, int pos, const int* lt, int m, int kl, const int* d, int nd, double& val) const {
+        const int t = c.temp > 0.f;
+        double ek = 1.0, run = 1.0; int best = 0; val = 0;
+        bool agree = true;
+        for (int k = 1; k <= kl; ++k) {
+            const int b = lk::bin_of(m + k - 1);
+            int tb = LT_M;
+            if (k <= nd) { agree = agree && d[k - 1] == lt[k - 1]; tb = agree ? LT_A : LT_D; }
+            run *= lp(t, tb, b);
+            ek += run;
+            const double v = ek / c_ver(k + 1, pos);
+            if (v > val) { val = v; best = k; }
+        }
+        return best;
+    }
+    // the lookup draft lt[0..nl) against the tokens that followed (nx[0..known)): calibration of the tables used
+    // (every round, also when the lookup draft was not verified: the committed tokens show whether it would have held)
+    void lookup_learn(int t, const int* lt, int nl, int m, const int* nx, int known, const int* d, int nd) {
+        bool agree = true;
+        for (int j = 0; j < std::min(nl, known); ++j) {
+            const bool ok = lt[j] == nx[j];
+            const int b = lk::bin_of(m + j);
+            lcal_n[t][LT_M][b] += 1; lcal_a[t][LT_M][b] += ok;
+            if (j < nd) { agree = agree && d[j] == lt[j]; const int tb = agree ? LT_A : LT_D; lcal_n[t][tb][b] += 1; lcal_a[t][tb][b] += ok; }
+            if (!ok) break;
+        }
+    }
+    // the history holds exactly positions [0, pos) (unknown positions = -1, never matched)
+    void look_at(int pos) {
+        if (ext_hist) look.sync(ext_hist->data(), std::min((int) ext_hist->size(), pos));
+        if (look.size() > pos) look.truncate(pos);
+        while (look.size() < pos) look.push(-1);
     }
 
     // per request: the gate starts from the same state every time (the confidence calibration from its prior,
@@ -767,7 +861,7 @@ struct Spec {
     // the engine's current token sequence (like full-attention KV rows, a row stays valid while the tokens before
     // it are unchanged), inj_upto <= the engine position.
     long ctx_holes = 0;   // positions a restore could not give drafter rows for (should stay 0, see serve.cuh)
-    void rewind(int p) { if (inj_upto > p) inj_upto = p; }
+    void rewind(int p) { if (inj_upto > p) inj_upto = p; if (look.size() > p) look.truncate(p); }
     // a prefill chunk [p0, p0 + T) went through Engine::prefill / prefill_seq (the chunk hook filled the ring rows)
     void fed_chunk(int p0, int T) {
         if (inj_upto < p0) { ctx_holes += p0 - inj_upto; inj_upto = p0; }   // proposals only: never wrong tokens
@@ -783,6 +877,7 @@ struct Spec {
     // chunk's features are injected before the next chunk overwrites the ring
     void prefill_seq(const mm::Seq& q, int pos0) {
         const int n = q.size();
+        look.put(pos0, q.toks.data(), n);
         for (int c0 = 0; c0 < n; c0 += e.pf_tmax) {
             const int T = std::min(e.pf_tmax, n - c0);
             e.prefill(q.toks.data() + c0, T, pos0 + c0, T, nullptr, q.rows() > 0 ? q.emb.data() : nullptr);
@@ -794,6 +889,7 @@ struct Spec {
     // updates of a request still move it; cal_w = 0 (ORINFER_GATE_CALW=0): acceptance = confidence, 4 observations
     double cal_w = getenv("ORINFER_GATE_CALW") ? atof(getenv("ORINFER_GATE_CALW")) : 32.0;
     void cal_prior() {
+        lcal_prior();
         for (int i = 0; i < NBIN; ++i) {
             cal_n[i] = cal_ns[i] = 4.0; cal_a[i] = cal_as[i] = 4.0 * (i + 0.5) / NBIN;
             for (int t = 0; t < 2 && cal_w > 0; ++t) {
@@ -821,6 +917,13 @@ struct Spec {
         d_biasv = dalloc<float>(VOCAB); d_bias_ids = dalloc<int>(MAX_BIAS); d_bias_vals = dalloc<float>(MAX_BIAS);
         d_cnt = dalloc<int>(VOCAB); d_list = dalloc<int>(VOCAB); d_nlist = dalloc<int>(1);
         CK(cudaMemset(d_biasv, 0, VOCAB * 4)); CK(cudaMemset(d_cnt, 0, VOCAB * 4)); CK(cudaMemset(d_nlist, 0, 4));
+        {   // lookup drafts: q of draft i = a point mass, qid[i][0] = the draft (set per round), qp[i][0] = 1
+            d_ltok = dalloc<int>(ds::KMAX); d_lqid = dalloc<int>(ds::KMAX * smp::QN); d_lqp = dalloc<float>(ds::KMAX * smp::QN);
+            std::vector<int> qi(ds::KMAX * smp::QN, -1); std::vector<float> qp(ds::KMAX * smp::QN, 0.f);
+            for (int i = 0; i < ds::KMAX; ++i) qp[i * smp::QN] = 1.f;
+            CK(cudaMemcpy(d_lqid, qi.data(), qi.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_lqp, qp.data(), qp.size() * 4, cudaMemcpyHostToDevice));
+        }
         // decode graph with the feature taps (the plain `graph` stays as it was)
         e.tok_hook = [this](int vi) {
             if (vi == NVISIT) vr::k_tap<<<1, 256, 0, e.st>>>(e.s.resnorm, feat, e.s.pos, 3);
@@ -946,6 +1049,7 @@ struct Spec {
 
     // prompt of n tokens at positions pos0.. (as Engine::prefill), features into the drafter context
     void prefill(const int* toks, int n, int pos0) {
+        look.put(pos0, toks, n);
         const int chunk = std::min(n, e.pf_tmax);
         pf::k_setpos<<<1, 1, 0, e.st>>>(e.s.pos, pos0);
         if (inj_upto > pos0) inj_upto = pos0;
@@ -980,13 +1084,15 @@ struct Spec {
 
     static int bin(float c) { return std::min(NBIN - 1, std::max(0, (int) (c * NBIN))); }
     // expected committed tokens per round for k drafts given the drafter's confidences
-    int pick_width(const SpecCfg& c, int pos, double& best_val, int kmax) {
+    // agr > 0: the lookup draft (match length lm) agrees with drafts 1..agr, whose acceptance is then lookup table A's
+    int pick_width(const SpecCfg& c, int pos, double& best_val, int kmax, int agr = 0, int lm = 0) {
         double ek = 1.0, run = 1.0;
         int best = 0; best_val = 1.0 / c_plain(pos);
         const double* cn = c.temp > 0.f ? cal_ns : cal_n; const double* ca = c.temp > 0.f ? cal_as : cal_a;
         for (int k = 1; k <= kmax; ++k) {
             const int b = bin(dr.conf(k - 1));
-            run *= ca[b] / cn[b];
+            if (k <= agr) run *= lp(c.temp > 0.f, LT_A, lk::bin_of(lm + k - 1));
+            else run *= ca[b] / cn[b];
             ek += run;
             const double v = ek / c_ver(k + 1, pos);
             if (v > best_val * (best == 0 ? g_margin : 1.0)) { best_val = v; best = k; }
@@ -1015,6 +1121,8 @@ struct Spec {
         dr.set_temp(samp ? c.temp : 0.f);
         float du[ds::KMAX];
         int logits_row = -1;   // >= 0: the state's logits are verify row logits_row (s.logits is stale)
+        look_at(pos);
+        const int tl = samp;   // lookup tables: greedy / sampled
         while (!stop && emitted < n_max) {
             // the pending token goes out first; it is fed below (plain step, or row 0 of a verify call)
             const int r0 = emit(tok);
@@ -1023,10 +1131,29 @@ struct Spec {
             const bool more = r0 == EMIT_CONT && emitted < n_max;
             count_add(&tok, 1);
             int k = 0;
-            bool drafted = false;
+            bool drafted = false, use_l = false;
             double t_draft = 0;
-            const int kmax = std::min({c.k, ds::KMAX, c.align > 0 ? (pos / c.align + 1) * c.align - pos - 1 : ds::KMAX});
-            const bool want = more && kmax > 0 && emitted > c.plain_first && (c.mode == SPEC_FIXED || (c.mode == SPEC_AUTO && plain_left == 0));
+            const int kalign = c.align > 0 ? (pos / c.align + 1) * c.align - pos - 1 : ds::KMAX;
+            const int kmax = std::min({c.k, ds::KMAX, kalign});
+            // lookup proposal (lookup.h, host only): verified without a DSpark draft when its first token is near
+            // certain (table M >= lk_tau), else compared with the DSpark draft below
+            int lt[ds::KMAX], nl = 0, lm = 0, nd = 0, agr = 0;
+            const bool lfixed = c.mode == SPEC_FIXED && c.src == SRC_LOOKUP;
+            const bool lon = more && emitted > c.plain_first && pos + vr::RMAX + 1 < e.max_ctx && (lfixed || (c.mode == SPEC_AUTO && (c.src & SRC_LOOKUP)));
+            if (lon) {
+                const int kml = std::min({lfixed ? c.k : c.k_lookup, ds::KMAX, vr::RMAX - 1, n_max - emitted, kalign});
+                if (kml > 0) nl = look.propose(tok, kml, lt, &lm);
+                if (lfixed) {  // fixed rounds (stest): padded with repeats of the last token (any proposal is valid)
+                    for (int j = nl; j < kml; ++j) lt[j] = j ? lt[j - 1] : tok;
+                    nl = kml; k = kml; use_l = k > 0;
+                } else if (nl > 0) {
+                    double vm;
+                    const int km = pick_lookup(c, pos, lt, lm, nl, nullptr, 0, vm);
+                    if (km > 0 && vm > 1.0 / c_plain(pos) && lp(tl, LT_M, lk::bin_of(lm)) >= lk_tau) { k = km; use_l = true; }
+                }
+            }
+            const bool want = !use_l && more && kmax > 0 && emitted > c.plain_first &&
+                              (c.mode == SPEC_FIXED ? c.src != SRC_LOOKUP : (c.mode == SPEC_AUTO && (c.src & SRC_DSPARK) && plain_left == 0));
             if (want && pos + ds::B + 1 < dr.cap && pos + vr::RMAX + 1 < e.max_ctx) {
                 const auto t0 = clk::now();
                 if (inj_upto < pos) { dr.inject(inj_upto, pos - inj_upto); inj_upto = pos; }
@@ -1040,8 +1167,15 @@ struct Spec {
                 S.ms_draft += t_draft;
                 cdraft = 0.8 * cdraft + 0.2 * t_draft;
                 drafted = true;
+                nd = kmax;
+                while (agr < std::min(nl, nd) && dr.drafts()[agr] == lt[agr]) ++agr;
                 double val;
-                k = c.mode == SPEC_FIXED ? kmax : pick_width(c, pos, val, kmax);
+                k = c.mode == SPEC_FIXED ? kmax : pick_width(c, pos, val, kmax, agr, lm);
+                if (c.mode == SPEC_AUTO && nl > 0) {  // the lookup draft with the agreement tables, if it is better
+                    double vl;
+                    const int kl = pick_lookup(c, pos, lt, lm, nl, dr.drafts(), nd, vl);
+                    if (kl > 0 && vl > val) { k = kl; use_l = true; }
+                }
                 if (k == 0) ++S.wasted_drafts;
             }
             if (k == 0) {  // plain decode step: feed tok; sample the next one unless this was the last
@@ -1070,6 +1204,8 @@ struct Spec {
                 const int fed_tok = tok;
                 ++pos;
                 logits_row = -1;
+                look.push(fed_tok);
+                if (nl > 0 && more) lookup_learn(tl, lt, nl, lm, h_io + 1, 1, dr.drafts(), nd);
                 if (on_fed) on_fed(pos - 1, &fed_tok, 1, 1);
                 if (!more) stop = true;
                 else {
@@ -1080,7 +1216,11 @@ struct Spec {
                 const int R = k + 1;
                 const auto t0 = clk::now();
                 h_io[0] = tok;
-                for (int j = 0; j < k; ++j) h_io[1 + j] = dr.drafts()[j];
+                for (int j = 0; j < k; ++j) h_io[1 + j] = use_l ? lt[j] : dr.drafts()[j];
+                if (use_l && samp) {  // point-mass draft distributions: qid[j][0] = the draft
+                    CK(cudaMemcpyAsync(d_ltok, h_io + 1, k * 4, cudaMemcpyHostToDevice, e.st));
+                    CK(cudaMemcpy2DAsync(d_lqid, smp::QN * 4, h_io + 1, 4, 4, k, cudaMemcpyHostToDevice, e.st));
+                }
                 CK(cudaMemcpyAsync(ver.d_tok, h_io, R * 4, cudaMemcpyHostToDevice, e.st));
                 const auto tl0 = clk::now();
                 ver.run(R);
@@ -1089,7 +1229,8 @@ struct Spec {
                 if (adj_on) { adjust(ver.logits(0), ver.V.rs / 4, R, h_io + 1, k); L = d_adj; ld = VOCAB_ROWS; }
                 int a = 0;
                 if (samp) {
-                    sample_rows(c, L, ld, k, h_io + 26);
+                    if (use_l) sample_rows(c, L, ld, k, h_io + 26, d_ltok, d_lqid, d_lqp);
+                    else sample_rows(c, L, ld, k, h_io + 26);
                     CK(cudaStreamSynchronize(e.st));
                     a = h_io[26];
                     S.capped += h_io[28];
@@ -1103,9 +1244,13 @@ struct Spec {
                     CK(cudaStreamSynchronize(e.st));
                     while (a < k && h_io[16 + a] == h_io[1 + a]) ++a;
                 }
-                // calibration: drafts 1..a accepted, draft a+1 rejected
-                double* cn = samp ? cal_ns : cal_n; double* ca = samp ? cal_as : cal_a;
-                for (int j = 0; j < std::min(k, a + 1); ++j) { const int b = bin(dr.conf(j)); cn[b] += 1; ca[b] += j < a ? 1 : 0; }
+                // calibration: drafts 1..a accepted, draft a+1 rejected (DSpark confidence bins beyond the lookup
+                // agreement; lookup tables from the tokens that followed: h_io[16..16+a] = what the target took)
+                if (!use_l) {
+                    double* cn = samp ? cal_ns : cal_n; double* ca = samp ? cal_as : cal_a;
+                    for (int j = agr; j < std::min(k, a + 1); ++j) { const int b = bin(dr.conf(j)); cn[b] += 1; ca[b] += j < a ? 1 : 0; }
+                }
+                if (nl > 0 && !lfixed) lookup_learn(tl, lt, nl, lm, h_io + 16, a + 1, dr.drafts(), nd);
                 // the accepted drafts go out in order; row 0 (the anchor) is fed in any case
                 int kept = 1;
                 for (int j = 1; j <= a && !stop; ++j) {
@@ -1119,6 +1264,7 @@ struct Spec {
                 }
                 if (emitted >= n_max) stop = true;
                 ver.commit(kept);
+                for (int j = 0; j < kept; ++j) look.push(h_io[j]);
                 const int ntok = h_io[16 + kept - 1];
                 pos += kept; tok = ntok;
                 logits_row = kept - 1;
@@ -1127,13 +1273,14 @@ struct Spec {
                 const double tv = ms(t0, clk::now());
                 S.ms_verify += tv; ++S.rounds; ++S.width[R]; S.drafted += k; S.accepted += a; S.kept += kept;
                 cv[R] = 0.8 * cv[R] + 0.2 * tv;
-                S.decide(R * 16 + a);
-                if (c.mode == SPEC_AUTO) {  // throughput of the round vs plain steps, from the cost model and the outcome
+                S.decide(R * 16 + a + (use_l ? 8 : 0));
+                if (use_l) { ++S.rounds_l; S.drafted_l += k; S.accepted_l += a; S.kept_l += kept; ++S.width_l[R]; }
+                if (c.mode == SPEC_AUTO && drafted) {  // throughput of the round vs plain steps, from the cost model and the outcome
                     const int p0 = pos - kept;
                     const double r = wallclock ? kept * cplain / (t_draft + tv) : kept * c_plain(p0) / (c_draft(p0) + c_ver(R, p0));
                     ratio_ema = g_decay * ratio_ema + (1 - g_decay) * r;
                 }
-                if (c.verbose) fprintf(stderr, "[R=%d a=%d %.1f+%.1f ms]", R, a, t_draft, tv);
+                if (c.verbose) fprintf(stderr, "[%s R=%d a=%d %.1f+%.1f ms]", use_l ? "L" : "D", R, a, t_draft, tv);
             }
             if (c.mode == SPEC_AUTO && drafted) {  // macro gate: stop drafting when rounds do not beat plain steps
                 waste_run = k == 0 ? waste_run + 1 : 0;
@@ -1278,6 +1425,9 @@ static void reset_gate_keep_pos(Spec& sp, int n) { sp.reset_gate(); sp.inj_upto 
 //   orinfer M stest -p PROMPT [--raw] [--temp 1 --top-k 0 --top-p 1] [--n1 200000] [--seeds 1000] [--m 6] [--k 3] [--qflat]
 // --raw: the prompt without chat format (a broad next-token distribution); --qflat: in (1) replace the drafter's q by
 // the uniform distribution over the 64 most likely tokens of p, so that rejections and residual draws dominate.
+// --src lookup: lookup drafts (a point mass on one token) instead of the drafter's: (1) draws with the draft fixed to
+// the --rank-th most likely token of p (default 2, accepted with probability p(d)), (2) speculative rounds of k lookup
+// drafts every round (lookup proposals, padded with repeats when the context has none), (3) the auto gate.
 int stest_main(const char* model, int argc, char** argv) {
     if (!fe::init(model)) { fprintf(stderr, "tokenizer load failed\n"); return 1; }
     SpecCfg c;
@@ -1295,6 +1445,8 @@ int stest_main(const char* model, int argc, char** argv) {
     eng.capture();
     Spec sp(eng, dpath, 4096, model);
     const bool raw = flag(argc, argv, "--raw"), qflat = flag(argc, argv, "--qflat");
+    const bool slk = std::string(arg(argc, argv, "--src", "dspark")) == "lookup";
+    const int lrank = atoi(arg(argc, argv, "--rank", "2"));
     auto toks = fe::tokenize(raw ? prompt : fe::chat_turn(prompt, true, "", "0.9"), true);
     const int n = (int) toks.size();
     sp.prefill(toks.data(), n, 0);
@@ -1339,16 +1491,29 @@ int stest_main(const char* model, int argc, char** argv) {
             CK(cudaMemcpy(sp.dr.qid, qid.data(), 64 * 4, cudaMemcpyHostToDevice));
             CK(cudaMemcpy(sp.dr.qp, qp.data(), 64 * 4, cudaMemcpyHostToDevice));
         }
+        int dlk = -1;
+        if (slk) {  // lookup: q = a point mass on the lrank-th most likely token
+            std::vector<int> ix(VOCAB); for (int i = 0; i < VOCAB; ++i) ix[i] = i;
+            std::partial_sort(ix.begin(), ix.begin() + lrank, ix.end(), [&](int a, int b) { return p[a] > p[b]; });
+            dlk = ix[lrank - 1];
+            CK(cudaMemcpy(sp.d_ltok, &dlk, 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(sp.d_lqid, &dlk, 4, cudaMemcpyHostToDevice));
+            printf("(1) lookup draft: token %d, rank %d, p = %.4f\n", dlk, lrank, p[dlk]);
+        }
         double overlap = 0; for (int j = 0; j < 64; ++j) if (qid[j] >= 0) overlap += std::min((double) qp[j], p[qid[j]]);
+        if (slk) overlap = p[dlk];
         printf("(1) row-0 target vs draft distribution: sum min(p, q) = %.3f (the expected acceptance)\n", overlap);
         std::mt19937_64 g(11);
         std::discrete_distribution<int> qd(qp.begin(), qp.end());
         std::map<int, long> cnt; long acc = 0;
         int* out = sp.h_io + 40;
         for (long i = 0; i < n1; ++i) {
-            const int d = qid[qd(g)];
+            const int d = slk ? dlk : qid[qd(g)];
+            if (slk) sp.sample_rows(c, sp.ver.logits(0), sp.ver.V.rs / 4, 1, out, sp.d_ltok, sp.d_lqid, sp.d_lqp);
+            else {
             CK(cudaMemcpyAsync(sp.dr.d_draft, &d, 4, cudaMemcpyHostToDevice, eng.st));
             sp.sample_rows(c, sp.ver.logits(0), sp.ver.V.rs / 4, 1, out);
+            }
             CK(cudaStreamSynchronize(eng.st));
             const int t = out[0] == 1 ? d : out[1];
             acc += out[0];
@@ -1363,6 +1528,7 @@ int stest_main(const char* model, int argc, char** argv) {
     std::vector<int> seq(M);
     for (int mode = 0; mode < 2; ++mode) {
         SpecCfg cc = c; cc.mode = mode == 0 ? SPEC_OFF : SPEC_FIXED; cc.k = K;
+        if (slk) cc.src = SRC_LOOKUP;
         SpecStats st;
         for (int sd = 0; sd < seeds; ++sd) {
             restore();
@@ -1371,7 +1537,7 @@ int stest_main(const char* model, int argc, char** argv) {
             sp.generate(tok, pos, M, cc, [&](int t) { seq[j] = t; (mode ? hs : hp)[j++][t]++; return true; }, st);
             if (M >= 2) (mode ? js : jp)[(int) (((unsigned) seq[0] * 2654435761u) ^ (unsigned) seq[1])]++;
         }
-        if (mode) printf("(2) speculative: %d rounds, acceptance %.3f\n", st.rounds, st.drafted ? st.accepted / (double) st.drafted : 0.0);
+        if (mode) printf("(2) speculative: %d rounds (%d lookup), acceptance %.3f\n", st.rounds, st.rounds_l, st.drafted ? st.accepted / (double) st.drafted : 0.0);
     }
     for (int j = 0; j < M; ++j) { char w[64]; snprintf(w, sizeof w, "(2) position %d, plain vs speculative", j); homog(hp[j], seeds, hs[j], seeds, w); }
     {  // (3) reproducibility: the same seed twice, auto gate, 64 tokens (gate state reset as a server does per request)
@@ -1408,6 +1574,18 @@ static const char* eval_prompt(const std::string& id) {
     if (id == "facts") return "List ten facts about the planet Mars, one per line.";
     return id.c_str();
 }
+// @name: the task prompt tools/spec_tasks/name.txt (run from the repository root; a name with '/' is a path)
+static std::string eval_text(const std::string& id) {
+    if (id.empty() || id[0] != '@') return eval_prompt(id);
+    const std::string p = id.find('/') != std::string::npos ? id.substr(1) : "tools/spec_tasks/" + id.substr(1) + ".txt";
+    FILE* f = fopen(p.c_str(), "rb");
+    if (!f) { fprintf(stderr, "cannot open %s\n", p.c_str()); exit(1); }
+    std::string s; char b[65536]; size_t n;
+    while ((n = fread(b, 1, sizeof b, f)) > 0) s.append(b, n);
+    fclose(f);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+    return s;
+}
 int seval_main(const char* model, int argc, char** argv) {
     if (!fe::init(model)) { fprintf(stderr, "tokenizer load failed\n"); return 1; }
     const auto prompts = split(arg(argc, argv, "--prompts", "essay,code,facts"));
@@ -1423,15 +1601,16 @@ int seval_main(const char* model, int argc, char** argv) {
     const char* dpath = arg(argc, argv, "--drafter", "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf");
     const char* tag = arg(argc, argv, "--tag", "");
     const bool show = flag(argc, argv, "--show");
-    Engine eng(model, 4096, false);
+    const int sctx = atoi(arg(argc, argv, "--ctx", "4096"));
+    Engine eng(model, sctx, false);
     eng.alloc_prefill(ink::PF_TMAX, 1, false);
     eng.reset();
     eng.capture();
-    Spec sp(eng, dpath, 4096, model);
+    Spec sp(eng, dpath, sctx, model);
     if (!flag(argc, argv, "--no-calib")) sp.calibrate();
     int fails = 0, runs = 0, rfails = 0, rruns = 0;
     for (const auto& pid : prompts) {
-        const auto toks = fe::tokenize(fe::chat_turn(eval_prompt(pid), true, "", effort), true);
+        const auto toks = fe::tokenize(fe::chat_turn(eval_text(pid), true, "", effort), true);
         const int n = (int) toks.size();
         for (const auto& md : modes) {
             std::vector<int> ref;
@@ -1442,9 +1621,12 @@ int seval_main(const char* model, int argc, char** argv) {
               for (int rp = 0; rp < reps; ++rp) {
                 SpecCfg c;
                 if (cf == "off") c.mode = SPEC_OFF; else if (cf == "auto") c.mode = SPEC_AUTO;
+                else if (cf == "dspark") { c.mode = SPEC_AUTO; c.src = SRC_DSPARK; }   // DSpark only (no lookup drafts)
+                else if (cf == "lookup") { c.mode = SPEC_AUTO; c.src = SRC_LOOKUP; }   // lookup drafts only
                 else if (cf == "autow") { c.mode = SPEC_AUTO; c.wallclock_gate = true; }
                 else if (cf.rfind("auto", 0) == 0) { c.mode = SPEC_AUTO; c.k = atoi(cf.c_str() + 4); }
                 else { c.mode = SPEC_FIXED; c.k = atoi(cf.c_str()); }
+                if (cf == "auto" || cf == "dspark" || cf == "lookup") if (const char* kk = arg(argc, argv, "--k")) c.k = atoi(kk);   // DSpark draft cap
                 if (md == "t1") { c.temp = 1.f; c.top_k = 0; c.top_p = 1.f; }
                 else if (md != "greedy") { fprintf(stderr, "mode %s?\n", md.c_str()); return 1; }
                 eng.reset();
@@ -1466,8 +1648,8 @@ int seval_main(const char* model, int argc, char** argv) {
                 else { const bool ok = ids == rep0 && st.dhash == dh0; rr = ok ? " REPRO" : (ids == rep0 ? " DECISIONS-DIFFER" : " TOKENS-DIFFER"); ++rruns; if (!ok) ++rfails; }
                 tps.push_back(ids.size() / s);
                 const int verified = (int) ids.size() - st.plain;
-                printf("%s %s %s s%d %-6s %6.2f tok/s  %3zu tokens  rounds %3d  tok/round %.2f  acc %.2f  plain %3d  discarded %3d  widths", tag, pid.c_str(), md.c_str(), sd, cf.c_str(),
-                       ids.size() / s, ids.size(), st.rounds, st.rounds ? (double) verified / st.rounds : 0.0,
+                printf("%s %s %s s%d %-6s %6.2f tok/s  %3zu tokens  rounds %3d (lookup %3d)  tok/round %.2f  acc %.2f  plain %3d  discarded %3d  widths", tag, pid.c_str(), md.c_str(), sd, cf.c_str(),
+                       ids.size() / s, ids.size(), st.rounds, st.rounds_l, st.rounds ? (double) verified / st.rounds : 0.0,
                        st.drafted ? (double) st.accepted / st.drafted : 0.0, st.plain, st.wasted_drafts);
                 for (int r = 2; r <= vr::RMAX; ++r) printf(" %d", st.width[r]);
                 const int nd = st.rounds + st.wasted_drafts;
@@ -1493,6 +1675,13 @@ int seval_main(const char* model, int argc, char** argv) {
             printf("    {"); for (int i = 0; i < Spec::NBIN; ++i) printf("%s{%.0f, %.0f}", i ? ", " : "", n[i] - 4.0, a[i] - 4.0 * (i + 0.5) / Spec::NBIN); printf("},\n");
             // (run with ORINFER_GATE_CALW=0 so that the subtracted prior is the 4-observation one)
         }
+    }
+    if (flag(argc, argv, "--dump-cal")) {  // the lookup tables (spec_lookup_calib.h), minus their prior (ORINFER_LOOKUP_CALW=0)
+        printf("// lookup calibration: {observations, accepted} per match-length bin, [greedy, sampled][M, A, D] (minus the prior)\n");
+        for (int t = 0; t < 2; ++t)
+            for (int tb = 0; tb < 3; ++tb) {
+                printf("    {"); for (int i = 0; i < lk::NBIN; ++i) printf("%s{%.0f, %.0f}", i ? ", " : "", sp.lcal_n[t][tb][i] - 4.0, sp.lcal_a[t][tb][i] - 4.0 * kLookupPrior0[tb]); printf("},\n");
+            }
     }
     if (rruns) printf("%s reproducibility: %d of %d repeated runs gave the same tokens and gate decisions as the first\n", tag, rruns - rfails, rruns);
     return fails || rfails ? 1 : 0;

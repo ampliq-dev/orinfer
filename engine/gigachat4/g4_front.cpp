@@ -56,7 +56,9 @@ int Sampler::sample(std::vector<float>& lg) {
         for (int i = 0; i < n; ++i)
             if (counts[i]) lg[i] -= c.presence + c.frequency * (float) counts[i];
     if (c.temp <= 0.f) return (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
-    int k = (c.top_k > 0 && c.top_k < n) ? c.top_k : n;
+    // candidates: top_k, else at most 1024 (as the Inkling GPU sampler caps top-p / min-p; a full sort of 128k
+    // logits per token would cost ~20 ms)
+    int k = (c.top_k > 0 && c.top_k < n) ? c.top_k : std::min(n, 1024);
     std::vector<int> idx(n);
     std::iota(idx.begin(), idx.end(), 0);
     if (k < n) std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });

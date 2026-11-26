@@ -125,6 +125,12 @@ def main():
         top1 = (lr.argmax(-1) == le.argmax(-1)).mean()
         print(f"logits: T {t}, mean KLD(ref || engine) {kld.mean():.3e} (max {kld.max():.3e}), top-1 {100 * top1:.2f} %, "
               f"rel RMS {rel(le, lr):.3e}")
+        if "--tokens" in sys.argv:
+            tk = np.fromfile(sys.argv[sys.argv.index("--tokens") + 1], dtype=np.int32)
+            n = min(t, len(tk) - 1)
+            idx = np.arange(n)
+            nr = -pr[idx, tk[1:n + 1]].mean(); ne = -pe[idx, tk[1:n + 1]].mean()
+            print(f"NLL of the next token: reference {nr:.4f}, engine {ne:.4f}, difference {100 * (ne - nr) / nr:+.2f} %")
 
 
 if __name__ == "__main__":

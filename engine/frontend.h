@@ -4,8 +4,10 @@
 #include <string>
 #include <vector>
 
+struct llama_model;
 namespace fe {
 bool init(const char* gguf_path);
+const llama_model* model();                    // the vocab-only model (vision.cpp hands it to libmtmd)
 std::vector<int> tokenize(const std::string& text, bool add_special);
 std::string piece(int tok);                    // with special tokens rendered
 bool is_eog(int tok);

@@ -276,7 +276,8 @@ struct Pre {
     const int* dpos;                          // position of the chunk's first token (device; read, never written,
                                               // by the chunk kernels; k_advance moves it at the end) -> graph-capturable
     __device__ __forceinline__ int pos0() const { return *dpos; }
-    const int* toks;
+    const int* toks;                          // token ids; id < 0 = input embedding row -1-id of emb
+    const float* emb;                         // [tmax][E] input embeddings of this chunk's image positions (fixed buffer)
     float *cur, *inpsa, *ffn_inp, *prelude;   // [T][E]
     float *nb, *po;                           // [6][T][E], [2][T][E]
     float *in4, *msg, *ctl;                   // [4][T][E]
@@ -364,7 +365,11 @@ __global__ void __launch_bounds__(GT) k_pf_glue_a(Pre P, const float* conv, PGlu
         pf_finish_ffn(P, conv, g.prev_conv_w, g.prev_slot, t, c);
         if (P.dump) store3(P.dump + (size_t) g.prev_slot * TE + o, c);
     }
-    if (g.embed) {
+    if (g.embed && P.toks[t] < 0) {
+        // [vision] precomputed input embedding (image position): row -1-id of P.emb, used raw --
+        // llama.cpp does not apply token_embd_norm to embedding inputs (src/models/inkling2.cpp)
+        load3(c, P.emb + (long) (-1 - P.toks[t]) * E);
+    } else if (g.embed) {
         const uint8_t* row = g.tok_embd + (size_t) P.toks[t] * (E / 32) * 34;
 #pragma unroll
         for (int k = 0; k < 3; ++k) {

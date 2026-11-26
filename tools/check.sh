@@ -3,11 +3,12 @@
 # run on the Jetson from the repo root. Model-loading runs go through the shared-machine wrapper (gpu-run model).
 #   tools/check.sh [quick]            AD-Q4_K file, references in /data/orinfer-ref
 #   FILE=ud tools/check.sh [quick]    UD-IQ4_XS file (NVFP4 experts), references in /data/orinfer-scratch-ref/ud
+#   O=DIR overrides the output directory (default /data/orinfer-main-ref/{ad,ud}); BIN= the binary
 set -e
 if [ "$FILE" = "ud" ]; then
-    M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf; R=/data/orinfer-scratch-ref/ud; O=/data/orinfer-scratch-ref/ud/out
+    M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf; R=/data/orinfer-scratch-ref/ud; O=${O:-/data/orinfer-main-ref/ud}
 else
-    M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf; R=/data/orinfer-ref; O=/data/orinfer-scratch-ref
+    M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf; R=/data/orinfer-ref; O=${O:-/data/orinfer-main-ref/ad}
 fi
 mkdir -p $O
 L="/data/locks/gpu-run model"

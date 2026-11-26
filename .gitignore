@@ -7,3 +7,4 @@ bench/matvec_bench
 build/
 __pycache__/
 build_*/
+tools/vref/vref

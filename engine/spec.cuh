@@ -653,6 +653,7 @@ struct CostModel {
 #include "spec_calib_df2.h"
 static const CostModel kCostTables[] = {
 #include "spec_costs.h"
+#include "spec_costs_df2.h"
 };
 struct SpecStats {
     int rounds = 0, plain = 0, wasted_drafts = 0;   // verify rounds, plain steps, drafts thrown away by the gate
@@ -1319,10 +1320,12 @@ struct Spec {
     }
 };
 
-// --drafter2 PATH | none: the DFlash2 drafter (spec_dflash2.cuh), default none
+// --drafter2 PATH | none: the DFlash2 drafter (spec_dflash2.cuh); default kDrafter2 when that file exists
+static const char* kDrafter2 = "/data/models/dflash2-Inkling-2-Mini-Q8_0.gguf";
 static const char* drafter2_arg(int argc, char** argv) {
     const char* p = arg(argc, argv, "--drafter2");
-    return p && strcmp(p, "none") ? p : nullptr;
+    if (!p) return access(kDrafter2, R_OK) == 0 ? kDrafter2 : nullptr;
+    return strcmp(p, "none") ? p : nullptr;
 }
 // scal: the gate's cost table for this weights file (paste the printed line into spec_costs.inc). Under gpu-run bench.
 //   orinfer M scal [--text tokens.i32] [--depths D1,D2,...]   (default: the CM_DEPTH columns)

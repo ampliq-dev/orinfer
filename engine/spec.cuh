@@ -27,7 +27,6 @@ struct Verify {
     // (spec_rows_wide.cuh) instead of NR-wide register tiles; ORINFER_VR_LOOP_PR = 2 or 4
     int vr_loop = getenv("ORINFER_VR_LOOP") ? atoi(getenv("ORINFER_VR_LOOP")) : 5;
     int vr_loop_pr = getenv("ORINFER_VR_LOOP_PR") ? atoi(getenv("ORINFER_VR_LOOP_PR")) : 2;
-    bool vr_sm = getenv("ORINFER_VR_SM") ? atoi(getenv("ORINFER_VR_SM")) != 0 : true;   // the shared-memory variants
 
     explicit Verify(Engine& eng, float* feat = nullptr) : e(eng) {
         size_t off = 0;
@@ -173,12 +172,7 @@ struct Verify {
             vr::k_vr_router<<<ROUTER_BLOCKS, 192, 0, st>>>(L.router, L.exp_b, V);
             with_fmt<E, M_GU>(L.gu, [&](auto f, auto) {
                 const dim3 g(2 * FF / 4 / GU_NW, R * TOPK);
-                using F = decltype(f);
-                if (R >= vr_loop && vr_sm && vr::sm_bytes_gu<F>() <= 48 * 1024) {   // (formats with larger chunk records: the loop kernel)
-                    if (vr_loop_pr == 4) vr::k_vr_gu_sm<F, 4><<<dim3(2 * FF / 16, R * TOPK), 128, vr::sm_bytes_gu<F>(), st>>>(f, s.actX, V.gub, rs, V.uexp, V.ucnt, V.upair, V.nu, L.gu.es);
-                    else vr::k_vr_gu_sm<F, 2><<<dim3(2 * FF / 16, R * TOPK), 128, vr::sm_bytes_gu<F>(), st>>>(f, s.actX, V.gub, rs, V.uexp, V.ucnt, V.upair, V.nu, L.gu.es);
-                    vr::k_vr_q8act<<<dim3(FF / 32, R * TOPK), 32, 0, st>>>(V.gub, s.actD, rs);
-                } else if (R >= vr_loop) {
+                if (R >= vr_loop) {
                     if (vr_loop_pr == 4) vr::k_vr_gu_loop<decltype(f), 4, 4><<<dim3(2 * FF / 4 / 4, R * TOPK), 128, 0, st>>>(f, s.actX, V.gub, rs, V.uexp, V.ucnt, V.upair, V.nu, L.gu.es);
                     else vr::k_vr_gu_loop<decltype(f), 4, 2><<<dim3(2 * FF / 4 / 4, R * TOPK), 128, 0, st>>>(f, s.actX, V.gub, rs, V.uexp, V.ucnt, V.upair, V.nu, L.gu.es);
                     vr::k_vr_q8act<<<dim3(FF / 32, R * TOPK), 32, 0, st>>>(V.gub, s.actD, rs);
@@ -192,11 +186,7 @@ struct Verify {
                 else vr::k_vr_gu<decltype(f), 1, NR><<<g, GU_NW * 32, 0, st>>>(f, s.actX, s.actD, rs, V.uexp, V.ucnt, V.upair, V.nu, L.gu.es);
             });
             with_fmt<FF, M_DN>(L.dn, [&](auto f, auto) {
-                using F = decltype(f);
-                constexpr bool smok = vr::sm_bytes_dn<F>() <= 48 * 1024;
-                if (smok && R >= vr_loop && vr_sm && vr_loop_pr == 4) vr::k_vr_dn_sm<F, 4><<<dim3(E / 32, R * TOPK), 128, vr::sm_bytes_dn<F>(), st>>>(f, s.actD, s.dn, rs, V.uexp, V.ucnt, V.upair, V.nu, L.dn.es);
-                else if (smok && R >= vr_loop && vr_sm) vr::k_vr_dn_sm<F, 2><<<dim3(E / 32, R * TOPK), 128, vr::sm_bytes_dn<F>(), st>>>(f, s.actD, s.dn, rs, V.uexp, V.ucnt, V.upair, V.nu, L.dn.es);
-                else if (R >= vr_loop && vr_loop_pr == 4) vr::k_vr_dn_loop<decltype(f), 4, 4><<<dim3(E / 8 / 4, R * TOPK), 128, 0, st>>>(f, s.actD, s.dn, rs, V.uexp, V.ucnt, V.upair, V.nu, L.dn.es);
+                if (R >= vr_loop && vr_loop_pr == 4) vr::k_vr_dn_loop<decltype(f), 4, 4><<<dim3(E / 8 / 4, R * TOPK), 128, 0, st>>>(f, s.actD, s.dn, rs, V.uexp, V.ucnt, V.upair, V.nu, L.dn.es);
                 else if (R >= vr_loop) vr::k_vr_dn_loop<decltype(f), 4, 2><<<dim3(E / 8 / 4, R * TOPK), 128, 0, st>>>(f, s.actD, s.dn, rs, V.uexp, V.ucnt, V.upair, V.nu, L.dn.es);
                 else vr::k_vr_dn<decltype(f), 4, NR><<<dim3(E / 8 / 4, R * TOPK), 128, 0, st>>>(f, s.actD, s.dn, rs, V.uexp, V.ucnt, V.upair, V.nu, L.dn.es);
             });

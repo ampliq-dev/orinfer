@@ -1,0 +1,46 @@
+Hi! Could you take a look at why the tokenizer on the server returns different ids than the reference? I ran both on the same prompt and they diverged at the third word.
+
+In short: the engine should read the vocabulary from the model file itself, with no llama.cpp at run time. The reference stays for tests only. If a single token differs, the prefix cache stops matching and the model sees text it was never trained on.
+
+Things to check:
+- Contractions: I'm, you're, he's, she'd, we'll, they've, it's, don't, can't, won't, shouldn't've, y'all, o'clock, rock'n'roll.
+- UPPERCASE CONTRACTIONS: I'M, YOU'RE, HE'S, WE'LL, THEY'VE, DON'T, CAN'T.
+- Possessives: the model's output, the models' outputs, James's car, Jesus' disciples.
+- Curly quotes: “double”, ‘single’, it’s, don’t — they’re not ASCII apostrophes.
+- CamelCase and acronyms: iPhone, eBay, McDonald, HTMLParser, XMLHttpRequest, getHTTPResponseCode, IOError, NASA's, PhD, U.S.A., e.g., i.e., etc.
+
+Numbers: 1,234,567.89; 3.14159265358979; -273.15°C; 6.022e23; 0x7fffffff; 0b1011; 1e-9; 12/11/2026; 2026-11-27T01:30:00Z; +1 (555) 012-3456; $19.99; €5; £3.50; ¥1000; 50%; 1st, 2nd, 3rd, 4th; v1.2.3-rc.4+build.5; 192.168.0.84:8080.
+
+The quick brown fox jumps over the lazy dog. THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG. the quick brown fox jumps over the lazy dog.
+
+Whitespace matters: two  spaces, three   spaces, a tab	here, trailing spaces
+and a line that starts with spaces.
+    Four-space indent.
+		Two tabs.
+
+Long words: antidisestablishmentarianism, floccinaucinihilipilification, pneumonoultramicroscopicsilicovolcanoconiosis, supercalifragilisticexpialidocious, Llanfairpwllgwyngyllgogerychwyrndrobwllllantysiliogogogoch.
+
+Markdown:
+# Heading
+## Sub-heading
+* bullet **bold** _italic_ `code` [link](https://example.com/path?q=1&r=2#frag)
+> quote
+| col 1 | col 2 |
+|-------|-------|
+| a     | b     |
+
+```python
+def tokenize(text: str, add_special: bool = True) -> list[int]:
+    return [ord(c) for c in text]  # not really
+```
+
+Email: someone@example.com, URL: https://huggingface.co/ai-sage/GigaChat4-37B-A4B/blob/main/tokenizer.json, path: /data/models/Inkling-2-Mini-AD-Q4_K.gguf, Windows path: C:\Users\Public\Documents\file.txt.
+
+Dialogue:
+"Where are you going?" she asked.
+"Out," he said. "Don't wait up."
+'Fine,' she muttered—though it wasn't.
+
+Emoji in English text: great job 👍, I love it ❤️, LOL 😂😂😂, family 👨‍👩‍👧‍👦, flags 🇺🇸🇷🇺🇯🇵, skin tones 👋🏻👋🏼👋🏽👋🏾👋🏿, keycap 1️⃣ #️⃣.
+
+Last line without a newline at the end

@@ -4,6 +4,9 @@
 //   orinfer <model.gguf> bench [--tg 128] [--depth D] [--reps 3] [--eager]
 #include "kernels.cuh"
 #include "prefill.cuh"
+#include "spec_rows.cuh"
+#include "drafter.cuh"
+#include "spec_sample.cuh"
 #include "frontend.h"
 #include <iostream>
 #include "model.h"
@@ -14,6 +17,8 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <functional>
+#include <random>
 #include <map>
 #include <cstring>
 #include <string>
@@ -80,6 +85,10 @@ struct Engine {
 
     cudaEvent_t next_ev() { if (evi == ev.size()) { cudaEvent_t e; CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming)); ev.push_back(e); } return ev[evi++]; }
     cudaEvent_t join_ev = nullptr;
+    // speculative decoding (spec.cuh): extra kernels after k_glue_a of visit vi / the final glue (vi = NVISIT)
+    // in the decode graph, and after k_pf_glue_a / k_pf_final in the chunk path; empty = the graphs as before
+    std::function<void(int)> tok_hook;
+    std::function<void(int, int, const pf::PFinal*)> chunk_hook;
     // fork a prefetch of the given ranges onto st2; join() makes st wait for it
     void fork_pf(Pf p) {
         if (!prefetch) return;
@@ -203,6 +212,7 @@ struct Engine {
             else { ga.norm_w[0] = L.q_norm; ga.norm_w[1] = L.k_norm; ga.norm_w[2] = L.v_norm; }
             fork_pf(pf_q8(L.cat, E));
             k_glue_a<<<1, GT, 0, st>>>(s, ga);
+            if (tok_hook) tok_hook((int) vi);
 
             if (looped) {
                 with_fmt<2 * E, M_CTRL>(L.ctrl_down, [&](auto f, auto) {
@@ -291,6 +301,7 @@ struct Engine {
         gf.blk[0] = s.nb + B0 * E; gf.blk[1] = s.nb + B6 * E; gf.blk[2] = s.nb + (B12 + 2) * E; gf.blk[3] = s.nb + B18 * E;
         gf.query = m.out_res_query; gf.norm = m.out_norm;
         k_glue_final<<<1, GT, 0, st>>>(s, gf);
+        if (tok_hook) tok_hook(NVISIT);
         with_fmt<E, M_HEAD>(m.head, [&](auto f, auto) {
             using F = decltype(f); constexpr int R = mv::rpw_for(F::CPR);
             k_head<F, 8><<<VOCAB_ROWS / R / 8, 256, 0, st>>>(f, s.actH, s.logits);
@@ -492,6 +503,7 @@ struct Engine {
             else { ga.norm_w[0] = L.q_norm; ga.norm_w[1] = L.k_norm; ga.norm_w[2] = L.v_norm; }
             ga.slot = v.slot;
             k_pf_glue_a<<<T, GT, 0, st>>>(P, s.conv, ga);
+            if (chunk_hook) chunk_hook((int) vi, T, nullptr);
             if (vi > 0) k_ring<<<dim3(8, 3), 256, 0, st>>>(s.conv, visits[vi - 1].slot, pos0, T, 2 * KVD + E, E, P.yraw, E, 0, 0, nullptr, 0);
             if (looped) {
                 for (int j = 0; j < 3; ++j)
@@ -570,6 +582,7 @@ struct Engine {
         fin.blk[0] = B0; fin.blk[1] = B6; fin.blk[2] = B12 + 2; fin.blk[3] = B18;
         fin.query = m.out_res_query; fin.norm = m.out_norm; fin.t_first = tl_first;
         k_pf_final<<<T - tl_first, GT, 0, st>>>(P, s.conv, fin);
+        if (chunk_hook) chunk_hook(NVISIT, T, &fin);
         k_ring<<<dim3(8, 3), 256, 0, st>>>(s.conv, visits.back().slot, pos0, T, 2 * KVD + E, E, P.yraw, E, 0, 0, nullptr, 0);
         dense(m.head, E, 0, VOCAB_ROWS, P.rh, E, T - tl_first, P.logits, VOCAB, EPI_SOFTCAP);
         k_advance<<<1, 1, 0, st>>>(s.pos, T);
@@ -617,6 +630,8 @@ bool flag(int argc, char** argv, const char* k) {
     return false;
 }
 
+#include "spec.cuh"
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -628,6 +643,9 @@ int main(int argc, char** argv) {
     const bool nogpf = flag(argc, argv, "--nogprefetch");
     const int pf_kb = atoi(arg(argc, argv, "--pf-kb", "3072"));
     const int ctx = atoi(arg(argc, argv, "--ctx", "4096"));
+    if (mode == "vtest") return vtest_main(model, argc, argv);
+    if (mode == "sgen") return sgen_main(model, argc, argv);
+    if (mode == "bench" && arg(argc, argv, "--vrows")) return vbench_main(model, argc, argv);
 
     if (mode == "gen" || mode == "chat") {
         // text in, streamed text out. gen: one prompt (-p TEXT or --prompt-file F; --raw = no chat format);

@@ -13,7 +13,8 @@ db = sqlite3.connect(sys.argv[1])
 N = int(sys.argv[2])
 names = dict(db.execute("select id, value from StringIds"))
 rows = db.execute("select start, end, demangledName, gridX, gridY, gridZ, blockX from CUPTI_ACTIVITY_KIND_KERNEL order by start").fetchall()
-ends = [i for i, r in enumerate(rows) if "k_argmax" in names[r[2]]]
+marker = sys.argv[sys.argv.index("--marker") + 1] if "--marker" in sys.argv else "k_argmax"
+ends = [i for i, r in enumerate(rows) if marker in names[r[2]]]
 if len(ends) < N + 1:
     sys.exit(f"only {len(ends)} tokens in capture")
 lo, hi = ends[-N - 1] + 1, ends[-1] + 1

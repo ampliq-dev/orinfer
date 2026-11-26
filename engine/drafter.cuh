@@ -1,0 +1,532 @@
+// drafter.cuh — DSpark drafter kernels (publisher's Inkling-2-Mini MTP head, GGUF dspark-*.gguf, arch "dflash").
+//
+// Model (llama.cpp src/models/dflash.cpp + dspark.cpp, verified against conversion/inkling2.py):
+// - context: target features of every committed position = inputs of visits 5, 23, 41 and the final norm output;
+//   per drafter layer l: m = rms(sum_t ctx_mix[l][t] * f_t) * ctx_norm[l]; K = k_ctx_norm(Wk_ctx m) roped at the
+//   position, V = Wv_ctx m, into the drafter KV cache. f_rnn (Markov context) = rms(sum_t markov_mix[t] f_t) *
+//   markov_ctx_norm of the last committed position.
+// - block of 8 rows at positions pos0..pos0+7: row 0 = rms(tok_embd[anchor]) * tok_norm (anchor = last committed
+//   token, not yet in the target), rows 1..7 = mask embedding. 3 layers: RMS pre-norm attention (q/k head norms,
+//   NeoX RoPE base 1e6, non-causal over the context keys plus the 8 block keys; layers 0 and 2 see the 1024 context
+//   positions before the anchor) and a SwiGLU FFN. Output norm -> hidden h_i.
+// - Markov head (rnn_hidden), position i = 1..k drafts token pos0 + i:
+//   base_i = target head(h_i) (raw); joint = [state, w1[prev], h_i, f_rnn] -> joint_proj (+b) = [gate | cand | mk];
+//   state = cand' + sigmoid(gate) * (state - cand'), cand' = tanh(cand); bias = w2 . tanh(mk) + w2_b;
+//   logits_i = 30 tanh((base_i + bias) / 30); draft_i = argmax (greedy) or a draw from softmax(top64 / T); prev = draft_i.
+//   Here the bias is evaluated only on the top NC candidates of base_i (the w2 rows of the whole vocabulary are
+//   102 MB per step); that changes which tokens are proposed, never the verified output.
+#pragma once
+#include "kernels.cuh"
+#include "spec_rows.cuh"
+#include "gguf.h"
+
+namespace ink {
+namespace ds {
+
+constexpr int B = 8, KMAX = 7, NL = 3, DH = 24, DKV = 8, DHD = 128, DQ = 3072, DKVD = 1024, DFF = 9216;
+constexpr int QKV_ROWS = DQ + 2 * DKVD, CTX_ROWS = 2 * DKVD;
+constexpr int RANK = 256, NJ = 3 * RANK, JIN = 2 * RANK + 2 * E;
+constexpr int NC = 4096, NCMAX = 8192;
+constexpr int SWA_W = 1024;
+constexpr int NSPL = 8;          // context key splits in the block attention
+constexpr int ACT_DQ = DQ + DQ / 8, ACT_FF = DFF + DFF / 8;
+constexpr float DEPS = 1e-6f;
+
+// per-row arena of the block forward (row stride rs bytes)
+struct BRow {
+    float* x;       // [E] residual
+    int8_t* act;    // [ACT_E] q8_1 of the normed layer input
+    float* qkv;     // [QKV_ROWS]
+    float* q;       // [DQ] normed, roped queries
+    int8_t* aact;   // [ACT_DQ] q8_1 attention output
+    float* o;       // [E] o-proj / down out
+    float* gu;      // [2 DFF]
+    int8_t* fact;   // [ACT_FF]
+    float* hid;     // [E] final norm out
+    int8_t* hact;   // [ACT_E]
+};
+template <class T> __device__ __forceinline__ T* rp(T* p, int r, long rs) { return (T*) ((char*) p + (long) r * rs); }
+
+struct DLayer {
+    const float *attn_norm, *q_norm, *k_norm, *ffn_norm, *k_ctx_norm, *ctx_mix, *ctx_norm;
+    const int8_t* qkv_c; const half* qkv_s;     // [QKV_ROWS][E]
+    const int8_t* o_c; const half* o_s;         // [E][DQ]
+    const int8_t* gu_c; const half* gu_s;       // [2 DFF][E] gate rows then up rows
+    const int8_t* dn_c; const half* dn_s;       // [E][DFF]
+    half *K, *V;                                // context cache [cap][DKVD]
+};
+
+// ------------------------------------------------------------------------------------------ helpers
+__device__ __forceinline__ float bf16f(uint16_t u) { return __uint_as_float((unsigned) u << 16); }
+
+// NeoX RoPE of a head held as dims (l, l+32, l+64, l+96) in lane l: pairs (l, l+64), (l+32, l+96)
+__device__ __forceinline__ void rope4(float (&v)[4], int lane, int pos) {
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int d = lane + 32 * p;  // 0..63
+        const float th = (float) pos * exp2f(-(float) d / 64.f * 19.931568569324174f);  // base^(-d/64), log2(1e6)
+        float sn, cs; sincosf(th, &sn, &cs);
+        const float a = v[p], b = v[p + 2];
+        v[p] = a * cs - b * sn; v[p + 2] = a * sn + b * cs;
+    }
+}
+// rms over the 4 x 32 lane values of a head, times w[dim]
+__device__ __forceinline__ void head_norm(float (&v)[4], int lane, const float* w) {
+    float ss = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+    ss = warp_sum(ss);
+    const float r = rsqrtf(ss / DHD + DEPS);
+#pragma unroll
+    for (int p = 0; p < 4; ++p) v[p] *= r * (w ? w[lane + 32 * p] : 1.f);
+}
+
+// ------------------------------------------------------------------------------------------ context injection
+// rows i < n at positions base + i: per layer the q8_1 of rms(mix) * ctx_norm into act[l] (row stride rs);
+// the Markov mix of the last row into frnn
+struct InjP {
+    const float* feat; int base, n;
+    const float* mix[NL]; const float* norm[NL]; const float* mmix; const float* mnorm;
+    int8_t* act; long rs; float* frnn;
+};
+__global__ void __launch_bounds__(GT) k_ds_mix(InjP P) {
+    __shared__ float sh[25];
+    const int i = blockIdx.x;
+    const float* f = P.feat + (size_t) ((P.base + i) % vr::NRING) * vr::NTAP * E;
+    float t[vr::NTAP][3];
+#pragma unroll
+    for (int a = 0; a < vr::NTAP; ++a) load3(t[a], f + a * E);
+    int8_t* act = rp(P.act, i, P.rs);
+    for (int l = 0; l <= NL; ++l) {
+        if (l == NL && i != P.n - 1) break;
+        const float* w = l < NL ? P.mix[l] : P.mmix;
+        float m[3];
+#pragma unroll
+        for (int k = 0; k < 3; ++k) m[k] = w[0] * t[0][k] + w[1] * t[1][k] + w[2] * t[2][k] + w[3] * t[3][k];
+        rms3(m, sh, l < NL ? P.norm[l] : P.mnorm);
+        if (l < NL) q8_store3(act + l * ACT_E, m);
+        else store3(P.frnn, m);
+    }
+}
+// K (head norm, RoPE) / V of the context rows -> cache. grid (n, NL), 16 warps: 8 K heads then 8 V heads
+struct CtxP { const float* kv; long rs; int base; half* K[NL]; half* V[NL]; const float* kn[NL]; };
+__global__ void __launch_bounds__(512) k_ds_ctx_store(CtxP P) {
+    const int i = blockIdx.x, l = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int pos = P.base + i;
+    const float* y = rp(P.kv, i, P.rs) + l * CTX_ROWS;
+    const bool isv = warp >= DKV;
+    const int h = isv ? warp - DKV : warp;
+    float v[4];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) v[p] = y[(isv ? DKVD : 0) + h * DHD + lane + 32 * p];
+    if (!isv) { head_norm(v, lane, P.kn[l]); rope4(v, lane, pos); }
+    half* dst = (isv ? P.V[l] : P.K[l]) + (size_t) pos * DKVD + h * DHD;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) dst[lane + 32 * p] = __float2half(v[p]);
+}
+
+// ------------------------------------------------------------------------------------------ block forward
+struct BP {
+    BRow r; long rs;
+    const int* anchor; const int* pos0;
+    const uint8_t* tok_embd; const float* tok_norm; const uint16_t* mask;  // mask [7][E] bf16
+    const float* norm;       // norm applied to produce act (first layer's attn_norm)
+};
+// x = block input; act = q8(rms(x) * norm)
+__global__ void __launch_bounds__(GT) k_ds_embed(BP P) {
+    __shared__ float sh[25];
+    const int r = blockIdx.x;
+    float c[3];
+    if (r == 0) {
+        const uint8_t* row = P.tok_embd + (size_t) *P.anchor * (E / 32) * 34;
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const int i = threadIdx.x + GT * k;
+            const uint8_t* b = row + (i / 32) * 34;
+            c[k] = __half2float(*reinterpret_cast<const half*>(b)) * (float) (int8_t) b[2 + i % 32];
+        }
+        rms3(c, sh, P.tok_norm);
+    } else {
+#pragma unroll
+        for (int k = 0; k < 3; ++k) c[k] = bf16f(P.mask[(size_t) (r - 1) * E + threadIdx.x + GT * k]);
+    }
+    store3(rp(P.r.x, r, P.rs), c);
+    rms3(c, sh, P.norm);
+    q8_store3(rp(P.r.act, r, P.rs), c);
+}
+// x += delta; act = q8(rms(x) * norm); hid = that normed value if out_hid
+__global__ void __launch_bounds__(GT) k_ds_resid(BP P, const float* delta_row0, int out_hid) {
+    __shared__ float sh[25];
+    const int r = blockIdx.x;
+    float c[3], d[3];
+    float* x = rp(P.r.x, r, P.rs);
+    load3(c, x); load3(d, rp(delta_row0, r, P.rs));
+#pragma unroll
+    for (int k = 0; k < 3; ++k) c[k] += d[k];
+    store3(x, c);
+    rms3(c, sh, P.norm);
+    if (out_hid) { store3(rp(P.r.hid, r, P.rs), c); q8_store3(rp(P.r.hact, r, P.rs), c); }
+    else q8_store3(rp(P.r.act, r, P.rs), c);
+}
+// q/k head norms + RoPE; block K/V (f16) into bk/bv [B][DKVD]. grid B, 32 warps: 24 q heads, 8 k heads (+ v)
+__global__ void __launch_bounds__(1024) k_ds_qk(BP P, const float* qn, const float* kn, half* bk, half* bv) {
+    const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int pos = *P.pos0 + r;
+    const float* y = rp(P.r.qkv, r, P.rs);
+    float v[4];
+    if (warp < DH) {
+#pragma unroll
+        for (int p = 0; p < 4; ++p) v[p] = y[warp * DHD + lane + 32 * p];
+        head_norm(v, lane, qn); rope4(v, lane, pos);
+        float* q = rp(P.r.q, r, P.rs) + warp * DHD;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) q[lane + 32 * p] = v[p];
+    } else {
+        const int h = warp - DH;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) v[p] = y[DQ + h * DHD + lane + 32 * p];
+        head_norm(v, lane, kn); rope4(v, lane, pos);
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            bk[(size_t) r * DKVD + h * DHD + lane + 32 * p] = __float2half(v[p]);
+            bv[(size_t) r * DKVD + h * DHD + lane + 32 * p] = __float2half(y[DQ + DKVD + h * DHD + lane + 32 * p]);
+        }
+    }
+}
+// attention: grid (DKV, NSPL), 8 warps = 8 rows, each warp its row's 3 heads of the group. Keys: context
+// [lo, pos0) split NSPL ways, plus the 8 block keys in split 0. Partials -> part[sp][r][h][2 + DHD]
+constexpr int DPART = 2 + DHD;
+__global__ void __launch_bounds__(256) k_ds_attn(BP P, const half* K, const half* V, const half* bk, const half* bv, int swa, float* part) {
+    const int kvh = blockIdx.x, sp = blockIdx.y, r = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int pos0 = *P.pos0;
+    const int lo = swa ? max(0, pos0 - SWA_W) : 0;
+    const int n = pos0 - lo, chunk = (n + NSPL - 1) / NSPL;
+    const int j0 = lo + sp * chunk, j1 = min(j0 + chunk, pos0);
+    const float scale = rsqrtf((float) DHD);
+    float q[3][4];
+    const float* qr = rp(P.r.q, r, P.rs);
+#pragma unroll
+    for (int h = 0; h < 3; ++h)
+#pragma unroll
+        for (int p = 0; p < 4; ++p) q[h][p] = qr[(kvh * 3 + h) * DHD + lane + 32 * p] * scale;
+    float m[3] = {-INFINITY, -INFINITY, -INFINITY}, l[3] = {0.f, 0.f, 0.f}, acc[3][4] = {};
+    auto visit = [&](const half* kp, const half* vp) {
+        float k[4], v[4];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) { k[p] = __half2float(kp[lane + 32 * p]); v[p] = __half2float(vp[lane + 32 * p]); }
+#pragma unroll
+        for (int h = 0; h < 3; ++h) {
+            const float s = warp_sum(q[h][0] * k[0] + q[h][1] * k[1] + q[h][2] * k[2] + q[h][3] * k[3]);
+            const float mn = fmaxf(m[h], s), corr = __expf(m[h] - mn), pr = __expf(s - mn);
+            l[h] = l[h] * corr + pr;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) acc[h][p] = acc[h][p] * corr + pr * v[p];
+            m[h] = mn;
+        }
+    };
+    for (int j = j0; j < j1; ++j) visit(K + (size_t) j * DKVD + kvh * DHD, V + (size_t) j * DKVD + kvh * DHD);
+    if (sp == 0)
+        for (int j = 0; j < B; ++j) visit(bk + (size_t) j * DKVD + kvh * DHD, bv + (size_t) j * DKVD + kvh * DHD);
+#pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        float* o = part + (((size_t) sp * B + r) * DH + kvh * 3 + h) * DPART;
+        if (lane == 0) { o[0] = m[h]; o[1] = l[h]; }
+#pragma unroll
+        for (int p = 0; p < 4; ++p) o[2 + lane + 32 * p] = acc[h][p];
+    }
+}
+// merge the splits -> q8_1 attention output per row. grid B, GT threads (4 values each)
+__global__ void __launch_bounds__(GT) k_ds_attn_merge(BP P, const float* part) {
+    const int r = blockIdx.x;
+    float o[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = threadIdx.x + GT * k, h = i / DHD, d = i % DHD;
+        float M = -INFINITY;
+        for (int sp = 0; sp < NSPL; ++sp) M = fmaxf(M, part[(((size_t) sp * B + r) * DH + h) * DPART]);
+        float L = 0.f, A = 0.f;
+        for (int sp = 0; sp < NSPL; ++sp) {
+            const float* pp = part + (((size_t) sp * B + r) * DH + h) * DPART;
+            if (pp[0] > -INFINITY) { const float f = __expf(pp[0] - M); L += pp[1] * f; A += pp[2 + d] * f; }
+        }
+        o[k] = A / L;
+    }
+    int8_t* dst = rp(P.r.aact, r, P.rs);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) q8_store(dst, DQ, k, o[k]);
+}
+// SwiGLU: silu(gate) * up -> q8_1 [DFF]. grid B, GT threads (12 values each)
+__global__ void __launch_bounds__(GT) k_ds_silu(BP P) {
+    const int r = blockIdx.x;
+    const float* gu = rp(P.r.gu, r, P.rs);
+    int8_t* dst = rp(P.r.fact, r, P.rs);
+#pragma unroll
+    for (int k = 0; k < DFF / GT; ++k) {
+        const int i = threadIdx.x + GT * k;
+        const float g = gu[i], u = gu[DFF + i];
+        q8_store(dst, DFF, k, g / (1.f + __expf(-g)) * u);
+    }
+}
+
+// ------------------------------------------------------------------------------------------ head + Markov
+// raw head logits of block rows 1..KMAX: base[r-1][VOCAB_ROWS]
+template <class F, int NW>
+__global__ void __launch_bounds__(NW * 32) k_ds_head(F f, BP P, float* base) {
+    constexpr int RPW = mv::rpw_for(F::CPR);
+    const int wg = blockIdx.x * NW + (threadIdx.x >> 5);
+    if (wg * RPW >= VOCAB_ROWS) return;
+    const int row0 = wg * RPW;
+    const int8_t* ar[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) ar[r] = rp(P.r.hact, r < KMAX ? r + 1 : KMAX, P.rs);
+    mv::Tile<F, RPW> t;
+    mv::tile_load<F, E, RPW>(f, row0, t);
+    float out[RPW][8];
+    vr::tile_dot_rows<F, E, RPW, 8>(f, t, ar, KMAX, out);
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int r = 0; r < KMAX; ++r)
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) if (lane == i) base[(size_t) r * VOCAB_ROWS + row0 + i] = out[i][r];
+}
+// the static part of the joint projection: js[i][j] = b[j] + jp[j][512:] . [h_{i+1}, f_rnn]; one warp per j
+__global__ void __launch_bounds__(256) k_ds_jst(BP P, const uint16_t* jp, const float* jb, const float* frnn, float* js) {
+    const int j = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (j >= NJ) return;
+    const uint16_t* w = jp + (size_t) j * JIN + 2 * RANK;
+    float a[KMAX] = {};
+    for (int c = lane * 8; c < 2 * E; c += 256) {
+        const uint4 u = *reinterpret_cast<const uint4*>(w + c);
+        const unsigned uw[4] = {u.x, u.y, u.z, u.w};
+        float wf[8];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) { wf[2 * q] = __uint_as_float(uw[q] << 16); wf[2 * q + 1] = __uint_as_float(uw[q] & 0xFFFF0000u); }
+        if (c >= E) {
+            const float* x = frnn + (c - E);
+            float s = 0.f;
+#pragma unroll
+            for (int q = 0; q < 8; ++q) s += wf[q] * x[q];
+#pragma unroll
+            for (int r = 0; r < KMAX; ++r) a[r] += s;
+        } else {
+#pragma unroll
+            for (int r = 0; r < KMAX; ++r) {
+                const float* x = rp(P.r.hid, r + 1, P.rs) + c;
+                float s = 0.f;
+#pragma unroll
+                for (int q = 0; q < 8; ++q) s += wf[q] * x[q];
+                a[r] += s;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < KMAX; ++r) {
+        const float v = warp_sum(a[r]);
+        if (lane == 0) js[r * NJ + j] = v + jb[j];
+    }
+}
+// candidates: the (at least) NC largest raw logits of each draft row, by a 2-level radix histogram on the
+// order-preserving key; grid KMAX, 1024 threads. cand[r][NCMAX], ncand[r]
+__device__ __forceinline__ unsigned fkey(float f) { const unsigned u = __float_as_uint(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
+__global__ void __launch_bounds__(1024) k_ds_topc(const float* base, int* cand, int* ncand) {
+    const int r = blockIdx.x;
+    const float* x = base + (size_t) r * VOCAB_ROWS;
+    __shared__ int hist[4096];
+    __shared__ unsigned thr_hi; __shared__ int above, cnt;
+    for (int i = threadIdx.x; i < 4096; i += 1024) hist[i] = 0;
+    __syncthreads();
+    for (int i = threadIdx.x; i < VOCAB; i += 1024) atomicAdd(&hist[fkey(x[i]) >> 20], 1);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int c = 0, b = 4095;
+        for (; b > 0; --b) { if (c + hist[b] >= NC) break; c += hist[b]; }
+        thr_hi = (unsigned) b; above = c;
+    }
+    __syncthreads();
+    const unsigned bh = thr_hi;
+    unsigned thr = bh << 20;
+    if (above + hist[bh] > NCMAX) {  // refine within the boundary bin on the next 12 bits
+        __syncthreads();
+        for (int i = threadIdx.x; i < 4096; i += 1024) hist[i] = 0;
+        __syncthreads();
+        for (int i = threadIdx.x; i < VOCAB; i += 1024) { const unsigned k = fkey(x[i]); if ((k >> 20) == bh) atomicAdd(&hist[(k >> 8) & 4095], 1); }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int c = above, b = 4095;
+            for (; b > 0; --b) { if (c + hist[b] >= NC) break; c += hist[b]; }
+            thr_hi = (bh << 20) | ((unsigned) b << 8);
+        }
+        __syncthreads();
+        thr = thr_hi;
+    }
+    if (threadIdx.x == 0) cnt = 0;
+    __syncthreads();
+    for (int i = threadIdx.x; i < VOCAB; i += 1024)
+        if (fkey(x[i]) >= thr) { const int p = atomicAdd(&cnt, 1); if (p < NCMAX) cand[r * NCMAX + p] = i; }
+    __syncthreads();
+    if (threadIdx.x == 0) ncand[r] = min(cnt, NCMAX);
+}
+
+// Markov step i (0-based draft index): a) dynamic joint part + state update; b) candidate scores + pick.
+struct MkP {
+    const uint16_t* jp; const float* js; const uint16_t* w1; const uint16_t* w2; const float* w2b;
+    const float* base; const int* cand; const int* ncand;
+    float* state; float* mk; float* jd; int* ticket;
+    float* score;            // [NCMAX]
+    const int* anchor; int* draft; float* conf;   // draft[KMAX], conf[KMAX]
+    const float* u;          // [KMAX] uniforms for sampled drafting
+    const float* itemp;      // device: 1 / temperature, 0 = greedy drafting
+    int* qid; float* qp;     // [KMAX][64] the distribution each sampled draft was drawn from
+};
+__global__ void __launch_bounds__(256) k_ds_step_a(MkP P, int i) {
+    const int j = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const int prev = i == 0 ? *P.anchor : P.draft[i - 1];
+    if (j < NJ) {
+        const uint16_t* w = P.jp + (size_t) j * JIN;
+        const uint16_t* w1 = P.w1 + (size_t) prev * RANK;
+        float s = 0.f;
+        for (int c = lane; c < 2 * RANK; c += 32) {
+            const float x = c < RANK ? (i == 0 ? 0.f : P.state[c]) : bf16f(w1[c - RANK]);
+            s += bf16f(w[c]) * x;
+        }
+        s = warp_sum(s);
+        if (lane == 0) P.jd[j] = s + P.js[i * NJ + j];
+    }
+    __shared__ int last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(P.ticket, 1) == (int) gridDim.x - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    const int c = threadIdx.x;  // 256 = RANK
+    const float g = 1.f / (1.f + __expf(-__ldcg(P.jd + c))), cd = tanhf(__ldcg(P.jd + RANK + c));
+    const float st = i == 0 ? 0.f : P.state[c];
+    P.state[c] = cd + g * (st - cd);
+    P.mk[c] = tanhf(__ldcg(P.jd + 2 * RANK + c));
+    if (c == 0) *P.ticket = 0;
+}
+__global__ void __launch_bounds__(256) k_ds_step_b(MkP P, int i) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nc = P.ncand[i];
+    float mk[8];
+#pragma unroll
+    for (int q = 0; q < 8; ++q) mk[q] = P.mk[lane * 8 + q];
+    for (int k = blockIdx.x * 8 + warp; k < nc; k += gridDim.x * 8) {
+        const int t = P.cand[i * NCMAX + k];
+        const uint4 u = *reinterpret_cast<const uint4*>(P.w2 + (size_t) t * RANK + lane * 8);
+        const unsigned uw[4] = {u.x, u.y, u.z, u.w};
+        float s = 0.f;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) s += __uint_as_float(uw[q] << 16) * mk[2 * q] + __uint_as_float(uw[q] & 0xFFFF0000u) * mk[2 * q + 1];
+        s = warp_sum(s);
+        if (lane == 0) P.score[k] = SOFTCAP * tanhf((P.base[(size_t) i * VOCAB_ROWS + t] + s + P.w2b[t]) / SOFTCAP);
+    }
+    __shared__ int last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(P.ticket + 1, 1) == (int) gridDim.x - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    const float it = *P.itemp;
+    if (it > 0.f) {  // sampled: q = softmax(top64(score) * it), draw with u[i] (llama.cpp's DSpark draw)
+        __shared__ int hist[4096];
+        __shared__ unsigned long long keys[256];
+        __shared__ unsigned thr; __shared__ int cnt;
+        for (int k = threadIdx.x; k < 4096; k += 256) hist[k] = 0;
+        __syncthreads();
+        for (int k = threadIdx.x; k < nc; k += 256) atomicAdd(&hist[fkey(__ldcg(P.score + k)) >> 20], 1);
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int c = 0, b = 4095;
+            for (; b > 0; --b) { if (c + hist[b] >= 64) break; c += hist[b]; }
+            thr = (unsigned) b << 20; cnt = c;
+        }
+        __syncthreads();
+        const unsigned bh = thr >> 20;
+        if (cnt + hist[bh] > 256) {
+            const int above = cnt;
+            __syncthreads();
+            for (int k = threadIdx.x; k < 4096; k += 256) hist[k] = 0;
+            __syncthreads();
+            for (int k = threadIdx.x; k < nc; k += 256) { const unsigned key = fkey(__ldcg(P.score + k)); if ((key >> 20) == bh) atomicAdd(&hist[(key >> 8) & 4095], 1); }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                int c = above, b = 4095;
+                for (; b > 0; --b) { if (c + hist[b] >= 64) break; c += hist[b]; }
+                thr = (bh << 20) | ((unsigned) b << 8);
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) cnt = 0;
+        keys[threadIdx.x] = 0ull;
+        __syncthreads();
+        const unsigned t0 = thr;
+        for (int k = threadIdx.x; k < nc; k += 256) {
+            const unsigned key = fkey(__ldcg(P.score + k));
+            if (key >= t0) { const int p = atomicAdd(&cnt, 1); if (p < 256) keys[p] = ((unsigned long long) key << 32) | (0xFFFFFFFFu - (unsigned) P.cand[i * NCMAX + k]); }
+        }
+        __syncthreads();
+        for (int size = 2; size <= 256; size <<= 1)
+            for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                if (threadIdx.x < 128) {
+                    const int a = 2 * threadIdx.x - (threadIdx.x & (stride - 1)), b = a + stride;
+                    const bool desc = (a & size) == 0;
+                    const unsigned long long x = keys[a], y = keys[b];
+                    if ((x < y) == desc) { keys[a] = y; keys[b] = x; }
+                }
+                __syncthreads();
+            }
+        if (threadIdx.x == 0) {
+            const int n = min(64, min(cnt, 256));
+            float vals[64]; int ids[64];
+            for (int j = 0; j < n; ++j) {
+                const unsigned key = (unsigned) (keys[j] >> 32);
+                const unsigned ub = (key & 0x80000000u) ? (key & 0x7FFFFFFFu) : ~key;
+                vals[j] = __uint_as_float(ub); ids[j] = (int) (0xFFFFFFFFu - (unsigned) (keys[j] & 0xFFFFFFFFu));
+            }
+            float z = 0.f;
+            for (int j = 0; j < n; ++j) z += __expf((vals[j] - vals[0]) * it);
+            const float u = P.u[i];
+            for (int j = 0; j < 64; ++j) {
+                P.qid[i * 64 + j] = j < n ? ids[j] : -1;
+                P.qp[i * 64 + j] = j < n ? __expf((vals[j] - vals[0]) * it) / z : 0.f;
+            }
+            // the first j with cumsum > u (the last one if rounding leaves none)
+            float cum = 0.f; int pick = n - 1;
+            for (int j = 0; j < n; ++j) { cum += P.qp[i * 64 + j]; if (cum > u) { pick = j; break; } }
+            P.draft[i] = ids[pick]; P.conf[i] = P.qp[i * 64 + pick];
+            P.ticket[1] = 0;
+        }
+        return;
+    }
+    // greedy: argmax (lowest token id on ties); confidence = its softmax probability over the candidates
+    __shared__ float sv[256]; __shared__ int si[256]; __shared__ float ssum[256];
+    float bv = -INFINITY; int bt = 1 << 30;
+    for (int k = threadIdx.x; k < nc; k += 256) {
+        const float v = __ldcg(P.score + k); const int t = P.cand[i * NCMAX + k];
+        if (v > bv || (v == bv && t < bt)) { bv = v; bt = t; }
+    }
+    sv[threadIdx.x] = bv; si[threadIdx.x] = bt;
+    __syncthreads();
+    for (int o = 128; o; o >>= 1) {
+        if (threadIdx.x < o) {
+            const float ov = sv[threadIdx.x + o]; const int ot = si[threadIdx.x + o];
+            if (ov > sv[threadIdx.x] || (ov == sv[threadIdx.x] && ot < si[threadIdx.x])) { sv[threadIdx.x] = ov; si[threadIdx.x] = ot; }
+        }
+        __syncthreads();
+    }
+    const float mx = sv[0];
+    float se = 0.f;
+    for (int k = threadIdx.x; k < nc; k += 256) se += __expf(__ldcg(P.score + k) - mx);
+    ssum[threadIdx.x] = se;
+    __syncthreads();
+    for (int o = 128; o; o >>= 1) { if (threadIdx.x < o) ssum[threadIdx.x] += ssum[threadIdx.x + o]; __syncthreads(); }
+    if (threadIdx.x == 0) {
+        P.draft[i] = si[0];
+        P.conf[i] = 1.f / ssum[0];
+        P.ticket[1] = 0;
+    }
+}
+
+}  // namespace ds
+}  // namespace ink

@@ -601,6 +601,7 @@ struct CostModel {
         return y[CM_ND - 1];
     }
 };
+#include "spec_calib.h"
 static const CostModel kCostTables[] = {
 #include "spec_costs.h"
 };
@@ -681,7 +682,20 @@ struct Spec {
         inj_upto = 0; plain_left = 0; backoff = g_backoff; ratio_ema = 1.0; waste_run = 0;
         if (!calkeep) cal_prior();
     }
-    void cal_prior() { for (int i = 0; i < NBIN; ++i) { cal_n[i] = cal_ns[i] = 4.0; cal_a[i] = cal_as[i] = 4.0 * (i + 0.5) / NBIN; } }  // acceptance = confidence
+    // prior: the held-out calibration (spec_calib.h) as at most `cal_w` pseudo-observations per bin, so that the online
+    // updates of a request still move it; cal_w = 0 (ORINFER_GATE_CALW=0): acceptance = confidence, 4 observations
+    double cal_w = getenv("ORINFER_GATE_CALW") ? atof(getenv("ORINFER_GATE_CALW")) : 32.0;
+    void cal_prior() {
+        for (int i = 0; i < NBIN; ++i) {
+            cal_n[i] = cal_ns[i] = 4.0; cal_a[i] = cal_as[i] = 4.0 * (i + 0.5) / NBIN;
+            for (int t = 0; t < 2 && cal_w > 0; ++t) {
+                const double n = kCalPrior[t][i][0], a = kCalPrior[t][i][1];
+                if (n < 4) continue;
+                const double w = std::min(n, cal_w);
+                (t ? cal_ns : cal_n)[i] = w; (t ? cal_as : cal_a)[i] = w * a / n;
+            }
+        }
+    }
     // the fixed cost table of this weights file, if there is one
     void costs_for(const char* model_path) {
         const char* b = strrchr(model_path, '/'); b = b ? b + 1 : model_path;
@@ -1289,6 +1303,14 @@ int seval_main(const char* model, int argc, char** argv) {
         }
     }
     printf("%s greedy identity: %d of %d speculative runs identical to plain\n", tag, runs - fails, runs);
+    if (flag(argc, argv, "--dump-cal")) {  // with ORINFER_GATE_CALKEEP=1: the confidence calibration accumulated over all runs
+        printf("// drafter confidence calibration: {observations, accepted} per bin, greedy then sampled drafts (minus the prior)\n");
+        for (int t = 0; t < 2; ++t) {
+            const double* n = t ? sp.cal_ns : sp.cal_n; const double* a = t ? sp.cal_as : sp.cal_a;
+            printf("    {"); for (int i = 0; i < Spec::NBIN; ++i) printf("%s{%.0f, %.0f}", i ? ", " : "", n[i] - 4.0, a[i] - 4.0 * (i + 0.5) / Spec::NBIN); printf("},\n");
+            // (run with ORINFER_GATE_CALW=0 so that the subtracted prior is the 4-observation one)
+        }
+    }
     if (rruns) printf("%s reproducibility: %d of %d repeated runs gave the same tokens and gate decisions as the first\n", tag, rruns - rfails, rruns);
     return fails || rfails ? 1 : 0;
 }

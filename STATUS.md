@@ -37,6 +37,27 @@ Goal: verify calls whose depth-dependent cost is one cache read per call instead
 bit-identical to decode steps), a drafter whose cost does not grow 8x with depth, cost tables and gate rules for
 contexts beyond 32k. Logs and binaries: `/data/orinfer-deep-ref/`.
 
+Result in short [M]: at 128k a 4-row verify costs 111 ms instead of 160 and the draft 8.9 ms instead of 36; every
+verify row is still bit-identical to its decode step (`vtest`, both files, depths to 40,000). Speculation through the
+server is now faster than plain decoding at every measured depth and task: needle extraction 1.26-1.35 x greedy and
+1.15-1.28 x at T=1 from 8k to 126k (main: ~0.97 x at 126k), free prose 1.04-1.11 x; worst single T=1 seed pair 1.006 x
+(old gate rule) / 1.022 x (new default). Plain decode, prefill and shallow speculation are unchanged.
+
+Code changes (all behind the existing interfaces):
+- `engine/spec_rows.cuh`: `k_vr_attn_x` (shared-read verify attention with the decode arithmetic reorganised, default
+  for full-attention visits with >= 1,536 cached keys), `k_vr_attn_s` (shared read, decode instruction stream per row;
+  `ORINFER_VR_ATTN=s`, kept for A/B), `vr_attn_merge_d`, `VP::xmin`; `k_vr_attn` returns early when the x kernel
+  takes the call.
+- `engine/drafter.cuh`: `k_ds_fa` / `k_ds_fa_merge` (tensor-core drafter attention, depth-dependent split count;
+  `ORINFER_DRAFT_ATTN_OLD=1` = the old kernel).
+- `engine/spec.cuh`: kernel selection (`ORINFER_VR_ATTN`, `ORINFER_VR_XMIN`), cost model with 11 depth columns and
+  linear extrapolation, the deep gate rule off by default (`ORINFER_GATE_LO_D0=8192` restores it), `Spec::fill_depth` /
+  `Drafter::fill_depth`, `scal --fill`, new modes `dprof` and `dscmp`.
+- `engine/spec_costs.h`: re-measured tables for both files. `engine/orinfer.cu`: two mode dispatch lines.
+- New: `bench/attnbench.cu`, `serve/tests/bench_deep.py`, `tools/{prof_depth.sh,prof_depth.py,scal_deep.sh,
+  deep_e2e.sh,vtest_deep.sh,guard.sh,watchdog.sh}`.
+- Untouched: `kernels.cuh`, `prefill.cuh`, `mv.cuh`, `serve.cuh`, `server.py`, the gate's draft-source logic.
+
 ### How to measure
 
 - `orinfer M dprof --depths D1,D2 [--fill 4096] [--rows 2,3,4] [--calls N]`: plain step, verify calls and the draft
@@ -197,6 +218,22 @@ contexts beyond 32k. Logs and binaries: `/data/orinfer-deep-ref/`.
   floor (a better phase overlap could save up to ~half), but the floor itself is not "almost nothing": with the decode
   arithmetic, each extra row costs at least ~6-7 ms per token at 128k [I]. Going below that needs different arithmetic
   for verify rows (e.g. tensor-core attention), which gives up bit-identity with decode.
+- **Regression on the final binary** (`regress.log`) [M]:
+  - plain decode / prefill (`tools/bench_all.sh ud dec|pp`): tg128 37.79 tok/s, 34.36 at depth 8,192; pp39 / 256 /
+    1024 / 2048 = 266.3 / 686.1 / 1001.4 / 1060.4, pp256 @ 8192 657.1 (the decode and chunk kernels are untouched);
+  - shallow speculation (`tools/spec_bench.sh`, 256 tokens): UD greedy code / essay / facts 50.96 / 43.15 / 45.21
+    tok/s (off 37.55); AD greedy 49.89 / 40.96 / 42.82 (off 36.36); greedy identity 3 / 3 on both files. UD T=1
+    (seeds 1-3, mean) 47.73 / 39.99 / 42.48 vs off 37.22 / 37.20 / 37.22 (the spec branch's table: 49.51 / 39.32 /
+    43.40; T=1 texts differ with any change of the draft numerics, seed spread 3-12 %);
+  - `tools/check.sh` (AD) and `FILE=ud tools/check.sh`: every number as before (AD S1 2.029e-2 / 1.282e-2, logits
+    KLD 3.676e-4, S2 KLD 1.732e-3, 99.09 %, +0.244 %, S3 8 / 8; UD S1 1.966e-2 / 2.513e-2 = the known miss, KLD
+    5.747e-4, ...). S5 not re-run (decode and chunk kernels untouched, S1-S3 digit-identical);
+  - `stest` UD, 1,000 seeds per side: T=1 qflat (1) chi2 222.5 / df 235, p 0.711 (identical to before: verify row 0
+    and a flat q do not involve the drafter), (2) per position p 0.28-0.88, pair 0.62, (3) 8 / 8 same-seed runs
+    identical; T=0.8 / k40 / p0.95 (1) chi2 2.9 / df 3, p 0.40 (q is the drafter's own, so it moved slightly), (2) p
+    0.42-0.89, pair 0.42, (3) 8 / 8;
+  - `serve/tests/spec_server_check.py --engine <deep binary>` (own server, port 18082): UD 23 / 23, AD 23 / 23;
+    `spec_engine_check.py --file ud --long`: 24 / 24.
 - **Server context (question 5)**, from the allocation code [I], checked against the 126k bench server's log below:
   - per context position: engine K/V of the 8 full-attention visits 32 KiB (8 x K + V x 1,024 x f16) plus the
     drafter's context cache 12 KiB (3 layers x 4 KiB; all three are allocated for the whole context although layers 0

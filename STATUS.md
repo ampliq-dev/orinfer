@@ -288,6 +288,304 @@ image-rejection test, plus one image-overflow test and 5 image tests. The image 
 `input_image`, Anthropic blocks and tool results, the cache and reuse counters, streaming usage, and every error
 path. `check_template.py`: 10/10 conversations token-identical to llama.cpp.
 
+# Handover: branch `spec` (speculative decoding)
+
+The text below is the spec branch top section as handed over (821cc7b, forked from scratch 38dcc29). Its numbers were
+measured on that branch (**[B]**). Re-verification on `main` and the server integration are in the main section above.
+
+### Speculative decoding with the DSpark drafter — state
+
+New files (mergeable onto `main`): `engine/spec_rows.cuh` (verify-row kernels), `engine/drafter.cuh` (DSpark
+drafter kernels), `engine/spec_sample.cuh` (GPU sampler + lossless accept/residual), `engine/spec.cuh` (host:
+`Verify`, `Drafter`, `Spec`, test/bench/eval modes), `engine/spec_costs.h` (gate cost tables per weights file),
+`engine/spec_calib.h` (gate confidence-calibration prior). Edits to existing files are listed under "Touched files".
+
+#### Greedy identity: decided by construction (verify rows use the decode arithmetic)
+
+The chunk path cannot verify rows bit-identically to decode (f16 glue copies, tensor-core attention, f16 BF16 GEMMs,
+a different router and expert-sum kernel). Instead of changing decode (which would change `check.sh` numbers and
+decode speed), the verify path (`Verify`, `spec_rows.cuh`) runs **decode's arithmetic per row**: same q8_1
+activations quantized from f32, same `mv.cuh` tiles and dp4a dots, same reduction trees, same glue helpers, same
+split attention; weights are loaded once per call and dotted against every row. Rows read earlier rows' conv inputs
+from per-row buffers; the conv ring is written only for accepted rows (`commit(n)`); K/V of rejected rows stay in
+the cache but are never read (overwritten when the position is reached again).
+
+`orinfer M vtest` checks it: a greedy trajectory by decode steps, then the same trajectory through verify calls of
+random width R (1..8) accepting a random n <= R rows (junk tokens after row n), every accepted row's logits compared
+**bit for bit** (memcmp of the 200,058 floats) with the decode step. Measured: 0 differing rows in every run so far
+(UD and AD; depth 40 / 256 / 300 / 1,300 incl. past the 1,024 SWA window; random ids and real text; ~600 rows).
+
+#### Verify cost by width (ms per call incl. commit, depth 256, real-text tokens, UD file) [measured]
+
+| R | before (chunk few-row path, random ids) | verify rows v1 | + prepared dots | + 4-warp gate_up | final, depth 256 | final, depth ~0 (calibration) | final, depth 2,000 |
+|---|---|---|---|---|---|---|---|
+| 1 | 26.8 (decode graph) | 29.8 | 29.9 | — | — | 27.4 | — |
+| 2 | 56.5 | 41.3 | 39.8 | 36.7 | 35.9 | 35.5 | 38.9 |
+| 3 | — | — | — | — | 44.8 | 43.8 | 50.0 |
+| 4 | 70.4 | 67.3 | 60.3 | 54.5 | 53.1 | 51.5 | 59.5 |
+| 8 | 111.5 | 143.6 | 118.8 | 111.8 | — | 101.9 | — |
+
+Plain decode step for comparison: 26.4-26.7 ms. A round of k drafts costs draft 4.2 ms + verify(k+1). 
+Per-call profile (R = 2, nsys): experts gate_up 10.6 ms + down 5.7 ms (union ~12.9 experts per visit vs 8), attention
+projections 4.6 ms, head 2.2 ms, attention 1.7 ms, the rest (glue, controllers, router, conv) ~11 ms. An optional
+one-block multi-row attention (`ORINFER_VR_ATTN_M=1`) was 1-3 % slower and stays off.
+
+(Byte floor at 160 GB/s with the measured expert union 12.9 / 20.3 / 30.9 experts per visit: ~31 / ~41 / ~54 ms.)
+Why the chunk few-row call was slow (nsys, UD, 2 rows): 160 one-block BF16 GEMMs per call (10.6 ms), a one-block
+router (4.9 ms), plus the expert union.
+
+#### Drafter (`drafter.cuh`, `Drafter` in spec.cuh)
+
+Model as in llama.cpp `src/models/dflash.cpp` + `dspark.cpp` (header comment of drafter.cuh): target features =
+inputs of visits 5, 23, 41 + final-norm output (taps: `Engine::tok_hook` in the decode graph, `chunk_hook` in the
+chunk path, written by the verify glue for verify rows) into a feature ring [2048 positions][4][E]; per drafter layer
+a context K/V per committed position (injected lazily before each draft); a block of 8 rows (anchor + 7 masks) through
+3 layers; target-head logits of the draft rows; the rnn Markov head chained per draft position. Choices that change
+proposals only (never the verified output):
+- drafter matvecs on int8 tensor cores (`k_ds_mma`, mma.m16n8k32.s8, weights re-laid out at load so a thread's
+  fragments of 2 blocks are one 16-byte load, K split + ordered partial sums); head = a 4-bit copy of the target head
+  (`k_ds_q40`, Q4_0-style, made at load); `ORINFER_DRAFT_HEAD8=1` uses the target head instead;
+- Markov bias evaluated on the top `ORINFER_DRAFT_NC` (default 2048) base-logit candidates per position, not all 200k;
+- one draft graph per number of draft positions k (only k Markov steps).
+Draft graph: 6.9 ms (dp4a) -> 4.2 ms (tensor cores) at k = 7 [measured]. Acceptance unchanged within noise
+(code, greedy, 3 drafts, 128 tokens: 8-bit head + 4096 cand. 2.51 tok/round; 4-bit head + 2048: 2.37-2.42).
+
+#### Gate (`Spec::pick_width`, macro gate in `Spec::generate`) — deterministic since 2026-11-26
+
+The gate's decisions are a function of the token history, the drafter's confidences, the acceptance outcomes and a
+fixed cost table only. No measured time enters a decision, so a seeded request gives the same text on every run and
+every server start (checked: `seval --reps`, `stest` part 3; see "Reproducibility").
+- Cost table per weights file (`engine/spec_costs.h`, made by `orinfer M scal` under `gpu-run bench`): plain step,
+  draft graph (+ injection of one position) and verify of R = 1..8 rows at depths 0 / 256 / 512 / 1k / 2k / 4k / 8k,
+  linear in between (costs are not linear in depth: they rise fastest up to the 1,024-position sliding window). The
+  file is found by basename (`Spec(eng, drafter, ctx, model_path)`); an unknown file gets the UD table scaled to what
+  `calibrate()` measures at depth 0 (fixed for the process). `calibrate()` prints the deviation of today's machine
+  from the table (1.5-1.7 % measured) and warns above 5 % (shared GPU / other clocks); the gate stays on the table.
+- Per round, after drafting k = cfg.k (3) positions: E_k = 1 + sum_i prod_{j<=i} a_j, a_j = the calibrated acceptance
+  of draft j's confidence bin (10 bins, prior = the confidence; separate tables for greedy and sampled drafts; reset
+  to the prior at `reset_gate()`, i.e. per request; `ORINFER_GATE_CALKEEP=1` keeps them across requests); verify the
+  k maximizing E_k / cost(verify k+1, depth), or a plain step if none beats 1 / cost(plain, depth).
+- Macro: EMA (decay 0.85) of the round's modelled throughput vs plain, kept x cost(plain) / (cost(draft) +
+  cost(verify R)), or cost(plain) / (cost(draft) + cost(plain)) for a draft the round gate threw away. Drafting pauses
+  when the EMA falls below 0.85, or after 3 consecutive thrown-away drafts, for 8 plain steps, doubling (max 256) while
+  probes keep losing.
+- Why no wall-clock safety net: a mis-calibrated table (GPU shared with another process, different clocks) can only
+  make the gate choose suboptimal widths, never wrong tokens, and the table's error is visible at `calibrate()`. A
+  timing term would make seeded output depend on load. The old timing-driven gate stays available for A/B only
+  (`autow` config in `seval`, `SpecCfg::wallclock_gate`, `ORINFER_GATE_WALLCLOCK=1`).
+- Confidence-calibration prior: measured once on 8 held-out prompts (not the eval prompts; `spec_calib.h`, made by
+  `seval --dump-cal`), entered as 32 pseudo-observations per bin. The drafter is overconfident (confidence 0.5-0.6:
+  31 % of greedy drafts accepted, 0.9-1.0: 85 %). Effect on the same text (UD greedy auto, code / essay / facts):
+  prior = confidence 50.44 / 42.61 / 44.81, held-out prior 50.71 / 43.05 / 44.89 tok/s (16 / 128 pseudo-observations:
+  within 0.5 % of that).
+- Tuning of the deterministic gate (UD greedy, auto, tok/s code / essay / facts): EMA threshold 0.95: 48.3 / 42.3 /
+  41.9 (57-121 plain steps: pausing too eagerly); 0.92: 49.9 / 42.1 / 43.4; 0.90: 49.2 / 42.6 / 44.6; 0.85: 50.5 /
+  42.7 / 44.9. With 0.85 a run of useless drafts would never pause (their ratio is ~0.85), hence the 3-waste rule:
+  cost on the same text 0-0.3 % (waste 0 / 2 / 3 / 5: essay 42.72 / 42.08 / 42.61 / 42.67).
+
+##### Cause of the run-to-run differences of the old gate [measured]
+
+The old gate fed measured round times into its cost table (EMA) and into the macro gate, and kept the confidence
+calibration across requests (it was never reset). Both made decisions differ between runs; at T > 0 a different
+decision consumes different random numbers, so the text differs too:
+- old binary (eb7f1a8), UD code T=1, auto 4 x in one process after `off`, same seed: 4 different texts, 42.87 /
+  49.83 / 45.99 / 44.98 tok/s, plain steps 93 / 18 / 43 / 78. The first run matches the coordinator's re-run (42.84,
+  93 plain, 21 discarded); the original table's 50.42 ran after the fixed 1 / 2 / 3 configs had trained the carried
+  calibration on the same prompt.
+- wall-clock alone (calibration reset per run, `autow`): UD code T=1 4 x: 3 identical, the 4th diverged (46.38 x 3 vs
+  46.70); UD greedy 2 x: gate decisions differed on all three prompts (tokens identical, as greedy must be), facts
+  41.56 vs 43.04 tok/s.
+- deterministic gate: every repetition identical in tokens and decisions (below).
+
+#### Results, deterministic gate (eval prompts, 256 new tokens, effort 0.0, `gpu-run bench`) [measured]
+
+`tools/spec_bench.sh {ud|ad} greedy off,auto,autow 2 1` (2 repetitions, same seed) and `... t1 off,auto,autow 1 3`
+(seeds 1, 2, 3: three different texts per cell at T=1). tok/s mean [min .. max]; `autow` = the old wall-clock gate
+(same calibration prior, per-request reset) for comparison. Logs: `/data/orinfer-spec-ref/spec_table_det2_20261126.txt`.
+
+| file | mode | prompt | off | auto (deterministic) | auto vs off | autow (wall clock) | det. vs autow |
+|---|---|---|---|---|---|---|---|
+| UD | greedy | code | 37.48 [37.46 .. 37.50] | **50.68** [50.67 .. 50.68] | **+35.2 %** | 51.07 [51.07 .. 51.07] | −0.8 % |
+| UD | greedy | essay | 37.50 | **43.00** [43.00 .. 43.00] | +14.7 % | 42.56 [42.53 .. 42.58] | +1.0 % |
+| UD | greedy | facts | 37.50 | **44.86** [44.84 .. 44.88] | +19.6 % | 45.26 | −0.9 % |
+| UD | T=1 | code | 36.95 [36.89 .. 37.06] | **49.51** [48.12 .. 52.11] | +34.0 % | 46.85 [46.07 .. 47.42] | +5.7 % |
+| UD | T=1 | essay | 37.15 [37.13 .. 37.18] | **39.32** [37.89 .. 40.05] | +5.8 % | 39.64 [38.92 .. 40.13] | −0.8 % |
+| UD | T=1 | facts | 37.19 [37.18 .. 37.20] | **43.40** [41.92 .. 46.10] | +16.7 % | 43.51 [42.44 .. 44.82] | −0.3 % |
+| AD | greedy | code | 36.21 | **49.83** [49.82 .. 49.83] | **+37.6 %** | 50.07 [50.07 .. 50.08] | −0.5 % |
+| AD | greedy | essay | 36.20 | **40.98** [40.98 .. 40.99] | +13.2 % | 40.88 | +0.2 % |
+| AD | greedy | facts | 36.20 [36.18 .. 36.21] | **42.76** [42.75 .. 42.76] | +18.1 % | 44.08 [44.06 .. 44.10] | −3.0 % |
+| AD | T=1 | code | 35.94 [35.93 .. 35.94] | **48.80** [47.48 .. 51.26] | +35.8 % | 46.09 [40.78 .. 49.13] | +5.9 % |
+| AD | T=1 | essay | 35.92 | **38.21** [36.55 .. 39.27] | +6.4 % | 38.93 [38.43 .. 39.50] | −1.8 % |
+| AD | T=1 | facts | 35.92 | **42.61** [41.08 .. 44.37] | +18.6 % | 42.17 [40.79 .. 44.75] | +1.0 % |
+
+- Greedy repetitions differ only by timing noise (≤ 0.04 tok/s); greedy det. vs autow compares the same text, so the
+  deterministic gate costs 0.5-0.9 % on code (UD, AD) and 3.0 % on AD facts, and gains 0.2-1.0 % on essay.
+- At T=1 the spread across seeds (different texts) is 3-12 % of the mean; det. vs autow at T=1 compares different
+  texts and is within that spread (6-cell mean +1.6 %). Every seed of every auto cell is above `off` (lowest: AD essay
+  seed 36.55 vs 35.92).
+- The original single-run table (old gate, above) was optimistic by 1-2 % on greedy code (UD 51.42 -> 50.68, AD
+  51.86 -> 49.83) because its calibration had been trained by the preceding fixed-width runs on the same prompt; its
+  T=1 cells were single samples of a non-reproducible process.
+
+#### Reproducibility (deterministic gate) [measured]
+
+Same prompt + seed + config, gate state reset per run (as per request in a server), compared on tokens and on the
+gate's decision sequence (hash printed by `seval`):
+- `seval --reps 2`, greedy, both files, configs off / auto: 12 of 12 repeats identical (tokens and decisions).
+- `seval --modes t1 --configs auto --seeds 2 --reps 2`, three prompts: UD 6 / 6, AD 6 / 6.
+- UD code T=1 auto, 4 repeats in one process: 4 / 4 (43.35-43.36 tok/s).
+- `stest` part 3 (same seed twice, auto gate, raw prompt, 64 tokens): UD 8 / 8 seeds, AD 8 / 8.
+- for contrast, the wall-clock gate (`autow`): decisions differed in 1 of 3 greedy repeats (UD essay, 2nd table) and
+  in 3 of 3 (UD, 1st table); at T=1 1 of 4 repeats gave different text.
+The GPU kernels on this path are deterministic (no order-dependent atomics in the results), so a fixed gate is
+sufficient.
+
+#### Gate tuning runs of the old (wall-clock) gate (UD, effort 0.9, greedy, 256 tokens; plain 37.5 tok/s) [measured]
+
+| prompt | 1 draft | 2 drafts | auto |
+|---|---|---|---|
+| code | 43.7 (1.72 tok/round) | 47.5 (2.29) | 50.2 |
+| essay | 40.0 (1.58) | 38.2 (1.86) | 40.0 |
+| facts | 41.5 (1.63) | 40.2 (1.94) | 42.8-43.9 |
+
+Every greedy speculative run so far is token-identical to the plain run (24 of 24 in these tables).
+
+#### Results of the old (wall-clock) gate, superseded — single runs, not reproducible; see "Results, deterministic gate" [measured]
+
+`tools/spec_bench.sh {ud|ad} {greedy|t1}`; tok/s over the generated tokens (prefill excluded); tok/round = committed
+tokens per verify round; `off` = plain decode steps through the same object (GPU argmax / GPU sampler).
+T=1: temperature 1, top-k 0, top-p 1, seed 1 (as ninfer-all); speculative and plain runs follow different random
+paths, so the T=1 rows compare different texts of the same distribution.
+
+| file | mode | prompt | off | 1 draft | 2 drafts | 3 drafts | **auto** | auto vs off |
+|---|---|---|---|---|---|---|---|---|
+| UD | greedy | code | 37.44 | 45.66 (1.80) | 47.18 (2.29) | 45.91 (2.59) | **51.42** (2.41) | **+37.3 %** |
+| UD | greedy | essay | 37.46 | 38.49 (1.51) | 37.56 (1.82) | 33.86 (1.90) | **42.94** (2.25) | +14.6 % |
+| UD | greedy | facts | 37.46 | 42.12 (1.65) | 41.05 (1.98) | 38.97 (2.19) | **45.05** (2.17) | +20.3 % |
+| UD | T=1 | code | 37.16 | 43.80 (1.74) | 43.19 (2.12) | 41.55 (2.35) | **50.42** (2.51) | +35.7 % |
+| UD | T=1 | essay | 37.14 | 37.16 (1.48) | 34.74 (1.71) | 32.84 (1.87) | **39.69** (1.84) | +6.9 % |
+| UD | T=1 | facts | 37.18 | 38.63 (1.53) | 38.57 (1.88) | 35.12 (2.00) | **43.66** (2.24) | +17.4 % |
+| AD | greedy | code | 36.29 | 43.91 (1.80) | 45.12 (2.25) | 45.21 (2.61) | **51.86** (2.79) | **+42.9 %** |
+| AD | greedy | essay | 36.31 | 37.66 (1.54) | 37.07 (1.83) | 33.31 (1.91) | **40.10** (2.11) | +10.4 % |
+| AD | greedy | facts | 36.29 | 40.77 (1.66) | 40.57 (2.00) | 38.49 (2.21) | **44.52** (2.34) | +22.7 % |
+| AD | T=1 | code | 36.00 | 40.79 (1.70) | 45.46 (2.29) | 46.80 (2.72) | **45.46** (2.38) | +26.3 % |
+| AD | T=1 | essay | 35.97 | 37.38 (1.55) | 37.48 (1.88) | 31.96 (1.87) | **37.07** (1.84) | +3.1 % |
+| AD | T=1 | facts | 35.99 | 36.27 (1.51) | 38.24 (1.92) | 36.83 (2.15) | **39.10** (1.92) | +8.6 % |
+
+Reference points: ninfer-all on this board, code greedy 33.6 -> 45.7 (+36 %) [PROFILE.md]. The existing `orinfer
+gen` path: greedy 37.5 (UD) / 36.3 (AD) tok/s; at T=1 top-k 0 its CPU sampler (full-vocab logits copy + host
+softmax/sort) gives 11.5-11.7 tok/s, so `off` at T=1 (GPU sampler, 26.9 ms/step) is also the faster plain path.
+
+Per-round budget (UD, code, greedy, auto) [measured]: draft graph 4.2 ms (3 layers ~1.9 ms, 4-bit head 1.5 ms, Markov
+candidates/steps ~0.6 ms); verify 35.5 / 43.8 / 51.5 ms for 1 / 2 / 3 drafts; host time inside the launch calls
+0.03 ms (draft) + 0.03 ms (verify, split launch); plain step inside auto 26.7 ms (= `off`, the feature taps cost
+nothing measurable). Why auto beats every fixed width: the gate drafts once (k = 3 positions) and then verifies only
+the prefix the confidences support (widths used on UD code: 48 x 1, 25 x 2, 33 x 3 drafts).
+
+Gate behaviour on prose (UD essay greedy, auto): 72 rounds, 94 plain steps, 55 drafts discarded (drafted, then the
+gate chose a plain step: 55 x 4.2 ms = 0.23 s of 6.0 s, ~4 %). Every auto cell is above `off` (min +3.1 %, AD essay
+T=1). The 1 % prose budget is therefore not consumed; the worst fixed setting (3 drafts on essay) would lose 10-11 %.
+
+#### Greedy identity runs [measured]
+
+`seval` compares every speculative greedy run token for token with the plain (`off`) run of the same prompt:
+- bench matrix above, 256 tokens: UD 12 / 12, AD 12 / 12 identical;
+- 64 and 512 tokens, configs auto / 1 / 3, three prompts: UD 9 / 9 + 9 / 9, AD 9 / 9 + 9 / 9;
+- effort 0.9 (long thinking), 256 tokens, auto / 2: UD 6 / 6, AD 6 / 6.
+Total 72 speculative runs, 0 mismatches (plus every earlier tuning run). `vtest` (bit-for-bit logits of verify rows
+vs decode steps): 0 differing rows on both files at depths 40-1,300 after every kernel change.
+
+#### Sampling correctness (T > 0) [measured, `orinfer M stest`, UD]
+
+Prompt (raw, broad next-token distribution): "Once upon a time, in a small village by the sea, there lived a".
+(1) kernel level: one real verify call; 200,000 accept/residual draws for row 0 with a fixed draft distribution q;
+Pearson chi-square goodness of fit of the emitted token against the target p (bins with expected count >= 5, rest
+pooled). (2) end to end: generate 6 tokens from the same state with plain steps and with speculative rounds of 3
+drafts, N seeds each; two-sample chi-square homogeneity per position and on the pair (position 0, 1).
+
+| setting | (1) q | acceptance | (1) GOF | (2) N per side | (2) per-position p-values | pair |
+|---|---|---|---|---|---|---|
+| T 1, top-k 0, top-p 1 | uniform over top-64 of p (`--qflat`, forces rejections) | 0.189 (expected 0.188) | chi2 222.5, df 235, p 0.71 | 2,000 | 0.78 0.74 0.64 0.91 0.31 0.81 | p 0.99 |
+| T 0.8, top-k 40, top-p 0.95 | the drafter's own q | 0.150 (expected 0.149) | chi2 2.6, df 3, p 0.47 | 1,000 | 0.71 0.93 0.87 0.48 0.94 0.74 | p 0.55 |
+
+No test rejects at 5 %. Power note: (2) detects only gross errors (a per-position total-variation difference of a few
+percent); (1) is the sharp test of the accept/residual kernel (236 bins, 200k draws). A chat-formatted prompt was
+first tried and is useless for this (the thinking preamble is near-deterministic: 1-4 bins).
+
+#### Regression checks [measured]
+
+- `tools/check.sh` (AD) and `FILE=ud tools/check.sh` with the spec binary (output dirs redirected under
+  /data/orinfer-spec-ref/check): every printed number identical to the scratch runs
+  (`orinfer-scratch-ref/tmp/r6_check_{ad,ud}.log`), e.g. S2 KLD 1.732e-03 / 1.845e-03, NLL rel +0.244 % / +0.038 %.
+- `tools/bench_all.sh` (spec binary): UD tg128 37.74, pp256/1024/2048 581.0 / 861.1 / 920.5; AD tg128 36.54,
+  604.2 / 891.7 / 952.9 (scratch today: UD 37.71, 581 / 863 / 921; AD 36.44, 604 / 892 / 952). The decode and chunk
+  graphs are unchanged when the hooks are empty (same node count, 530 kernels per token).
+- UD pp1024 interleaved A/B under one hold (scratch binary, spec binary, x2): 861.7 / 860.6 / 862.0 / 860.2 tok/s,
+  i.e. the spec binary is 0.17 % slower, consistently. The chunk graph is the same by construction (the hook is only
+  tested while capturing); cause not identified (candidates: device buffer placement, module size). Not chased.
+
+#### Why 5 verify rows cost 75 ms vs 51 ms for 4 [inferred, not measured]
+
+The row-count templates exist for NR = 2, 4 and 8 (`with_nr`): R = 5..8 all run the NR = 8 kernels (8-row tiles and
+accumulators, lower occupancy), and R = 5 pays nearly the full 8-row price (75 -> 102 ms for 5 -> 8 rows is ~9 ms per
+row, the same slope as 2 -> 4; the jump at 4 -> 5 is the kernel switch). An NR = 6 variant would fix it; unused while
+the gate drafts at most 3.
+
+#### Not checked / open
+
+- Not wired into the HTTP server (by design); multi-turn use (`sp.prefill` with pos0 > 0) is implemented but only
+  exercised through single-prompt runs.
+- Contexts longer than the feature ring (2,048 positions) and the drafter's context cache (`Spec(.., ctx)`, 4,096 in
+  the test modes): proposals would degrade, correctness would not (verification is unconditional). Server must
+  construct `Spec` with its own ctx. Speed at depth 8k with speculation not measured.
+- `stest` ran on UD only; AD shares every sampling kernel (inferred to behave the same).
+- T > 0 speed measured only at T 1 / top-k 0 / top-p 1.
+- AGENTS.md (outside the repo) still says DSpark does not pay off on Orin; with this engine it does (table above).
+
+#### Engine-level interface for the resident server (`engine/spec.cuh`)
+
+```cpp
+Engine eng(model_gguf, ctx, false);
+eng.alloc_prefill(ink::PF_TMAX, 1, false); eng.reset(); eng.capture();      // as today
+Spec sp(eng, "/data/models/dspark-Inkling-2-Mini-Q8_0.gguf", ctx, model_gguf);  // once: drafter (~0.5 GB + 4-bit head
+                                                                             // copy 0.26 GB), feature ring 75 MB, graphs
+sp.calibrate();                       // optional: measures plain / verify / draft costs for the gate (~1.5 s, resets state)
+// per request (or per turn: positions continue, sp.prefill(toks, n, pos0) with pos0 = current position)
+eng.reset(); sp.reset_gate(); sp.seed(seed);
+sp.prefill(toks.data(), n, 0);        // instead of eng.prefill(): same chunk graphs + feature taps, drafter context fed
+SpecCfg c;                            // c.mode = SPEC_OFF | SPEC_FIXED | SPEC_AUTO (default); c.k = max drafts (3)
+c.temp = 0;                           // or temp > 0 with top_k / top_p (GPU sampler, see spec_sample.cuh)
+int pos = n, tok = sp.first_token(c); // greedy argmax or a sample of the prompt's last logits
+SpecStats st;
+sp.generate(tok, pos, max_new, c, [&](int t) { stream(t); return !is_eog(t); }, st);
+// on return: every emitted token has been fed except the last pending one (`tok`), pos = next position
+```
+- Reproducibility: call `sp.reset_gate()` and `sp.seed(seed)` per request (both before `sp.prefill`); then the same
+  prompt + seed + config gives the same tokens on every run and server start. Pass the weights path as the 4th
+  constructor argument (`Spec(eng, drafter, ctx, model_path)`) so the gate uses that file's cost table.
+- `emit` is called once per committed token, in order, as soon as a round commits (a round commits 1..k+1 tokens);
+  returning false stops after that token.
+- SPEC_OFF runs plain decode steps (the decode graph with feature taps), so the same object serves both modes; greedy
+  output is identical in all modes. Temperature > 0: plain and speculative modes sample from the same distribution
+  (`smp::k_dist`), speculative rounds use lossless accept/residual sampling (`smp::k_accept`).
+- Positions/conv/KV state are the Engine's; `Spec` keeps `inj_upto` (drafter context) in step with `prefill` /
+  `generate`. A server that changes the position by other means must call `sp.reset_gate()` (re-injects lazily only
+  from the ring: keep jumps within 2,048 positions or re-prefill through `sp.prefill`).
+- CLI: `orinfer M sgen -p TEXT [--spec auto|off|N] [--temp ..]`, `seval` (eval table; `--reps N --seeds S`,
+  reproducibility check), `vtest`, `stest`, `scal` (cost table), `bench --vrows 1,2,4 [--text f.i32]`.
+
+#### Touched existing files (for the merge onto `main`)
+
+- `engine/orinfer.cu`: includes (`spec_rows.cuh`, `drafter.cuh`, `spec_sample.cuh`, `<functional>`, `<random>`); two
+  `std::function` members on `Engine` (`tok_hook`, `chunk_hook`) and four one-line hook calls (after `k_glue_a` and
+  `k_glue_final` in `enqueue_token`, after `k_pf_glue_a` and `k_pf_final` in `enqueue_chunk`); `#include "spec.cuh"`
+  before the anonymous namespace closes; six mode dispatch lines in `main` (`vtest`, `sgen`, `stest`, `seval`,
+  `scal`, `bench --vrows`). Empty hooks = the decode and chunk graphs are exactly as before.
+- `tools/prof_budget.py`: optional `--marker` argument.
+- New tools: `tools/{bench_vrows,prof_rows,prof_vrows,spec_bench,spec_gate}.sh`, `tools/{prof_sum,prof_seq}.py`.
+- `kernels.cuh`, `prefill.cuh`, `mv.cuh`, `model.*`, `frontend.*`: untouched.
+
+
 # Handover: branch `vision` (image input)
 
 The text below is the vision branch's status as handed over. Its numbers were measured on that branch with the

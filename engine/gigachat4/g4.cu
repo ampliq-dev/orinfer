@@ -19,6 +19,8 @@
 #endif
 #include "../gguf.h"
 
+namespace g4 { using namespace dec; }   // after the attention headers (see g4_kernels.cuh)
+
 #include <sys/stat.h>
 
 #include <algorithm>

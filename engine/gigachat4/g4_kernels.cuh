@@ -11,6 +11,9 @@
 #include "../mv.cuh"
 
 namespace g4 {
+// decode-pipeline kernels live in g4::dec so that their names (Scr, warp_sum, silu, ...) cannot collide with the
+// attention blocks' own helpers in gdn.cuh / mla.cuh
+namespace dec {
 
 using namespace ink;  // F_* formats
 
@@ -427,4 +430,5 @@ __global__ void __launch_bounds__(1024) k_q8_4096(const float* __restrict__ src,
     }
 }
 
+}  // namespace dec
 }  // namespace g4

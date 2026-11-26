@@ -457,7 +457,7 @@ __device__ void deq_chunk(const WQ& w, int K, long row, int kc, float (&v)[32]) 
             const float d = __half2float(((const half*) w.p[2])[o]);
             for (int l = 0; l < 32; ++l) {
                 const int lo = l < 16 ? (qs[l] & 0xF) : (qs[l - 16] >> 4);
-                v[l] = __fmul_rn(d, (float) ((lo | (((qh >> l) & 1) << 4)) - 16));
+                v[l] = __fmul_rn(d, (float) ((lo | (int) (((qh >> l) & 1u) << 4)) - 16));  // int: an unsigned qh term would wrap
             }
         } break;
         default: {  // BF16
@@ -489,6 +489,20 @@ __global__ void k_bf16_hash(const uint16_t* p, long n, unsigned long long* out) 
     for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x)
         h += hterm(__uint_as_float((uint32_t) p[i] << 16), i);
     atomicAdd(out, h);
+}
+
+__global__ void k_deq_row(WQ w, int K, long row, float* out) {
+    const int kc = threadIdx.x;
+    if (kc >= K / 32) return;
+    float v[32];
+    deq_chunk(w, K, row, kc, v);
+    for (int l = 0; l < 32; ++l) out[kc * 32 + l] = v[l];
+}
+void deq_row(const TensorRec& r, long row, float* host) {
+    float* d; CK(cudaMalloc(&d, r.K * 4));
+    k_deq_row<<<1, 1024>>>(r.w, r.K, row, d);
+    CK(cudaMemcpy(host, d, r.K * 4, cudaMemcpyDeviceToHost));
+    CK(cudaFree(d));
 }
 
 uint64_t deq_hash(const TensorRec& r) {

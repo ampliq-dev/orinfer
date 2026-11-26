@@ -7,7 +7,7 @@ O=/data/orinfer-g4a-out
 U=/data/orinfer-gref-out/unit/s1
 R140=/data/orinfer-gref-out/s1
 mkdir -p $O/runs
-echo "== deqcheck"; /usr/bin/time -v $G deqcheck --out $O/deq/g4_hash.txt 2>&1 | grep -E "arena|loaded|formats|Maximum resident|Elapsed"
+echo "== deqcheck"; $G deqcheck --out $O/deq/g4_hash.txt 2>&1 | grep -E "arena|loaded|formats"
 echo "== s1 forced"; $G run --tokens $U/tokens.i32 --ref $U --force $U --dump $O/runs/s1_forced --logits $O/runs/s1_forced.logits 2>&1 | tail -6
 echo "== s1 free"; $G run --tokens $U/tokens.i32 --ref $U --dump $O/runs/s1_free --logits $O/runs/s1_free.logits 2>&1 | tail -4
 echo "== s1 free graph (determinism / eager = graph)"; $G run --tokens $U/tokens.i32 --ref $U --logits $O/runs/s1_free_graph.logits 2>&1 | tail -3

@@ -101,6 +101,9 @@ def main():
               f"{100.0 * eq15 / max(tot15, 1):.2f} %")
         if gaps:
             g = np.array([x[2] for x in gaps])
+            g15 = np.array([x[2] for x in gaps if x[0] <= 5])
+            if len(g15):
+                print(f"  layers 1-5 mismatches with gap < 2e-3: {(g15 < 2e-3).sum()}/{len(g15)}, max gap {g15.max():.2e}")
             print(f"  mismatches with the reference's 8th-9th gap < 2e-3: {(g < 2e-3).sum()}/{len(g)}; largest gaps: "
                   + ", ".join(f"L{x[0]} t{x[1]} {x[2]:.2e}" for x in sorted(gaps, key=lambda x: -x[2])[:5]))
     for n in ("result_norm",):

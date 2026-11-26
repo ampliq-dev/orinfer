@@ -7,6 +7,8 @@ O=/data/orinfer-g4a-out/runs
 U=/data/orinfer-gref-out/unit/s1
 R140=/data/orinfer-gref-out/s1
 mkdir -p $O
+echo "== deqcheck"; /data/orinfer-g4a/build/g4/g4 deqcheck --out /data/orinfer-g4a-out/deq/g4_hash.txt 2>&1 | grep -E "arena|loaded|formats"
+free -g | head -2
 echo "== gdn s1 forced"; $G run --tokens $U/tokens.i32 --ref $U --force $U --dump $O/gdn_s1_forced --logits $O/gdn_s1_forced.logits 2>&1 | tail -4
 echo "== gdn s1 free"; $G run --tokens $U/tokens.i32 --ref $U --dump $O/gdn_s1_free --logits $O/gdn_s1_free.logits 2>&1 | tail -3
 echo "== gdn s1 graph x2"; $G run --tokens $U/tokens.i32 --ref $U --logits $O/gdn_s1_g1.logits 2>&1 | tail -2

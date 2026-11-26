@@ -73,5 +73,6 @@ int fmt_of_type(int t);
 
 // GPU check: hash of every loaded tensor dequantized to f32 from the arena (see g4_model.cu, deq_hash)
 uint64_t deq_hash(const TensorRec& r);
+void deq_row(const TensorRec& r, long row, float* host);  // debug: one dequantized row (planes only)
 
 }  // namespace g4

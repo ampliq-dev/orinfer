@@ -19,7 +19,53 @@ Tags: **[M]** measured on this box, **[I]** inferred.
 
 ## State
 
-(being filled in)
+- G1 loader: done. Every GGUF tensor is placed (the full load fails on any unplaced tensor). Quantized blocks are moved
+  into mv.cuh planes. F32 GatedNorm gates and the router are stored as BF16; all 629 F32 tensors except `ssm_a` are
+  exactly bf16 [M]. Norm weights, conv taps, dt_bias, ssm_a and ssm_norm stay F32.
+  Concatenated projections share one allocation per format run:
+  - GDN: qkv | z | beta | alpha. That is 1 segment where qkv is Q4_K, 2 where it is Q6_K.
+  - MLA: q_a | kv_a | gate | idx_k | idx_w (one segment), and q_b | idx_q_b (`qb_cat`).
+- G2 pipeline outside attention: implemented. The unit tests below pass. The full-model runs are pending.
+- Attention: GDN merged from `g4-gdn` (ba63b49) and built as `build/g4/g4_gdn`. MLA is stubbed until `g4-mla` lands.
+
+### Unit tests (g4test, FP64 unit dumps `/data/orinfer-gref-out/unit/s1`, 24 tokens) [M]
+
+Each stage is fed with the reference's own input. The numbers below are rel. RMS over the 24 tokens, for layers 0 (dense), 1, 3 (MLA) and 4.
+
+| Stage | rel. RMS |
+|---|---|
+| embedding (Q4_K row) | 0 (bit-exact) |
+| GatedNorm, pre (attn_norm, ffn_norm), post (+ residual) | 5e-8 – 1.8e-7 (f32) |
+| concatenated projection (q8_1 activation) | 0.6e-3 – 4.7e-3 per piece |
+| output projection ssm_out / attn_output | 6.0e-3 – 8.4e-3 |
+| router logits / weights | 4.5e-8 / 9e-8; own top-8 = reference 24/24 on each tested layer |
+| routed + shared experts (q8_1 activations twice) | 7.4e-3 – 9.0e-3 |
+| dense FFN layer 0 (8192-wide q8_1 down input) | 1.29e-2 |
+| output norm / head logits | 7.9e-8 / 1.2e-3; top-1 24/24; KLD 5.5e-5 |
+
+### Whole stack with both attention blocks stubbed (FP64 block outputs injected), vs the FP64 reference [M]
+
+`tools/g4/job_stub_s1.sh`, outputs in `/data/orinfer-g4a-out/runs/`. In this mode the remaining error comes only
+from the pipeline outside attention.
+
+| Set | Mode | worst per-layer rel. RMS (any boundary) | logits KLD (mean / max) | top-1 |
+|---|---|---|---|---|
+| S1 unit (24 tok) | routing forced | 1.95e-2 (ffn_norm, layer 1); l_out <= 1.61e-2 | 7.7e-4 / 1.2e-2 | 24/24 |
+| S1 unit | free | l_out 4.4e-2 (layer 30) | 1.40e-3 / 1.1e-2 | 24/24 |
+| FP64 s1 (140 tok) | routing forced | ffn_out 2.24e-2 (layer 16); l_out <= 1.72e-2 | 2.5e-4 / 4.6e-3 | 99.29 % |
+| FP64 s1 (140 tok) | free | l_out 5.6e-2 (layer 30) | 1.56e-3 / 5.0e-2 | 96.43 % |
+
+Router, free-running, against FP64:
+- S1: top-8 sets equal 90.6 % overall, 92.5 % at layers 1–5; all 9 mismatches at layers 1–5 have the 8th/9th gap
+  below 2e-3 (largest 1.96e-3).
+- 140 tokens: 89.7 % overall, 92.1 % at layers 1–5; 44 of 55 mismatches at layers 1–5 have a gap below 2e-3, the
+  largest is 7.5e-3. These are cascades through earlier flips, with the injected attention taken from the FP64
+  trajectory.
+
+Determinism: two graph runs gave bit-identical logits. Eager and graph runs gave bit-identical logits.
+
+Bug found by the GatedNorm test: the BF16 relayout worked in 32-value groups per row, so the `gate_down` tensors
+(K = 16) were left empty. Relayout and hash now run over the flat values.
 
 ## Shared-header pieces copied into this module
 

@@ -15,6 +15,7 @@
 #include <vector>
 
 namespace g4 {
+using namespace dec;
 
 static std::string REF;
 static int T = 0;
@@ -328,6 +329,20 @@ int test_main(int argc, char** argv) {
     Model m;
     load_model(model.c_str(), m, mask, globals);
     Bufs b;
+    if (cmd == "deq") {  // hashes of the loaded tensors + the first 4 rows of each Q5_0 tensor as raw planes
+        for (auto& r : m.recs) {
+            printf("%s %016llx\n", r.name.c_str(), (unsigned long long) deq_hash(r));
+            if (r.store == 0 && r.w.fmt == F_Q5_0) {
+                std::vector<uint8_t> qs(4 * r.K / 2); std::vector<uint32_t> qh(4 * r.K / 32); std::vector<uint16_t> d(4 * r.K / 32);
+                CK(cudaMemcpy(qs.data(), r.w.p[0], qs.size(), cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(qh.data(), r.w.p[1], qh.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(d.data(), r.w.p[2], d.size() * 2, cudaMemcpyDeviceToHost));
+                printf("  block0: d %04x qh %08x qs", d[0], qh[0]); for (int j = 0; j < 16; ++j) printf(" %02x", qs[j]); printf("\n");
+                std::vector<float> row(r.K); deq_row(r, 0, row.data());
+                printf("  row0:"); for (int j = 0; j < 32; ++j) printf(" %.6g", row[j]); printf("\n");
+            }
+        }
+    }
     if (cmd == "layer") for (int il : layers) test_layer(m, il, b);
     else if (cmd == "head") test_head(m, b);
     return 0;

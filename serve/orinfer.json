@@ -1,0 +1,17 @@
+{
+  "_doc": "orinfer API server config; field reference in serve/README.md",
+  "engine": "/data/orinfer-serve/build/orinfer",
+  "model": "/data/models/Inkling-2-Mini-AD-Q4_K.gguf",
+  "engine_args": ["--ctx", "32768", "--ckpts", "4", "--snap-every", "256"],
+  "chat_template": "/data/models/inkling2-mini-orig/chat_template.jinja",
+  "model_name": "inkling-2-mini",
+  "host": "0.0.0.0",
+  "port": 8080,
+  "api_key": null,
+  "log": "/data/orinfer-serve/logs/server.log",
+  "engine_log": "/data/orinfer-serve/logs/engine.log",
+  "max_queue": 16,
+  "ready_timeout_s": 300,
+  "restart_on_crash": true,
+  "defaults": {"max_tokens": 4096, "temperature": 1.0, "top_p": 0.95, "top_k": 40, "reasoning_effort": null}
+}

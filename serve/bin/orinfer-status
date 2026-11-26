@@ -1,0 +1,24 @@
+#!/bin/sh
+# Show the orinfer service state, health, queue, last request speeds and memory.
+PORT=${ORINFER_PORT:-8080}
+CONF=/data/orinfer-serve/serve/orinfer.json
+printf "service: %s, autostart at boot: %s\n" "$(systemctl is-active orinfer 2>/dev/null)" "$(systemctl is-enabled orinfer 2>/dev/null)"
+H=$(curl -s -m 3 "http://127.0.0.1:$PORT/health") && echo "health:  $H" || echo "health:  no answer on port $PORT"
+KEY=$(python3 -c "import json;print(json.load(open('$CONF')).get('api_key') or '')" 2>/dev/null)
+S=$(curl -s -m 5 ${KEY:+-H "Authorization: Bearer $KEY"} "http://127.0.0.1:$PORT/status.json")
+if [ -n "$S" ]; then
+    echo "$S" | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+e, c, l, m = s["engine"], s["current"], s["last"], s["memory"]
+print("engine:  %s, pid %s, ctx %s, load %.1f s, restarts %d" % (e["state"], e["pid"], e["ctx"], e["load_s"] or 0, e["restarts"]))
+print("queue:   %d waiting; now: %s" % (s["queue_length"], "%s %s, %d tokens" % (c["endpoint"], c["id"], c["gen_tokens"]) if c else "idle"))
+if l:
+    print("last:    prefill %.0f t/s, decode %.1f t/s, first token %s ms, prompt %d (reused %d), generated %d" % (
+        l["prefill_tps"], l["decode_tps"], l["ttft_ms"], l["prompt_tokens"], l["reused_tokens"], l["gen_tokens"]))
+print("served:  %s requests, uptime %.0f s" % (s["requests"].get("total", 0), s["uptime_s"]))
+print("memory:  engine RSS %s MiB, CUDA free %s MiB" % (m.get("engine_rss_mib"), m.get("gpu_free_mib")))
+' 2>/dev/null
+fi
+free -h | awk 'NR==2 {print "RAM:     " $3 " used, " $7 " available of " $2}'
+pgrep -af "orinfer .* serve" | sed 's/^/process: /'

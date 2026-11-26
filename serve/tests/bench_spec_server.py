@@ -81,13 +81,14 @@ def main():
     ap.add_argument("--weights", default="ud")
     ap.add_argument("--part", default="eval", choices=["eval", "ttft", "depth"])
     ap.add_argument("--depths", default="2048,4096,8192,16384,30000")
+    ap.add_argument("--engine", help="engine binary (default: the config's)")
     ap.add_argument("--tasks", default="summary", help="depth part: summary (copies from the document: drafts work) and/or poem "
                     "(unrelated prose: drafts mostly fail)")
-    ap.add_argument("--samples", default="greedy", help="depth part: greedy and/or t1 (temperature 1, top-k 0, seeds 1-3)")
+    ap.add_argument("--samples", default="greedy", help="depth part: greedy, t1 (temperature 1, top-k 0, seeds 1-3), hot (temperature 1.6)")
     a = ap.parse_args()
     scr = os.path.join(ROOT, ".scratch")
     os.makedirs(scr, exist_ok=True)
-    cfg = server.load_config(os.path.join(SERVE, "orinfer.json"), {"host": "127.0.0.1", "port": PORT, "weights": a.weights})
+    cfg = server.load_config(os.path.join(SERVE, "orinfer.json"), {"host": "127.0.0.1", "port": PORT, "weights": a.weights, "engine": a.engine})
     cfg["log"] = os.path.join(scr, "bench_spec.log")
     cfg["engine_log"] = os.path.join(scr, "bench_spec_engine.log")
     app = server.App(cfg)
@@ -155,7 +156,8 @@ def main():
                 for task in a.tasks.split(","):
                     msgs = [{"role": "user", "content": text + "\n\n" + asks[task]}]
                     for smp in a.samples.split(","):
-                        kws = [dict(temperature=0)] if smp == "greedy" else [dict(temperature=1.0, top_k=0, top_p=1.0, seed=sd) for sd in (1, 2, 3)]
+                        temp = {"greedy": 0.0, "t1": 1.0, "hot": 1.6}[smp]  # hot: drafts mostly rejected (the gate must stop drafting)
+                        kws = [dict(temperature=0)] if smp == "greedy" else [dict(temperature=temp, top_k=0, top_p=1.0, seed=sd) for sd in (1, 2, 3)]
                         offs, autos = [], []
                         for kw in kws:  # off first (cold prefill or the previous request's checkpoint), then auto from the checkpoint
                             offs.append(stream(dict(kw, messages=msgs, max_tokens=256, reasoning_effort=0.0, speculation="off")))

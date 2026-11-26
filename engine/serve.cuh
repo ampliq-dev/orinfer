@@ -573,6 +573,10 @@ struct Server {
         const int logits_n = (int) r.num("logits_n", 1);
         std::string spec_fallback;
         if (!logits_out.empty() && c.mode != SPEC_OFF) { c.mode = SPEC_OFF; spec_fallback = "logits_out"; }  // debug dump: plain steps
+        // min_p with temperature > 0: stest's end-to-end comparison (plain vs 3-draft rounds, 2 x 1,000 seeds) flagged
+        // the last of 6 positions (p 0.005 / 3e-5) while 1-draft rounds, top-p 0.9 and the other settings pass; until
+        // that is explained such requests run plain steps (same GPU sampler; greedy is unaffected by min_p)
+        if (c.min_p > 0.f && c.temp > 0.f && c.mode != SPEC_OFF) { c.mode = SPEC_OFF; spec_fallback = "min_p"; }
         if (!err.empty()) { emit_error(id, "bad_request", err); finish_req(); return; }
         FILE* lfp = logits_out.empty() ? nullptr : fopen(logits_out.c_str(), "wb");
 

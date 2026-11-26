@@ -664,6 +664,16 @@ struct Spec {
     // pauses, the first pause length (doubles while probes fail), the margin a width must beat plain steps by
     double g_decay = getenv("ORINFER_GATE_DECAY") ? atof(getenv("ORINFER_GATE_DECAY")) : 0.85;
     double g_lo = getenv("ORINFER_GATE_LO") ? atof(getenv("ORINFER_GATE_LO")) : 0.85;
+    // deep contexts: a draft costs a growing share of a plain step (16 % at depth 0, 37 % at 32k: the drafter's middle
+    // layer attends to the whole context), so the tolerance tuned up to 8k (above) is too loose there: beyond
+    // g_lo_d0 positions the pause threshold rises linearly to 1.0 (break-even with plain decoding) at g_lo_d1.
+    // Measured on main (UD, 30k-token prompt, T=1 prose): 0.9865 x plain with the flat threshold.
+    int g_lo_d0 = getenv("ORINFER_GATE_LO_D0") ? atoi(getenv("ORINFER_GATE_LO_D0")) : 8192;
+    int g_lo_d1 = getenv("ORINFER_GATE_LO_D1") ? atoi(getenv("ORINFER_GATE_LO_D1")) : 32768;
+    double lo_at(int pos) const {
+        if (pos <= g_lo_d0 || g_lo >= 1.0) return g_lo;
+        return g_lo + (1.0 - g_lo) * std::min(1.0, (pos - g_lo_d0) / (double) std::max(1, g_lo_d1 - g_lo_d0));
+    }
     // pause also after this many consecutive drafts the per-round gate threw away (their ratio, plain / (draft +
     // plain) ~ 0.85, sits at the EMA threshold, so the EMA alone would not stop a run of useless drafts); 0 = off
     int g_waste = getenv("ORINFER_GATE_WASTE") ? atoi(getenv("ORINFER_GATE_WASTE")) : 3;
@@ -1124,7 +1134,7 @@ struct Spec {
             }
             if (c.mode == SPEC_AUTO && drafted) {  // macro gate: stop drafting when rounds do not beat plain steps
                 waste_run = k == 0 ? waste_run + 1 : 0;
-                if (ratio_ema < g_lo || (g_waste > 0 && waste_run >= g_waste)) {
+                if (ratio_ema < lo_at(pos) || (g_waste > 0 && waste_run >= g_waste)) {
                     plain_left = backoff; backoff = std::min(backoff * 2, 256); ratio_ema = 1.0; waste_run = 0;
                 }
                 else if (ratio_ema > 1.05) backoff = g_backoff;

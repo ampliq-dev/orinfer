@@ -732,6 +732,10 @@ int main(int argc, char** argv) {
         const std::string spec_mode = arg(argc, argv, "--spec", "auto");
         if (spec_mode != "auto" && spec_mode != "off") { fprintf(stderr, "--spec auto|off\n"); return 1; }
         scfg.mode = spec_mode == "auto" ? SPEC_AUTO : SPEC_OFF;
+        if (scfg.min_p > 0.f && scfg.temp > 0.f && scfg.mode != SPEC_OFF) {  // as the server (serve.cuh): min_p samples with plain steps
+            scfg.mode = SPEC_OFF;
+            fprintf(stderr, "[--min-p with --temp > 0: plain decode steps (speculation off)]\n");
+        }
         const bool spec_stats = flag(argc, argv, "--spec-stats");
         std::string prompt = arg(argc, argv, "-p", "");
         if (const char* pf = arg(argc, argv, "--prompt-file")) { FILE* f = fopen(pf, "rb"); char b[65536]; size_t n = fread(b, 1, sizeof b, f); fclose(f); prompt.assign(b, n); }

@@ -183,7 +183,19 @@ With f32-activation output projections (all 32 layers):
 | S2 free vs llama.cpp: KLD / top-1 / NLL | 2.82e-2 / 96.55 % / −0.12 % | 2.75e-2 / 96.91 % / −0.15 % |
 | decode speed | 62.8 tok/s | 57.1 tok/s (first kernel), 56.0 tok/s (second); about 1.6–1.9 ms per token |
 
-The default stays q8_1 (62.8 tok/s), with `--out-f32` to switch. The f32 kernel (`k_mv_part_q4kf`) stages the
+Streaming kernels (`k_mv_part_q4kf2`, x read once per block into registers, split-K over 8 warps), tg128 under
+an exclusive hold, one run each [M]:
+
+| Output projection | tok/s | ms/token | cost vs q8_1 |
+|---|---|---|---|
+| q8_1 (default) | 62.83 | 15.917 | – |
+| f32, first kernel (`--out-f32 --out-rows 8`) | 56.03 | 17.85 | +1.93 ms |
+| f32, streaming, PRMT nibbles (`--out-f32 --out-rows 16`) | 61.16 | 16.350 | +0.43 ms |
+| x rounded to int16 per 16 values, dp2a (`--out-x16 --out-rows 64`) | 62.05 | 16.117 | +0.20 ms |
+
+The accuracy of the int16 variant against FP64 has not been measured yet (job prepared:
+`/data/orinfer-g4a-out/job_out3.sh`, analysis `ana_out3.sh`). The default stays q8_1 until then.
+Earlier: the default stayed q8_1 (62.8 tok/s), with `--out-f32` to switch. The f32 kernel (`k_mv_part_q4kf`) stages the
 whole 16 KB input in shared memory in each of its 320 blocks; that staging, not the weight stream, costs the time.
 A version that reads x through L1 with more rows per block should bring it near the q8_1 speed. Open decision
 (coordinator): f32 output projections by default once they are fast; they are needed to meet the S1-vs-FP64 KLD bar.

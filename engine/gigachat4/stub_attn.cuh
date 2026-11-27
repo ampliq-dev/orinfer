@@ -34,7 +34,7 @@ inline void stub_enqueue(int layer, const int* pos, int8_t* out_q8, float* out_f
     StubRef r = g_stub[layer];
     if (!r.d) {  // no reference loaded (plumbing tests only): the block contributes zeros
         static float* zero = nullptr;
-        if (!zero) { CK(cudaMalloc(&zero, GDN_VD * 4)); CK(cudaMemset(zero, 0, GDN_VD * 4)); fprintf(stderr, "attention stub: zero output (no reference dumps)\n"); }
+        if (!zero) { CK(cudaMalloc(&zero, GDN_VD * 4)); CK(cudaMemset(zero, 0, GDN_VD * 4)); CK(cudaDeviceSynchronize()); fprintf(stderr, "attention stub: zero output (no reference dumps)\n"); }
         r = {zero, 1};
     }
     k_stub<<<1, 1024, 0, s>>>(r.d, pos, r.T, out_q8, out_f32);

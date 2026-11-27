@@ -158,6 +158,9 @@ struct Engine {
         if (mla_scratch_bytes(max_ctx)) mla_scr = dalloc<uint8_t>(mla_scratch_bytes(max_ctx));
 #endif
         printf("state: %.1f MB (max_ctx %d)\n", state / 1e6, max_ctx);
+        // dalloc's cudaMemset runs on the legacy stream, which does not order with the engine's non-blocking stream:
+        // the zeroed counters / states must be in place before the first kernel on st
+        CK(cudaDeviceSynchronize());
         check_formats();
     }
     // native FP8 file: FP8 (128 x 128 blocks) + BF16 weights, F32 activations between kernels (g4_fx.cuh)

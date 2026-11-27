@@ -13,6 +13,7 @@
 // later rejected is overwritten by the real entry of that index before anything reads it.
 #pragma once
 #include <array>
+#include <memory>
 #include <functional>
 
 namespace orn {
@@ -185,6 +186,9 @@ inline void enqueue_layer(const LayerCtx& c, const float*& parts, int& nparts, c
 }
 
 
+// cudaMemset runs on the legacy stream and the engine streams are non-blocking: synchronize before anything uses it
+template <class T> static T* zalloc(size_t n) { T* p; CK(cudaMalloc(&p, n * sizeof(T))); CK(cudaMemset(p, 0, n * sizeof(T))); CK(cudaDeviceSynchronize()); return p; }
+
 // ------------------------------------------------------------------------------------------ draft head
 // The trunk head is 87 % of a draft entry's bytes. A draft head only changes which tokens are proposed (verification
 // uses the trunk's own head), so any approximation is lossless: rows = a vocabulary subset (ids ranked by token
@@ -341,7 +345,6 @@ inline void dh_from_args(DraftHead& dh, const Model& m, const Args& a, cudaStrea
     dh.build(m.head, fmt, (int) a.num("dh-n", VOCAB), rank, st);
 }
 // ------------------------------------------------------------------------------------------ the MTP drafter
-template <class T> static T* zalloc(size_t n) { T* p; CK(cudaMalloc(&p, n * sizeof(T))); CK(cudaMemset(p, 0, n * sizeof(T))); return p; }
 
 inline void alloc_scr(Scr& s) {
     s.pos = zalloc<int>(1); s.rpos = zalloc<int>(1); s.tok = zalloc<int>(1); s.pred = zalloc<int>(1);
@@ -727,13 +730,34 @@ static int cmd_mtpeval(const Args& a) {
     float* dq = zalloc<float>((size_t) K * VOCAB);   // draft logits of the current t
     FILE* js = a.has("out") ? fopen(a.str("out").c_str(), "w") : nullptr;
     std::vector<float> hl(VOCAB);
+    // draft heads to compare on the same trunk runs: --dh-list "full;q8:65536;q5:all;..." (format:rows), --dh-rank FILE
+    std::vector<std::unique_ptr<DraftHead>> dhs;
+    std::vector<std::string> dh_names;
+    {
+        std::vector<int> rank;
+        if (a.has("dh-rank")) rank = read_i32(a.str("dh-rank"));
+        std::string v = a.str("dh-list", "full"); size_t q = 0;
+        while (q < v.size()) {
+            size_t z = v.find(';', q); if (z == std::string::npos) z = v.size();
+            const std::string it = v.substr(q, z - q); q = z + 1;
+            const size_t c = it.find(':');
+            const std::string f = it.substr(0, c), n = c == std::string::npos ? "all" : it.substr(c + 1);
+            auto d = std::make_unique<DraftHead>();
+            d->scatter = true;
+            d->build(e.m.head, f == "q6k" ? DH_Q6K : f == "q8" ? DH_Q8 : f == "q5" ? DH_Q5 : DH_FULL, n == "all" ? VOCAB : atoi(n.c_str()), rank, e.st);
+            dhs.push_back(std::move(d)); dh_names.push_back(it);
+        }
+    }
     // totals per temperature
     for (int zr : zrs)
     for (float T : temps) {
-        double tot_rounds[K + 1] = {0}, tot_tok[K + 1] = {0}, tot_pos = 0;
-        double s_acc[K] = {0}, s_cnt[K] = {0}, s_pm[K] = {0};
-        double s_E[K + 1] = {0}, s_Epm[K + 1] = {0};
-        double sub_ok[NSUBS] = {0}, full_ok = 0, n1 = 0;
+        struct Acc {
+            double tot_rounds[K + 1] = {0}, tot_tok[K + 1] = {0}, tot_pos = 0;
+            double s_acc[K] = {0}, s_cnt[K] = {0}, s_pm[K] = {0};
+            double s_E[K + 1] = {0}, s_Epm[K + 1] = {0};
+            double sub_ok[NSUBS] = {0}, full_ok = 0, n1 = 0;
+        };
+        std::vector<Acc> accs(dhs.size());
         for (const auto& pr : prompts) {
             const std::string text = ornfe::chat_prompt(pr.text, "", pr.think);
             std::vector<int> x = ornfe::tokenize(text, true);
@@ -762,6 +786,12 @@ static int cmd_mtpeval(const Args& a) {
             CK(cudaStreamSynchronize(e.st));
             const int Tend = processed;                          // positions with H (x[0..Tend-1] processed)
             const int Ntok = (int) x.size();                     // x[Tend] (if present) sampled, not processed
+            for (size_t ci = 0; ci < dhs.size(); ++ci) {
+            Acc& A = accs[ci];
+            mt.dh = dhs[ci].get();
+            double& tot_pos = A.tot_pos; double* tot_rounds = A.tot_rounds; double* tot_tok = A.tot_tok;
+            double* s_acc = A.s_acc; double* s_cnt = A.s_cnt; double* s_pm = A.s_pm; double* s_E = A.s_E; double* s_Epm = A.s_Epm;
+            double* sub_ok = A.sub_ok; double& full_ok = A.full_ok; double& n1 = A.n1;
             // ---- B: MTP entries and drafts
             std::vector<std::array<int, K>> dr(Tend);            // greedy drafts per entry t (-1: not computed)
             std::vector<std::array<AccOut, K>> st(Tend);
@@ -831,14 +861,14 @@ static int cmd_mtpeval(const Args& a) {
                 }
                 tot_rounds[D] += rounds_p[D]; tot_tok[D] += toks_p[D];
             }
-            printf("T=%.2f %-12s prompt %4d gen %4d | match rounds D=1 %.3f  D=2 %.3f  D=3 %.3f tok/round", T, pr.name.c_str(), T0, Ntok - T0,
+            printf("[%s] T=%.2f %-12s prompt %4d gen %4d | match rounds D=1 %.3f  D=2 %.3f  D=3 %.3f tok/round", dh_names[ci].c_str(), T, pr.name.c_str(), T0, Ntok - T0,
                    (double) toks_p[1] / std::max(1, rounds_p[1]), (double) toks_p[2] / std::max(1, rounds_p[2]), (double) toks_p[3] / std::max(1, rounds_p[3]));
             if (T > 0) {
                 double ea = 0, n = 0; for (int j = T0 - 1; j < Tend; ++j) if (dr[j][0] >= 0) { ea += st[j][0].smin; n += 1; }
                 printf(" | acc1 %.3f", ea / std::max(n, 1.0));
             }
             printf("\n");
-            if (js) {
+            if (js && ci == 0) {
                 fprintf(js, "{\"T\": %.2f, \"prompt\": \"%s\", \"T0\": %d, \"gen\": %d, \"tokens\": [", T, pr.name.c_str(), T0, Ntok - T0);
                 for (int i = 0; i < Ntok; ++i) fprintf(js, "%s%d", i ? "," : "", x[i]);
                 fprintf(js, "], \"drafts\": [");
@@ -846,8 +876,14 @@ static int cmd_mtpeval(const Args& a) {
                 fprintf(js, "]}\n");
             }
             fflush(stdout);
+            }   // configs
         }
-        printf("== T=%.2f, %s, %d prompts, %.0f draft positions\n", T, zr ? "zero row first" : "no zero row", (int) prompts.size(), tot_pos);
+        for (size_t ci = 0; ci < dhs.size(); ++ci) {
+        Acc& A = accs[ci];
+        double& tot_pos = A.tot_pos; double* tot_rounds = A.tot_rounds; double* tot_tok = A.tot_tok;
+        double* s_acc = A.s_acc; double* s_cnt = A.s_cnt; double* s_pm = A.s_pm; double* s_E = A.s_E; double* s_Epm = A.s_Epm;
+        double* sub_ok = A.sub_ok; double& full_ok = A.full_ok; double& n1 = A.n1;
+        printf("== [%s] T=%.2f, %s, %d prompts, %.0f draft positions\n", dh_names[ci].c_str(), T, zr ? "zero row first" : "no zero row", (int) prompts.size(), tot_pos);
         for (int D = 1; D <= K; ++D) printf("   D=%d: tokens per round (draft == produced token, simulated rounds) %.3f\n", D, tot_tok[D] / std::max(1.0, tot_rounds[D]));
         printf("   per-position (conditional on reaching it, teacher forced): ");
         for (int k = 0; k < K; ++k) printf(" k=%d sum-min %.3f  p(argmax q) %.3f |", k + 1, s_acc[k] / std::max(1.0, s_cnt[k]), s_pm[k] / std::max(1.0, s_cnt[k]));
@@ -857,6 +893,7 @@ static int cmd_mtpeval(const Args& a) {
         for (int q = 0; q < NSUBS; ++q) { int ns[NSUBS] = {32768, 65536, 100000, 151646}; printf(" %d: %.4f", ns[q], sub_ok[q] / std::max(1.0, n1)); }
         printf("\n");
         fflush(stdout);
+        }
     }
     if (js) fclose(js);
     print_mem("mtpeval");
@@ -872,6 +909,7 @@ static int cmd_mtpbench(const Args& a) {
     cudaStream_t st; CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     const int reps = (int) a.num("reps", 200), depth = (int) a.num("depth", 0);
     Mtp mt; mt.out_q8 = g_out_q8; mt.init(m, depth + 2 * reps + 64, st);
+    DraftHead dh; dh_from_args(dh, m, a, st); mt.dh = &dh;
     float* hin = zalloc<float>(E);
     std::vector<float> h(E); for (int i = 0; i < E; ++i) h[i] = 0.05f * std::sin(0.37f * i);
     CK(cudaMemcpy(hin, h.data(), E * 4, cudaMemcpyHostToDevice));
@@ -888,7 +926,7 @@ static int cmd_mtpbench(const Args& a) {
         CK(cudaEventRecord(e1, st));
         CK(cudaEventSynchronize(e1));
         float ms; CK(cudaEventElapsedTime(&ms, e0, e1));
-        printf("mtp draft entry (%s) @ depth %d: %.3f ms\n", k ? "chained" : "from trunk state", depth, ms / reps);
+        printf("mtp draft entry (%s, head %s %d rows) @ depth %d: %.3f ms\n", k ? "chained" : "from trunk state", a.str("dh", "full").c_str(), dh.fmt == DH_FULL ? VOCAB : dh.N, depth, ms / reps);
     }
     print_mem("mtpbench");
     return 0;
@@ -896,12 +934,14 @@ static int cmd_mtpbench(const Args& a) {
 
 static int cmd_routes(const Args& a);
 static int cmd_xbench(const Args& a);
+static int cmd_vtest(const Args& a);
 static bool spec_cmd(const std::string& c, const Args& a, int* rc) {
     if (c == "mtpcheck") { *rc = cmd_mtpcheck(a); return true; }
     if (c == "mtpeval") { *rc = cmd_mtpeval(a); return true; }
     if (c == "mtpbench") { *rc = cmd_mtpbench(a); return true; }
     if (c == "routes") { *rc = cmd_routes(a); return true; }
     if (c == "xbench") { *rc = cmd_xbench(a); return true; }
+    if (c == "vtest") { *rc = cmd_vtest(a); return true; }
     return false;
 }
 

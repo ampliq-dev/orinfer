@@ -376,6 +376,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "usage: g4pf {vs|chunks|run|bench} [options] (see tools/g4/g4pf.cu)\n"); return 1; }
     const std::string c = argv[1];
     g4::Args a(argc, argv, 2);
+    g4::pf4::allow_deep() = true;   // the tests and benches exercise the selection path
     if (c == "vs") return g4::cmd_vs(a);
     if (c == "chunks") return g4::cmd_chunks(a);
     if (c == "run") return g4::cmd_pfrun(a);

@@ -17,6 +17,30 @@ Tags: **[M]** measured on this box, **[I]** inferred.
   `actE`, `hout`, `logits`.
 - Forced routing (`e.s.forced`, by absolute position) is honoured as in the decode path.
 
+## Accepted inputs and refusals (for the integrator)
+
+`bool g4_prefill_handles(const Engine& e, int pos0, int T)` says whether a chunk is accepted. Accepted:
+- 1 ≤ T ≤ 2,048 (`pf4::PF_TMAX`), pos0 ≥ 0, pos0 + T ≤ `e.max_ctx`;
+- pos0 + T ≤ 2,048 (every row attends to every earlier position) — **stage 1, verified**. Chunks that reach beyond
+  2,048 positions (real indexer selection) run only when `pf4::allow_deep()` is true (or `G4PF_DEEP=1`); the
+  selection path is implemented but not yet verified, so it is off by default.
+- Anything else: `g4_prefill` prints the reason and calls `exit(1)` before launching any kernel (T ≤ 0 returns
+  without doing anything). It never leaves partially written state for a refused chunk.
+
+What the integrator must do:
+1. Build `g4.cu` with `-DG4_GDN_REAL -DG4_MLA_REAL` and `#include "g4_prefill.cuh"` after `struct Engine`
+   (it also includes `g4_pf_gemm.cuh`, `g4_pf_mla.cuh`, `g4_pf_gdn.cuh` and the header-only `<nvtx3/nvToolsExt.h>`).
+2. Capture the decode graphs before the first prefill (as `Engine` does at start-up): `capture_one`'s warm-up
+   ends with `reset()`, which would wipe a prefilled state.
+3. Do not call it inside a stream capture the first time: the first call per `max_ctx` allocates its scratch
+   (`cudaMalloc`, ~773 MB at `PF_TMAX` 2,048 plus ≈ 0.25 MB per 1,000 positions of `max_ctx` for the selection
+   scores) and sets kernel attributes. It synchronises the stream once at entry to read the position.
+4. Prompt of N tokens from position P: chunks of ≤ 2,048 while `g4_prefill_handles` holds, `want_logits` only on
+   the last chunk; the logits of the last prompt row are then in `e.s.logits` (decode head kernels), `*e.s.pos`
+   = P + N, and decode steps continue from there (checked: greedy 16/16 identical to the token path). No extra
+   decode step for the last position is needed. Fall back to the token path for chunks it refuses.
+5. `e.s.forced` (forced routing by absolute position) is honoured; forced selections (`sel_all`) are not.
+
 ## Files
 
 | File | What |

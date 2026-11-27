@@ -388,9 +388,17 @@ inline Buf& buf_for(int max_ctx) {
 }  // namespace pf4
 
 // ================================================================================================== entry point
+// Chunks with rows beyond 2,048 positions (real selection) are refused until that path is verified: set
+// pf4::allow_deep() = true (tests) or G4PF_DEEP=1 to run them.
+namespace pf4 { inline bool& allow_deep() { static bool a = getenv("G4PF_DEEP") != nullptr; return a; } }
+// what g4_prefill accepts: 1 <= T <= 2048, pos0 + T <= max_ctx, and (unless allow_deep) pos0 + T <= 2048.
+// Callers check this first and use the token path otherwise; g4_prefill exits with a message on anything else.
+inline bool g4_prefill_handles(const Engine& e, int pos0, int T) {
+    return T >= 1 && T <= pf4::PF_TMAX && pos0 >= 0 && pos0 + T <= e.max_ctx && (pf4::allow_deep() || pos0 + T <= IDX_TOPK);
+}
 inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cudaStream_t s) {
     using namespace pf4;
-    if (T <= 0) return;
+    if (T <= 0) return;   // nothing to do; pos unchanged
     if (T > PF_TMAX) { fprintf(stderr, "g4_prefill: T %d > %d\n", T, PF_TMAX); exit(1); }
     Buf& B = buf_for(e.max_ctx);
     int pos0 = 0;
@@ -398,6 +406,10 @@ inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cu
     CK(cudaStreamSynchronize(s));
     if (pos0 + T > e.max_ctx) { fprintf(stderr, "g4_prefill: %d + %d positions exceed max_ctx %d\n", pos0, T, e.max_ctx); exit(1); }
     const bool deep = pos0 + T > IDX_TOPK;   // some row attends to a real selection
+    if (deep && !allow_deep()) {
+        fprintf(stderr, "g4_prefill: rows beyond %d positions (pos %d, T %d) are not enabled (stage 2 unverified); use the token path\n", IDX_TOPK, pos0, T);
+        exit(1);
+    }
     Dbg& D = dbg();
     auto dump = [&](const char* n, int il, const float* d, int len) { if (D.dump) { CK(cudaStreamSynchronize(s)); D.dump(n, il, d, T, len); } };
     const Model& M = e.m;

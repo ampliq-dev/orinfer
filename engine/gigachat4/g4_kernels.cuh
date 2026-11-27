@@ -23,6 +23,17 @@ constexpr int GN_B = E / GN_T;    // 20 blocks for a 2560-vector
 constexpr int MAX_PARTS = 512;
 constexpr int ACT_E = q8_bytes(E), ACT_V = q8_bytes(GDN_VD), ACT_D = q8_bytes(FF), ACT_D0 = q8_bytes(FF0);
 
+// Decode scheduling options (bit mask). Every option leaves each value bit-identical to the plain sequence (checked
+// with g4pf dreg, which runs several masks in one process); they only change what runs concurrently or which kernel
+// boundary is removed. Default: all on. Env G4_OPT=<mask> or g4pf dreg --opts selects others (0 = the plain sequence).
+enum : int {
+    OPT_SIDE = 1,     // MoE layers: shared expert (gate/up + down) on a second captured stream beside router + routed experts
+    OPT_FIN2 = 2,     // post finish + next pre finish in one kernel (20-block barrier) instead of two launches
+    OPT_DNSUM = 4,    // FP8 / Q8_0 MoE down: the last of the nine slot blocks of a row tile does the slot sum + partials
+    OPT_ALL = 7
+};
+inline int& g4opt() { static int v = getenv("G4_OPT") ? atoi(getenv("G4_OPT")) : OPT_ALL; return v; }
+
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);

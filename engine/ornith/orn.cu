@@ -628,7 +628,7 @@ static int cmd_bench(const Args& a) {
     e.init(a.str("model", DEF_MODEL).c_str(), ctx);
     e.reset();
     e.capture(1);
-    if (a.has("pp")) return bench_pp(e, a, depth);
+    if (a.has("pp") && !a.has("tg")) return bench_pp(e, a, depth);   // --tg N --pp L: decode first, then the chunk cases
     int tok = (int) a.num("tok", 198);
     CK(cudaMemcpy(e.s.tok, &tok, 4, cudaMemcpyHostToDevice));
     for (int i = 0; i < 4; ++i) CK(cudaGraphLaunch(e.graph, e.st));  // warm-up (positions 0..3)
@@ -664,6 +664,8 @@ static int cmd_bench(const Args& a) {
         CK(cudaEventElapsedTime(&ms, e0, e1));
         printf("tg%d @ depth %d (att v%d%s): %.3f ms/token, %.2f tok/s\n", N, depth + N, attn_version(), fd, ms / N, 1000.f * N / ms);
     }
+    print_mem("bench tg");
+    if (a.has("pp")) return bench_pp(e, a, 0);
     return 0;
 }
 

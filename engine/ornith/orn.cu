@@ -630,6 +630,127 @@ static int bench_pp(Engine& e, const Args& a, int depth0) {
     return 0;
 }
 
+// ---- scoring (weight-quality measurement): per scored token the log-probability of the actual next token and whether
+// it is the argmax. Prompt rows go through the chunk path (chunks of <= 2,048) from a fresh context per document;
+// the head is applied to the final rows with the chunk path's own arithmetic (RMSNorm x out_norm -> f16 rows ->
+// tensor-core GEMM over the head's weight tiles, f32 logits), 256 rows at a time; k_score reduces each row on the GPU.
+// No logits leave the device.
+//   list file: one "<category> <tokens.i32>" per line (# comments); a token file longer than doc_max is cut into
+//   consecutive documents of at most doc_max tokens. Output: <out>/<category>.lp (float32, log p of token t + 1 given
+//   tokens 0..t of its document, in list order), <out>/<category>.hit (uint8 1 = argmax), <out>/summary.txt.
+__global__ void __launch_bounds__(256) k_score(const float* __restrict__ lg, const int* __restrict__ tgt, float* lp, uint8_t* hit) {
+    const float* l = lg + (size_t) blockIdx.x * VOCAB;
+    __shared__ float smx[8], ssum[8]; __shared__ int sid[8];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float mx = -INFINITY; int id = 1 << 30;
+    for (int i = threadIdx.x; i < VOCAB; i += 256) { const float v = l[i]; if (v > mx) { mx = v; id = i; } }   // first max (lowest id)
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, mx, o); const int oi = __shfl_xor_sync(0xffffffffu, id, o);
+        if (ov > mx || (ov == mx && oi < id)) { mx = ov; id = oi; }
+    }
+    if (lane == 0) { smx[warp] = mx; sid[warp] = id; }
+    __syncthreads();
+    mx = smx[0]; id = sid[0];
+    for (int w = 1; w < 8; ++w) if (smx[w] > mx || (smx[w] == mx && sid[w] < id)) { mx = smx[w]; id = sid[w]; }
+    float s = 0.f;
+    for (int i = threadIdx.x; i < VOCAB; i += 256) s += expf(l[i] - mx);
+    s = warp_sum(s);
+    if (lane == 0) ssum[warp] = s;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double t = 0; for (int w = 0; w < 8; ++w) t += ssum[w];
+        const int tg = tgt[blockIdx.x];
+        lp[blockIdx.x] = (float) ((double) l[tg] - (double) mx - log(t));
+        hit[blockIdx.x] = id == tg;
+    }
+}
+static int score_run(Engine& e, const std::string& list, const std::string& out, int doc_max) {
+    if (doc_max + 1 > e.max_ctx) { fprintf(stderr, "score: doc_max %d needs max_ctx > %d\n", doc_max, doc_max); return 1; }
+    mkdir(out.c_str(), 0775);
+    constexpr int R = 256;
+    half* ah = dalloc<half>((size_t) R * E);
+    float* lg = dalloc<float>((size_t) R * VOCAB);
+    float* dlp = dalloc<float>(doc_max);
+    uint8_t* dhit = dalloc<uint8_t>(doc_max);
+    int* dt = dalloc<int>(doc_max);
+    FILE* lf = fopen(list.c_str(), "r");
+    if (!lf) { fprintf(stderr, "score: cannot read %s\n", list.c_str()); return 1; }
+    struct Acc { long n = 0, hits = 0; double nll = 0; int docs = 0; };
+    std::map<std::string, Acc> acc;
+    std::vector<std::string> order;
+    std::map<std::string, std::pair<FILE*, FILE*>> outs;
+    char line[4096];
+    const auto t0 = std::chrono::steady_clock::now();
+    while (fgets(line, sizeof line, lf)) {
+        char cat[256], path[3800];
+        if (line[0] == '#' || sscanf(line, "%255s %3799s", cat, path) != 2) continue;
+        auto tv = read_file(path);
+        const long n = (long) (tv.size() / 4);
+        std::vector<int> toks(n); memcpy(toks.data(), tv.data(), n * 4);
+        if (!outs.count(cat)) {
+            order.push_back(cat);
+            outs[cat] = {fopen((out + "/" + cat + ".lp").c_str(), "wb"), fopen((out + "/" + cat + ".hit").c_str(), "wb")};
+        }
+        Acc& A = acc[cat];
+        for (long d0 = 0; d0 < n; d0 += doc_max) {
+            const int L = (int) std::min<long>(doc_max, n - d0);
+            if (L < 2) continue;
+            CK(cudaMemcpy(dt, toks.data() + d0, (size_t) L * 4, cudaMemcpyHostToDevice));
+            e.reset();
+            for (int p = 0; p < L; p += pf::PF_TMAX) {
+                const int T = std::min(pf::PF_TMAX, L - p);
+                e.prefill(dt + p, T, false);
+                const float* X = pf::buf().x;
+                const int ns = std::min(T, L - 1 - p);   // rows with a next token in the document
+                for (int r0 = 0; r0 < ns; r0 += R) {
+                    const int nr = std::min(R, ns - r0);
+                    pf::k_norm_rows<<<nr, pf::RT, 0, e.st>>>(X + (size_t) r0 * E, e.m.out_norm, ah);
+                    pfg::dense(e.m.head, E, ah, E, nr, lg, VOCAB, e.st);
+                    k_score<<<nr, 256, 0, e.st>>>(lg, dt + p + r0 + 1, dlp + p + r0, dhit + p + r0);
+                    CK(cudaGetLastError());
+                }
+            }
+            std::vector<float> hl(L - 1); std::vector<uint8_t> hh(L - 1);
+            CK(cudaStreamSynchronize(e.st));
+            CK(cudaMemcpy(hl.data(), dlp, (size_t) (L - 1) * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(hh.data(), dhit, (size_t) (L - 1), cudaMemcpyDeviceToHost));
+            fwrite(hl.data(), 4, L - 1, outs[cat].first); fwrite(hh.data(), 1, L - 1, outs[cat].second);
+            for (int i = 0; i < L - 1; ++i) { A.nll -= hl[i]; A.hits += hh[i]; }
+            A.n += L - 1; A.docs++;
+        }
+    }
+    fclose(lf);
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    FILE* sf = fopen((out + "/summary.txt").c_str(), "w");
+    Acc all;
+    for (auto& c : order) {
+        fclose(outs[c].first); fclose(outs[c].second);
+        const Acc& A = acc[c];
+        all.n += A.n; all.hits += A.hits; all.nll += A.nll; all.docs += A.docs;
+        for (FILE* f : {stdout, sf})
+            fprintf(f, "score %-10s docs %3d tokens %7ld  NLL %.5f  PPL %.4f  top-1 %.4f\n", c.c_str(), A.docs, A.n, A.nll / A.n, exp(A.nll / A.n),
+                    (double) A.hits / A.n);
+    }
+    for (FILE* f : {stdout, sf})
+        fprintf(f, "score %-10s docs %3d tokens %7ld  NLL %.5f  PPL %.4f  top-1 %.4f  (%.1f s)\n", "all", all.docs, all.n, all.nll / all.n,
+                exp(all.nll / all.n), (double) all.hits / all.n, secs);
+    fclose(sf);
+    CK(cudaFree(ah)); CK(cudaFree(lg)); CK(cudaFree(dlp)); CK(cudaFree(dhit)); CK(cudaFree(dt));
+    return 0;
+}
+// orn score --list FILE --out DIR [--doc-max 8192] [--model M]
+static int cmd_score(const Args& a) {
+    apply_flags(a);
+    const int dmax = (int) a.num("doc-max", 8192);
+    Engine e;
+    e.out_q8 = g_out_q8;
+    e.init(a.str("model", DEF_MODEL).c_str(), (int) a.num("max-ctx", dmax + 16));
+    e.reset();
+    const int rc = score_run(e, a.str("list"), a.str("out"), dmax);
+    print_mem("score");
+    return rc;
+}
+
 // decode timing: --depth D fills the state with D tokens first (graph, feed), then times --tg N graph launches
 static int cmd_bench(const Args& a) {
     apply_flags(a);
@@ -716,8 +837,10 @@ static int cmd_bench(const Args& a) {
         ffn_serial() = !ffn_serial();
     }
     print_mem("bench tg");
-    if (a.has("pp")) return bench_pp(e, a, 0);
-    return 0;
+    int rc = a.has("pp") ? bench_pp(e, a, 0) : 0;
+    // --score LIST --score-out DIR: the scoring run on the same load (after the timings)
+    if (!rc && a.has("score")) rc = score_run(e, a.str("score"), a.str("score-out"), (int) a.num("doc-max", 8192));
+    return rc;
 }
 
 static int cmd_deqcheck(const Args& a) {
@@ -790,6 +913,7 @@ int main(int argc, char** argv) {
     if (c == "runs") return orn::cmd_runs(a);
     if (c == "ckcheck") return orn::cmd_ckcheck(a);
     if (c == "bench") return orn::cmd_bench(a);
+    if (c == "score") return orn::cmd_score(a);
     if (c == "deqcheck") return orn::cmd_deqcheck(a);
     if (c == "bytes") return orn::cmd_bytes(a);
     fprintf(stderr, "unknown command %s\n", c.c_str());

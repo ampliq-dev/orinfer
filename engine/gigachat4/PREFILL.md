@@ -1,0 +1,91 @@
+# GigaChat4 chunk path (prefill)
+
+Branch `g4-prefill` (worktree `/data/orinfer-g4p`, off `g4-decode` d7b95fb). Outputs: `/data/orinfer-g4p-out/`.
+Tags: **[M]** measured on this box, **[I]** inferred.
+
+## Interface (agreed with the module owner)
+
+`void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cudaStream_t s)` in
+`engine/gigachat4/g4_prefill.cuh`, included by `g4.cu` after `Engine` (needs `G4_GDN_REAL` and `G4_MLA_REAL`).
+
+- `d_toks`: T token ids on the device for positions `*e.s.pos … *e.s.pos + T − 1`; returns with `*e.s.pos += T`.
+- T ≤ 2,048 (`pf4::PF_TMAX`) and T ≤ `e.max_ctx − pos`; the caller splits longer prompts.
+- One host synchronisation at entry (reads the position: rows beyond 2,048 positions need the selection kernels).
+- Leaves exactly the state the decode loop needs: `e.gst[il].S`, `.conv`; `e.mst[il].kv`, `.ik` rows of the chunk;
+  last-row logits in `e.s.logits` if `want_logits` (computed by the decode head kernels from the last residual row).
+- Scratch: own buffers allocated on the first call (per `max_ctx`), see "Memory"; of `e.s` it writes `x`, `partA`,
+  `actE`, `hout`, `logits`.
+- Forced routing (`e.s.forced`, by absolute position) is honoured as in the decode path.
+
+## Files
+
+| File | What |
+|---|---|
+| `g4_prefill.cuh` | entry point, buffers, GatedNorm / embedding / router / top-8 / grouping kernels, the layer loop |
+| `g4_pf_gemm.cuh` | f16 tensor-core GEMMs: copy of the Inkling chunk GEMM cores (`k_gemm`, `k_gemm_fd`) with GigaChat4 epilogues (f32 rows, fused gate/up clamped SwiGLU, softcapped head) |
+| `g4_pf_mla.cuh` | MLA over a chunk: glue (decode arithmetic, f16 q latent), per-query attention over the causal range or the selection list, v_b + gate output stage |
+| `g4_pf_gdn.cuh` | GDN over a chunk: parallel row records, sequential scan with gdn.cuh `gdn_core()`, parallel output stage |
+| `tools/g4/g4pf.cu`, `Makefile.pf` | test / bench binary (`vs`, `chunks`, `gdnab`, `run`, `bench`) |
+| `tools/g4/pf_job_*.sh` | the jobs whose numbers are quoted here |
+
+Build: `GPU_RUN_GB=4 gpu-run build make -f tools/g4/Makefile.pf -j2` → `build/g4/g4pf`.
+
+## Design
+
+(see the header comments of each file; summary below, numbers in the next sections)
+
+Per layer, T rows:
+1. GatedNorm of the residual rows (one 320-thread block per token, 8 consecutive elements per thread) → f16 rows.
+2. Concatenated projection: one f16 GEMM per segment (Q4_K or Q6_K weights dequantized to f16 tiles, f32 accumulate).
+3. GDN layers: `g4_pf_gdn.cuh` (or `gdn.cuh gdn_enqueue_rows` with `G4PF_GDN_ROWS=1`).
+   MLA layers: `g4_pf_mla.cuh`.
+4. Output projection GEMM, then one kernel: post-norm, residual add, next pre-norm (f16 + f32 rows for the router).
+5. FFN. Layer 0: gate|up GEMM with the clamped SwiGLU in the epilogue, down GEMM. MoE layers: router (bf16 weights,
+   f32 activations, sigmoid), top-8 with bias, device grouping by expert (Inkling's `k_pf_group`), grouped gate|up
+   GEMM (SwiGLU epilogue), shared-expert gate|up GEMM, grouped down GEMM, shared down GEMM; the slot-order combine
+   (the decode order: routed slots 0..7 weighted, then the shared slot with weight 1) is fused into the next
+   post-norm kernel.
+
+Chunk-size independence by construction: every per-row computation (GEMM rows: one accumulator chain per output in
+fixed k order; norms; router; attention over the row's own key list in fixed absolute order; the GDN scan) depends
+only on the row's inputs, never on the chunk boundaries or the other rows of a tile.
+
+## Status
+
+- Stage 1 (contexts up to 2,048 positions, every earlier position attended): **correct** (numbers below).
+- Stage 2 (real selection beyond 2,048 positions): implemented (decode selection kernels over groups of 64 rows,
+  per-query attention over the selection list); verification in progress.
+- Speed: in progress.
+
+## Correctness, stage 1 [M]
+
+Jobs: `tools/g4/pf_job_s1.sh` (log `/data/orinfer-g4p-out/j2.log`), FP64 comparison with `tools/g4/cmp_dump.py`.
+
+| Check | Result | Bar |
+|---|---|---|
+| FP64 unit s1 (24 tokens), routing forced, rope f64, one chunk: per-layer rel. RMS | worst attn_out 9.7e-4 (L31), l_out ≤ 7.4e-4 | (decode path: ≤ 2.5e-2) |
+| same, all-row logits vs FP64 | KLD 1.30e-6 (max 2.0e-5), top-1 24/24, rel. RMS 3.8e-4 | ≤ 1e-3 rel: **met** |
+| FP64 s140 (140 tokens), routing forced, one chunk: logits | KLD 1.19e-6 (max 2.3e-5), top-1 140/140 | decode path on the same: KLD 4.0e-4, top-1 98.57 % |
+| S2 (1,100 tokens, hf32), chunks of 550 vs the decode path, free-running: all-row logits | KLD mean 3.66e-2, median 6.4e-5, p90 2.0e-2, p99 0.29, max 11.1; top-1 97.64 % (26 mismatches, 12 of them at a decode top-2 gap < 0.02) | ≤ 3e-3: **not met**, see below |
+| same, routing forced from the llama.cpp S2 dump in both paths | KLD mean 4.79e-3 (one position, t = 896, contributes 3.8e-3 of it), median 4.7e-6, p99 2.1e-2; top-1 99.18 % | |
+| last-row logits (decode head kernels on both), free / forced | KLD 1.2e-5 / 4.1e-7, top-1 equal | **met** |
+| greedy continuation, 16 tokens after S2 | 16/16 identical | **met** |
+| GDN state / conv ring after S2 vs decode path, free / forced | S rel 5.2e-2 / 1.6e-2; ring rel 3.4e-2 / 1.1e-2 | "bit-identical": **not attainable** with tensor-core projections, see below |
+| MLA caches after S2 vs decode path, free / forced | kv rel 8.6e-2 / 2.3e-2, ik 6.2e-2 / 1.7e-2 | |
+| chunk-size independence, S2: one chunk of 1,100 vs chunks of 300, 550 and 1 | S, conv, kv, ik, last logits: **0 bytes differ** in every case | bit-identical state: **met**; caches and logits also bit-identical |
+| GDN chunk kernels (`g4_pf_gdn.cuh`) vs `gdn_enqueue_rows` on the same chunk | S, conv, caches, all 141M all-row logits: 0 differ | bit-identical |
+
+How to read the decode-path comparison:
+- The chunk path is ~300× closer to the FP64 reference than the decode path (KLD 1.2e-6 vs 4.0e-4 on 140 forced
+  tokens). Its projections take f16 activations and f16-rounded dequantized weights with f32 accumulation; the
+  decode path quantizes every activation to q8_1 (~0.5–1 % per projection). The decode-vs-chunk differences are
+  therefore almost entirely the decode path's q8_1 error.
+- Free-running, that difference is amplified by routing flips (192 experts, top-8, near-ties) exactly as between
+  llama.cpp and itself on this sequence (owner's STATUS: KLD 3.29e-2, max 11.3, top-1 97.0 %). The design's bar
+  allows 2 × that noise (6.6e-2): met under that reading. With routing forced the mean is 4.8e-3, dominated by one
+  position; the median is 4.7e-6.
+- The GDN *block* is bit-identical between the chunk path and T decode steps for the same projection rows (the
+  `gdnab` check above, and gdn.cuh's own `replay` tests). Whole-pipeline state cannot be bit-identical to the decode
+  path, because the decode path's projections are q8_1 dp4a matvecs and the chunk path's are f16 tensor-core GEMMs;
+  making them equal would need int8 tensor-core GEMMs that replay mv.cuh's per-lane float epilogue and butterfly
+  order exactly (possible in principle, not attempted).

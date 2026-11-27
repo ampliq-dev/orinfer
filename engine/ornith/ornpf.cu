@@ -376,6 +376,26 @@ __global__ void k_fill_f32(float* p, long n, unsigned seed, float a, float b) {
         p[i] = a + (b - a) * (h & 0xFFFFFF) / 16777216.f;
     }
 }
+__global__ void k_fill_bf16(uint16_t* p, long n, unsigned seed) {   // finite bf16, |w| in [2^-15, 2^-1)
+    for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) {
+        unsigned h = (unsigned) i * 2654435761u ^ seed; h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+        p[i] = (uint16_t) ((h & 0x8000u) | ((112u + (h >> 16) % 14u) << 7) | (h & 0x7Fu));
+    }
+}
+__global__ void __launch_bounds__(512) k_rd(const uint8_t* __restrict__ p, long n16, unsigned* sink) {
+    unsigned acc = 0;
+    const long step = (long) gridDim.x * blockDim.x;
+    long i = blockIdx.x * (long) blockDim.x + threadIdx.x;
+    for (; i + 3 * step < n16; i += 4 * step) {
+        int4 v[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) v[k] = wf8::ld_stream(p + 16 * (i + k * step));
+#pragma unroll
+        for (int k = 0; k < 4; ++k) acc ^= v[k].x ^ v[k].y ^ v[k].z ^ v[k].w;
+    }
+    for (; i < n16; i += step) { const int4 v = wf8::ld_stream(p + 16 * i); acc ^= v.x ^ v.y ^ v.z ^ v.w; }
+    if (acc == 0x12345678u) *sink = acc;
+}
 static int cmd_f8bench(const Args& a) {
     using namespace dec;
     const int reps = (int) a.num("reps", 40);
@@ -405,10 +425,15 @@ static int cmd_f8bench(const Args& a) {
         CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
         float ms; CK(cudaEventElapsedTime(&ms, e0, e1));
         const double us = 1000.0 * ms / reps;
-        printf("  %-44s %8.1f us  %6.1f GB/s\n", name, us, mb / us * 1e-3 * 1e6 / 1e6);
+        printf("  %-44s %8.1f us  %6.1f GB/s\n", name, us, mb / us * 1e3);
         CK(cudaGetLastError());
     };
     const double mb_gu = 2.0 * NSLOT * FF * E / 1e6, mb_dn = 1.0 * NSLOT * E * FF / 1e6;   // code bytes (MB)
+    {   // read ceiling in this run: every byte of 4 x 16.8 MB once, 16-byte streaming loads
+        uint8_t* rb; const long rn = 4L * 16777216; CK(cudaMalloc(&rb, rn)); k_fill_f8<<<1024, 256>>>(rb, rn, 77);
+        unsigned* sink; CK(cudaMalloc(&sink, 4));
+        timeit("read-only 16.8 MB (4 buffers in rotation)", 16.777216, [&](int r) { k_rd<<<16 * 4, 512>>>(rb + (long) (r & 3) * 16777216, 16777216 / 16, sink); });
+    }
     printf("gate/up (%.1f MB of codes per call):\n", mb_gu);
     timeit("k_ffn_gu_f8<8> (current)", mb_gu, [&](int r) { k_ffn_gu_f8<8><<<dim3(FF / 16, NSLOT), 256>>>(g, u, gs, us, x, ids + r * TOPK, act); });
     std::vector<float> ref(NSLOT * FF), v(NSLOT * FF);
@@ -416,7 +441,14 @@ static int cmd_f8bench(const Args& a) {
     auto same = [&](float* dptr, std::vector<float>& rv) { CK(cudaMemcpy(v.data(), dptr, rv.size() * 4, cudaMemcpyDeviceToHost)); return memcmp(v.data(), rv.data(), rv.size() * 4) == 0; };
 #define GUV(NW, T2, MB) { timeit("k_ffn_gu_f8t<" #NW "," #T2 "," #MB ">", mb_gu, [&](int r) { k_ffn_gu_f8t<NW, T2, MB><<<dim3(FF / (16 * T2), NSLOT), NW * 32>>>(g, u, gs, us, x, ids + r * TOPK, act2); }); \
         k_ffn_gu_f8t<NW, T2, MB><<<dim3(FF / (16 * T2), NSLOT), NW * 32>>>(g, u, gs, us, x, ids, act2); printf("    same bits as current: %s\n", same(act2, ref) ? "yes" : "no"); }
-    GUV(8, 1, 1) GUV(8, 1, 2) GUV(8, 2, 1) GUV(8, 2, 2) GUV(4, 1, 2) GUV(4, 1, 4) GUV(4, 2, 2) GUV(4, 2, 3) GUV(16, 1, 1) GUV(16, 2, 1)
+    if (!a.has("ws-only")) { GUV(8, 2, 1) }
+    // warp-streaming gate/up <W warps, D units in flight, JPW jobs per warp, min blocks / SM>
+#define GUW(W, D, J, MB) { timeit("k_ffn_gu_ws<" #W "," #D "," #J "," #MB ">", mb_gu, [&](int r) { k_ffn_gu_ws<W, D, J, MB><<<GU_JOBS / (W * J), W * 32>>>(g, u, gs, us, x, ids + r * TOPK, act2); }); \
+        CK(cudaMemset(act2, 0, NSLOT * FF * 4)); k_ffn_gu_ws<W, D, J, MB><<<GU_JOBS / (W * J), W * 32>>>(g, u, gs, us, x, ids, act2); printf("    same bits as current: %s\n", same(act2, ref) ? "yes" : "no"); }
+    GUW(6, 2, 1, 3)   // in use; sweep 2026-11-27 (exclusive): <18,2,1,1> 110.8, <6,4,1,3> 112.6, <6,3,1,3> 188.9, <9,2,2,1> 112.8 us
+#define GU2(W, D, MB) { timeit("k_ffn_gu_ws2<" #W "," #D "," #MB ">", mb_gu, [&](int r) { k_ffn_gu_ws2<W, D, MB><<<2 * GU_JOBS / W, W * 32>>>(g, u, gs, us, x, ids + r * TOPK, act2); }); \
+        CK(cudaMemset(act2, 0, NSLOT * FF * 4)); k_ffn_gu_ws2<W, D, MB><<<2 * GU_JOBS / W, W * 32>>>(g, u, gs, us, x, ids, act2); printf("    same bits as current: %s\n", same(act2, ref) ? "yes" : "no"); }
+    GU2(4, 4, 4)      // sweep: ws2 <12,2,2> .. <2,4,8> 110.5-114.3 us
     printf("down (%.1f MB of codes per call):\n", mb_dn);
     std::vector<float> mref(E), mv(E);
     timeit("k_ffn_dn_f8<4> (slots in sequence)", mb_dn, [&](int r) { k_ffn_dn_f8<4><<<E / 16, 128>>>(d, ds, act, ids + r * TOPK, wts + r * NSLOT, m, xr, parts); });
@@ -425,7 +457,81 @@ static int cmd_f8bench(const Args& a) {
         k_ffn_dn_sum<<<E / 16, 32>>>(outS, wts + r * NSLOT, m, xr, parts); }); \
         k_ffn_dn_f8_slots<NW, RT><<<dim3(E / (16 * RT), NSLOT), NW * 32>>>(d, ds, act, ids, outS); k_ffn_dn_sum<<<E / 16, 32>>>(outS, wts, m, xr, parts); \
         CK(cudaMemcpy(mv.data(), m, E * 4, cudaMemcpyDeviceToHost)); printf("    same bits as slots in sequence: %s\n", memcmp(mv.data(), mref.data(), E * 4) ? "no" : "yes"); }
-    DNV(4, 1) DNV(4, 2) DNV(4, 4) DNV(2, 1) DNV(2, 2) DNV(2, 4) DNV(1, 4)
+    if (!a.has("ws-only")) { DNV(4, 4) }
+    std::vector<float> xref(E), pref(E / 16), pv(E / 16);
+    CK(cudaMemset(xr, 0, E * 4)); k_ffn_dn_f8<4><<<E / 16, 128>>>(d, ds, act, ids, wts, m, xr, parts);
+    CK(cudaMemcpy(mref.data(), m, E * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(xref.data(), xr, E * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(pref.data(), parts, E / 16 * 4, cudaMemcpyDeviceToHost));
+    auto same3 = [&]() {
+        CK(cudaMemcpy(mv.data(), m, E * 4, cudaMemcpyDeviceToHost)); std::vector<float> xv(E); CK(cudaMemcpy(xv.data(), xr, E * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(pv.data(), parts, E / 16 * 4, cudaMemcpyDeviceToHost));
+        return !memcmp(mv.data(), mref.data(), E * 4) && !memcmp(xv.data(), xref.data(), E * 4) && !memcmp(pv.data(), pref.data(), E / 16 * 4);
+    };
+#define DNW(W, D, MB) { timeit("k_ffn_dn_ws<" #W "," #D "," #MB ">", mb_dn, [&](int r) { k_ffn_dn_ws<W, D, MB><<<E / 16 / W, W * 32>>>(d, ds, act, ids + r * TOPK, wts + r * NSLOT, m, xr, parts); }); \
+        CK(cudaMemset(xr, 0, E * 4)); k_ffn_dn_ws<W, D, MB><<<E / 16 / W, W * 32>>>(d, ds, act, ids, wts, m, xr, parts); \
+        printf("    same bits (m, x, partials) as slots in sequence: %s\n", same3() ? "yes" : "no"); }
+    DNW(8, 1, 1) DNW(4, 2, 4)   // in use: <8,1,1>; sweep: 58.8-64.9 us over W 2..16, D 1..4
+    // output projections (E rows, K = 4096): 4 copies of the matrix in rotation (each larger than the L2)
+    const int K4 = GDN_VD;
+    WQ of8[4], obf[4];
+    for (int i = 0; i < 4; ++i) {
+        of8[i] = mkw(E, K4, 20 + i);
+        obf[i].fmt = ink::F_BF16; obf[i].rows = E;
+        uint16_t* b; CK(cudaMalloc(&b, (long) E * K4 * 2)); k_fill_bf16<<<1024, 256>>>(b, (long) E * K4, 30 + i);
+        obf[i].p[0] = b;
+    }
+    float *xin4, *x0; CK(cudaMalloc(&xin4, K4 * 4)); k_fill_f32<<<16, 256>>>(xin4, K4, 13, -1.f, 1.f);
+    CK(cudaMalloc(&x0, E * 4)); k_fill_f32<<<8, 256>>>(x0, E, 14, -2.f, 2.f);
+    const double mb_o8 = (double) E * K4 / 1e6, mb_ob = 2.0 * E * K4 / 1e6;
+    auto oref = [&](bool bf) {
+        CK(cudaMemcpy(xr, x0, E * 4, cudaMemcpyDeviceToDevice));
+        if (bf) k_out_w<GDN_VD, NW_OUT, false><<<OUTW_BLOCKS, NW_OUT * 32>>>(obf[0], xin4, m, xr, parts);
+        else k_out_w<GDN_VD, NW_OUT, true><<<OUTW_BLOCKS, NW_OUT * 32>>>(of8[0], xin4, m, xr, parts);
+        CK(cudaMemcpy(mref.data(), m, E * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(xref.data(), xr, E * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(pref.data(), parts, E / 16 * 4, cudaMemcpyDeviceToHost));
+    };
+    printf("output projection F8 (%.1f MB):\n", mb_o8);
+    timeit("k_out_w<4096,8,F8> (current)", mb_o8, [&](int r) { k_out_w<GDN_VD, NW_OUT, true><<<OUTW_BLOCKS, NW_OUT * 32>>>(of8[r & 3], xin4, m, xr, parts); });
+    oref(false);
+#define OW(BF, W, D, MB) { WQ* ow = BF ? obf : of8; timeit("k_out_ws<" #BF "," #W "," #D "," #MB ">", BF ? mb_ob : mb_o8, [&](int r) { k_out_ws<BF, W, D, MB><<<E / 16 / W, W * 32>>>(ow[r & 3], xin4, m, xr, parts); }); \
+        CK(cudaMemcpy(xr, x0, E * 4, cudaMemcpyDeviceToDevice)); k_out_ws<BF, W, D, MB><<<E / 16 / W, W * 32>>>(ow[0], xin4, m, xr, parts); \
+        printf("    same bits (m, x, partials) as current: %s\n", same3() ? "yes" : "no"); }
+    OW(false, 4, 4, 2) OW(false, 8, 2, 1)   // in use: <4,4,2>; sweep 51.4-54.0 us
+    printf("output projection BF16 (%.1f MB):\n", mb_ob);
+    timeit("k_out_w<4096,8,BF16> (current)", mb_ob, [&](int r) { k_out_w<GDN_VD, NW_OUT, false><<<OUTW_BLOCKS, NW_OUT * 32>>>(obf[r & 3], xin4, m, xr, parts); });
+    oref(true);
+    OW(true, 8, 8, 1) OW(true, 4, 4, 2)     // in use: <8,8,1>; sweep 101.0-112.6 us
+    // projections (K = E): GDN 12,352 rows BF16, attention 9,216 rows F8; head BF16 248,320 rows
+    {
+        float *xe, *y1, *y2; CK(cudaMalloc(&xe, E * 4)); k_fill_f32<<<8, 256>>>(xe, E, 15, -1.f, 1.f);
+        CK(cudaMalloc(&y1, (long) VOCAB * 4)); CK(cudaMalloc(&y2, (long) VOCAB * 4));
+        auto mkb = [&](long rows, unsigned seed) { WQ b; b.fmt = ink::F_BF16; b.rows = (int) rows; uint16_t* p; CK(cudaMalloc(&p, rows * E * 2));
+                                                   k_fill_bf16<<<1024, 256>>>(p, rows * E, seed); b.p[0] = p; return b; };
+        auto cmpy = [&](long rows) { std::vector<float> h1(rows), h2(rows); CK(cudaMemcpy(h1.data(), y1, rows * 4, cudaMemcpyDeviceToHost));
+                                     CK(cudaMemcpy(h2.data(), y2, rows * 4, cudaMemcpyDeviceToHost)); return !memcmp(h1.data(), h2.data(), rows * 4); };
+        WQ pg[2] = {mkb(GDN_PROJ, 41), mkb(GDN_PROJ, 42)}, pa[2] = {mkw(ATT_PROJ, E, 43), mkw(ATT_PROJ, E, 44)};
+        const double mb_g = 2.0 * GDN_PROJ * E / 1e6, mb_a = 1.0 * ATT_PROJ * E / 1e6;
+        printf("GDN projection BF16 (%.1f MB):\n", mb_g);
+        timeit("k_mv_bf16<E,8,1,1,3> (current)", mb_g, [&](int r) { wf8::k_mv_bf16<E, 8, 1, 1, 3><<<GDN_PROJ / 16, 256>>>(bfw(pg[r & 1]), xe, E, y1, 0); });
+        wf8::k_mv_bf16<E, 8, 1, 1, 3><<<GDN_PROJ / 16, 256>>>(bfw(pg[0]), xe, E, y1, 0);
+#define MVW(BF, W, D, MB, G, ARR, ROWS, MBV) { timeit("k_mv_ws<" #BF "," #W "," #D "," #MB ",IL> grid " #G, MBV, [&](int r) { k_mv_ws<BF, W, D, MB, true><<<G, W * 32>>>(ARR[r & 1], ROWS, xe, y2); }); \
+        k_mv_ws<BF, W, D, MB, true><<<G, W * 32>>>(ARR[0], ROWS, xe, y2); printf("    same bits as current: %s\n", cmpy(ROWS) ? "yes" : "no"); }
+        MVW(true, 8, 4, 1, 16, pg, GDN_PROJ, mb_g) MVW(true, 8, 8, 1, 16, pg, GDN_PROJ, mb_g) MVW(true, 4, 4, 2, 32, pg, GDN_PROJ, mb_g)
+        MVW(true, 8, 4, 1, 48, pg, GDN_PROJ, mb_g) MVW(true, 4, 4, 3, 48, pg, GDN_PROJ, mb_g)
+        printf("attention projection F8 (%.1f MB):\n", mb_a);
+        timeit("k_mv_f8<E,8,1,1,2> (current)", mb_a, [&](int r) { wf8::k_mv_f8<E, 8, 1, 1, 2, wf8::SC_ROWF><<<ATT_PROJ / 16, 256>>>(f8w(pa[r & 1]), xe, E, y1, 0); });
+        wf8::k_mv_f8<E, 8, 1, 1, 2, wf8::SC_ROWF><<<ATT_PROJ / 16, 256>>>(f8w(pa[0]), xe, E, y1, 0);
+        MVW(false, 8, 4, 1, 16, pa, ATT_PROJ, mb_a) MVW(false, 6, 2, 3, 48, pa, ATT_PROJ, mb_a) MVW(false, 4, 4, 2, 32, pa, ATT_PROJ, mb_a)
+        MVW(false, 4, 2, 4, 64, pa, ATT_PROJ, mb_a) MVW(false, 8, 2, 2, 32, pa, ATT_PROJ, mb_a)
+        WQ hd = mkb(VOCAB, 45); WQ hda[1] = {hd};
+        const double mb_h = 2.0 * VOCAB * E / 1e6;
+        printf("head BF16 (%.1f MB):\n", mb_h);
+        timeit("k_mv_bf16<E,8,1,1,3> (current)", mb_h, [&](int) { wf8::k_mv_bf16<E, 8, 1, 1, 3><<<VOCAB / 16, 256>>>(bfw(hd), xe, E, y1, 0); });
+        wf8::k_mv_bf16<E, 8, 1, 1, 3><<<VOCAB / 16, 256>>>(bfw(hd), xe, E, y1, 0);
+#define MVH(W, D, MB, G) { timeit("k_mv_ws<BF16," #W "," #D "," #MB ",IL> grid " #G, mb_h, [&](int) { k_mv_ws<true, W, D, MB, true><<<G, W * 32>>>(hd, VOCAB, xe, y2); }); \
+        k_mv_ws<true, W, D, MB, true><<<G, W * 32>>>(hd, VOCAB, xe, y2); printf("    same bits as current: %s\n", cmpy(VOCAB) ? "yes" : "no"); }
+        MVH(8, 4, 1, 16) MVH(8, 8, 1, 16) MVH(4, 4, 2, 32) MVH(8, 4, 1, 64)
+    }
     return 0;
 }
 

@@ -229,8 +229,7 @@ struct Engine {
             dump(L.attn ? "att_gated" : "lin_gated", il, s.vf, GDN_VD);
             // output projection + residual + partials (q8_1 / dp4a by default, --out-f32: f32 activation)
             int nout = out_q8 ? E / 8 : OF_BLOCKS;
-            if (L.out.fmt == F_BF16) { k_out_w<GDN_VD, NW_OUT, false><<<OUTW_BLOCKS, NW_OUT * 32, 0, st>>>(L.out, s.vf, s.m, s.x, s.partB); nout = OUTW_BLOCKS; }
-            else if (L.out.fmt == F_F8) { k_out_w<GDN_VD, NW_OUT, true><<<OUTW_BLOCKS, NW_OUT * 32, 0, st>>>(L.out, s.vf, s.m, s.x, s.partB); nout = OUTW_BLOCKS; }
+            if (L.out.fmt == F_BF16 || L.out.fmt == F_F8) { launch_out_f8(L.out, s.vf, s.m, s.x, s.partB, st); nout = OUTW_BLOCKS; }
             else if (L.out.fmt == F_Q8_0) {
                 auto f = mv::FQ8<GDN_VD>::mk(L.out.p[0], L.out.p[1], 0, 0);
                 k_mv_res<mv::FQ8<GDN_VD>, GDN_VD, 8><<<E / 8, 256, 0, st>>>(f, s.actV, s.m, s.x, s.partB); nout = E / 8;
@@ -250,11 +249,10 @@ struct Engine {
             if (D) { dump("router_logits", il, s.logit_r, NEXP); D->puti("topk", il, s.ids, TOPK, st); dump("topk_w", il, s.wts, TOPK);
                      dump("moe_shared_gate", il, s.wts + TOPK, 1); }
             if (L.gate.fmt == F_F8) {
-                // two row tiles of gate and of up per block, shared slot first (same NW: bit-identical to k_ffn_gu_f8;
-                // ornpf f8bench: 219 -> 153 us)
-                k_ffn_gu_f8t<NW_GU, 2, 1><<<dim3(FF / 32, NSLOT), NW_GU * 32, 0, st>>>(L.gate, L.up, L.sh_gate, L.sh_up, s.xnf, s.ids, s.actDf);
+                // gate/up and down: warp-streaming kernels (orn_f8k.cuh; bit-identical to the block kernels, --f8-block)
+                launch_gu_f8(L.gate, L.up, L.sh_gate, L.sh_up, s.xnf, s.ids, s.actDf, st);
                 CK(cudaGetLastError());
-                if (ffn_serial()) k_ffn_dn_f8<NW_DN><<<E / 16, NW_DN * 32, 0, st>>>(L.down, L.sh_down, s.actDf, s.ids, s.wts, s.m, s.x, s.partA);
+                if (ffn_serial()) launch_dn_f8(L.down, L.sh_down, s.actDf, s.ids, s.wts, s.m, s.x, s.partA, st);
                 else {
                     k_ffn_dn_f8_slots<NW_DN><<<dim3(E / 16, NSLOT), NW_DN * 32, 0, st>>>(L.down, L.sh_down, s.actDf, s.ids, s.dnS);
                     k_ffn_dn_sum<<<E / 16, 32, 0, st>>>(s.dnS, s.wts, s.m, s.x, s.partA);
@@ -395,6 +393,7 @@ static void apply_flags(const Args& a) {
     g_out_q8 = !a.has("out-f32");                       // --out-f32: output projections from the f32 mixer output
     attn_version() = (int) a.num("att", attn_version());  // --att 1|2: attention kernel (attn.cuh; default 2)
     if (a.has("ffn-slots")) ffn_serial() = false;         // FP8 path: expert down slots in parallel + sum (slower, A/B)
+    if (a.has("f8-block")) f8_ws() = false;               // FP8 path: block kernels instead of warp-streaming (A/B)
     g_pf_chunk_flag = a.has("token-prompt") ? 0 : (int) a.num("pf-chunk", 2048);   // gen / serve prompt path
     g_ckpts = (int) a.num("ckpts", 4);
     g_ckpt_every = (int) a.num("ckpt-every", 1024);
@@ -433,6 +432,7 @@ static void load_forced(Engine& e, const std::string& dir, int T) {
 
 static int run_one(Engine& e, const Args& a) {
     ffn_serial() = !(a.has("ffn-slots") || getenv("ORN_FFN_SLOTS"));   // per run (the graph is recaptured below)
+    f8_ws() = !(a.has("f8-block") || getenv("ORN_F8_BLOCK"));
     auto tv = read_file(a.str("tokens"));
     std::vector<int> toks(tv.size() / 4);
     memcpy(toks.data(), tv.data(), toks.size() * 4);
@@ -637,7 +637,8 @@ static int cmd_bench(const Args& a) {
     const int depth = (int) a.num("depth", 0);
     // --both-att times a second N tokens on the same state: the cache must hold depth + 2N positions (it held only
     // depth + N + 16, and the second measurement wrote K/V rows past the end of the cache: the illegal-address crash)
-    const int need = depth + (a.has("pp") ? 2048 : N * (a.has("both-att") ? 2 : 1)) + 16;   // --pp: give --max-ctx for deep cases
+    const int runs = 1 + a.has("both-att") + a.has("ab-ffn") + 2 * a.has("ab-f8");   // timed runs of N tokens on one state
+    const int need = depth + std::max(a.has("pp") ? 2048 : 0, N * runs) + 16;   // --pp: give --max-ctx for deep cases
     const int ctx = (int) a.num("max-ctx", std::max(4096, need));
     if (ctx < need) { fprintf(stderr, "bench: --max-ctx %d < %d positions needed\n", ctx, need); return 1; }
     Engine e;
@@ -669,7 +670,8 @@ static int cmd_bench(const Args& a) {
     CK(cudaEventSynchronize(e1));
     float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
     const char* fd = a.has("fast-depth") ? ", fast depth" : "";
-    printf("tg%d @ depth %d (att v%d%s%s): %.3f ms/token, %.2f tok/s\n", N, depth, attn_version(), fd, ffn_serial() ? ", ffn serial" : "", ms / N, 1000.f * N / ms);
+    printf("tg%d @ depth %d (att v%d%s%s%s): %.3f ms/token, %.2f tok/s\n", N, depth, attn_version(), fd, ffn_serial() ? ", ffn serial" : "",
+           f8_ws() ? "" : ", FP8 block kernels", ms / N, 1000.f * N / ms);
     if (a.has("both-att")) {   // the other attention kernel on the same state (graph recaptured; depth grows by N)
         attn_version() = attn_version() == 1 ? 2 : 1;
         CK(cudaGraphExecDestroy(e.graph));
@@ -680,6 +682,26 @@ static int cmd_bench(const Args& a) {
         CK(cudaEventSynchronize(e1));
         CK(cudaEventElapsedTime(&ms, e0, e1));
         printf("tg%d @ depth %d (att v%d%s): %.3f ms/token, %.2f tok/s\n", N, depth + N, attn_version(), fd, ms / N, 1000.f * N / ms);
+    }
+    if (a.has("ab-f8")) {   // the other FP8 kernel set (orn_f8k.cuh f8_ws: warp-streaming / block), graph recaptured
+        f8_ws() = !f8_ws();
+        CK(cudaGraphExecDestroy(e.graph));
+        e.capture(1);
+        CK(cudaEventRecord(e0, e.st));
+        for (int i = 0; i < N; ++i) CK(cudaGraphLaunch(e.graph, e.st));
+        CK(cudaEventRecord(e1, e.st));
+        CK(cudaEventSynchronize(e1));
+        CK(cudaEventElapsedTime(&ms, e0, e1));
+        printf("tg%d (FP8 kernels %s): %.3f ms/token, %.2f tok/s\n", N, f8_ws() ? "warp-streaming" : "block", ms / N, 1000.f * N / ms);
+        f8_ws() = !f8_ws();
+        CK(cudaGraphExecDestroy(e.graph));
+        e.capture(1);
+        CK(cudaEventRecord(e0, e.st));
+        for (int i = 0; i < N; ++i) CK(cudaGraphLaunch(e.graph, e.st));
+        CK(cudaEventRecord(e1, e.st));
+        CK(cudaEventSynchronize(e1));
+        CK(cudaEventElapsedTime(&ms, e0, e1));
+        printf("tg%d (FP8 kernels %s, again): %.3f ms/token, %.2f tok/s\n", N, f8_ws() ? "warp-streaming" : "block", ms / N, 1000.f * N / ms);
     }
     if (a.has("ab-ffn")) {   // the other FFN-down variant (orn_f8k.cuh ffn_serial), graph recaptured
         ffn_serial() = !ffn_serial();

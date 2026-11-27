@@ -27,7 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "../model.h"  // ink::WQ, ink::F_* formats, ink::plane_bytes, CK()
+#include "base/model.h"  // ink::WQ, ink::F_* formats, ink::plane_bytes, CK()
 
 namespace g4 {
 
@@ -60,6 +60,10 @@ constexpr int MLA_P_QA = 0, MLA_P_KVA = MLA_QR, MLA_P_GATE = MLA_P_KVA + MLA_KV,
 constexpr int MLA_PROJ = MLA_P_IW + IDX_H;  // 6400
 
 __host__ __device__ constexpr int q8_bytes(int K) { return K + K / 8; }
+
+// weight format of the native FP8 file (not an ink::Fmt value): FP8 E4M3 codes p[0] [rows][K] + F32 128 x 128 block
+// scales p[1] [ceil(rows / 128)][K / 128] (fp8.cuh SC_BLK)
+constexpr int F_F8 = 16;
 
 // ------------------------------------------------------------------------------------------ GatedNorm weights
 // y = rms(x) * w;  g = sigmoid(down · silu(up · y));  out = 2 * y * g      (spec §2; eps 1e-6)

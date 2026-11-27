@@ -6,12 +6,16 @@
 //   g4 gen -p "text" [--think] [--system S] [--raw] [-n N] [--temp T --top-k K --top-p P --min-p M --seed S] [--ctx C]
 //   g4 serve [--model M] [--ctx C]   or   g4 MODEL.gguf serve [--ctx C]     JSON-lines protocol (g4_serve.cuh)
 //   g4 deqcheck --out F [--model M]           hash of every tensor dequantized from the arena
+//   g4 pfcheck / ckcheck                      prompt-path and checkpoint checks (g4_check.cuh)
+// Prompt options (gen, serve, checks): --pf token|chunk|shallow (default chunk), --ckpts N (4), --ckpt-every N (1024)
 //   g4 bytes [--model M]                      bytes read per decoded token, by class
 //
 // --ref DIR: reference dumps whose lin_gated-<il> / mla_gated-<il> ([T][4096] f64) the attention stubs inject.
 // --force DIR: expert ids per layer (topk-<il>.i32 or ffn_moe_topk-<il>.c0.i32, [T][8]) and, for the real MLA
 //              block, selections (sel-<il>.i32, [T][K], absolute positions, -1 padded).
 #include "g4_kernels.cuh"
+#include "g4_fx.cuh"
+#include "head_screen.cuh"
 #include "stub_attn.cuh"
 #ifdef G4_GDN_REAL
 #include "gdn.cuh"
@@ -19,7 +23,7 @@
 #ifdef G4_MLA_REAL
 #include "mla.cuh"
 #endif
-#include "../gguf.h"
+#include "base/gguf.h"
 
 namespace g4 { using namespace dec; }   // after the attention headers (see g4_kernels.cuh)
 
@@ -28,6 +32,8 @@ namespace g4 { using namespace dec; }   // after the attention headers (see g4_k
 #include <algorithm>
 #include <chrono>
 #include <map>
+#include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -58,16 +64,20 @@ static bool exists(const std::string& p) { struct stat st; return stat(p.c_str()
 // eager-mode dumps: per name a [T][n] host buffer, written at the end as <name>.f32 / .i32
 struct Dumper {
     std::string dir; int T = 0, t = 0;
+    std::set<std::string> only;   // --dump-names: dump only these names (empty = all)
+    bool skip(const char* name) const { return !only.empty() && !only.count(name); }
     std::map<std::string, std::pair<int, std::vector<float>>> f;
     std::map<std::string, std::pair<int, std::vector<int>>> i;
     static std::string key(const char* name, int il) { return il < 0 ? std::string(name) : std::string(name) + "-" + std::to_string(il); }
     void put(const char* name, int il, const float* d, int n, cudaStream_t s) {
+        if (skip(name)) return;
         auto& e = f[key(name, il)];
         if (e.second.empty()) { e.first = n; e.second.assign((size_t) T * n, 0.f); }
         CK(cudaStreamSynchronize(s));
         CK(cudaMemcpy(e.second.data() + (size_t) t * n, d, n * 4, cudaMemcpyDeviceToHost));
     }
     void puti(const char* name, int il, const int* d, int n, cudaStream_t s) {
+        if (skip(name)) return;
         auto& e = i[key(name, il)];
         if (e.second.empty()) { e.first = n; e.second.assign((size_t) T * n, 0); }
         CK(cudaStreamSynchronize(s));
@@ -104,15 +114,87 @@ struct Engine {
     int sel_T = 0;
     int max_ctx = 4096;
     Dumper* D = nullptr;
-    bool out_q8 = true;                  // attention output projections from the q8_1 block output (fast default)
+    bool out_q8 = false;                 // attention output projections from the q8_1 block output (--out q8)
+    int out_rows = 64;                   // f32-input output projection: rows per block (16 / 32 / 64; 8 = the first kernel)
+    bool out_x16 = true;                 // f32 block output rounded to int16 per 16 values, dp2a (default; --out f32 / q8)
     cudaGraphExec_t graph = nullptr;     // full token (logits + argmax), feed = 0
     cudaGraphExec_t graph_pf = nullptr;  // prompt position without the head (pos += 1 only)
+    cudaStream_t st2{};                  // side stream (OPT_SIDE), forked from / joined into st per MoE layer
+    cudaEvent_t ev_fork{}, ev_join{};
+    int* dn_tick = nullptr;              // [E / 16] arrival counters of the fused slot sum (OPT_DNSUM)
+    // screened head (head_screen.cuh), native FP8 file only: head_mode 1 = screen + exact recompute of the rows that
+    // can be among the K largest logits (K on the device, set_head_k), every other logit -inf; 0 = full head. The mode
+    // is part of the captured graphs: set_head_mode recaptures them.
+    hs::HeadScreen hsc;
+    int head_mode = 0;
+    int capt = 0, capt_feed = 0;         // which graphs exist: 1 = capture(capt_feed), 2 = capture_all
+    void set_head_mode(int mode) {
+        if (!fx) mode = 0;
+        if (mode == head_mode) return;
+        if (mode && !hsc.q) {
+            hs::build(hsc, m.head.p[0], st);
+            fprintf(stderr, "screened head: int8 copy built, %.1f MB\n", hsc.bytes / 1e6);
+        }
+        if (capt == 2) { gm[head_mode] = graph; gfdm[head_mode] = graph_fd; }
+        head_mode = mode;
+        if (capt == 1) capture(capt_feed);
+        else if (capt == 2) {
+            if (gm[mode]) { graph = gm[mode]; graph_fd = gfdm[mode]; }
+            else { graph = capture_one(0, true); graph_fd = capture_one(1, true); }
+        }
+    }
+    cudaGraphExec_t gm[2] = {}, gfdm[2] = {};   // full-token graphs per head mode (capture_all resets them)
+    void set_head_k(int k) {   // K of the screened head (1 = greedy); stream-ordered before the next launch
+        if (!hsc.k) return;
+        static int kh[64]; static int ki = 0;   // host copies stay valid until the copy has run
+        int* p = &kh[ki++ & 63]; *p = std::max(1, std::min(k, 1024));
+        CK(cudaMemcpyAsync(hsc.k, p, 4, cudaMemcpyHostToDevice, st));
+    }
+    cudaStream_t st3{};                  // L2 warm-up stream (OPT_PF)
+    cudaEvent_t ev_pf{}, ev_pfj{};
+    bool pf_pending = false;
+    // OPT_PF: from the current point of st (so beside the next kernel on st, a compute-bound one), load the leading
+    // bytes of plane p (n bytes at most) into L2 on st3; pf_join() after the weight kernel that reads them
+    void pf_fork(const void* p, size_t n) {
+        if (!(g4opt() & OPT_PF) || D || !p || !n) return;
+        pf_join();
+        n = std::min(n, (size_t) g4pf_kb() * 1024);
+        CK(cudaEventRecord(ev_pf, st));
+        CK(cudaStreamWaitEvent(st3, ev_pf, 0));
+        const int nb = (int) ((n + 65535) / 65536);
+        if (g4pf_pol() == 1) k_l2_pf<1><<<nb, 256, 0, st3>>>((const char*) p, (long) n);
+        else k_l2_pf<0><<<nb, 256, 0, st3>>>((const char*) p, (long) n);
+        CK(cudaGetLastError());
+        pf_pending = true;
+    }
+    void pf_join() {
+        if (!pf_pending) return;
+        CK(cudaEventRecord(ev_pfj, st3));
+        CK(cudaStreamWaitEvent(st, ev_pfj, 0));
+        pf_pending = false;
+    }
+    static size_t plane0_bytes(const WQ& w, size_t K) {
+        switch (w.fmt) {
+            case F_F8: case F_Q8_0: return (size_t) w.rows * K;
+            case F_BF16: return (size_t) w.rows * K * 2;
+            case F_Q4_K: case F_Q6_K: return (size_t) w.rows * K / 2;
+            default: return 0;
+        }
+    }
 
     void init(const char* path, int max_ctx_);
     void init_impl(const char* path, int max_ctx_) {
         max_ctx = max_ctx_;
-        load_model(path, m, TRUNK_LAYERS, true);
+        const uint64_t mask = load_mask ? load_mask : mtp ? ALL_LAYERS : TRUNK_LAYERS;   // MTP block: g4_spec.cuh
+        load_model(path, m, mask, true);
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        CK(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking));
+        CK(cudaStreamCreateWithFlags(&st3, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&ev_pf, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&ev_pfj, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
+        dn_tick = dalloc<int>(E / 16);
         s.pos = dalloc<int>(1); s.tok = dalloc<int>(1); s.pred = dalloc<int>(1);
         s.x = dalloc<float>(E);
         s.partA = dalloc<float>(MAX_PARTS * NP); s.partB = dalloc<float>(MAX_PARTS * NP);
@@ -123,11 +205,14 @@ struct Engine {
         s.probs = dalloc<float>(NEXP); s.logit_r = dalloc<float>(NEXP);
         s.ids = dalloc<int>(TOPK); s.wts = dalloc<float>(TOPK); s.ticket = dalloc<int>(4);
         s.actD = dalloc<int8_t>(std::max(NSLOT * ACT_D, ACT_D0));
+        s.actDf = dalloc<float>(std::max(NSLOT * FF, FF0));
+        s.dnS = dalloc<float>(NSLOT * E);
         s.hout = dalloc<float>(E); s.logits = dalloc<float>(VOCAB);
         s.bmax = dalloc<float>(AM_BLOCKS); s.bidx = dalloc<int>(AM_BLOCKS);
         ypost = dalloc<float>(E);
         size_t state = 0;
-        for (int il = 0; il < NL; ++il) {
+        for (int il = 0; il <= NL; ++il) {
+            if (!((mask >> il) & 1)) continue;
             if (!m.L[il].mla) {
                 gst[il].S = dalloc<float>(GDN_S_BYTES / 4); gst[il].conv = dalloc<float>(GDN_CONV_BYTES / 4);
                 state += GDN_S_BYTES + GDN_CONV_BYTES;
@@ -145,13 +230,42 @@ struct Engine {
         if (mla_scratch_bytes(max_ctx)) mla_scr = dalloc<uint8_t>(mla_scratch_bytes(max_ctx));
 #endif
         printf("state: %.1f MB (max_ctx %d)\n", state / 1e6, max_ctx);
-        check_formats();
+        // dalloc's cudaMemset runs on the legacy stream, which does not order with the engine's non-blocking stream:
+        // the zeroed counters / states must be in place before the first kernel on st
+        CK(cudaDeviceSynchronize());
+        check_formats(mask);
     }
-    void check_formats() {
+    bool mtp = false;          // --mtp / --spec: also load the MTP block (blk.32; caches in mst[32]); g4_spec.cuh
+    uint64_t load_mask = 0;    // != 0: load only these layers (+ globals): one-layer checks of the MTP block
+    // native FP8 file: FP8 (128 x 128 blocks) + BF16 weights, F32 activations between kernels (g4_fx.cuh)
+    bool fx = false;
+    bool fxq8 = false;   // fx with Q8_0 in place of FP8 (llama.cpp's FP8-source Q8_0 file)
+    void check_formats(uint64_t mask = TRUNK_LAYERS) {
         auto need = [](bool ok, const char* what) { if (!ok) { fprintf(stderr, "unexpected format: %s\n", what); exit(1); } };
+        fx = m.head.fmt == F_BF16;
+        if (fx) {
+            need(m.tok_embd.fmt == F_BF16, "token_embd BF16");
+            const int qf = m.L[mask & 1 ? 0 : MTP_LAYER].out.fmt;   // F_F8 (native file) or F_Q8_0 (llama.cpp's requantized file)
+            need(qf == F_F8 || qf == F_Q8_0, "ssm_out F8_E4M3 or Q8_0");
+            fxq8 = qf == F_Q8_0;
+            for (int il = 0; il < NL; ++il) {
+                if (!((mask >> il) & 1)) continue;
+                const Layer& L = m.L[il];
+                need(L.out.fmt == qf, "ssm_out / attn_output: one quantized format");
+                for (int k = 0; k < L.nproj; ++k) need(L.proj[k].w.fmt == qf || L.proj[k].w.fmt == F_BF16, "projection F8 / Q8_0 / BF16");
+                if (L.dense) need(L.gate.fmt == F_BF16 && L.up.fmt == F_BF16 && L.down.fmt == F_BF16, "dense FFN BF16");
+                else need(L.gate.fmt == qf && L.up.fmt == qf && L.down.fmt == qf && L.sh_gate.fmt == F_BF16 && L.sh_up.fmt == F_BF16 &&
+                          L.sh_down.fmt == F_BF16, "experts F8 / Q8_0, shared expert BF16");
+                if (L.mla) need(L.mla_w.qb_cat.fmt == qf && L.mla_w.k_b.fmt == qf && L.mla_w.v_b.fmt == qf, "MLA q_b / k_b / v_b");
+            }
+            if (fxq8) { printf("weights: Q8_0 + BF16, f32 activations\n"); return; }
+            printf("weights: FP8 E4M3 (128 x 128 blocks) + BF16, f32 activations\n");
+            return;
+        }
         need(m.head.fmt == F_Q6_K, "head Q6_K");
         need(m.tok_embd.fmt == F_Q4_K, "token_embd Q4_K");
         for (int il = 0; il < NL; ++il) {
+            if (!((mask >> il) & 1)) continue;
             const Layer& L = m.L[il];
             need(L.out.fmt == F_Q4_K, "ssm_out / attn_output Q4_K");
             need(L.gate.fmt == F_Q4_K && L.up.fmt == F_Q4_K, "gate/up Q4_K");
@@ -180,25 +294,48 @@ struct Engine {
         k_gn_fin<false><<<GN_B, GN_T, 0, st>>>(a);
         CK(cudaGetLastError());
     }
+    // OPT_FIN2 (not with dumps): post finish + the pre finish of `next` into yf in one launch
+    bool fin2() const { return (g4opt() & OPT_FIN2) && !D; }
+    void post_pre(const float* src, const float* parts, int nparts, const GNW& g, const GNW& next, float* yf) {
+        GnFin a{}; a.src = src; a.parts = parts; a.nparts = nparts; a.g = g; a.x = s.x; a.next = next; a.parts_out = s.partA;
+        GnFin b{}; b.src = s.x; b.parts = s.partA; b.nparts = GN_B; b.g = next; b.act = s.actE; b.yf = yf;
+        k_gn_fin2<<<GN_B, GN_T, 0, st>>>(a, b, s.ticket + 2);
+        CK(cudaGetLastError());
+    }
 
     // one token: s.tok at s.pos -> s.logits, s.pred; pos += 1 (feed: tok = pred)
     void enqueue_token(int feed, bool head = true) {
-        k_embed<<<GN_B, GN_T, 0, st>>>(s, m.tok_embd, m.L[0].attn_norm);
+        pf_fork(m.L[0].proj[0].w.p[0], plane0_bytes(m.L[0].proj[0].w, E));
+        if (fx) k_embed_bf<<<GN_B, GN_T, 0, st>>>(s, (const uint16_t*) m.tok_embd.p[0], m.L[0].attn_norm);
+        else k_embed<<<GN_B, GN_T, 0, st>>>(s, m.tok_embd, m.L[0].attn_norm);
         CK(cudaGetLastError());
         dump("embd", -1, s.x, E);
+        bool pre_done = false;   // the pre finish of this layer's attention norm (or the output norm) ran with the last post
         for (int il = 0; il < NL; ++il) {
             const Layer& L = m.L[il];
-            pre(L.attn_norm, s.xnf);
+            if (!pre_done) pre(L.attn_norm, s.xnf);
+            pre_done = false;
             dump("attn_norm", il, s.xnf, E);
             // concatenated projection
-            SegP P{}; P.nseg = L.nproj; P.a = s.actE; P.y = s.proj;
-            int nb = 0;
-            for (int k = 0; k < L.nproj; ++k) { P.blk0[k] = nb; P.row0[k] = L.proj[k].row0; P.w[k] = L.proj[k].w; nb += seg_blocks(L.proj[k].w); }
-            P.blk0[L.nproj] = nb;
-            k_mv_seg<<<nb, SEG_NW * 32, 0, st>>>(P);
+            if (fx) {
+                SegX P{}; P.nseg = L.nproj; P.x = s.xnf; P.y = s.proj;
+                int nb = 0;
+                for (int k = 0; k < L.nproj; ++k) { P.blk0[k] = nb; P.row0[k] = L.proj[k].row0; P.w[k] = L.proj[k].w; nb += seg_blocks_fx(L.proj[k].w); }
+                P.blk0[L.nproj] = nb;
+                k_proj_fx<<<nb, PJ_NW * 32, 0, st>>>(P);
+                pf_join();
+            } else {
+                SegP P{}; P.nseg = L.nproj; P.a = s.actE; P.y = s.proj;
+                int nb = 0;
+                for (int k = 0; k < L.nproj; ++k) { P.blk0[k] = nb; P.row0[k] = L.proj[k].row0; P.w[k] = L.proj[k].w; nb += seg_blocks(L.proj[k].w); }
+                P.blk0[L.nproj] = nb;
+                k_mv_seg<<<nb, SEG_NW * 32, 0, st>>>(P);
+                pf_join();
+            }
             CK(cudaGetLastError());
             dump("proj", il, s.proj, L.proj_rows);
-            // attention block
+            // attention block (OPT_PF: the output projection's leading rows load into L2 beside it)
+            pf_fork(L.out.p[0], plane0_bytes(L.out, GDN_VD));
             if (!L.mla) {
 #ifdef G4_GDN_REAL
                 GdnIO io; io.pos = s.pos; io.proj = s.proj; io.out_q8 = s.actV; io.out_f32 = s.vf; io.scratch = gdn_scr; io.layer = il;
@@ -221,23 +358,91 @@ struct Engine {
             if (D && L.mla) D->puti("sel", il, sel_out[il], IDX_TOPK, st);
 #endif
             // output projection + partials of post_attention_norm; q8_1 / dp4a by default, --out-f32: f32 activation
-            if (out_q8) {
+            int out_parts = E / 8;
+            if (fx) {
+                out_parts = E / 16;
+                k_out_f8<<<out_parts, OUT_NW_F * 32, 0, st>>>(L.out, s.vf, s.m, L.post_attn_norm, s.partB);
+            } else if (out_q8) {
                 auto f = mv::FQ4K<GDN_VD>::mk(L.out.p[0], L.out.p[1], 0, 0);
                 k_mv_part<mv::FQ4K<GDN_VD>, GDN_VD, 8><<<E / 8, 256, 0, st>>>(f, s.actV, s.m, L.post_attn_norm, s.partB);
-            } else {
+            } else if (out_rows == 8) {   // first f32 kernel (x staged in shared memory per 8 rows)
                 k_mv_part_q4kf<GDN_VD, 8><<<E / 8, 256, 0, st>>>(L.out, s.vf, s.m, L.post_attn_norm, s.partB);
+            } else {
+                out_parts = E / out_rows;
+                auto go = [&](auto kern) { kern<<<out_parts, 256, 0, st>>>(L.out, s.vf, s.m, L.post_attn_norm, s.partB); };
+                if (out_x16) {
+                    if (out_rows == 16) go(k_mv_part_q4kf2<GDN_VD, 16, 1>);
+                    else if (out_rows == 64) go(k_mv_part_q4kf2<GDN_VD, 64, 1>);
+                    else go(k_mv_part_q4kf2<GDN_VD, 32, 1>);
+                } else {
+                    if (out_rows == 16) go(k_mv_part_q4kf2<GDN_VD, 16, 0>);
+                    else if (out_rows == 64) go(k_mv_part_q4kf2<GDN_VD, 64, 0>);
+                    else go(k_mv_part_q4kf2<GDN_VD, 32, 0>);
+                }
             }
             CK(cudaGetLastError());
+            pf_join();
             dump("attn_out", il, s.m, E);
-            post(s.m, s.partB, E / 8, L.post_attn_norm, L.ffn_norm);
+            const bool f2 = fin2();
+            // OPT_PF: beside the finish, the router (MoE) or the dense gate/up rows
+            if (L.dense) pf_fork(L.gate.p[0], plane0_bytes(L.gate, E));
+            else pf_fork(L.router, (size_t) NEXP * E * 2);
+            if (f2) post_pre(s.m, s.partB, out_parts, L.post_attn_norm, L.ffn_norm, s.xnf);
+            else post(s.m, s.partB, out_parts, L.post_attn_norm, L.ffn_norm);
             dump("attn_post_norm", il, ypost, E);
             dump("attn_residual", il, s.x, E);
-            pre(L.ffn_norm, s.xnf);
+            if (!f2) pre(L.ffn_norm, s.xnf);
             dump("ffn_norm", il, s.xnf, E);
             int nparts = 0;
-            if (L.dense) {
+            // OPT_SIDE: the shared expert (no dependence on the router) forks onto st2 before the router and joins
+            // before the slot sum / the post finish
+            const bool side = (g4opt() & OPT_SIDE) && !L.dense && (!fx || ffn_moe_split(L));
+            const bool dsum = (g4opt() & OPT_DNSUM) && fx && !L.dense && ffn_moe_split(L);
+            if (side) { CK(cudaEventRecord(ev_fork, st)); CK(cudaStreamWaitEvent(st2, ev_fork, 0)); }
+            if (fx && L.dense) {
+                k_ffn_gu_fx<FF0><<<dim3(FF0 / 16, 1), GU_NW_F * 32, 0, st>>>(L.gate, L.up, L.gate, L.up, s.xnf, nullptr, s.actDf);
+                pf_join();
+                CK(cudaGetLastError());
+                nparts = E / 16;
+                k_ffn_dn_fx<FF0, DD_NW_F, 1><<<nparts, DD_NW_F * 32, 0, st>>>(L.down, L.down, s.actDf, nullptr, nullptr, s.m, L.post_ffw_norm, s.partB);
+            } else if (fx) {
+                nparts = E / 16;
+                const DnSum S{s.wts, s.m, L.post_ffw_norm, s.partB, dn_tick};
+                // gate/up and down of the slots [y0, y0 + ny) in the order (shared, routed 0..7) on stream q
+                auto gu = [&](int y0, int ny, cudaStream_t q) {
+                    if (L.gate.fmt == F_F8) k_ffn_gu_moe<F_F8><<<dim3(FF / 16, ny), GU_NW_F * 32, 0, q>>>(L.gate, L.up, L.sh_gate, L.sh_up, s.xnf, s.ids, s.actDf, y0);
+                    else k_ffn_gu_moe<F_Q8_0><<<dim3(FF / 16, ny), GU_NW_F * 32, 0, q>>>(L.gate, L.up, L.sh_gate, L.sh_up, s.xnf, s.ids, s.actDf, y0);
+                    CK(cudaGetLastError());
+                };
+                auto dn = [&](int y0, int ny, cudaStream_t q) {
+                    const dim3 gr(E / 16, ny);
+                    if (L.down.fmt == F_F8) {
+                        if (dsum) k_ffn_dn_slots<F_F8, true><<<gr, DN_NW_F * 32, 0, q>>>(L.down, L.sh_down, s.actDf, s.ids, s.dnS, y0, S);
+                        else k_ffn_dn_slots<F_F8><<<gr, DN_NW_F * 32, 0, q>>>(L.down, L.sh_down, s.actDf, s.ids, s.dnS, y0);
+                    } else {
+                        if (dsum) k_ffn_dn_slots<F_Q8_0, true><<<gr, DN_NW_F * 32, 0, q>>>(L.down, L.sh_down, s.actDf, s.ids, s.dnS, y0, S);
+                        else k_ffn_dn_slots<F_Q8_0><<<gr, DN_NW_F * 32, 0, q>>>(L.down, L.sh_down, s.actDf, s.ids, s.dnS, y0);
+                    }
+                    CK(cudaGetLastError());
+                };
+                if (side) { gu(0, 1, st2); dn(0, 1, st2); CK(cudaEventRecord(ev_join, st2)); }
+                k_router<<<RT_BLOCKS, RT_NW * 32, 0, st>>>(s, L.router, L.exp_b, il);
+                CK(cudaGetLastError());
+                pf_join();
+                if (D) { dump("router_logits", il, s.logit_r, NEXP); D->puti("topk", il, s.ids, TOPK, st); dump("topk_w", il, s.wts, TOPK); }
+                if (ffn_moe_split(L)) {   // same values as the kernels below, bit for bit (fxbench); faster
+                    if (side) { gu(1, TOPK, st); dn(1, TOPK, st); CK(cudaStreamWaitEvent(st, ev_join, 0)); }
+                    else { gu(0, NSLOT, st); dn(0, NSLOT, st); }
+                    if (!dsum) k_ffn_dn_sum<<<nparts, 32, 0, st>>>(s.dnS, s.wts, s.m, L.post_ffw_norm, s.partB);
+                } else {
+                    k_ffn_gu_fx<FF><<<dim3(FF / 16, NSLOT), GU_NW_F * 32, 0, st>>>(L.gate, L.up, L.sh_gate, L.sh_up, s.xnf, s.ids, s.actDf);
+                    CK(cudaGetLastError());
+                    k_ffn_dn_fx<FF, DN_NW_F, NSLOT><<<nparts, DN_NW_F * 32, 0, st>>>(L.down, L.sh_down, s.actDf, s.ids, s.wts, s.m, L.post_ffw_norm, s.partB);
+                }
+            } else if (L.dense) {
                 auto g = mv::FQ4K<E>::mk(L.gate.p[0], L.gate.p[1], 0, 0), u = mv::FQ4K<E>::mk(L.up.p[0], L.up.p[1], 0, 0);
                 k_ffn_gu<mv::FQ4K<E>, FF0><<<dim3(FF0 / 32, 1), GU_NW * 32, 0, st>>>(g, u, g, u, s.actE, nullptr, s.actD);
+                pf_join();
                 CK(cudaGetLastError());
                 with_fmt<FF0>(L.down, [&](auto d) {
                     using F = decltype(d);
@@ -246,35 +451,66 @@ struct Engine {
                     k_ffn_dn<F, FF0, 1, 8><<<nparts, 256, 0, st>>>(d, d, s.actD, nullptr, nullptr, s.m, L.post_ffw_norm, s.partB);
                 });
             } else {
-                k_router<<<RT_BLOCKS, RT_NW * 32, 0, st>>>(s, L.router, L.exp_b, il);
-                CK(cudaGetLastError());
-                if (D) { dump("router_logits", il, s.logit_r, NEXP); D->puti("topk", il, s.ids, TOPK, st); dump("topk_w", il, s.wts, TOPK); }
                 auto g = mv::FQ4K<E>::mk(L.gate.p[0], L.gate.p[1], 0, 0), u = mv::FQ4K<E>::mk(L.up.p[0], L.up.p[1], 0, 0);
                 auto gs = mv::FQ4K<E>::mk(L.sh_gate.p[0], L.sh_gate.p[1], 0, 0), us = mv::FQ4K<E>::mk(L.sh_up.p[0], L.sh_up.p[1], 0, 0);
-                k_ffn_gu<mv::FQ4K<E>, FF><<<dim3(FF / 32, NSLOT), GU_NW * 32, 0, st>>>(g, u, gs, us, s.actE, s.ids, s.actD);
-                CK(cudaGetLastError());
                 const WQ& ds = L.sh_down;
+                float* shv = s.dnS;   // OPT_SIDE: shared expert's down output [E]
+                if (side) {
+                    k_ffn_gu<mv::FQ4K<E>, FF><<<dim3(FF / 32, 1), GU_NW * 32, 0, st2>>>(g, u, gs, us, s.actE, s.ids, s.actD, TOPK);
+                    CK(cudaGetLastError());
+                    with_fmt<FF>(L.down, [&](auto d) {
+                        using F = decltype(d);
+                        constexpr int RPW = mv::rpw_for(F::CPR);
+                        const F dsh = F::mk(ds.p[0], ds.p[1], ds.p[2], ds.p[3]);
+                        k_ffn_dn<F, FF, NSLOT, 8, 1><<<E / (8 * RPW), 256, 0, st2>>>(d, dsh, s.actD, s.ids, s.wts, s.m, L.post_ffw_norm, s.partB, shv);
+                    });
+                    CK(cudaGetLastError());
+                    CK(cudaEventRecord(ev_join, st2));
+                }
+                k_router<<<RT_BLOCKS, RT_NW * 32, 0, st>>>(s, L.router, L.exp_b, il);
+                CK(cudaGetLastError());
+                pf_join();
+                if (D) { dump("router_logits", il, s.logit_r, NEXP); D->puti("topk", il, s.ids, TOPK, st); dump("topk_w", il, s.wts, TOPK); }
+                k_ffn_gu<mv::FQ4K<E>, FF><<<dim3(FF / 32, side ? TOPK : NSLOT), GU_NW * 32, 0, st>>>(g, u, gs, us, s.actE, s.ids, s.actD);
+                CK(cudaGetLastError());
+                if (side) CK(cudaStreamWaitEvent(st, ev_join, 0));
                 with_fmt<FF>(L.down, [&](auto d) {
                     using F = decltype(d);
                     constexpr int RPW = mv::rpw_for(F::CPR);
                     nparts = E / (8 * RPW);
                     const F dsh = F::mk(ds.p[0], ds.p[1], ds.p[2], ds.p[3]);
-                    k_ffn_dn<F, FF, NSLOT, 8><<<nparts, 256, 0, st>>>(d, dsh, s.actD, s.ids, s.wts, s.m, L.post_ffw_norm, s.partB);
+                    if (side) k_ffn_dn<F, FF, NSLOT, 8, 2><<<nparts, 256, 0, st>>>(d, dsh, s.actD, s.ids, s.wts, s.m, L.post_ffw_norm, s.partB, shv);
+                    else k_ffn_dn<F, FF, NSLOT, 8><<<nparts, 256, 0, st>>>(d, dsh, s.actD, s.ids, s.wts, s.m, L.post_ffw_norm, s.partB);
                 });
             }
             CK(cudaGetLastError());
             dump("ffn_out", il, s.m, E);
-            post(s.m, s.partB, nparts, L.post_ffw_norm, il + 1 < NL ? m.L[il + 1].attn_norm : m.out_norm);
+            if (il + 1 < NL) pf_fork(m.L[il + 1].proj[0].w.p[0], plane0_bytes(m.L[il + 1].proj[0].w, E));
+            else if (head) pf_fork(m.head.p[0], plane0_bytes(m.head, E));
+            if (fin2() && (il + 1 < NL || head)) {
+                post_pre(s.m, s.partB, nparts, L.post_ffw_norm, il + 1 < NL ? m.L[il + 1].attn_norm : m.out_norm, il + 1 < NL ? s.xnf : s.hout);
+                pre_done = true;
+            } else {
+                post(s.m, s.partB, nparts, L.post_ffw_norm, il + 1 < NL ? m.L[il + 1].attn_norm : m.out_norm);
+            }
             dump("ffn_post_norm", il, ypost, E);
             dump("l_out", il, s.x, E);
         }
-        if (!head) { k_advance<<<1, 1, 0, st>>>(s.pos); CK(cudaGetLastError()); return; }
-        pre(m.out_norm, s.hout);
+        if (!head) { pf_join(); k_advance<<<1, 1, 0, st>>>(s.pos); CK(cudaGetLastError()); return; }
+        if (!pre_done) pre(m.out_norm, s.hout);
         dump("result_norm", -1, s.hout, E);
-        {
+        if (fx && head_mode) {
+            hs::enqueue(hsc, m.head.p[0], s.hout, E, 1, s.logits, VOCAB, st);
+            pf_join();
+        } else if (fx) {
+            k_head_bf<<<VOCAB / 16, HD_NW_F * 32, 0, st>>>((const uint16_t*) m.head.p[0], s.hout, s.logits);
+            pf_join();
+            CK(cudaGetLastError());
+        } else {
             auto f = mv::FQ6K<E>::mk(m.head.p[0], m.head.p[1], m.head.p[2], m.head.p[3]);
             const int rows_per_block = HEAD_NW * mv::rpw_for(E / 32);
             k_head<mv::FQ6K<E>><<<(VOCAB + rows_per_block - 1) / rows_per_block, HEAD_NW * 32, 0, st>>>(f, s.actE, s.logits);
+            pf_join();
             CK(cudaGetLastError());
         }
         k_argmax<<<AM_BLOCKS, 256, 0, st>>>(s, feed, 1);
@@ -300,9 +536,20 @@ struct Engine {
         CK(cudaGraphDestroy(g));
         return ex;
     }
-    void capture(int feed) { graph = capture_one(feed, true); }
-    void capture_all() { graph = capture_one(0, true); graph_pf = capture_one(0, false); }
+    void capture(int feed) { graph = capture_one(feed, true); if (capt != 2) { capt = 1; capt_feed = feed; } }
+    cudaGraphExec_t graph_fd = nullptr;  // full token with feed = 1 (device greedy: tok = argmax)
+    int* ring_h = nullptr;               // host view of s.ring
+    void capture_all() {
+        if (!ring_h) {
+            CK(cudaHostAlloc((void**) &ring_h, (size_t) max_ctx * sizeof(int), cudaHostAllocMapped));
+            CK(cudaHostGetDevicePointer((void**) &s.ring, ring_h, 0));
+        }
+        graph = capture_one(0, true); graph_pf = capture_one(0, false); graph_fd = capture_one(1, true);
+        gm[0] = gm[1] = gfdm[0] = gfdm[1] = nullptr;
+        capt = 2;
+    }
     void launch(bool head) { CK(cudaGraphLaunch(head ? graph : graph_pf, st)); }
+    void launch_fd() { CK(cudaGraphLaunch(graph_fd, st)); }
     void step(int feed) {
         if (graph && !D) CK(cudaGraphLaunch(graph, st));
         else enqueue_token(feed);
@@ -318,7 +565,9 @@ struct Args {
             const bool lng = a.rfind("--", 0) == 0, shrt = !lng && a.size() == 2 && a[0] == '-';
             if (lng || shrt) {
                 const std::string k = a.substr(lng ? 2 : 1);
-                if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) kv[k] = argv[++i];
+                const std::string nx = i + 1 < argc ? argv[i + 1] : "";
+                const bool nx_opt = nx.rfind("--", 0) == 0 || (nx.size() == 2 && nx[0] == '-' && isalpha((unsigned char) nx[1]));
+                if (i + 1 < argc && !nx_opt) kv[k] = argv[++i];
                 else kv[k] = "1";
             }
         }
@@ -329,9 +578,37 @@ struct Args {
 };
 
 // --rope hf32 (default, the publisher's convention) | f64 (the FP64 reference's default) | ggml32 (llama.cpp CUDA)
-static bool g_out_q8 = true;
+static bool g_out_q8 = false;
+static int g_out_rows = 64;
+static bool g_out_x16 = true;
+// prompt path (Session): 0 = token by token through the decode graph, 1 = chunks wherever g4_prefill_handles()
+// accepts (any depth; --pf shallow: only spans ending within 2,048 positions, deeper ones token by token)
+static int g_pf_mode = 1;
+static bool g_pf_shallow = false;
+static bool g_host_sampler = false;   // --host-sampler: greedy through the host sampler too (A/B of device greedy)
+static int g_ckpts = 4, g_ckpt_every = 1024;
+static bool g_mtp = false;            // load the MTP block (drafter, g4_spec.cuh)
 static void apply_rope_flag(const Args& a) {
-    g_out_q8 = !a.has("out-f32");  // --out-f32: attention output projections from the f32 block output
+    {   // attention output projections: --out x16 (default: the block's f32 output rounded to int16 per 16 values,
+        // dp2a), f32 (f32 products), q8 (q8_1 input, the earlier default), f32old (first f32 kernel); --out-rows N
+        const std::string om = a.str("out", a.has("out-f32") ? "f32" : a.has("out-q8") ? "q8" : "x16");
+        if (om != "x16" && om != "f32" && om != "q8" && om != "f32old") { fprintf(stderr, "--out: x16 | f32 | q8 | f32old\n"); exit(1); }
+        g_out_q8 = om == "q8";
+        g_out_x16 = om == "x16";
+        g_out_rows = (int) a.num("out-rows", om == "x16" ? 64 : om == "f32old" ? 8 : 16);
+    }
+    {
+        const std::string p = a.str("pf", "chunk");
+        if (p != "token" && p != "chunk" && p != "shallow") { fprintf(stderr, "--pf: token | chunk | shallow\n"); exit(1); }
+        g_pf_mode = p == "token" ? 0 : 1;
+        g_pf_shallow = p == "shallow";
+        g_host_sampler = a.has("host-sampler");
+#if !defined(G4_GDN_REAL) || !defined(G4_MLA_REAL)
+        g_pf_mode = 0;
+#endif
+        g_ckpts = (int) a.num("ckpts", 4);
+        g_ckpt_every = (int) a.num("ckpt-every", 1024);
+    }
 #ifdef G4_MLA_REAL
     const std::string r = a.str("rope", "hf32");
     mla::mla_rope_mode() = r == "f64" ? 1 : r == "ggml32" ? 2 : 0;
@@ -415,7 +692,7 @@ static void load_forced(Engine& e, const std::string& dir, int T) {
     printf("forced routing: %d layers%s\n", nl, ns ? (", selection: " + std::to_string(ns) + " layers").c_str() : "");
 }
 
-void Engine::init(const char* path, int max_ctx_) { out_q8 = g_out_q8; init_impl(path, max_ctx_); }
+void Engine::init(const char* path, int max_ctx_) { mtp = mtp || g_mtp; out_q8 = g_out_q8; out_rows = g_out_rows; out_x16 = g_out_x16; init_impl(path, max_ctx_); }
 
 static int cmd_run(const Args& a) {
     apply_rope_flag(a);
@@ -430,7 +707,11 @@ static int cmd_run(const Args& a) {
     if (a.has("ref")) load_stub_refs(a.str("ref"), T);
     if (a.has("force")) load_forced(e, a.str("force"), T);
     Dumper dmp;
-    if (a.has("dump")) { dmp.dir = a.str("dump"); dmp.T = T + G; e.D = &dmp; }
+    if (a.has("dump")) {
+        dmp.dir = a.str("dump"); dmp.T = T + G; e.D = &dmp;
+        std::stringstream ss(a.str("dump-names")); std::string x;
+        while (std::getline(ss, x, ',')) if (!x.empty()) dmp.only.insert(x);
+    }
     const bool eager = a.has("eager") || e.D;
     e.reset();
     if (!eager) e.capture(0);
@@ -536,7 +817,15 @@ static int cmd_bytes(const Args& a) {
 
 }  // namespace g4
 
+#if defined(G4_GDN_REAL) && defined(G4_MLA_REAL)
+#define G4_HAVE_PREFILL 1
+#include "g4_prefill.cuh"
+#endif
 #include "g4_serve.cuh"
+#include "g4_check.cuh"
+#if defined(G4_GDN_REAL) && defined(G4_MLA_REAL)
+#include "g4_spec.cuh"
+#endif
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -556,6 +845,11 @@ int main(int argc, char** argv) {
     if (c == "bench") return g4::cmd_bench(a);
     if (c == "deqcheck") return g4::cmd_deqcheck(a);
     if (c == "bytes") return g4::cmd_bytes(a);
+    if (c == "pfcheck") return g4::cmd_pfcheck(a);
+    if (c == "ckcheck") return g4::cmd_ckcheck(a);
+#if defined(G4_GDN_REAL) && defined(G4_MLA_REAL)
+    if (int r = g4::spec_main(c, a); r != -1) return r;
+#endif
     fprintf(stderr, "unknown command %s\n", c.c_str());
     return 1;
 }

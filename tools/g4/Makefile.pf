@@ -1,0 +1,23 @@
+# GigaChat4 chunk path test/bench binary. From the repo root (under gpu-run build):
+#   make -f tools/g4/Makefile.pf -j2
+# Reuses the module's objects (g4_model.o, g4_front.o) from engine/gigachat4/Makefile.
+NVCC = /usr/local/cuda/bin/nvcc
+NVFLAGS = -O3 -arch=sm_87 -std=c++17 -lineinfo -Xcudafe --diag_suppress=177
+B = build/g4
+D = engine/gigachat4
+HDR = $(D)/*.h $(D)/*.cuh $(D)/base/mv.cuh $(D)/base/model.h $(D)/base/gguf.h
+FRONT = $(B)/g4_front.o $(B)/tok/tok.o $(B)/tok/pretok.o $(B)/tok/unicode.o
+
+all: $(B)/g4pf
+
+$(B)/g4pf.o: tools/g4/g4pf.cu $(D)/g4.cu $(HDR) | $(B)
+	$(NVCC) $(NVFLAGS) -DG4_GDN_REAL -DG4_MLA_REAL -c $< -o $@
+
+$(B)/g4pf: $(B)/g4pf.o $(B)/g4_model.o $(FRONT)
+	$(NVCC) $(NVFLAGS) $^ -o $@
+
+$(B)/g4_model.o $(FRONT):
+	$(MAKE) -f $(D)/Makefile B=$(B) $@
+
+$(B):
+	mkdir -p $(B)

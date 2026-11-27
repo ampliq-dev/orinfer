@@ -314,7 +314,7 @@ tokens, logs `/data/orinfer-g4s-out/vocab/dh_{q4,f8}.log`), tokens per round for
 |---|---|---|---|---|
 | Q4_K_M | Q4_K, all rows | 1.645 ms | 1.810 / 2.371 / 2.753 | 1.800 / 2.322 / 2.618 |
 | Q4_K_M | Q4_K, 65,536 rows | 1.137 ms | 1.775 / 2.294 / 2.632 | 1.763 / 2.240 / 2.502 |
-| FP8 | FP8 copy, all rows | 3.320 ms | 1.819 / 2.405 / 2.806 | see log |
+| FP8 | FP8 copy, all rows | 3.320 ms | 1.819 / 2.405 / 2.806 | 1.820 / 2.385 / 2.734 |
 | FP8 | FP8 copy, 65,536 rows | 2.448 ms | 1.777 / 2.306 / 2.647 | 1.785 / 2.306 / 2.617 |
 
 With the gate's cost tables (tokens per round / (k x draft-in-loop + verify(k + 1))) the subset head changes the best

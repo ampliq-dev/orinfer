@@ -6,6 +6,8 @@
 //   g4 gen -p "text" [--think] [--system S] [--raw] [-n N] [--temp T --top-k K --top-p P --min-p M --seed S] [--ctx C]
 //   g4 serve [--model M] [--ctx C]   or   g4 MODEL.gguf serve [--ctx C]     JSON-lines protocol (g4_serve.cuh)
 //   g4 deqcheck --out F [--model M]           hash of every tensor dequantized from the arena
+//   g4 pfcheck / ckcheck                      prompt-path and checkpoint checks (g4_check.cuh)
+// Prompt options (gen, serve, checks): --pf token|chunk|deep (default chunk), --ckpts N (4), --ckpt-every N (1024)
 //   g4 bytes [--model M]                      bytes read per decoded token, by class
 //
 // --ref DIR: reference dumps whose lin_gated-<il> / mla_gated-<il> ([T][4096] f64) the attention stubs inject.
@@ -330,8 +332,22 @@ struct Args {
 
 // --rope hf32 (default, the publisher's convention) | f64 (the FP64 reference's default) | ggml32 (llama.cpp CUDA)
 static bool g_out_q8 = true;
+// prompt path (Session): 0 = token by token through the decode graph, 1 = chunks while the prompt end is within
+// IDX_TOPK positions (prefill stage 1; deeper positions token by token), 2 = chunks everywhere (stage 2)
+static int g_pf_mode = 1;
+static int g_ckpts = 4, g_ckpt_every = 1024;
 static void apply_rope_flag(const Args& a) {
     g_out_q8 = !a.has("out-f32");  // --out-f32: attention output projections from the f32 block output
+    {
+        const std::string p = a.str("pf", "chunk");
+        if (p != "token" && p != "chunk" && p != "deep") { fprintf(stderr, "--pf: token | chunk | deep\n"); exit(1); }
+        g_pf_mode = p == "token" ? 0 : p == "chunk" ? 1 : 2;
+#if !defined(G4_GDN_REAL) || !defined(G4_MLA_REAL)
+        g_pf_mode = 0;
+#endif
+        g_ckpts = (int) a.num("ckpts", 4);
+        g_ckpt_every = (int) a.num("ckpt-every", 1024);
+    }
 #ifdef G4_MLA_REAL
     const std::string r = a.str("rope", "hf32");
     mla::mla_rope_mode() = r == "f64" ? 1 : r == "ggml32" ? 2 : 0;
@@ -536,7 +552,12 @@ static int cmd_bytes(const Args& a) {
 
 }  // namespace g4
 
+#if defined(G4_GDN_REAL) && defined(G4_MLA_REAL)
+#define G4_HAVE_PREFILL 1
+#include "g4_prefill.cuh"
+#endif
 #include "g4_serve.cuh"
+#include "g4_check.cuh"
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -556,6 +577,8 @@ int main(int argc, char** argv) {
     if (c == "bench") return g4::cmd_bench(a);
     if (c == "deqcheck") return g4::cmd_deqcheck(a);
     if (c == "bytes") return g4::cmd_bytes(a);
+    if (c == "pfcheck") return g4::cmd_pfcheck(a);
+    if (c == "ckcheck") return g4::cmd_ckcheck(a);
     fprintf(stderr, "unknown command %s\n", c.c_str());
     return 1;
 }

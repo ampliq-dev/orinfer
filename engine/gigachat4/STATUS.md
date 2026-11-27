@@ -12,10 +12,67 @@ Tags: **[M]** measured on this box, **[I]** inferred.
 | `g4_model.{h,cu}` | loader: GGUF -> one arena; dequantization hash check |
 | `g4_kernels.cuh` | embedding, GatedNorm finish kernels, concatenated projection, output projection + norm partials, router, experts, head, argmax |
 | `stub_attn.cuh` | attention stand-ins: inject the reference's block output (`lin_gated` / `mla_gated`) by position |
-| `g4.cu` | program `g4` (`run`, `bench`, `deqcheck`, `bytes`) |
+| `g4.cu` | program `g4` (`run`, `bench`, `gen`, `serve`, `tok`, `pfcheck`, `ckcheck`, `deqcheck`, `bytes`) |
+| `g4_serve.cuh` | `Session` (prompt path: chunks / tokens, checkpoints, canonical prefix), `g4 gen`, `g4 serve` (JSON lines) |
+| `g4_check.cuh` | `pfcheck` (token path vs chunk path through `Session`), `ckcheck` (restored vs fresh runs) |
+| `g4_prefill.cuh`, `g4_pf_*.cuh`, `PREFILL.md` | chunk path, merged from branch `g4-prefill` (51b24c4); its own status in PREFILL.md |
 | `g4test.cu` | per-sub-block unit tests against the FP64 reference unit dumps (one layer loaded) |
 | `Makefile` | `make -f engine/gigachat4/Makefile [GDN=real] [MLA=real]` from the repo root -> `build/g4/` |
 | `../../tools/g4/` | `deq_hash.py` (gguf-py side of the dequantization check), `cmp_dump.py` (dump comparison) |
+
+## Prompt path and prompt checkpoints [M]
+
+`Session::prefill` (g4_serve.cuh) processes a prompt from the best start (live state or checkpoint), then:
+- **chunk path** (`g4_prefill`, ≤ 2,048 rows per call) for every span `g4_prefill_handles()` accepts. Today that is
+  any span ending at or before position 2,048 (stage 1 of the chunk path). This includes short remainders after a
+  restore. Chunks also end at multiples of `--ckpt-every`.
+- **token path** (decode graph without head) for what it refuses, i.e. positions beyond 2,048 until stage 2 is
+  verified. `--pf token` forces the token path everywhere. `--pf deep` enables the unverified stage-2 chunks (tests only).
+
+The chunk path is byte-independent of where chunks start, so a prompt ends in the same state however the request
+arrived. Chunk-path and token-path rows of the same tokens differ, though (f16 GEMM vs q8_1 matvec inputs). So
+`Session` keeps a **canonical prefix**: positions whose state equals what a cold run of the same tokens builds. A
+generated token fed by the decode graph at a position the chunk path accepts ends the canonical prefix. Reuse
+starts only from canonical positions:
+- the live state, when the new prompt extends it and it is canonical (beyond 2,048 positions decode-fed tokens are
+  canonical, because a cold run would process them token by token too);
+- otherwise the longest valid checkpoint that is a prefix of the prompt.
+
+Greedy output therefore never depends on request history.
+
+Checkpoints (server; `--ckpts N`, default 4, `--ckpt-every N`, default 1,024):
+- Each one holds the GDN S and conv state of the 24 GDN layers (53.5 MB on the device) and its tokens.
+- End-of-prompt checkpoints also hold the logits. They are taken after every processed prompt, before generation
+  starts; the pool is LRU.
+- Interval checkpoints are taken every `--ckpt-every` positions during a prompt (LRU pool of N). They serve prompts
+  that share only a prefix, e.g. a system prompt or a document.
+- MLA caches are positional, so a checkpoint is valid while the live tokens still start with its tokens; restoring
+  rewinds the position.
+- Protocol fields as in the Inkling server: `source` = cold | live | prompt_ckpt; `reused`, `prefilled`,
+  `prefill_tps`; `status.checkpoints` lists them; `ready.prefill_chunk` = 2048. The HTTP server needs no change.
+- Memory: 8 × 53.5 MB checkpoints plus 773 MB of chunk scratch, allocated at startup.
+
+Checks (`tools/g4/job_pf.sh`, `tools/g4/job_ck.sh`; log `/data/orinfer-g4a-out/pf2.log`):
+
+| Check | Result | Bar / note |
+|---|---|---|
+| chunk boundaries every 300 vs every 2,048, 15 prompts, full pipeline | S, conv, kv, ik, end logits: 0 values differ | bit-identical: **met** |
+| state after chunk path vs token path (contract: "exactly as T decode steps") | S rel 1.8e-2 – 7.0e-2, kv rel 2.0e-2 – 8.6e-2 | **not met, not attainable**: f16 tensor-core GEMM inputs vs q8_1 matvec inputs (PREFILL.md); the scan itself is bit-identical given the same rows |
+| end-of-prompt logits, chunk vs token, 15 prompts | KLD 3.4e-8 – 3.1e-2; median 1.1e-4; top-1 equal on 14 of 15 | the exception (s140, prose) has a token-path top-2 gap of 0.012; the chunk path is closer to FP64 (PREFILL.md: KLD 1.2e-6 vs 4.0e-4 forced) |
+| greedy continuation, chunk vs token | identical on 13 of 15 prompts (32–48 tokens; en / ru chat, tool calls, multi-turn, S1, S2, 3 long prompts of 2,019–2,506 tokens); s140 differs at step 0 (gap 0.012), S5 at step 14 (gap 0.023) | first differences only at near-ties |
+| restored vs fresh run (S2, A = 733, D = 550 + tail; S5, A = 2,400, D = 1,500 + tail): B after A + 24 generated, regenerate A, B after A's answer (B's checkpoint stale), D from an interval checkpoint, turn 2 = A + answer + new text | state, logits, 24 greedy tokens: 0 values differ in all 10 cases; sources prompt_ckpt (733 / 2,400 / 512 / 1,024) and live (2,423, beyond 2,048) | bit-identical: **met** |
+
+Prompt speed through `Session` (eager chunk path, graph token path, shared GPU, not exclusive):
+
+| Prompt | token path | chunk path |
+|---|---|---|
+| 24 / 140 tokens | 68 / 67 tok/s | 161 / 445 tok/s |
+| 1,100 (S2) | 67.5 tok/s | 986 tok/s |
+| 2,019 / 2,039 (chat, ru / en) | 69 tok/s | 1,075 / 1,065 tok/s |
+| 2,506 (chat, en: 2,048 chunked + 458 token by token) | 69 tok/s | 291 tok/s |
+| 3,000 (S5: 2,048 + 952) | 69 tok/s | 189 tok/s |
+
+Beyond 2,048 positions the prompt runs at decode speed (about 68 tok/s) until stage 2 of the chunk path lands.
 
 ## State
 
@@ -153,10 +210,13 @@ Commands (the full model needs a slot: `GPU_RUN_GB=26 /data/locks/gpu-run model 
 - `g4_full gen -p "text" [--think] [--system S] [--raw] [-n N] [--temp T --top-k K --top-p P --min-p M --seed S] [--ctx C] [--rope hf32|f64|ggml32]`
   runs the chat template and streams the answer.
 - `g4_full MODEL.gguf serve --ctx 32768` is the JSON-lines engine for the HTTP server. The ops are generate /
-  tokenize / detokenize / status / reset / cancel / quit. `stop_ids` and EOG 2 end a turn. Prompt reuse is exact
-  extension of the live state only.
+  tokenize / detokenize / status / reset / cancel / quit. `stop_ids` and EOG 2 end a turn. Prompt reuse: live state
+  or checkpoints (above); cancel is honoured between prompt chunks. Options: `--ckpts N`, `--ckpt-every N`,
+  `--pf token|chunk|deep` (also for `gen` and the checks).
 - HTTP server: `python3 /data/orinfer-gserve/serve/server.py --config /data/orinfer-g4a-out/serve/g4serve.json`
   (port 8091).
+- `g4_full pfcheck --tokens a.i32,... --chat a.txt,... [--chat-user f --think] [--gen G] [--split S]` and
+  `g4_full ckcheck --tokens f.i32 --a NA --d ND [--ckpt-every N]`: prompt-path and checkpoint checks (g4_check.cuh).
 - `g4_full run --tokens f.i32 [--n N] [--gen K] [--dump DIR] [--force DIR] [--ref DIR] [--logits F] [--pred F] [--eager] [--max-ctx C] [--rope ...]`
   is the verification driver.
 - `g4_full bench --tg N` times decode (`tools/g4/bench.sh` under `gpu-run bench`). `tools/g4/prof_dec.sh` gives the
@@ -165,8 +225,7 @@ Commands (the full model needs a slot: `GPU_RUN_GB=26 /data/locks/gpu-run model 
   need no weights.
 - Unit tests, one layer, no model slot: `GPU_RUN_GB=3 gpu-run build build/g4/g4test layer --il N --ref /data/orinfer-gref-out/unit/s1`.
 
-The prompt is fed token by token through a decode graph without the head. A chunked prefill does not exist yet
-(leg G4), so long prompts are slow.
+`run` and `bench` still feed every position through the decode graph (verification of the decode path).
 
 ## Notes for later legs
 
@@ -187,7 +246,7 @@ Not ported yet. The engine object already has the pieces:
 - load: `Engine::init`
 - `reset`
 - `pos` (`Session::fed.size()`)
-- prefill: token by token today; `prefill_chunk` = 1 until G4
+- prefill: `Session::prefill` (chunks of ≤ 2,048 where `g4_prefill_handles` accepts, tokens elsewhere)
 - logits on the device: `Scr::logits`, 128,256 floats, stride = vocab
 - step: graph launch
 

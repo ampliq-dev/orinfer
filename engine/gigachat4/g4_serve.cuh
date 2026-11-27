@@ -10,37 +10,205 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <thread>
 
 namespace g4 {
 
-// state = the positions fed so far; prompt reuse = exact extension of the live state (no checkpoints yet)
+// Prompt checkpoint: the recurrent state (GDN S + conv ring of every GDN layer, 53.5 MB) at position pos, the tokens
+// [0, pos) and, for checkpoints taken at the end of a prompt, the logits at pos. The MLA caches are positional
+// (row p = position p, never written by another position), so a checkpoint is valid while the live token sequence
+// still starts with its tokens (rows [0, pos) intact); restoring it only rewinds the position.
+struct Ckpt {
+    bool used = false, end = false;
+    int pos = 0;
+    std::vector<int> toks;
+    uint8_t* gdn = nullptr;      // [n GDN layers][GDN_CKPT_BYTES] device
+    std::vector<float> logits;   // end checkpoints only
+    uint64_t stamp = 0;
+};
+
+// state = the positions fed so far. A prompt starts from the live state (exact extension) or from the longest valid
+// checkpoint that is a prefix of it; the rest is processed by the chunk path (g4_prefill.cuh) where it applies and
+// token by token through the decode graph elsewhere (--pf token|chunk|deep, see g_pf_mode).
 struct Session {
     Engine& e;
     std::vector<int> fed;
     std::vector<float> logits;
-    explicit Session(Engine& en) : e(en), logits(VOCAB) {}
-    void reset() { e.reset(); fed.clear(); }
+    bool logits_ok = false;      // `logits` belong to the last position of `fed`
+    // canonical prefix: positions [0, canon) hold exactly the state a cold run of fed[0, canon) would build. Chunk-path
+    // rows and token-path rows of the same tokens differ slightly (f16 GEMM vs q8_1 matvec inputs), so a generated
+    // token fed through the decode graph at a position the chunk path accepts ends the canonical prefix. Reuse (live
+    // state, checkpoints) starts only from canonical positions, so greedy output never depends on request history.
+    int canon = 0;
+    int pf_mode = 0;
+    int* d_toks = nullptr;       // chunk token ids (device)
+    std::vector<Ckpt> ends, mids;   // end-of-prompt checkpoints (LRU) and checkpoints every ckpt_every positions
+    int ckpt_every = 0;
+    uint64_t clock = 0;
+    std::vector<int> gdn_layers;
+    // report of the last prefill
+    int last_reuse = 0, last_chunk_pos = 0, last_token_pos = 0;
+    const char* last_src = "cold";
+    explicit Session(Engine& en, int nends = 0, int nmids = 0, int every = 0) : e(en), logits(VOCAB) {
+        pf_mode = g_pf_mode;
+#ifdef G4_HAVE_PREFILL
+        if (pf_mode == 2) pf4::allow_deep() = true;   // unverified selection path (tests only)
+        if (pf_mode) pf4::buf_for(e.max_ctx);           // chunk scratch now, not on the first request
+#else
+        pf_mode = 0;
+#endif
+        for (int il = 0; il < NL; ++il) if (!e.m.L[il].mla) gdn_layers.push_back(il);
+        CK(cudaMalloc(&d_toks, 2048 * sizeof(int)));
+        ends.resize(nends); mids.resize(every > 0 ? nmids : 0);
+        ckpt_every = every > 0 && nmids > 0 ? every : 0;
+        for (auto* pool : {&ends, &mids})
+            for (auto& c : *pool) CK(cudaMalloc(&c.gdn, ckpt_bytes()));
+        if (nends + (int) mids.size())
+            fprintf(stderr, "session: %d end-of-prompt + %d interval checkpoints (every %d positions), %.1f MB each\n", nends, (int) mids.size(),
+                    ckpt_every, ckpt_bytes() / 1e6);
+    }
+    size_t ckpt_bytes() const { return gdn_layers.size() * (GDN_S_BYTES + GDN_CONV_BYTES); }
+    void reset() { e.reset(); fed.clear(); logits_ok = false; canon = 0; }
+    // would a cold run process position p token by token (decode arithmetic)?
+    bool token_canonical(int p) const {
+#ifdef G4_HAVE_PREFILL
+        return pf_mode == 0 || !g4_prefill_handles(e, p, 1);
+#else
+        (void) p; return true;
+#endif
+    }
     int ctx() const { return e.max_ctx; }
     // feed one token at position fed.size(); head = compute logits (copied to host)
     void feed(int tok, bool head) {
         CK(cudaMemcpyAsync(e.s.tok, &tok, 4, cudaMemcpyHostToDevice, e.st));
         e.launch(head);
+        if (canon == (int) fed.size() && token_canonical(canon)) ++canon;
         fed.push_back(tok);
+        logits_ok = head;
         if (head) {
             CK(cudaMemcpyAsync(logits.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
             CK(cudaStreamSynchronize(e.st));
         }
     }
-    // make the state hold exactly `ids` and the logits of its last position; returns the number of reused positions
-    int prefill(const std::vector<int>& ids, bool allow_reuse) {
-        size_t reuse = 0;
-        if (allow_reuse && !fed.empty() && fed.size() < ids.size() && std::equal(fed.begin(), fed.end(), ids.begin())) reuse = fed.size();
-        else reset();
-        for (size_t i = reuse; i < ids.size(); ++i) feed(ids[i], i + 1 == ids.size());
+    // ---- checkpoints
+    static bool prefix_eq(const std::vector<int>& a, const std::vector<int>& b, int n) {
+        return (int) a.size() >= n && (int) b.size() >= n && std::equal(a.begin(), a.begin() + n, b.begin());
+    }
+    bool ck_valid(const Ckpt& c) const { return c.used && prefix_eq(fed, c.toks, c.pos); }
+    void save(Ckpt& c, bool with_logits) {
+        if (canon != (int) fed.size()) return;   // only canonical states are kept
+        c.used = true; c.end = with_logits; c.pos = (int) fed.size(); c.toks = fed; c.stamp = ++clock;
+        for (size_t j = 0; j < gdn_layers.size(); ++j) {
+            const GdnState& g = e.gst[gdn_layers[j]];
+            uint8_t* dst = c.gdn + j * (GDN_S_BYTES + GDN_CONV_BYTES);
+            CK(cudaMemcpyAsync(dst, g.S, GDN_S_BYTES, cudaMemcpyDeviceToDevice, e.st));
+            CK(cudaMemcpyAsync(dst + GDN_S_BYTES, g.conv, GDN_CONV_BYTES, cudaMemcpyDeviceToDevice, e.st));
+        }
+        if (with_logits) c.logits = logits; else c.logits.clear();
         CK(cudaStreamSynchronize(e.st));
-        return (int) reuse;
+    }
+    Ckpt* pick(std::vector<Ckpt>& pool) {
+        if (pool.empty()) return nullptr;
+        for (auto& c : pool) if (c.used && c.pos == (int) fed.size() && prefix_eq(fed, c.toks, c.pos)) return &c;   // refresh
+        for (auto& c : pool) if (!c.used || !ck_valid(c)) return &c;                                               // free / stale
+        Ckpt* t = &pool[0];
+        for (auto& c : pool) if (c.stamp < t->stamp) t = &c;                                                      // LRU
+        return t;
+    }
+    void restore(Ckpt& c) {
+        for (size_t j = 0; j < gdn_layers.size(); ++j) {
+            GdnState& g = e.gst[gdn_layers[j]];
+            const uint8_t* src = c.gdn + j * (GDN_S_BYTES + GDN_CONV_BYTES);
+            CK(cudaMemcpyAsync(g.S, src, GDN_S_BYTES, cudaMemcpyDeviceToDevice, e.st));
+            CK(cudaMemcpyAsync(g.conv, src + GDN_S_BYTES, GDN_CONV_BYTES, cudaMemcpyDeviceToDevice, e.st));
+        }
+        CK(cudaMemcpyAsync(e.s.pos, &c.pos, 4, cudaMemcpyHostToDevice, e.st));
+        fed.resize(c.pos);
+        canon = c.pos;
+        logits_ok = c.end && !c.logits.empty();
+        if (logits_ok) logits = c.logits;
+        c.stamp = ++clock;
+        CK(cudaStreamSynchronize(e.st));
+    }
+    void drop_ckpts() { for (auto* pool : {&ends, &mids}) for (auto& c : *pool) { c.used = false; c.toks.clear(); } }
+    std::string ckpt_json() const {
+        std::string s = "[";
+        bool first = true;
+        for (auto* pool : {&ends, &mids})
+            for (auto& c : *pool) {
+                if (!c.used) continue;
+                if (!first) s += ',';
+                first = false;
+                s += sj::Obj().str("kind", c.end ? "prompt" : "interval").integer("pos", c.pos).boolean("valid", ck_valid(c)).done();
+            }
+        return s + "]";
+    }
+    // ---- prompt processing
+    // positions [fed.size(), end) by the chunk path (end - fed.size() <= 2048), logits of the last one if asked
+    void chunk(const std::vector<int>& ids, size_t end, bool want_logits) {
+#ifdef G4_HAVE_PREFILL
+        const size_t a = fed.size();
+        const int T = (int) (end - a);
+        CK(cudaMemcpyAsync(d_toks, ids.data() + a, (size_t) T * 4, cudaMemcpyHostToDevice, e.st));
+        g4_prefill(e, d_toks, T, want_logits, e.st);
+        if (canon == (int) a) canon = (int) end;
+        fed.insert(fed.end(), ids.begin() + a, ids.begin() + end);
+        logits_ok = want_logits;
+        if (want_logits) CK(cudaMemcpyAsync(logits.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaStreamSynchronize(e.st));
+#else
+        (void) ids; (void) end; (void) want_logits;
+        fprintf(stderr, "chunk path not compiled in\n"); exit(1);
+#endif
+    }
+    // make the state hold exactly `ids` and the logits of its last position; returns the number of reused positions.
+    // cancelled() is polled between chunks (and every 32 positions on the token path); on cancel the state holds a
+    // prefix of ids and logits_ok is false. keep_ckpt: save an end-of-prompt checkpoint (and interval checkpoints).
+    int prefill(const std::vector<int>& ids, bool allow_reuse, bool keep_ckpt = true, const std::function<bool()>& cancelled = nullptr) {
+        const size_t n = ids.size();
+        int reuse = 0;
+        Ckpt* from = nullptr;
+        last_src = "cold";
+        if (allow_reuse) {
+            const int L = (int) fed.size();
+            if (L > 0 && canon == L && L <= (int) n && prefix_eq(fed, ids, L) && (L < (int) n || logits_ok)) { reuse = L; last_src = "live"; }
+            for (auto* pool : {&ends, &mids})
+                for (auto& c : *pool)
+                    if (c.pos > reuse && c.pos <= (int) n && ck_valid(c) && prefix_eq(c.toks, ids, c.pos) && (c.pos < (int) n || c.end)) {
+                        reuse = c.pos; from = &c; last_src = "prompt_ckpt";
+                    }
+        }
+        if (from) restore(*from);
+        else if (reuse == 0) reset();   // checkpoints stay: they are valid again once fed re-matches their tokens
+        last_reuse = reuse; last_chunk_pos = last_token_pos = 0;
+        while (fed.size() < n) {
+            if (cancelled && cancelled()) { logits_ok = false; break; }
+            const size_t i = fed.size();
+            // everything the chunk path accepts goes through it (also short remainders after a restore): it is
+            // byte-independent of where chunks start, so a prompt ends in the same state however it arrived
+            size_t end = std::min(n, i + 2048);
+            if (pf_mode == 1) end = std::min(end, std::max(i + 1, (size_t) IDX_TOPK));
+            if (ckpt_every) end = std::min(end, (i / ckpt_every + 1) * (size_t) ckpt_every);
+            bool use_chunk = false;
+#ifdef G4_HAVE_PREFILL
+            use_chunk = pf_mode > 0 && g4_prefill_handles(e, (int) i, (int) (end - i));
+#endif
+            if (use_chunk) {
+                chunk(ids, end, end == n);
+                last_chunk_pos += (int) (end - i);
+            } else {   // token path up to the next interval boundary, 32 positions at a time (cancel granularity)
+                end = std::min(n, i + 32);
+                if (ckpt_every) end = std::min(end, (i / ckpt_every + 1) * (size_t) ckpt_every);
+                for (size_t k = i; k < end; ++k) feed(ids[k], k + 1 == n);
+                last_token_pos += (int) (end - i);
+            }
+            if (keep_ckpt && ckpt_every && end < n && end % ckpt_every == 0) { Ckpt* c = pick(mids); if (c) save(*c, false); }
+        }
+        CK(cudaStreamSynchronize(e.st));
+        if (keep_ckpt && fed.size() == n && (size_t) reuse < n) { Ckpt* c = pick(ends); if (c) save(*c, true); }
+        return reuse;
     }
 };
 
@@ -71,7 +239,7 @@ static int cmd_gen(const Args& a) {
     fprintf(stderr, "prompt: %zu tokens\n", ids.size());
     if ((int) ids.size() >= e.max_ctx) { fprintf(stderr, "prompt longer than ctx %d\n", e.max_ctx); return 1; }
     auto t0 = std::chrono::steady_clock::now();
-    ses.prefill(ids, false);
+    ses.prefill(ids, false, false);
     auto t1 = std::chrono::steady_clock::now();
     g4fe::Utf8Stream u8;
     int ng = 0; std::string reason = "length";
@@ -86,8 +254,8 @@ static int cmd_gen(const Args& a) {
     fputs(u8.flush().c_str(), txt); fputc('\n', txt); fflush(txt);
     auto t2 = std::chrono::steady_clock::now();
     const double pf = std::chrono::duration<double>(t1 - t0).count(), dc = std::chrono::duration<double>(t2 - t1).count();
-    fprintf(stderr, "\n[%s] prompt %zu tokens in %.2f s (%.1f tok/s, token by token), %d tokens in %.2f s (%.2f tok/s)\n", reason.c_str(),
-            ids.size(), pf, ids.size() / pf, ng, dc, ng / std::max(dc, 1e-9));
+    fprintf(stderr, "\n[%s] prompt %zu tokens in %.2f s (%.1f tok/s; %d by chunks, %d token by token), %d tokens in %.2f s (%.2f tok/s)\n",
+            reason.c_str(), ids.size(), pf, ids.size() / pf, ses.last_chunk_pos, ses.last_token_pos, ng, dc, ng / std::max(dc, 1e-9));
     return 0;
 }
 
@@ -128,7 +296,7 @@ struct Server {
     std::string cur_id; int cur_gen = 0; long long served = 0;
     std::deque<sj::Value> pending;   // requests that arrived during a generation
     bool cancel_cur = false;
-    Server(Engine& en, FILE* o) : e(en), ses(en), out(o) {}
+    Server(Engine& en, FILE* o) : e(en), ses(en, g_ckpts, g_ckpts, g_ckpt_every), out(o) {}
     void emit(const std::string& s) { fputs(s.c_str(), out); fputc('\n', out); fflush(out); }
     void error(const std::string& idk, const std::string& id, const char* code, const std::string& msg) {
         emit(sj::Obj().str("ev", "error").str(idk.c_str(), id).str("code", code).str("msg", msg).done());
@@ -160,7 +328,7 @@ struct Server {
         emit(sj::Obj().str("ev", "status").str("rid", rid).boolean("busy", !cur_id.empty()).str("current", cur_id).integer("gen_tokens", cur_gen)
                  .integer("pos", (long long) ses.fed.size()).integer("ctx", ses.ctx()).integer("queued", (long long) pending.size())
                  .integer("served", served).num("gpu_free_mib", fr / 1048576.0).num("gpu_total_mib", tot / 1048576.0).boolean("vision", false)
-                 .raw("image_cache", "null").raw("speculation", "{\"default\":\"off\"}").done());
+                 .raw("image_cache", "null").raw("speculation", "{\"default\":\"off\"}").raw("checkpoints", ses.ckpt_json()).done());
     }
     // ops answered at once even during a generation; returns true if handled
     bool immediate(const sj::Value& r) {
@@ -217,10 +385,11 @@ struct Server {
         g4fe::Sampler smp; smp.reset(sc, VOCAB);
         cur_id = id; cur_gen = 0; cancel_cur = false;
         auto t0 = std::chrono::steady_clock::now();
-        const int reused = ses.prefill(ids, r.boolean("cache", true));
+        const int reused = ses.prefill(ids, r.boolean("cache", true), r.boolean("checkpoint", true), [&] { poll(); return cancel_cur; });
         auto t1 = std::chrono::steady_clock::now();
         const double pf_s = std::chrono::duration<double>(t1 - t0).count();
-        const char* src = reused ? "live" : "cold";
+        const char* src = ses.last_src;
+        const long long prefilled = (long long) ses.fed.size() - reused;
         emit(sj::Obj().str("ev", "prefill").str("id", id).integer("prompt_tokens", (long long) ids.size()).integer("reused", reused).str("source", src)
                  .boolean("swa_restored", false).num("prefill_s", pf_s).raw("vision", "null").done());
         g4fe::Utf8Stream u8;
@@ -247,8 +416,8 @@ struct Server {
         auto t2 = std::chrono::steady_clock::now();
         const double dc_s = std::chrono::duration<double>(t2 - t1).count();
         emit(sj::Obj().str("ev", "done").str("id", id).str("reason", reason).integer("prompt_tokens", (long long) ids.size()).integer("reused", reused)
-                 .str("source", src).integer("prefilled", (long long) ids.size() - reused).integer("gen_tokens", cur_gen).num("prefill_s", pf_s)
-                 .num("decode_s", dc_s).num("prefill_tps", (ids.size() - reused) / std::max(pf_s, 1e-9)).num("decode_tps", fed_dec / std::max(dc_s, 1e-9))
+                 .str("source", src).integer("prefilled", prefilled).integer("gen_tokens", cur_gen).num("prefill_s", pf_s)
+                 .num("decode_s", dc_s).num("prefill_tps", prefilled / std::max(pf_s, 1e-9)).num("decode_tps", fed_dec / std::max(dc_s, 1e-9))
                  .integer("pos", (long long) ses.fed.size()).integer("seed", (long long) sc.seed).raw("vision", "null")
                  .raw("spec", "{\"mode\":\"off\"}").done());
         cur_id.clear(); ++served;
@@ -257,7 +426,7 @@ struct Server {
         std::thread rd([&] { lq.reader(); });
         rd.detach();
         emit(sj::Obj().str("ev", "ready").str("model", "gigachat4").integer("ctx", ses.ctx()).integer("vocab", VOCAB).num("load_s", load_s)
-                 .raw("eog", "[2]").integer("pid", getpid()).integer("prefill_chunk", 1).boolean("vision", false).boolean("add_bos", true)
+                 .raw("eog", "[2]").integer("pid", getpid()).integer("prefill_chunk", ses.pf_mode ? 2048 : 1).boolean("vision", false).boolean("add_bos", true)
                  .raw("speculation", "{\"default\":\"off\"}").done());
         for (;;) {
             sj::Value r;
@@ -271,7 +440,7 @@ struct Server {
             if (immediate(r)) continue;
             const std::string op = r.str("op");
             if (op == "generate") generate(r);
-            else if (op == "reset") { ses.reset(); }
+            else if (op == "reset") { ses.reset(); ses.drop_ckpts(); }
             else if (op == "quit") { emit("{\"ev\":\"bye\"}"); break; }
             else error("rid", r.str("rid"), "bad_request", "unknown op " + op);
         }

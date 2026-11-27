@@ -1,5 +1,6 @@
-// orn_serve.cuh — real prompts for Ornith-1.5: a session over the decode engine (prompt fed token by token through
-// the decode graph; a chunked prefill comes later), `orn gen` and `orn serve` (the JSON-lines protocol of
+// orn_serve.cuh — real prompts for Ornith-1.5: a session over the engine (prompt through the chunk path,
+// orn_prefill.cuh, in chunks of up to 2,048 tokens; --token-prompt feeds it token by token through the decode graph
+// instead), `orn gen` and `orn serve` (the JSON-lines protocol of
 // engine/serve.cuh, subset: generate / tokenize / detokenize / status / reset / cancel / quit). Adapted from
 // engine/gigachat4/g4_serve.cuh (branch g4-decode 941c8c2): Ornith has no BOS, ends a turn with <|im_end|>
 // (248046, EOG) and uses the native tokenizer (engine/tok).
@@ -17,11 +18,14 @@
 
 namespace orn {
 
+// chunk length of the prompt path: g_pf_chunk_flag (orn.cu apply_flags: --pf-chunk L, --token-prompt = 0: token by token)
+
 // state = the positions fed so far; prompt reuse = exact extension of the live state (no checkpoints yet)
 struct Session {
     Engine& e;
     std::vector<int> fed;
     std::vector<float> logits;
+    int* d_toks = nullptr;
     explicit Session(Engine& en) : e(en), logits(VOCAB) {}
     void reset() { e.reset(); fed.clear(); }
     int ctx() const { return e.max_ctx; }
@@ -40,7 +44,23 @@ struct Session {
         size_t reuse = 0;
         if (allow_reuse && !fed.empty() && fed.size() < ids.size() && std::equal(fed.begin(), fed.end(), ids.begin())) reuse = fed.size();
         else reset();
-        for (size_t i = reuse; i < ids.size(); ++i) feed(ids[i], i + 1 == ids.size());
+        if (g_pf_chunk_flag <= 0) {
+            for (size_t i = reuse; i < ids.size(); ++i) feed(ids[i], i + 1 == ids.size());
+        } else {   // chunk path for everything it accepts (all chunks here: 1 <= L <= PF_TMAX, inside max_ctx)
+            if (!d_toks) CK(cudaMalloc(&d_toks, pf::PF_TMAX * sizeof(int)));
+            const int L0 = std::min(g_pf_chunk_flag, pf::PF_TMAX);
+            for (size_t i = reuse; i < ids.size();) {
+                const int L = (int) std::min<size_t>(L0, ids.size() - i);
+                const bool last = i + L == ids.size();
+                if (!e.prefill_handles((int) i, L)) { fprintf(stderr, "prefill: chunk %d at %zu refused\n", L, i); exit(1); }
+                CK(cudaMemcpyAsync(d_toks, ids.data() + i, (size_t) L * 4, cudaMemcpyHostToDevice, e.st));
+                e.prefill(d_toks, L, last);
+                CK(cudaStreamSynchronize(e.st));   // d_toks is reused by the next chunk
+                fed.insert(fed.end(), ids.begin() + i, ids.begin() + i + L);
+                i += L;
+            }
+            CK(cudaMemcpyAsync(logits.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+        }
         CK(cudaStreamSynchronize(e.st));
         return (int) reuse;
     }
@@ -89,8 +109,8 @@ static int cmd_gen(const Args& a) {
     fputs(u8.flush().c_str(), txt); fputc('\n', txt); fflush(txt);
     auto t2 = std::chrono::steady_clock::now();
     const double pf = std::chrono::duration<double>(t1 - t0).count(), dc = std::chrono::duration<double>(t2 - t1).count();
-    fprintf(stderr, "\n[%s] prompt %zu tokens in %.2f s (%.1f tok/s, token by token), %d tokens in %.2f s (%.2f tok/s)\n", reason.c_str(),
-            ids.size(), pf, ids.size() / pf, ng, dc, ng / std::max(dc, 1e-9));
+    fprintf(stderr, "\n[%s] prompt %zu tokens in %.2f s (%.1f tok/s, %s), %d tokens in %.2f s (%.2f tok/s)\n", reason.c_str(),
+            ids.size(), pf, ids.size() / pf, g_pf_chunk_flag > 0 ? "chunk path" : "token by token", ng, dc, ng / std::max(dc, 1e-9));
     return 0;
 }
 
@@ -260,7 +280,7 @@ struct Server {
         std::thread rd([&] { lq.reader(); });
         rd.detach();
         emit(sj::Obj().str("ev", "ready").str("model", "ornith").integer("ctx", ses.ctx()).integer("vocab", VOCAB).num("load_s", load_s)
-                 .raw("eog", sj::int_array(ornfe::eog_ids())).integer("pid", getpid()).integer("prefill_chunk", 1).boolean("vision", false).boolean("add_bos", false)
+                 .raw("eog", sj::int_array(ornfe::eog_ids())).integer("pid", getpid()).integer("prefill_chunk", g_pf_chunk_flag > 0 ? g_pf_chunk_flag : 1).boolean("vision", false).boolean("add_bos", false)
                  .raw("speculation", "{\"default\":\"off\"}").done());
         for (;;) {
             sj::Value r;

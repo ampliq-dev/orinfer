@@ -1,9 +1,13 @@
 // orn.cu — Ornith-1.5-35B-A3B decode driver (standalone program until the shared core lands). Adapted from
 // engine/gigachat4/g4.cu (branch g4-decode 941c8c2).
 //
+//   orn runs  --script F [--max-ctx C] [--model M]   several runs (one per line of F) on one model load
 //   orn run   --tokens f.i32 [--n N] [--gen K] [--dump DIR] [--force DIR] [--logits F] [--pred F] [--eager]
 //             [--max-ctx C] [--model M] [--out-f32]
-//   orn bench --tg N [--model M] [--depth D]
+//   orn bench --tg N [--model M] [--depth D]     (--pp T: chunked prefill of T tokens at depth D instead)
+//   run: --prefill L  feeds the prompt through the chunk path (orn_prefill.cuh) in chunks of L tokens, or of the
+//        lengths in "a,b,c" (the last one repeated); --logits then holds the head of every prompt row (decode head
+//        kernels on the chunk path's residual rows), and --gen continues with decode steps
 //   orn gen -p "text" [--think] [--system S] [--raw] [-n N] [--temp T --top-k K --top-p P --min-p M --seed S] [--ctx C]
 //   orn serve [--model M] [--ctx C]   or   orn MODEL.gguf serve [--ctx C]     JSON-lines protocol (orn_serve.cuh)
 //   orn tok (--text T | --file F) [--chat [--think] [--system S]] [--out F]   token ids, no weights loaded
@@ -16,6 +20,7 @@
 #include "orn_f8k.cuh"
 #include "gdn.cuh"
 #include "attn.cuh"
+#include "orn_prefill.cuh"
 #include "../gguf.h"
 
 namespace orn { using namespace dec; }   // after the mixer headers (see orn_kernels.cuh)
@@ -70,6 +75,13 @@ struct Dumper {
     std::map<std::string, std::pair<int, std::vector<float>>> f;
     std::map<std::string, std::pair<int, std::vector<int>>> i;
     static std::string key(const char* name, int il) { return il < 0 ? std::string(name) : std::string(name) + "-" + std::to_string(il); }
+    // rows [t, t + T) at once (chunk path)
+    void put_rows(const char* name, int il, const float* d, int T_, int n, cudaStream_t s) {
+        auto& e = f[key(name, il)];
+        if (e.second.empty()) { e.first = n; e.second.assign((size_t) T * n, 0.f); }
+        CK(cudaStreamSynchronize(s));
+        CK(cudaMemcpy(e.second.data() + (size_t) t * n, d, (size_t) T_ * n * 4, cudaMemcpyDeviceToHost));
+    }
     void put(const char* name, int il, const float* d, int n, cudaStream_t s) {
         auto& e = f[key(name, il)];
         if (e.second.empty()) { e.first = n; e.second.assign((size_t) T * n, 0.f); }
@@ -267,6 +279,13 @@ struct Engine {
             dump("l_out", il, s.x, E);
         }
         if (!head) { k_advance<<<1, 1, 0, st>>>(s.pos, s.rpos); CK(cudaGetLastError()); return; }
+        enqueue_head(parts, nparts);
+        k_argmax<<<AM_BLOCKS, 256, 0, st>>>(s, feed, 1);
+        CK(cudaGetLastError());
+    }
+
+    // output norm (from the partials of x^2 over s.x) + head -> s.logits
+    void enqueue_head(const float* parts, int nparts) {
         norm(parts, nparts, m.out_norm, s.hout);
         dump("result_norm", -1, s.hout, E);
         if (m.head.fmt == F_BF16) {
@@ -278,7 +297,34 @@ struct Engine {
             k_head<mv::FQ6K<E>><<<(VOCAB + rows_per_block - 1) / rows_per_block, HEAD_NW * 32, 0, st>>>(f, s.actE, s.logits);
             CK(cudaGetLastError());
         }
-        k_argmax<<<AM_BLOCKS, 256, 0, st>>>(s, feed, 1);
+    }
+
+    // ---- chunk path (orn_prefill.cuh). Accepts 1 <= T <= PF_TMAX and pos0 + T <= max_ctx; everything it accepts must
+    // go through it (its state differs legitimately from the token path's: f16 against q8_1 activations). Must not be
+    // called first inside a stream capture (it allocates its scratch on the first call).
+    bool prefill_handles(int pos0, int T) const { return T >= 1 && T <= pf::PF_TMAX && pos0 >= 0 && pos0 + T <= max_ctx; }
+    // T tokens (device) at the current position: state as T decode steps; logits (+ pred, no advance) of the last row
+    // if want_logits; pos += T. head_all: host buffer for the logits of every row ([T][VOCAB], tests).
+    void prefill(const int* d_toks, int T, bool want_logits, float* head_all = nullptr) {
+        pf::Ctx c{&m, gst, ast, s.pos, s.rpos, s.forced};
+        if (D) pf::dbg().dump = [this](const char* n, int il, const float* d, int T_, int len) { D->put_rows(n, il, d, T_, len, st); };
+        pf::run(c, d_toks, T, st);
+        pf::dbg().dump = nullptr;
+        const float* X = pf::buf().x;
+        if (head_all) {
+            for (int r = 0; r < T; ++r) {
+                pf::k_last_parts<<<N_B, NT_N, 0, st>>>(X + (size_t) r * E, s.x, s.partA);
+                enqueue_head(s.partA, N_B);
+                CK(cudaMemcpyAsync(head_all + (size_t) r * VOCAB, s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, st));
+            }
+            CK(cudaStreamSynchronize(st));
+        }
+        if (want_logits) {
+            pf::k_last_parts<<<N_B, NT_N, 0, st>>>(X + (size_t) (T - 1) * E, s.x, s.partA);
+            enqueue_head(s.partA, N_B);
+            k_argmax<<<AM_BLOCKS, 256, 0, st>>>(s, 0, 0);
+        }
+        pf::k_pos_add<<<1, 1, 0, st>>>(s.pos, s.rpos, T);
         CK(cudaGetLastError());
     }
 
@@ -334,9 +380,11 @@ struct Args {
 };
 
 static bool g_out_q8 = true;
+static int g_pf_chunk_flag = 2048;
 static void apply_flags(const Args& a) {
     g_out_q8 = !a.has("out-f32");                       // --out-f32: output projections from the f32 mixer output
     attn_version() = (int) a.num("att", attn_version());  // --att 1|2: attention kernel (attn.cuh; default 2)
+    g_pf_chunk_flag = a.has("token-prompt") ? 0 : (int) a.num("pf-chunk", 2048);   // gen / serve prompt path
 }
 
 // an i32 dump: <name>.i32 (FP64 reference) or <name>.c<call>.i32 of every call concatenated (llama.cpp orndump)
@@ -370,42 +418,71 @@ static void load_forced(Engine& e, const std::string& dir, int T) {
     printf("forced routing: %d layers, %d positions\n", NL, T);
 }
 
-static int cmd_run(const Args& a) {
-    apply_flags(a);
+static int run_one(Engine& e, const Args& a) {
     auto tv = read_file(a.str("tokens"));
     std::vector<int> toks(tv.size() / 4);
     memcpy(toks.data(), tv.data(), toks.size() * 4);
     int T = (int) std::min<long>(toks.size(), a.num("n", (long) toks.size()));
     const int G = (int) a.num("gen", 0);
-    const int ctx = (int) a.num("max-ctx", 4096);
-    if (T + G > ctx) { fprintf(stderr, "tokens + gen exceed --max-ctx\n"); return 1; }
-    Engine e;
-    e.out_q8 = g_out_q8;
-    e.init(a.str("model", DEF_MODEL).c_str(), ctx);
+    if (T + G > e.max_ctx) { fprintf(stderr, "tokens + gen exceed max_ctx %d\n", e.max_ctx); return 1; }
     if (a.has("force")) load_forced(e, a.str("force"), T + G);
     Dumper dmp;
-    if (a.has("dump")) { dmp.dir = a.str("dump"); dmp.T = T + G; e.D = &dmp; }
-    const bool eager = a.has("eager") || e.D;
-    e.reset();
+    if (a.has("dump")) { dmp.dir = a.str("dump"); dmp.T = T + G; }
+    const bool eager = a.has("eager") || a.has("dump");
+    // the graph holds the Scr arguments (incl. the forced-ids pointer) of its capture: capture for this run
+    if (e.graph) { CK(cudaGraphExecDestroy(e.graph)); e.graph = nullptr; }
     if (!eager) e.capture(0);
+    if (a.has("dump")) e.D = &dmp;
+    e.reset();
     FILE* lf = a.has("logits") ? fopen(a.str("logits").c_str(), "wb") : nullptr;
+    // --tail-logits F: logits of the last prompt row and of every generated step only (G + 1 rows)
+    FILE* tf = a.has("tail-logits") ? fopen(a.str("tail-logits").c_str(), "wb") : nullptr;
     std::vector<float> lg(VOCAB);
     std::vector<int> preds;
     auto t0 = std::chrono::steady_clock::now();
     int next = 0;
-    for (int t = 0; t < T + G; ++t) {
+    int t_begin = 0;
+    if (a.has("prefill")) {   // the prompt through the chunk path
+        std::vector<int> lens;
+        { std::string v = a.str("prefill"); size_t q = 0; while (q < v.size()) { size_t e2 = v.find(',', q); if (e2 == std::string::npos) e2 = v.size(); lens.push_back(atoi(v.substr(q, e2 - q).c_str())); q = e2 + 1; } }
+        int* dt = dalloc<int>(T);
+        CK(cudaMemcpy(dt, toks.data(), (size_t) T * 4, cudaMemcpyHostToDevice));
+        std::vector<float> all;
+        std::vector<int> chunks;
+        for (int p = 0, k = 0; p < T; ++k) {
+            const int L = std::min(T - p, std::max(1, lens[std::min<size_t>(k, lens.size() - 1)]));
+            if (!e.prefill_handles(p, L)) { fprintf(stderr, "chunk %d at %d refused\n", L, p); return 1; }
+            if (lf) all.resize((size_t) L * VOCAB);
+            dmp.t = p;
+            e.prefill(dt + p, L, true, lf ? all.data() : nullptr);
+            if (lf) fwrite(all.data(), 4, all.size(), lf);
+            CK(cudaMemcpyAsync(&next, e.s.pred, 4, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaStreamSynchronize(e.st));
+            // pred of the rows inside the chunk is not computed (only the last row's head)
+            for (int r = 0; r < L - 1; ++r) preds.push_back(-1);
+            preds.push_back(next);
+            chunks.push_back(L);
+            p += L;
+        }
+        printf("prompt of %d tokens in %zu chunks (first %d, last %d)\n", T, chunks.size(), chunks.front(), chunks.back());
+        t_begin = T;
+        if (tf) { CK(cudaMemcpy(lg.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost)); fwrite(lg.data(), 4, VOCAB, tf); }
+    }
+    for (int t = t_begin; t < T + G; ++t) {
         const int tok = t < T ? toks[t] : next;
         CK(cudaMemcpyAsync(e.s.tok, &tok, 4, cudaMemcpyHostToDevice, e.st));
         dmp.t = t;
         e.step(0);
         CK(cudaMemcpyAsync(&next, e.s.pred, 4, cudaMemcpyDeviceToHost, e.st));
-        if (lf) CK(cudaMemcpyAsync(lg.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+        if (lf || (tf && t >= T - 1)) CK(cudaMemcpyAsync(lg.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
         CK(cudaStreamSynchronize(e.st));
         if (lf) fwrite(lg.data(), 4, VOCAB, lf);
+        if (tf && t >= T - 1) fwrite(lg.data(), 4, VOCAB, tf);
         preds.push_back(next);
     }
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (lf) fclose(lf);
+    if (tf) fclose(tf);
     printf("%d tokens in %.2f s (%s)\n", T + G, dt, eager ? "eager" : "graph");
     printf("pred tail:");
     for (int t = std::max(0, T + G - 12); t < T + G; ++t) printf(" %d", preds[t]);
@@ -413,7 +490,82 @@ static int cmd_run(const Args& a) {
     if (G) { printf("greedy continuation:"); for (int t = T - 1; t < T + G - 1; ++t) printf(" %d", preds[t]); printf("\n"); }
     if (a.has("pred")) { FILE* o = fopen(a.str("pred").c_str(), "wb"); fwrite(preds.data(), 4, preds.size(), o); fclose(o); }
     if (e.D) { dmp.write(); printf("dumps in %s\n", dmp.dir.c_str()); }
+    e.D = nullptr;
+    if (e.s.forced) { CK(cudaFree((void*) e.s.forced)); e.s.forced = nullptr; }
     print_mem("run end");
+    return 0;
+}
+
+static int cmd_run(const Args& a) {
+    apply_flags(a);
+    auto tv = read_file(a.str("tokens"));
+    const long n = std::min<long>((long) (tv.size() / 4), a.num("n", (long) (tv.size() / 4)));
+    const int ctx = (int) a.num("max-ctx", std::max<long>(4096, n + a.num("gen", 0) + 16));
+    Engine e;
+    e.out_q8 = g_out_q8;
+    e.init(a.str("model", DEF_MODEL).c_str(), ctx);
+    return run_one(e, a);
+}
+
+// several runs in one process (one model load): --script F, one run's options per line (# comments)
+static int cmd_runs(const Args& a) {
+    apply_flags(a);
+    Engine e;
+    e.out_q8 = g_out_q8;
+    e.init(a.str("model", DEF_MODEL).c_str(), (int) a.num("max-ctx", 4096));
+    auto sv = read_file(a.str("script"));
+    std::string text(sv.begin(), sv.end());
+    size_t q = 0; int bad = 0;
+    while (q < text.size()) {
+        size_t e2 = text.find('\n', q); if (e2 == std::string::npos) e2 = text.size();
+        const std::string line = text.substr(q, e2 - q); q = e2 + 1;
+        if (line.empty() || line[0] == '#') continue;
+        std::vector<std::string> w; size_t i = 0;
+        while (i < line.size()) { while (i < line.size() && line[i] == ' ') ++i; size_t j = i; while (j < line.size() && line[j] != ' ') ++j; if (j > i) w.push_back(line.substr(i, j - i)); i = j; }
+        std::vector<char*> av; av.push_back((char*) "orn"); av.push_back((char*) "run");
+        for (auto& x : w) av.push_back(&x[0]);
+        Args la((int) av.size(), av.data(), 2);
+        printf("== run %s\n", line.c_str()); fflush(stdout);
+        bad += run_one(e, la) != 0;
+        fflush(stdout);
+    }
+    return bad ? 1 : 0;
+}
+
+// chunked prefill timing: one chunk of --pp T tokens at position --depth D (position set without running the
+// earlier tokens unless --fill: then D tokens of the same text are prefilled first in chunks of --fill), median of
+// --reps runs; tokens from --tokens F.i32 (cycled) or ids 1000 + 37 i mod 200000
+static int bench_pp(Engine& e, const Args& a, int depth) {
+    const int T = (int) a.num("pp", 512), reps = (int) a.num("reps", 3), fill = (int) a.num("fill", 0);
+    std::vector<int> toks;
+    if (a.has("tokens")) { auto v = read_file(a.str("tokens")); toks.resize(v.size() / 4); memcpy(toks.data(), v.data(), v.size()); }
+    const int N = depth + T;
+    std::vector<int> ids(N);
+    for (int i = 0; i < N; ++i) ids[i] = toks.empty() ? 1000 + (37 * i) % 200000 : toks[i % toks.size()];
+    int* dt = dalloc<int>(N);
+    CK(cudaMemcpy(dt, ids.data(), (size_t) N * 4, cudaMemcpyHostToDevice));
+    auto setpos = [&](int p) { CK(cudaMemcpy(e.s.pos, &p, 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(e.s.rpos, &p, 4, cudaMemcpyHostToDevice)); };
+    e.reset();
+    setpos(depth);
+    e.prefill(dt + depth, T, true);   // warm-up (scratch, attributes)
+    CK(cudaStreamSynchronize(e.st));
+    cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    std::vector<float> ms;
+    for (int r = 0; r < reps; ++r) {
+        e.reset();
+        if (fill) { for (int p = 0; p < depth; p += fill) e.prefill(dt + p, std::min(fill, depth - p), false); }
+        else setpos(depth);
+        CK(cudaStreamSynchronize(e.st));
+        CK(cudaEventRecord(e0, e.st));
+        e.prefill(dt + depth, T, true);
+        CK(cudaEventRecord(e1, e.st));
+        CK(cudaEventSynchronize(e1));
+        float t; CK(cudaEventElapsedTime(&t, e0, e1)); ms.push_back(t);
+    }
+    std::sort(ms.begin(), ms.end());
+    printf("pp%d @ depth %d%s: median %.1f ms = %.1f tok/s (min %.1f ms, %d runs)\n", T, depth, fill ? " (real fill)" : " (fast depth)", ms[reps / 2],
+           1000.0 * T / ms[reps / 2], ms[0], reps);
+    print_mem("bench pp");
     return 0;
 }
 
@@ -424,7 +576,7 @@ static int cmd_bench(const Args& a) {
     const int depth = (int) a.num("depth", 0);
     // --both-att times a second N tokens on the same state: the cache must hold depth + 2N positions (it held only
     // depth + N + 16, and the second measurement wrote K/V rows past the end of the cache: the illegal-address crash)
-    const int need = depth + N * (a.has("both-att") ? 2 : 1) + 16;
+    const int need = depth + (a.has("pp") ? (int) a.num("pp", 512) : N * (a.has("both-att") ? 2 : 1)) + 16;
     const int ctx = (int) a.num("max-ctx", std::max(4096, need));
     if (ctx < need) { fprintf(stderr, "bench: --max-ctx %d < %d positions needed\n", ctx, need); return 1; }
     Engine e;
@@ -432,6 +584,7 @@ static int cmd_bench(const Args& a) {
     e.init(a.str("model", DEF_MODEL).c_str(), ctx);
     e.reset();
     e.capture(1);
+    if (a.has("pp")) return bench_pp(e, a, depth);
     int tok = (int) a.num("tok", 198);
     CK(cudaMemcpy(e.s.tok, &tok, 4, cudaMemcpyHostToDevice));
     for (int i = 0; i < 4; ++i) CK(cudaGraphLaunch(e.graph, e.st));  // warm-up (positions 0..3)
@@ -536,6 +689,7 @@ int main(int argc, char** argv) {
     if (c == "tok") return orn::cmd_tok(a);
     if (c == "serve") return orn::cmd_serve(a.str("model", orn::DEF_MODEL), a);
     if (c == "run") return orn::cmd_run(a);
+    if (c == "runs") return orn::cmd_runs(a);
     if (c == "bench") return orn::cmd_bench(a);
     if (c == "deqcheck") return orn::cmd_deqcheck(a);
     if (c == "bytes") return orn::cmd_bytes(a);

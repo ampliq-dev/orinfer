@@ -1,0 +1,19 @@
+# chunk-path verification on the 4-bit file, one model load (orn runs --script; paths expanded by tools/orn/job_pf.sh)
+# s1, routing forced to FP64: one chunk (dumps, all-row logits), and chunks 5,7,11
+--tokens S1 --force R1 --prefill 23 --dump O/s1_fp --logits O/s1_fp.logits
+--tokens S1 --force R1 --prefill 5,7,11 --logits O/s1_fp_5711.logits
+# 400 tokens, routing forced to FP64: one chunk (dumps, logits), chunks 37,35 and 1
+--tokens T4 --force R4 --prefill 400 --dump O/t400_fp --logits O/t400_fp.logits
+--tokens T4 --force R4 --prefill 37,35 --logits O/t400_fp_3735.logits
+--tokens T4 --force R4 --prefill 1 --logits O/t400_fp_1.logits
+# 400 free: chunk path vs token path (all-row logits, greedy 32), chunks 13,97
+--tokens T4 --prefill 400 --gen 32 --logits O/t400_free.logits --tail-logits O/t400_free.tail
+--tokens T4 --prefill 13,97 --gen 32 --tail-logits O/t400_free_1397.tail
+--tokens T4 --gen 32 --logits O/t400_tok.logits --tail-logits O/t400_tok.tail
+# 3,577 tokens (crosses 2,048): chunk path in several splits (tail logits + greedy 32), token path
+--tokens P3 --prefill 2048 --gen 32 --tail-logits O/p3k_2048.tail
+--tokens P3 --prefill 301 --gen 32 --tail-logits O/p3k_301.tail
+--tokens P3 --prefill 733 --gen 32 --tail-logits O/p3k_733.tail
+--tokens P3 --prefill 37,2048 --gen 32 --tail-logits O/p3k_37.tail
+--tokens P3 --prefill 1001,1000 --gen 32 --tail-logits O/p3k_1001.tail
+--tokens P3 --gen 32 --tail-logits O/p3k_tok.tail

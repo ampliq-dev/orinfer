@@ -9,7 +9,7 @@ T = engine/tok
 HDR = $(D)/*.h $(D)/*.cuh engine/mv.cuh engine/model.h engine/gguf.h engine/serve_json.h
 TOKO = $(B)/tok.o $(B)/pretok.o $(B)/unicode.o
 
-all: $(B)/orn $(B)/orntest $(B)/orn_tok
+all: $(B)/orn $(B)/orntest $(B)/orn_tok $(B)/ornpf
 
 $(B)/orn.o: $(D)/orn.cu $(HDR) | $(B)
 	$(NVCC) $(NVFLAGS) -c $< -o $@
@@ -30,6 +30,11 @@ $(B)/orn: $(B)/orn.o $(B)/orn_model.o $(B)/orn_front.o $(TOKO)
 $(B)/orntest.o: $(D)/orntest.cu $(HDR) | $(B)
 	$(NVCC) $(NVFLAGS) -c $< -o $@
 $(B)/orntest: $(B)/orntest.o $(B)/orn_model.o
+	$(NVCC) $(NVFLAGS) $^ -o $@
+
+$(B)/ornpf.o: $(D)/ornpf.cu $(HDR) | $(B)
+	$(NVCC) $(NVFLAGS) -c $< -o $@
+$(B)/ornpf: $(B)/ornpf.o $(B)/orn_model.o
 	$(NVCC) $(NVFLAGS) $^ -o $@
 
 $(B)/orn_tok: $(D)/orn_tok.cpp $(B)/orn_front.o $(TOKO)

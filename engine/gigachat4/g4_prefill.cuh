@@ -489,6 +489,23 @@ inline Buf& buf_for(int max_ctx) {
 
 }  // namespace pf4
 
+namespace pf4 {
+// The cache rows (MLA latent kv and indexer key) of an MLA layer for T rows at positions *dpos .. *dpos + T - 1, from
+// B.ah (GatedNorm(attn_norm) of the rows, f16): the projection GEMMs and the glue that writes the caches, nothing
+// after. Used for the MTP block's prompt catch-up (il = MTP_LAYER): a catch-up row only leaves its cache rows behind.
+inline void pf_mla_cache_rows(Engine& e, Buf& B, int il, int T, const int* dpos, cudaStream_t s) {
+    const Layer& L = e.m.L[il];
+    const int ldp = L.proj_rows;
+    for (int k = 0; k < L.nproj; ++k) pfg::dense(L.proj[k].w, E, B.ah, E, T, B.proj + L.proj[k].row0, ldp, s);
+    const MlaW& W = L.mla_w;
+    MlaState& st = e.mst[il];
+    pfm::G1C g1{dpos, B.proj, ldp, W.q_a_norm, W.kv_a_norm, W.ik_norm, W.rope_freq, mla::mla_rope_mode(), powf(1e5f, -2.0f / 64.0f),
+                st.kv, st.ik, st.max_ctx, B.qa, B.iw, B.rope};
+    pfm::k_pf_mla_glue1<<<dim3(mla::G1_NB, T), mla::G1_T, 0, s>>>(g1);
+    CK(cudaGetLastError());
+}
+}  // namespace pf4
+
 // ================================================================================================== entry point
 // Chunks with rows beyond 2,048 positions (real selection) are accepted (verified on S5, PREFILL.md); G4PF_NODEEP=1
 // or pf4::allow_deep() = false makes g4_prefill_handles() refuse them.

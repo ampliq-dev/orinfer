@@ -364,11 +364,28 @@ Q4 ~8.7 s, FP8 ~17.4 s (16 tokens in 17.8 s against 0.4 s) — the MTP cache is 
 speculative round. This is the largest open cost for long prompts (Ornith, which catches up through the chunk path:
 ~0.9 s).
 
-## Next (2026-11-27 ~22:50)
+## MTP prompt catch-up through the chunk path (2026-11-27) [M]
 
-1. MTP prompt catch-up through the chunk path (as Ornith: passes of up to 2,048 positions), or lazily; until then a
-   long-prompt request pays 8.7 s (Q4) / 17.4 s (FP8) on its first speculative round.
-2. 4-bit extra rows: template-R rewrite of `k_ffn_gu_u` / `k_ffn_dn_u` (expected R = 2 from 1.49 to ~1.40x [I]); the
+`Spec::sync_mtp`: with more than VR_MAX pending MTP pairs (a prompt), all but the last VR_MAX - 1 go through the
+chunk path in passes of up to 2,048 rows (`Spec::mtp_chunk`): inputs `k_mtp_in_rows` (f16 [GN_enorm(e) ; GN_hnorm(h)]),
+eh_proj as a prefill GEMM (K = 5,120 added to `pfg::gemm_any`), GatedNorm(attn_norm), then only the MTP block's
+MLA cache rows (`pf4::pf_mla_cache_rows`: projection GEMMs + `k_pf_mla_glue1`). A catch-up row leaves nothing
+behind but its kv / indexer-key rows, so attention, FFN and the rest of the layer are skipped. The last VR_MAX - 1
+pairs and the draft pair still run through the row pass. `G4_MTP_NOCHUNK=1` restores row passes only.
+
+First-draft catch-up at a 30,000-token prompt (`tools/catchup.py`, exclusive): Q4 8.7 s -> **0.19 s**, FP8 17.4 s ->
+**0.13 s**. sgen, 8 prompts x 256 tokens, seed 7 (logs `/data/orinfer-g4s-out/cu/`):
+
+| run | accept, chunk path | accept, G4_MTP_NOCHUNK=1 |
+|---|---|---|
+| Q4 T = 0, gate / k1 | 0.823 / 0.818 | 0.819 / 0.815 |
+| FP8 T = 0, gate (head mode 1) | 0.755 | 0.755 |
+
+Greedy identity 8 / 8 on both files (gate and k1); same seed, same text at T = 0.5: 8 / 8 on both files.
+
+## Next (2026-11-27 ~23:20)
+
+1. 4-bit extra rows: template-R rewrite of `k_ffn_gu_u` / `k_ffn_dn_u` (expected R = 2 from 1.49 to ~1.40x [I]); the
    0.25-0.3 bar needs fewer bytes per extra row (owner's decision, see the bound above).
-3. Port to g4-decode: the head-mode graph cache in g4.cu and the serve wiring (`head_k_for`) live only on g4-spec.
-4. Full-model distribution check on the FP8 file (done on Q4_K_M; the rule is file-independent).
+2. Port to g4-decode: the head-mode graph cache in g4.cu and the serve wiring (`head_k_for`) live only on g4-spec.
+3. Full-model distribution check on the FP8 file (done on Q4_K_M; the rule is file-independent).

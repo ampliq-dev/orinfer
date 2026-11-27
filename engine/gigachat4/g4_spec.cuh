@@ -863,6 +863,48 @@ __global__ void k_mtp_adv(const int* pred, int* drafts, int i, int* tok, int* po
     for (int j = threadIdx.x; j < E; j += blockDim.x) h[j] = hsrc[j];
     if (threadIdx.x == 0) { drafts[i] = *pred; *tok = *pred; *pos += 1; }
 }
+#ifdef G4_HAVE_PREFILL
+// Prompt catch-up through the chunk path: inputs of T MTP pairs, cat[t] = [GN_enorm(e_t) ; GN_hnorm(h_t)] (f16),
+// e_t = nextn.embed_tokens[toks[t]] (Q4_K row dequantized as k_mtp_in does, or a BF16 row)
+template <bool BF>
+__global__ void __launch_bounds__(pf4::GNT) k_mtp_in_rows(const int* toks, WQ emb, GNW en, GNW hn, const float* h, half* cat) {
+    __shared__ pf4::GnSh<1> sh;
+    const int t = blockIdx.x, i0 = threadIdx.x * 8;
+    const long row = toks[t];
+    float v[1][8], y[1][8];
+    if constexpr (BF) {
+        const uint16_t* r = (const uint16_t*) emb.p[0] + row * E + i0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[0][k] = __uint_as_float((unsigned) r[k] << 16);
+    } else {
+        const int sb = i0 / 256, j = (i0 % 256) / 32, l0 = i0 % 32;
+        const uint8_t* meta = (const uint8_t*) emb.p[1] + (row * (E / 256) + sb) * 16;
+        const uint8_t* qs = (const uint8_t*) emb.p[0] + (row * (E / 256) + sb) * 128 + (j >> 1) * 32;
+        const float d = __half2float(*(const half*) meta), dmin = __half2float(*(const half*) (meta + 2));
+        int sc, mm;
+        mv::q4k_sm(j, meta + 4, sc, mm);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int c = (j & 1) ? (qs[l0 + k] >> 4) : (qs[l0 + k] & 0xF);
+            v[0][k] = __fsub_rn(__fmul_rn(__fmul_rn(d, (float) sc), (float) c), __fmul_rn(dmin, (float) mm));
+        }
+    }
+    pf4::gn_apply(en, v, y, sh);
+    pf4::store8h(cat + (size_t) t * 2 * E + i0, y[0]);
+    pf4::load8f(h + (size_t) t * E + i0, v[0]);
+    pf4::gn_apply(hn, v, y, sh);
+    pf4::store8h(cat + (size_t) t * 2 * E + E + i0, y[0]);
+}
+// GatedNorm(g) of f32 rows -> f16 rows
+__global__ void __launch_bounds__(pf4::GNT) k_gn_rows_h(const float* x, GNW g, half* ah) {
+    __shared__ pf4::GnSh<1> sh;
+    const int t = blockIdx.x, i0 = threadIdx.x * 8;
+    float v[1][8], y[1][8];
+    pf4::load8f(x + (size_t) t * E + i0, v[0]);
+    pf4::gn_apply(g, v, y, sh);
+    pf4::store8h(ah + (size_t) t * E + i0, y[0]);
+}
+#endif
 }  // namespace spk
 
 // The MTP block for R <= 8 rows in one pass (the verify pipeline's layer code on its own buffers): catch-up pairs
@@ -1040,6 +1082,8 @@ struct Spec {
     int hall_n = 0;
     int mtp_n = 1;             // MTP cache holds the pairs q = 1 .. mtp_n - 1 (rows 0 .. mtp_n - 2)
     int* d_drafts = nullptr;
+    half* ccat = nullptr;      // [PF_TMAX][2E] chunk-path catch-up inputs
+    int *d_ctok = nullptr, *d_cpos = nullptr;
     std::mt19937_64 rng;
     gsamp::GSampler G;         // GPU candidate step of the sampler (gpu_sample.cuh)
     Gate gate;
@@ -1047,6 +1091,11 @@ struct Spec {
     explicit Spec(Session& s) : e(s.e), ses(s), M(s.e), MR(s.e, M), V(s.e) {
         CK(cudaMalloc(&hall, (size_t) e.max_ctx * E * 4));
         CK(cudaMalloc(&d_drafts, VR_MAX * 4));
+#ifdef G4_HAVE_PREFILL
+        CK(cudaMalloc(&ccat, (size_t) pf4::PF_TMAX * 2 * E * 2));
+        CK(cudaMalloc(&d_ctok, pf4::PF_TMAX * 4));
+        CK(cudaMalloc(&d_cpos, 4));
+#endif
         M.reset_cache();
         CK(cudaDeviceSynchronize());
         ses.on_fed = [this](int a, int T, bool chunk) { fed_hook(a, T, chunk); };
@@ -1073,12 +1122,47 @@ struct Spec {
         CK(cudaGetLastError());
         hall_n = a + T;
     }
+#ifdef G4_HAVE_PREFILL
+    // MTP pairs q = q0 .. q0 + T - 1 (T <= PF_TMAX; pair q at position q - 1, hidden hall[q - 1]) through the chunk
+    // path's code: inputs, eh_proj, attn_norm, then only the MTP block's MLA cache rows (pf4::pf_mla_cache_rows; the
+    // rest of the layer does not feed anything for a catch-up row)
+    void mtp_chunk(int q0, int T) {
+        using namespace spk;
+        const Model& m = e.m;
+        cudaStream_t st = e.st;
+        pf4::Buf& B = pf4::buf_for(e.max_ctx);
+        const int p0 = q0 - 1;
+        CK(cudaMemcpyAsync(d_ctok, ses.fed.data() + q0, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_cpos, &p0, 4, cudaMemcpyHostToDevice, st));
+        if (e.fx) k_mtp_in_rows<true><<<T, pf4::GNT, 0, st>>>(d_ctok, m.mtp_embd, m.mtp_enorm, m.mtp_hnorm, hall + (size_t) p0 * E, ccat);
+        else k_mtp_in_rows<false><<<T, pf4::GNT, 0, st>>>(d_ctok, m.mtp_embd, m.mtp_enorm, m.mtp_hnorm, hall + (size_t) p0 * E, ccat);
+        CK(cudaGetLastError());
+        pfg::dense(m.mtp_eh, 2 * E, ccat, 2 * E, T, B.x, E, st);
+        k_gn_rows_h<<<T, pf4::GNT, 0, st>>>(B.x, m.L[MTP_LAYER].attn_norm, B.ah);
+        pf4::pf_mla_cache_rows(e, B, MTP_LAYER, T, d_cpos, st);
+        CK(cudaGetLastError());
+        CK(cudaStreamSynchronize(st));   // d_ctok / d_cpos reused
+    }
+#endif
     // MTP catch-up of the pairs q = mtp_n .. P - 1 (P = positions fed); with y >= 0 also the draft pair (h_{P-1}, y)
-    // on the last row of the last call (head -> M.ms)
+    // on the last row of the last call (head -> M.ms). More than VR_MAX pending pairs (a prompt): all but the last
+    // VR_MAX - 1 go through the chunk path in passes of up to PF_TMAX (G4_MTP_NOCHUNK=1: row passes only), the rest
+    // and the draft pair through the row pass as before.
     void sync_mtp(int y) {
         const int P = (int) ses.fed.size();
         const int qend = std::min(P, hall_n + 1);            // pairs need h_{q-1}
         if (mtp_n < 1) mtp_n = 1;
+#ifdef G4_HAVE_PREFILL
+        static const bool nochunk = getenv("G4_MTP_NOCHUNK") != nullptr;
+        if (!nochunk && qend - mtp_n > VR_MAX) {
+            const int cend = qend - (VR_MAX - 1);
+            while (mtp_n < cend) {
+                const int T = std::min(cend - mtp_n, pf4::PF_TMAX);
+                mtp_chunk(mtp_n, T);
+                mtp_n += T;
+            }
+        }
+#endif
         while (true) {
             const int pend = std::max(0, qend - mtp_n);
             const bool draft = y >= 0 && qend == P && hall_n >= P;

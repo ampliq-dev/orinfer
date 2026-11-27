@@ -119,6 +119,20 @@ Proof of no change [M] (logs `/data/orinfer-core-ref/g0/` and `sass2*.txt`, obje
 - Tokenizer: `build/tok_dump` = `llama-tokenize` of /data/llama.cpp on 20 prompts (specials, code, Cyrillic, CJK,
   emoji, tabs / newlines, JSON, URLs), UD and AD files, 20 / 20 each, for the llama backend and for the native one;
   native = llama backend in ids, pieces and decode on all 20 (both files).
+- Functional, on the restructured build with the native tokenizer (`build_nat` = what `make` builds since 05cc357;
+  logs `/data/orinfer-core-ref/g0/`):
+  - `tools/check.sh` AD and UD: every number identical to the merge binary's and the recorded ones (AD S1 2.029e-2 /
+    1.282e-2, KLD 3.676e-4, S2 1.732e-3 / 99.09 % / +0.244 %, S3 8/8; UD 1.966e-2 / 2.513e-2, 5.747e-4, 1.845e-3 /
+    98.73 % / +0.038 %, 8/8).
+  - `vtest` both files, depths 300 / 1,300 / 40,000, widths 1..8: 6 / 6 PASS, 0 differing rows.
+  - `seval` (same arguments as the merge run): 16 + 16 runs, token and gate-decision hashes identical to the merge
+    binary's run for run (so tokenizer, chat format, sampler and gate are unchanged end to end); greedy identity 4 / 4,
+    reproducibility 8 / 8 per file.
+  - Vision, `encode` of a 3000 x 3002 photo (4,032 tokens): native tower embeddings bit-identical old vs new; libmtmd
+    reference encoder (now loading its own vocab-only libllama model under the native tokenizer) bit-identical old vs new.
+  - Server: mock 36 / 36; `spec_server_check.py` UD 23 / 23, AD 23 / 23; `spec_engine_check.py --long` 24 / 24.
+  - Bench (exclusive): UD tg128 37.73, @8192 34.34, pp39 / 256 / 1024 / 2048 = 266.2 / 686.0 / 997.5 / 1060.0, pp256 @
+    8192 657.1; AD tg128 36.52, @8192 33.34 (merge binary: UD 37.77 / 34.36 / 266.3 / 685.7 / 998.5 / 1058.8 / 657.3).
 (continued below as runs finish)
 
 ### Native tokenizer on `core` (branch `tokenizer` 10cc32e merged as 77a5ef9; switch-over 05cc357)

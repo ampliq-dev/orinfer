@@ -151,13 +151,25 @@ tokens of local docs / code (`vocab_rank.sh`): held-out coverage of the eval gen
 32k / 64k / 98k rows (id order 0.767 / 0.820 / 0.844) — the corpus is too small; soft counts (summed softmax per
 generation step, `vocabstat`) running. Not yet measured: draft cost and acceptance per candidate.
 
+### Verify pass, FP8 file [M] (2026-11-27 18:10, 3338bdb; log `/data/orinfer-g4s-out/s1/ovt_f8.log`)
+`vtest` (depths 0 / 700, widths 1-4, every accept count): **28 / 28 PASS** (logits rows byte-identical to plain steps,
+GDN state, KV rows, pos and the next plain step equal). Cost, verify + commit against the plain step (28.44 ms at depth 0,
+30.38 at 8,192): **1.212 / 1.576 / 2.087 / 2.406x** at depth 0, 1.198 / 1.516 / 2.068 / 2.358x at 8,192. Bar (R = 1 near
+1.0x, an extra row well under 0.5x) missed. The GigaChat4 FP8 verify had the same shape (1.49 / 1.85 / 2.51 / 2.89x) and
+went to 1.00 / 1.21 / 1.53 / 1.75x by: token count as a template parameter (no run-time NT / format dispatch inside the
+kernels: those cost 135-168 registers and one block per SM), routed format fixed at compile time, expert union per chunk
+of <= 4 rows, gate/up writing [row][entry][FF] so the down needs no gather, the per-row slot sum through ent[row][slot],
+and a BF16 block for 3-4 tokens with one weight load (`/data/orinfer-g4s/engine/gigachat4/g4_vfx.cuh`, checked by
+`vfxbench`). `k_gu_nt` here has STACK 304 (F8W arrays in local memory) and `k_dn_nt` 144: start there.
+
 ## Next (state at the stop, 2026-11-27 ~16:45; exact)
 
 Binary: `make -f engine/ornith/Makefile -j3 B=build/orn2 build/orn2/orn` under `GPU_RUN_GB=4 gpu-run build`, then copy
 to `build/orn/orn` (jobs run `build/orn/orn`). `ornith-decode` merged through 4ced972 (cd06aab).
 
 Half-done, in order:
-1. **FP8 verify pass: built, never run.** Code: `orn_vr8.cuh` (`vr_enqueue_f8`, `vr8::k_mv_f8_nt`, `k_out_nt`, `k_gu_nt`,
+1. **FP8 verify pass: run, identical, too slow (see above).** Port the g4_vfx.cuh design, then vtest + vbench again.
+   (Old text:) Code: `orn_vr8.cuh` (`vr_enqueue_f8`, `vr8::k_mv_f8_nt`, `k_out_nt`, `k_gu_nt`,
    `k_dn_nt`, `k_mv_bf16_nt`), dispatched from `vr_enqueue` when the experts are F8. Run first (one hold, ~40 GB, alone):
    `GPU_RUN_GB=41 /data/locks/gpu-run bench build/orn/orn vtest --model /data/models/ornith-1.5-35b-a3b-fp8-gguf/Ornith-1.5-35B-A3B-FP8-native.gguf --tokens /data/orinfer-orns-out/vocab/gen.i32 --depths 0,700 --widths 1,2,3,4 --bench 0,8192 --reps 10`
    (jetson_clocks check first). Expect identity against the warp-streaming decode kernels (they are bit-identical to

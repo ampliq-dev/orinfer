@@ -1,0 +1,466 @@
+// orn.cu — Ornith-1.5-35B-A3B decode driver (standalone program until the shared core lands). Adapted from
+// engine/gigachat4/g4.cu (branch g4-decode 941c8c2).
+//
+//   orn run   --tokens f.i32 [--n N] [--gen K] [--dump DIR] [--force DIR] [--logits F] [--pred F] [--eager]
+//             [--max-ctx C] [--model M] [--out-f32]
+//   orn bench --tg N [--model M] [--depth D]
+//   orn gen -p "text" [--think] [--system S] [--raw] [-n N] [--temp T --top-k K --top-p P --min-p M --seed S] [--ctx C]
+//   orn serve [--model M] [--ctx C]   or   orn MODEL.gguf serve [--ctx C]     JSON-lines protocol (orn_serve.cuh)
+//   orn tok (--text T | --file F) [--chat [--think] [--system S]] [--out F]   token ids, no weights loaded
+//   orn deqcheck --out F [--model M]           hash of every tensor dequantized from the arena
+//   orn bytes [--model M]                      bytes read per decoded token, by class
+//
+// --force DIR: expert ids per layer (topk-<il>.i32 of the FP64 reference or llama.cpp's ffn_moe_topk-<il>.c<k>.i32,
+//              [T][8]) replacing the router's choice by position.
+#include "orn_kernels.cuh"
+#include "gdn.cuh"
+#include "attn.cuh"
+#include "../gguf.h"
+
+namespace orn { using namespace dec; }   // after the mixer headers (see orn_kernels.cuh)
+
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace orn {
+
+static const char* DEF_MODEL = "/data/models/ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf";
+
+template <int K, class Fn>
+void with_fmt(const WQ& w, Fn&& fn) {
+    if (w.fmt == F_Q4_K) fn(mv::FQ4K<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
+    else if (w.fmt == F_Q6_K) fn(mv::FQ6K<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
+    else { fprintf(stderr, "with_fmt: format %s not compiled for this matrix\n", fmt_name(w.fmt)); exit(1); }
+}
+
+template <class T> static T* dalloc(size_t n) { T* p; CK(cudaMalloc(&p, n * sizeof(T))); CK(cudaMemset(p, 0, n * sizeof(T))); return p; }
+
+static std::vector<char> read_file(const std::string& p, bool must = true) {
+    std::vector<char> v;
+    FILE* f = fopen(p.c_str(), "rb");
+    if (!f) { if (must) { fprintf(stderr, "cannot open %s\n", p.c_str()); exit(1); } return v; }
+    fseek(f, 0, SEEK_END); v.resize(ftell(f)); fseek(f, 0, SEEK_SET);
+    if (!v.empty() && fread(v.data(), 1, v.size(), f) != v.size()) { fprintf(stderr, "short read %s\n", p.c_str()); exit(1); }
+    fclose(f);
+    return v;
+}
+static bool exists(const std::string& p) { struct stat st; return stat(p.c_str(), &st) == 0; }
+// VmHWM / VmRSS of this process (the memory declaration for gpu-run)
+static void print_mem(const char* when) {
+    FILE* f = fopen("/proc/self/status", "r");
+    if (!f) return;
+    char line[256]; std::string out;
+    while (fgets(line, sizeof line, f)) if (!strncmp(line, "VmHWM", 5) || !strncmp(line, "VmRSS", 5)) { line[strcspn(line, "\n")] = 0; out += std::string(" ") + line; }
+    fclose(f);
+    fprintf(stderr, "mem (%s):%s\n", when, out.c_str());
+}
+
+// eager-mode dumps: per name a [T][n] host buffer, written at the end as <name>.f32 / .i32
+struct Dumper {
+    std::string dir; int T = 0, t = 0;
+    std::map<std::string, std::pair<int, std::vector<float>>> f;
+    std::map<std::string, std::pair<int, std::vector<int>>> i;
+    static std::string key(const char* name, int il) { return il < 0 ? std::string(name) : std::string(name) + "-" + std::to_string(il); }
+    void put(const char* name, int il, const float* d, int n, cudaStream_t s) {
+        auto& e = f[key(name, il)];
+        if (e.second.empty()) { e.first = n; e.second.assign((size_t) T * n, 0.f); }
+        CK(cudaStreamSynchronize(s));
+        CK(cudaMemcpy(e.second.data() + (size_t) t * n, d, n * 4, cudaMemcpyDeviceToHost));
+    }
+    void puti(const char* name, int il, const int* d, int n, cudaStream_t s) {
+        auto& e = i[key(name, il)];
+        if (e.second.empty()) { e.first = n; e.second.assign((size_t) T * n, 0); }
+        CK(cudaStreamSynchronize(s));
+        CK(cudaMemcpy(e.second.data() + (size_t) t * n, d, n * 4, cudaMemcpyDeviceToHost));
+    }
+    void write() {
+        mkdir(dir.c_str(), 0755);
+        for (auto& kv : f) { FILE* o = fopen((dir + "/" + kv.first + ".f32").c_str(), "wb"); fwrite(kv.second.second.data(), 4, kv.second.second.size(), o); fclose(o); }
+        for (auto& kv : i) { FILE* o = fopen((dir + "/" + kv.first + ".i32").c_str(), "wb"); fwrite(kv.second.second.data(), 4, kv.second.second.size(), o); fclose(o); }
+    }
+};
+
+struct Engine {
+    Model m;
+    Scr s{};
+    cudaStream_t st{};
+    GdnState gst[NL + 1];
+    AttState ast[NL + 1];
+    void *gdn_scr = nullptr, *att_scr = nullptr;
+    int max_ctx = 4096;
+    Dumper* D = nullptr;
+    bool out_q8 = true;                  // output projections from the q8_1 mixer output (fast default)
+    cudaGraphExec_t graph = nullptr;     // full token (logits + argmax), feed = 0
+    cudaGraphExec_t graph_pf = nullptr;  // prompt position without the head (pos += 1 only)
+
+    void init(const char* path, int max_ctx_) {
+        max_ctx = max_ctx_;
+        load_model(path, m, TRUNK_LAYERS, true);
+        CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        s.pos = dalloc<int>(1); s.rpos = dalloc<int>(1); s.tok = dalloc<int>(1); s.pred = dalloc<int>(1);
+        s.x = dalloc<float>(E);
+        s.partA = dalloc<float>(MAX_PARTS); s.partB = dalloc<float>(MAX_PARTS);
+        s.actE = dalloc<int8_t>(ACT_E); s.xnf = dalloc<float>(E);
+        s.proj = dalloc<float>(PROJ_MAX);
+        s.actV = dalloc<int8_t>(ACT_V); s.vf = dalloc<float>(GDN_VD);
+        s.m = dalloc<float>(E);
+        s.logit_r = dalloc<float>(NEXP + 1);
+        s.ids = dalloc<int>(TOPK); s.wts = dalloc<float>(NSLOT); s.ticket = dalloc<int>(4);
+        s.actD = dalloc<int8_t>(NSLOT * ACT_D);
+        s.hout = dalloc<float>(E); s.logits = dalloc<float>(VOCAB);
+        s.bmax = dalloc<float>(AM_BLOCKS); s.bidx = dalloc<int>(AM_BLOCKS);
+        size_t state = 0;
+        for (int il = 0; il < NL; ++il) {
+            if (!m.L[il].attn) {
+                gst[il].S = dalloc<float>(GDN_S_BYTES / 4); gst[il].conv = dalloc<float>(GDN_CONV_BYTES / 4);
+                state += GDN_S_BYTES + GDN_CONV_BYTES;
+            } else {
+                ast[il].k = dalloc<half>((size_t) max_ctx * ATT_KV * ATT_D); ast[il].v = dalloc<half>((size_t) max_ctx * ATT_KV * ATT_D);
+                ast[il].max_ctx = max_ctx;
+                state += (size_t) max_ctx * ATT_KV * ATT_D * 2 * 2;
+            }
+        }
+        if (gdn_scratch_bytes()) gdn_scr = dalloc<uint8_t>(gdn_scratch_bytes());
+        att_scr = dalloc<uint8_t>(attn_scratch_bytes());
+        printf("state: %.1f MB (max_ctx %d)\n", state / 1e6, max_ctx);
+        check_formats();
+    }
+    void check_formats() {
+        auto need = [](bool ok, const char* what) { if (!ok) { fprintf(stderr, "unexpected format: %s\n", what); exit(1); } };
+        need(m.head.fmt == F_Q6_K, "head Q6_K");
+        need(m.tok_embd.fmt == F_Q4_K, "token_embd Q4_K");
+        for (int il = 0; il < NL; ++il) {
+            const Layer& L = m.L[il];
+            need(L.out.fmt == F_Q4_K, "ssm_out / attn_output Q4_K");
+            need(L.gate.fmt == F_Q4_K && L.up.fmt == F_Q4_K, "gate/up Q4_K");
+            need(L.sh_gate.fmt == F_Q4_K && L.sh_up.fmt == F_Q4_K && L.sh_down.fmt == L.down.fmt, "shared expert formats");
+        }
+    }
+    void reset() {
+        for (int il = 0; il < NL; ++il) {
+            if (gst[il].S) { CK(cudaMemsetAsync(gst[il].S, 0, GDN_S_BYTES, st)); CK(cudaMemsetAsync(gst[il].conv, 0, GDN_CONV_BYTES, st)); }
+            // KV rows beyond pos are never read: no clearing needed
+        }
+        CK(cudaMemsetAsync(s.pos, 0, 4, st));
+        CK(cudaMemsetAsync(s.rpos, 0, 4, st));
+        CK(cudaStreamSynchronize(st));
+    }
+
+    void dump(const char* n, int il, const float* d, int len) { if (D) D->put(n, il, d, len, st); }
+
+    void norm(const float* parts, int nparts, const float* w, float* yf) {
+        k_norm<<<N_B, NT_N, 0, st>>>(s.x, parts, nparts, w, s.actE, yf);
+        CK(cudaGetLastError());
+    }
+
+    // one token: s.tok at s.pos -> s.logits, s.pred; pos += 1 (feed: tok = pred)
+    void enqueue_token(int feed, bool head = true) {
+        k_embed<<<N_B, NT_N, 0, st>>>(s, m.tok_embd);
+        CK(cudaGetLastError());
+        dump("embd", -1, s.x, E);
+        const float* parts = s.partA; int nparts = N_B;
+        for (int il = 0; il < NL; ++il) {
+            const Layer& L = m.L[il];
+            norm(parts, nparts, L.attn_norm, D ? s.xnf : nullptr);
+            dump("attn_norm", il, s.xnf, E);
+            // concatenated projection
+            SegP P{}; P.nseg = L.nproj; P.a = s.actE; P.y = s.proj;
+            int nb = 0;
+            for (int k = 0; k < L.nproj; ++k) { P.blk0[k] = nb; P.row0[k] = L.proj[k].row0; P.w[k] = L.proj[k].w; nb += seg_blocks(L.proj[k].w); }
+            P.blk0[L.nproj] = nb;
+            k_mv_seg<<<nb, SEG_NW * 32, 0, st>>>(P);
+            CK(cudaGetLastError());
+            dump("proj", il, s.proj, L.proj_rows);
+            // mixer
+            if (!L.attn) {
+                GdnIO io; io.pos = s.pos; io.proj = s.proj; io.out_q8 = s.actV; io.out_f32 = s.vf; io.scratch = gdn_scr; io.layer = il;
+                gdn_enqueue(L.gdn, gst[il], io, st);
+            } else {
+                AttIO io; io.pos = s.pos; io.rpos = s.rpos; io.proj = s.proj; io.out_q8 = s.actV; io.out_f32 = s.vf; io.scratch = att_scr; io.layer = il;
+                attn_enqueue(L.att, ast[il], io, st);
+            }
+            CK(cudaGetLastError());
+            dump(L.attn ? "att_gated" : "lin_gated", il, s.vf, GDN_VD);
+            // output projection + residual + partials (q8_1 / dp4a by default, --out-f32: f32 activation)
+            if (out_q8) {
+                auto f = mv::FQ4K<GDN_VD>::mk(L.out.p[0], L.out.p[1], 0, 0);
+                k_mv_res<mv::FQ4K<GDN_VD>, GDN_VD, 8><<<E / 8, 256, 0, st>>>(f, s.actV, s.m, s.x, s.partB);
+            } else {
+                k_mv_res_f32<GDN_VD, OF_NW, OF_R><<<OF_BLOCKS, OF_NW * 32, 0, st>>>(L.out, s.vf, s.m, s.x, s.partB);
+            }
+            CK(cudaGetLastError());
+            dump("attn_out", il, s.m, E);
+            dump("attn_residual", il, s.x, E);
+            norm(s.partB, out_q8 ? E / 8 : OF_BLOCKS, L.ffn_norm, s.xnf);
+            dump("ffn_norm", il, s.xnf, E);
+            k_router<<<RT_BLOCKS, RT_NW * 32, 0, st>>>(s, L.router, L.sh_gate_inp, il);
+            CK(cudaGetLastError());
+            if (D) { dump("router_logits", il, s.logit_r, NEXP); D->puti("topk", il, s.ids, TOPK, st); dump("topk_w", il, s.wts, TOPK);
+                     dump("moe_shared_gate", il, s.wts + TOPK, 1); }
+            auto g = mv::FQ4K<E>::mk(L.gate.p[0], L.gate.p[1], 0, 0), u = mv::FQ4K<E>::mk(L.up.p[0], L.up.p[1], 0, 0);
+            auto gs = mv::FQ4K<E>::mk(L.sh_gate.p[0], L.sh_gate.p[1], 0, 0), us = mv::FQ4K<E>::mk(L.sh_up.p[0], L.sh_up.p[1], 0, 0);
+            k_ffn_gu<mv::FQ4K<E>, FF><<<dim3(FF / 32, NSLOT), GU_NW * 32, 0, st>>>(g, u, gs, us, s.actE, s.ids, s.actD);
+            CK(cudaGetLastError());
+            const WQ& ds = L.sh_down;
+            with_fmt<FF>(L.down, [&](auto d) {
+                using F = decltype(d);
+                constexpr int RPW = mv::rpw_for(F::CPR);
+                nparts = E / (8 * RPW);
+                const F dsh = F::mk(ds.p[0], ds.p[1], ds.p[2], ds.p[3]);
+                k_ffn_dn<F, FF, 8><<<nparts, 256, 0, st>>>(d, dsh, s.actD, s.ids, s.wts, s.m, s.x, s.partA);
+            });
+            CK(cudaGetLastError());
+            parts = s.partA;
+            dump("ffn_out", il, s.m, E);
+            dump("l_out", il, s.x, E);
+        }
+        if (!head) { k_advance<<<1, 1, 0, st>>>(s.pos, s.rpos); CK(cudaGetLastError()); return; }
+        norm(parts, nparts, m.out_norm, s.hout);
+        dump("result_norm", -1, s.hout, E);
+        {
+            auto f = mv::FQ6K<E>::mk(m.head.p[0], m.head.p[1], m.head.p[2], m.head.p[3]);
+            const int rows_per_block = HEAD_NW * mv::rpw_for(E / 32);
+            k_head<mv::FQ6K<E>><<<(VOCAB + rows_per_block - 1) / rows_per_block, HEAD_NW * 32, 0, st>>>(f, s.actE, s.logits);
+            CK(cudaGetLastError());
+        }
+        k_argmax<<<AM_BLOCKS, 256, 0, st>>>(s, feed, 1);
+        CK(cudaGetLastError());
+    }
+
+    bool warmed = false;
+    cudaGraphExec_t capture_one(int feed, bool head) {
+        if (!warmed) {  // one eager token first (kernel attributes, lazy module loading)
+            enqueue_token(feed, head);
+            CK(cudaStreamSynchronize(st));
+            reset();
+            warmed = true;
+        }
+        cudaGraph_t g;
+        cudaGraphExec_t ex;
+        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        enqueue_token(feed, head);
+        CK(cudaStreamEndCapture(st, &g));
+        CK(cudaGraphInstantiate(&ex, g, 0));
+        size_t n = 0; CK(cudaGraphGetNodes(g, nullptr, &n));
+        fprintf(stderr, "graph: %zu kernels per token%s\n", n, head ? "" : " (prompt position, no head)");
+        CK(cudaGraphDestroy(g));
+        return ex;
+    }
+    void capture(int feed) { graph = capture_one(feed, true); }
+    void capture_all() { graph = capture_one(0, true); graph_pf = capture_one(0, false); }
+    void launch(bool head) { CK(cudaGraphLaunch(head ? graph : graph_pf, st)); }
+    void step(int feed) {
+        if (graph && !D) CK(cudaGraphLaunch(graph, st));
+        else enqueue_token(feed);
+    }
+};
+
+// ------------------------------------------------------------------------------------------ CLI helpers
+struct Args {
+    std::map<std::string, std::string> kv;
+    Args(int argc, char** argv, int from) {
+        for (int i = from; i < argc; ++i) {
+            std::string a = argv[i];
+            const bool lng = a.rfind("--", 0) == 0, shrt = !lng && a.size() == 2 && a[0] == '-';
+            if (lng || shrt) {
+                const std::string k = a.substr(lng ? 2 : 1);
+                if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) kv[k] = argv[++i];
+                else kv[k] = "1";
+            }
+        }
+    }
+    bool has(const char* k) const { return kv.count(k) != 0; }
+    std::string str(const char* k, const std::string& d = "") const { auto it = kv.find(k); return it == kv.end() ? d : it->second; }
+    long num(const char* k, long d) const { auto it = kv.find(k); return it == kv.end() ? d : atol(it->second.c_str()); }
+};
+
+static bool g_out_q8 = true;
+static void apply_flags(const Args& a) {
+    g_out_q8 = !a.has("out-f32");                       // --out-f32: output projections from the f32 mixer output
+    attn_version() = (int) a.num("att", attn_version());  // --att 1|2: attention kernel (attn.cuh)
+}
+
+// an i32 dump: <name>.i32 (FP64 reference) or <name>.c<call>.i32 of every call concatenated (llama.cpp orndump)
+static std::vector<int> read_i32_rows(const std::string& dir, const std::string& name) {
+    std::vector<int> r;
+    if (exists(dir + "/" + name + ".i32")) {
+        auto v = read_file(dir + "/" + name + ".i32");
+        r.resize(v.size() / 4); memcpy(r.data(), v.data(), v.size());
+        return r;
+    }
+    for (int c = 0; exists(dir + "/" + name + ".c" + std::to_string(c) + ".i32"); ++c) {
+        auto v = read_file(dir + "/" + name + ".c" + std::to_string(c) + ".i32");
+        const size_t o = r.size(); r.resize(o + v.size() / 4); memcpy(r.data() + o, v.data(), v.size());
+    }
+    return r;
+}
+
+static void load_forced(Engine& e, const std::string& dir, int T) {
+    std::vector<int> f((size_t) T * NL * TOPK, 0);
+    for (int il = 0; il < NL; ++il) {
+        auto v = read_i32_rows(dir, "topk-" + std::to_string(il));
+        if (v.empty()) v = read_i32_rows(dir, "ffn_moe_topk-" + std::to_string(il));
+        if (v.empty()) { fprintf(stderr, "force: no expert ids for layer %d in %s\n", il, dir.c_str()); exit(1); }
+        const int Tr = (int) (v.size() / TOPK);
+        if (Tr < T) { fprintf(stderr, "force: layer %d has %d rows < %d\n", il, Tr, T); exit(1); }
+        for (int t = 0; t < T; ++t) for (int k = 0; k < TOPK; ++k) f[((size_t) t * NL + il) * TOPK + k] = v[(size_t) t * TOPK + k];
+    }
+    int* d = dalloc<int>(f.size());
+    CK(cudaMemcpy(d, f.data(), f.size() * 4, cudaMemcpyHostToDevice));
+    e.s.forced = d;
+    printf("forced routing: %d layers, %d positions\n", NL, T);
+}
+
+static int cmd_run(const Args& a) {
+    apply_flags(a);
+    auto tv = read_file(a.str("tokens"));
+    std::vector<int> toks(tv.size() / 4);
+    memcpy(toks.data(), tv.data(), toks.size() * 4);
+    int T = (int) std::min<long>(toks.size(), a.num("n", (long) toks.size()));
+    const int G = (int) a.num("gen", 0);
+    const int ctx = (int) a.num("max-ctx", 4096);
+    if (T + G > ctx) { fprintf(stderr, "tokens + gen exceed --max-ctx\n"); return 1; }
+    Engine e;
+    e.out_q8 = g_out_q8;
+    e.init(a.str("model", DEF_MODEL).c_str(), ctx);
+    if (a.has("force")) load_forced(e, a.str("force"), T + G);
+    Dumper dmp;
+    if (a.has("dump")) { dmp.dir = a.str("dump"); dmp.T = T + G; e.D = &dmp; }
+    const bool eager = a.has("eager") || e.D;
+    e.reset();
+    if (!eager) e.capture(0);
+    FILE* lf = a.has("logits") ? fopen(a.str("logits").c_str(), "wb") : nullptr;
+    std::vector<float> lg(VOCAB);
+    std::vector<int> preds;
+    auto t0 = std::chrono::steady_clock::now();
+    int next = 0;
+    for (int t = 0; t < T + G; ++t) {
+        const int tok = t < T ? toks[t] : next;
+        CK(cudaMemcpyAsync(e.s.tok, &tok, 4, cudaMemcpyHostToDevice, e.st));
+        dmp.t = t;
+        e.step(0);
+        CK(cudaMemcpyAsync(&next, e.s.pred, 4, cudaMemcpyDeviceToHost, e.st));
+        if (lf) CK(cudaMemcpyAsync(lg.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaStreamSynchronize(e.st));
+        if (lf) fwrite(lg.data(), 4, VOCAB, lf);
+        preds.push_back(next);
+    }
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (lf) fclose(lf);
+    printf("%d tokens in %.2f s (%s)\n", T + G, dt, eager ? "eager" : "graph");
+    printf("pred tail:");
+    for (int t = std::max(0, T + G - 12); t < T + G; ++t) printf(" %d", preds[t]);
+    printf("\n");
+    if (G) { printf("greedy continuation:"); for (int t = T - 1; t < T + G - 1; ++t) printf(" %d", preds[t]); printf("\n"); }
+    if (a.has("pred")) { FILE* o = fopen(a.str("pred").c_str(), "wb"); fwrite(preds.data(), 4, preds.size(), o); fclose(o); }
+    if (e.D) { dmp.write(); printf("dumps in %s\n", dmp.dir.c_str()); }
+    print_mem("run end");
+    return 0;
+}
+
+// decode timing: --depth D fills the state with D tokens first (graph, feed), then times --tg N graph launches
+static int cmd_bench(const Args& a) {
+    apply_flags(a);
+    const int N = (int) a.num("tg", 128);
+    const int depth = (int) a.num("depth", 0);
+    Engine e;
+    e.out_q8 = g_out_q8;
+    e.init(a.str("model", DEF_MODEL).c_str(), (int) a.num("max-ctx", std::max(4096, depth + N + 16)));
+    e.reset();
+    e.capture(1);
+    int tok = (int) a.num("tok", 198);
+    CK(cudaMemcpy(e.s.tok, &tok, 4, cudaMemcpyHostToDevice));
+    for (int i = 0; i < 4; ++i) CK(cudaGraphLaunch(e.graph, e.st));  // warm-up (positions 0..3)
+    CK(cudaStreamSynchronize(e.st));
+    e.reset();
+    CK(cudaMemcpy(e.s.tok, &tok, 4, cudaMemcpyHostToDevice));
+    for (int i = 0; i < depth; ++i) CK(cudaGraphLaunch(e.graph, e.st));
+    CK(cudaStreamSynchronize(e.st));
+    cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    CK(cudaEventRecord(e0, e.st));
+    for (int i = 0; i < N; ++i) CK(cudaGraphLaunch(e.graph, e.st));
+    CK(cudaEventRecord(e1, e.st));
+    CK(cudaEventSynchronize(e1));
+    float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
+    printf("tg%d @ depth %d: %.3f ms/token, %.2f tok/s\n", N, depth, ms / N, 1000.f * N / ms);
+    return 0;
+}
+
+static int cmd_deqcheck(const Args& a) {
+    Model m;
+    load_model(a.str("model", DEF_MODEL).c_str(), m, ALL_LAYERS, true);
+    FILE* o = fopen(a.str("out", "/dev/stdout").c_str(), "w");
+    std::vector<std::pair<std::string, uint64_t>> v;
+    for (auto& r : m.recs) v.push_back({r.name, deq_hash(r)});
+    std::sort(v.begin(), v.end());
+    for (auto& p : v) fprintf(o, "%s %016llx\n", p.first.c_str(), (unsigned long long) p.second);
+    fclose(o);
+    printf("arena %.3f GiB for %.3f GiB of file tensors (%zu tensors)\n", m.arena_bytes / 1073741824.0, m.file_tensor_bytes / 1073741824.0, m.recs.size());
+    return 0;
+}
+
+// bytes the decode kernels read per token, from the GGUF directory and the storage rules of the loader
+// (router F32 -> BF16; experts 8 of 256 plus the shared one; one embedding row; MTP block not read)
+static int cmd_bytes(const Args& a) {
+    gguf::File g(a.str("model", DEF_MODEL).c_str());
+    std::map<std::string, double> cls;
+    double tot = 0, tot_file_rule = 0;
+    for (auto& kv : g.tensors) {
+        const auto& t = kv.second;
+        const std::string& n = kv.first;
+        if (n.rfind("blk.40.", 0) == 0) continue;
+        long rows = 1; for (size_t d = 1; d < t.ne.size(); ++d) rows *= (long) t.ne[d];
+        double b = (double) t.bytes, bf = b;
+        auto has = [&](const char* s) { return n.find(s) != std::string::npos; };
+        if (has("ffn_gate_inp.weight")) b /= 2;  // router stored as BF16
+        std::string c;
+        if (has("_exps.")) { b = b * TOPK / NEXP; bf = bf * TOPK / NEXP; c = has("down") ? "experts down" : "experts gate+up"; }
+        else if (has("shexp")) c = "shared expert (+ gate vector)";
+        else if (n == "token_embd.weight") { b = bf = (double) t.bytes / rows; c = "embedding row"; }
+        else if (n == "output.weight") c = "head";
+        else if (has("_norm.weight") || n == "output_norm.weight") c = has("ssm_norm") ? "GDN small (alpha/beta/conv/dt/a/norm)" : "norms";
+        else if (has("ffn_gate_inp")) c = "router";
+        else if (has("attn_q.") || has("attn_k.") || has("attn_v.") || has("attn_output")) c = "attention projections";
+        else if (has("attn_qkv") || has("attn_gate") || has("ssm_out")) c = "GDN projections (qkv, z, out)";
+        else if (has("ssm_")) c = "GDN small (alpha/beta/conv/dt/a/norm)";
+        else c = "other: " + n;
+        cls[c] += b; tot += b; tot_file_rule += bf;
+    }
+    for (auto& kv : cls) printf("%-40s %9.1f MB\n", kv.first.c_str(), kv.second / 1e6);
+    printf("%-40s %9.1f MB   (with the router as F32 as in the file: %.1f MB)\n", "total", tot / 1e6, tot_file_rule / 1e6);
+    printf("state per token (GDN S read+write, conv ring): %.1f MB; KV per cached position: %d B\n",
+           (2.0 * GDN_S_BYTES * 30 + 4.0 * GDN_QKV * 4 * 30) / 1e6, 10 * ATT_KV * ATT_D * 2 * 2);
+    return 0;
+}
+
+}  // namespace orn
+
+#include "orn_serve.cuh"
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: orn {run|bench|gen|serve|tok|deqcheck|bytes} [options]  (see orn.cu); orn MODEL.gguf serve [--ctx N]\n");
+        return 1;
+    }
+    std::string c = argv[1];
+    if (argc >= 3 && std::string(argv[2]) == "serve" && c.size() > 5 && c.substr(c.size() - 5) == ".gguf") {
+        orn::Args a(argc, argv, 3);
+        return orn::cmd_serve(c, a);  // engine command line of the HTTP server: orn MODEL serve [args]
+    }
+    orn::Args a(argc, argv, 2);
+    if (c == "gen") return orn::cmd_gen(a);
+    if (c == "tok") return orn::cmd_tok(a);
+    if (c == "serve") return orn::cmd_serve(a.str("model", orn::DEF_MODEL), a);
+    if (c == "run") return orn::cmd_run(a);
+    if (c == "bench") return orn::cmd_bench(a);
+    if (c == "deqcheck") return orn::cmd_deqcheck(a);
+    if (c == "bytes") return orn::cmd_bytes(a);
+    fprintf(stderr, "unknown command %s\n", c.c_str());
+    return 1;
+}

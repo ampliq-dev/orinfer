@@ -1,0 +1,210 @@
+# GigaChat4 decode module — status
+
+Branch `g4-decode` (worktree `/data/orinfer-g4a`, off `main` 5c1d93d). Outputs: `/data/orinfer-g4a-out/`.
+Design: `/data/orinfer-gdesign/DESIGN-gigachat4.md` (legs G1, G2, G3). Spec: `/data/orinfer-gref/docs/gigachat4-spec.md`.
+Tags: **[M]** measured on this box, **[I]** inferred.
+
+## Files
+
+| File | What |
+|---|---|
+| `iface.h` | contract with the attention blocks (`gdn.cuh`, branch `g4-gdn`; `mla.cuh`, branch `g4-mla`) |
+| `g4_model.{h,cu}` | loader: GGUF -> one arena; dequantization hash check |
+| `g4_kernels.cuh` | embedding, GatedNorm finish kernels, concatenated projection, output projection + norm partials, router, experts, head, argmax |
+| `stub_attn.cuh` | attention stand-ins: inject the reference's block output (`lin_gated` / `mla_gated`) by position |
+| `g4.cu` | program `g4` (`run`, `bench`, `deqcheck`, `bytes`) |
+| `g4test.cu` | per-sub-block unit tests against the FP64 reference unit dumps (one layer loaded) |
+| `Makefile` | `make -f engine/gigachat4/Makefile [GDN=real] [MLA=real]` from the repo root -> `build/g4/` |
+| `../../tools/g4/` | `deq_hash.py` (gguf-py side of the dequantization check), `cmp_dump.py` (dump comparison) |
+
+## State
+
+- G1 loader: done. Every GGUF tensor is placed (the full load fails on any unplaced tensor). Quantized blocks are moved
+  into mv.cuh planes. F32 GatedNorm gates and the router are stored as BF16; all 629 F32 tensors except `ssm_a` are
+  exactly bf16 [M]. Norm weights, conv taps, dt_bias, ssm_a and ssm_norm stay F32.
+  Concatenated projections share one allocation per format run:
+  - GDN: qkv | z | beta | alpha. That is 1 segment where qkv is Q4_K, 2 where it is Q6_K.
+  - MLA: q_a | kv_a | gate | idx_k | idx_w (one segment), and q_b | idx_q_b (`qb_cat`).
+- G2 pipeline outside attention: implemented. The unit tests below pass. The full-model runs are pending.
+- Attention: GDN merged from `g4-gdn` (ba63b49) and built as `build/g4/g4_gdn`. MLA is stubbed until `g4-mla` lands.
+
+### Unit tests (g4test, FP64 unit dumps `/data/orinfer-gref-out/unit/s1`, 24 tokens) [M]
+
+Each stage is fed with the reference's own input. The numbers below are rel. RMS over the 24 tokens, for layers 0 (dense), 1, 3 (MLA) and 4.
+
+| Stage | rel. RMS |
+|---|---|
+| embedding (Q4_K row) | 0 (bit-exact) |
+| GatedNorm, pre (attn_norm, ffn_norm), post (+ residual) | 5e-8 – 1.8e-7 (f32) |
+| concatenated projection (q8_1 activation) | 0.6e-3 – 4.7e-3 per piece |
+| output projection ssm_out / attn_output | 6.0e-3 – 8.4e-3 |
+| router logits / weights | 4.5e-8 / 9e-8; own top-8 = reference 24/24 on each tested layer |
+| routed + shared experts (q8_1 activations twice) | 7.4e-3 – 9.0e-3 |
+| dense FFN layer 0 (8192-wide q8_1 down input) | 1.29e-2 |
+| output norm / head logits | 7.9e-8 / 1.2e-3; top-1 24/24; KLD 5.5e-5 |
+
+### Whole model, both attention blocks real (`g4_full`, merged g4-gdn 660101c + g4-mla 87bcd73) [M]
+
+Job: `tools/g4/job_full.sh`. Analysis: `tools/g4/analyze_full.sh`, output in `/data/orinfer-g4a-out/full/analyze.txt`.
+DESIGN §8 bars are given in brackets.
+
+| Check | Result | Bar |
+|---|---|---|
+| Dequantization, all 1036 tensors vs gguf-py | 0 hash differences | bit-identical: **met** |
+| Per-layer, routing + selection forced, vs FP64 (S1, rope f64) | worst 1.97e-2 (attn_out L29); l_out ≤ 1.62e-2 | ≤ 2.5e-2: **met** |
+| Per-layer, forced, vs FP64, 140 tokens | worst 2.23e-2 (attn_out L15); l_out ≤ 1.75e-2 | ≤ 2.5e-2: **met** |
+| Per-layer, routing forced from llama.cpp, vs llama.cpp (S1, rope ggml32) | worst 2.44e-2 (attn_out L31); l_out ≤ 2.09e-2 | ≤ 2.5e-2: **met (narrowly)** |
+| Logits S1 vs llama.cpp, forced | KLD 8.1e-4, top-1 24/24 | ≤ 1e-3, top-1 equal: **met** |
+| Logits S1 vs FP64, forced | KLD 1.48e-3 (max 2.1e-2), top-1 24/24 | ≤ 1e-3 (if read against FP64): **miss**; GDN-real + MLA-stub gave 5.0e-4, so the extra comes with the MLA block's q8_1 / f16 stages |
+| Logits S2 (1,100 tokens) vs llama.cpp, free | KLD 2.82e-2 (max 11.8), top-1 96.55 %, NLL −0.12 % | KLD ≤ 3e-3 or 2 × llama.cpp's own noise; top-1 ≥ 98.5 %; NLL ±0.5 % |
+| — llama.cpp against itself (S2 vs S5 rows, batch shape; `check.txt`) | KLD 3.29e-2 (max 11.3), top-1 97.0 % | the noise floor: KLD bar → 6.6e-2, so KLD **met**; top-1 **miss**, but llama.cpp misses it against itself too |
+| Logits S2 vs llama.cpp, routing forced | KLD 3.50e-3 (max 1.9), top-1 98.91 %, NLL −0.28 % | **met** with the noise-adjusted KLD bar; top-1 and NLL met |
+| Logits S2, default rope hf32, free | KLD 2.62e-2, top-1 97.64 %, NLL −0.32 % | (informative) |
+| Router, free, vs FP64 (S1) | 88.8 % overall, 91.7 % at layers 1–5; all 10 mismatches at 1–5 have gap < 8.8e-4 | ≥ 90 % at L1–5 with near-ties: **met** |
+| Greedy S3 (16 tokens after S2) vs llama.cpp | 9 of 16 identical; at step 10 llama.cpp's top-2 gap is 0.103 (277 vs 3292) | 8/8, or first difference at a gap < 0.05: **miss** (first 8 are equal; the divergence is at a gap of 0.10). llama.cpp's own S3 vs S4 decode rows reach 15/16 |
+| Determinism: two graph runs; eager vs graph | bit-identical, bit-identical | **met** |
+
+**Against FP64 on 512 tokens of s2** (`/data/orinfer-gref-out/s2_512`, rope f64, q8_1 output projections). This
+reference has no batch-shape noise of its own. Bars are DESIGN §8 "Logits": KLD ≤ 3e-3, top-1 ≥ 98.5 %, NLL ±0.5 %.
+
+| Run | KLD mean (max) | top-1 | NLL vs FP64 | Verdict |
+|---|---|---|---|---|
+| engine, routing + selection forced to FP64's | 4.33e-4 (1.2e-2) | 98.83 % | +0.13 % | **met**; per-layer l_out worst 2.35e-2 (≤ 2.5e-2, met) |
+| engine, free | 1.67e-2 (4.1) | 97.85 % | +2.29 % | **miss** (all three) |
+| llama.cpp, free (its s2 rows 0..511) | 1.23e-2 (2.4) | 97.85 % | +1.91 % | llama.cpp misses the same bars against FP64 |
+
+Free-running disagreement comes from expert-choice flips that build up along the sequence. The reference author
+saw the same for llama.cpp vs FP64; with routing forced the engine is at 4e-4.
+
+**Where the error comes from.** The FP64 reference uses exactly the engine's dequantized weights. The engine's
+error is therefore almost entirely the q8_1 rounding of matvec inputs, plus the f16 MLA caches. The largest single
+term is the q8_1 rounding of the attention output before `attn_output`. The unit test fed the exact FP64
+`mla_gated`:
+- attn_out rel. RMS 1.4–1.6e-2 at layers 11 and 15 (q8_1);
+- 6e-3 at layer 3;
+- 9.8e-3 for the GDN `ssm_out` (layer 14);
+- with an f32 activation, 3–8e-7 on all of these.
+
+So the stage is the output projection of this module, not the MLA block's internal q-latent rounding. The block
+already writes `out_f32`; `k_mv_part_q4kf` uses it.
+
+With f32-activation output projections (all 32 layers):
+
+| Run | q8_1 output projection | f32 output projection |
+|---|---|---|
+| S1 forced vs FP64: KLD | 1.48e-3 (miss of ≤ 1e-3) | **3.47e-4 (met)**, top-1 24/24, NLL −0.10 % |
+| S1 forced vs llama.cpp: KLD | 8.1e-4 | 7.1e-4 |
+| 512 forced vs FP64: KLD / top-1 / NLL | 4.33e-4 / 98.83 % / +0.13 % | 3.97e-4 / 99.22 % / +0.04 % |
+| 512 free vs FP64: KLD / top-1 / NLL | 1.67e-2 / 97.85 % / +2.29 % | 1.43e-2 / 98.44 % / +2.19 % (still misses) |
+| S2 free vs llama.cpp: KLD / top-1 / NLL | 2.82e-2 / 96.55 % / −0.12 % | 2.75e-2 / 96.91 % / −0.15 % |
+| decode speed | 62.8 tok/s | 57.1 tok/s (first kernel), 56.0 tok/s (second); about 1.6–1.9 ms per token |
+
+The default stays q8_1 (62.8 tok/s), with `--out-f32` to switch. The f32 kernel (`k_mv_part_q4kf`) stages the
+whole 16 KB input in shared memory in each of its 320 blocks; that staging, not the weight stream, costs the time.
+A version that reads x through L1 with more rows per block should bring it near the q8_1 speed. Open decision
+(coordinator): f32 output projections by default once they are fast; they are needed to meet the S1-vs-FP64 KLD bar.
+
+HTTP end to end [M] (`tools/g4/http_test.sh`):
+- The server came up with `g4_full` at ctx 32768. Engine VmRSS was 23.0 GB, VmHWM 23.2 GB; the load took 14 s.
+- en and ru chat completions were correct. Reasoning is on by default in the profile.
+- Streaming worked with timings: prompt 69 tok/s, decode 60 tok/s. Multi-turn and `/status.json` worked.
+
+Speed, both blocks real: **62.8 tok/s** (15.92 ms/token, tg128, 3 runs ±0.02 %). Exclusive hold, jetson_clocks,
+387 kernels per token in one graph. llama.cpp on this box: 31.7 tok/s.
+
+`g4_full gen` gives sane answers in English and Russian (sky-is-blue prompts) and a sampled haiku, stopping at
+128001. Prompt through the decode path: 68 tok/s.
+
+### Whole stack with both attention blocks stubbed (FP64 block outputs injected), vs the FP64 reference [M]
+
+`tools/g4/job_stub_s1.sh`, outputs in `/data/orinfer-g4a-out/runs/`. In this mode the remaining error comes only
+from the pipeline outside attention.
+
+| Set | Mode | worst per-layer rel. RMS (any boundary) | logits KLD (mean / max) | top-1 |
+|---|---|---|---|---|
+| S1 unit (24 tok) | routing forced | 1.95e-2 (ffn_norm, layer 1); l_out <= 1.61e-2 | 7.7e-4 / 1.2e-2 | 24/24 |
+| S1 unit | free | l_out 4.4e-2 (layer 30) | 1.40e-3 / 1.1e-2 | 24/24 |
+| FP64 s1 (140 tok) | routing forced | ffn_out 2.24e-2 (layer 16); l_out <= 1.72e-2 | 2.5e-4 / 4.6e-3 | 99.29 % |
+| FP64 s1 (140 tok) | free | l_out 5.6e-2 (layer 30) | 1.56e-3 / 5.0e-2 | 96.43 % |
+
+Router, free-running, against FP64:
+- S1: top-8 sets equal 90.6 % overall, 92.5 % at layers 1–5; all 9 mismatches at layers 1–5 have the 8th/9th gap
+  below 2e-3 (largest 1.96e-3).
+- 140 tokens: 89.7 % overall, 92.1 % at layers 1–5; 44 of 55 mismatches at layers 1–5 have a gap below 2e-3, the
+  largest is 7.5e-3. These are cascades through earlier flips, with the injected attention taken from the FP64
+  trajectory.
+
+Determinism: two graph runs gave bit-identical logits. Eager and graph runs gave bit-identical logits.
+
+Bug found by the GatedNorm test: the BF16 relayout worked in 32-value groups per row, so the `gate_down` tensors
+(K = 16) were left empty. Relayout and hash now run over the flat values.
+
+## How to run (from `/data/orinfer-g4a`)
+
+Build: `GPU_RUN_GB=3 /data/locks/gpu-run build make -f engine/gigachat4/Makefile -j3 all gdn full`.
+
+| Binary | Attention |
+|---|---|
+| `build/g4/g4` | both blocks stubbed |
+| `build/g4/g4_gdn` | real GDN, MLA stubbed |
+| `build/g4/g4_full` | both blocks real: **the one to use** |
+
+Commands (the full model needs a slot: `GPU_RUN_GB=26 /data/locks/gpu-run model ...`):
+- `g4_full gen -p "text" [--think] [--system S] [--raw] [-n N] [--temp T --top-k K --top-p P --min-p M --seed S] [--ctx C] [--rope hf32|f64|ggml32]`
+  runs the chat template and streams the answer.
+- `g4_full MODEL.gguf serve --ctx 32768` is the JSON-lines engine for the HTTP server. The ops are generate /
+  tokenize / detokenize / status / reset / cancel / quit. `stop_ids` and EOG 2 end a turn. Prompt reuse is exact
+  extension of the live state only.
+- HTTP server: `python3 /data/orinfer-gserve/serve/server.py --config /data/orinfer-g4a-out/serve/g4serve.json`
+  (port 8091).
+- `g4_full run --tokens f.i32 [--n N] [--gen K] [--dump DIR] [--force DIR] [--ref DIR] [--logits F] [--pred F] [--eager] [--max-ctx C] [--rope ...]`
+  is the verification driver.
+- `g4_full bench --tg N` times decode (`tools/g4/bench.sh` under `gpu-run bench`). `tools/g4/prof_dec.sh` gives the
+  nsys budget.
+- `g4 deqcheck --out F` (with `tools/g4/deq_hash.py` on the gguf-py side), `g4 bytes`, and `g4 tok --text T [--chat]`
+  need no weights.
+- Unit tests, one layer, no model slot: `GPU_RUN_GB=3 gpu-run build build/g4/g4test layer --il N --ref /data/orinfer-gref-out/unit/s1`.
+
+The prompt is fed token by token through a decode graph without the head. A chunked prefill does not exist yet
+(leg G4), so long prompts are slow.
+
+## Notes for later legs
+
+- Prefill (G4): the GDN author measured the T-row scan at 3.66 µs per row per layer. That is about 180 ms of GDN per
+  2,048-token chunk; DESIGN §4.3 assumed about 15 ms. The author's estimate with the per-row inputs built in parallel
+  first is 1.5–2 µs per row. Until then, prefill estimates in the design are optimistic by roughly 100–160 ms per
+  2,048-token chunk.
+- Verify (G5): `mla_enqueue_rows` takes R ≤ 8 rows laid out contiguously (proj [R][6400], out_q8 [R][4608], sel
+  [R][2048]). `gdn_enqueue_spec` / `gdn_commit` use eager replay with a per-layer stash `GdnState::spec`
+  (`gdn_spec_bytes(8)` = 660 KB). The pipeline's projection and scratch buffers must become [R][...] for verify.
+- RoPE convention (from the reference author): the engine default follows the publisher (frequencies and angles in
+  f32, cos/sin rounded to bf16, the reference's `--rope hf32`). `iface.h` carries FP64 frequencies and the MLA block
+  derives its values from them. No RoPE runs in this module's kernels.
+
+## Fit with `core::IModel` (branch `core`, a11f4e3)
+
+Not ported yet. The engine object already has the pieces:
+- load: `Engine::init`
+- `reset`
+- `pos` (`Session::fed.size()`)
+- prefill: token by token today; `prefill_chunk` = 1 until G4
+- logits on the device: `Scr::logits`, 128,256 floats, stride = vocab
+- step: graph launch
+
+Points that need care for a recurrent model:
+1. `ModelInfo::positional_rewind` must be false. A state at P < pos() exists only in a checkpoint: GDN S + conv
+   ring = 2.1 MB per layer, 50.3 MB for 24 layers, plus the logits for PROMPT checkpoints. DECODE checkpoints are the
+   same size; there is no smaller variant as Inkling has (conv only).
+2. `generate()` with EMIT_STOP_UNFED: the recurrent state must not have been advanced by the unfed token. The
+   decode loop samples first and feeds only accepted tokens, so this holds by construction.
+3. Speculative verify needs the GDN stash and commit (`gdn_enqueue_spec` / `gdn_commit`); a rejected tail cannot
+   be dropped positionally.
+4. `prefill()` with image rows (`emb`): none for this model (`emb_dim = 0`).
+
+## Shared-header pieces copied into this module
+
+- `k_relayout` and `Loader` (staging reader) from `engine/model.cu` (anonymous namespace there), reduced to the
+  identity row map and the formats Q4_K, Q5_0, Q6_K, BF16<-F32. Marked in `g4_model.cu`.
+- Glue helpers in the style of `engine/kernels.cuh` (warp reductions, q8_1 store, router top-k, argmax), rewritten
+  for E = 2560 (the originals are hard-wired to Inkling's 2304 / GT = 768).
+- Reused unchanged by include: `engine/gguf.h`, `engine/mv.cuh`, `engine/model.h` (WQ, formats, plane_bytes, CK).

@@ -1,0 +1,20 @@
+=== en_code
+Write a Python module that reads a CSV file of sales records (date, region, product, units, price), computes total revenue per region and per month, and prints a sorted report. Use type hints, dataclasses and docstrings.
+=== en_story
+Write a short story of about 300 words about a lighthouse keeper who finds a message in a bottle that seems to be addressed to him.
+=== ru_essay
+Напиши эссе примерно на 300 слов о роли железных дорог в истории России: строительство Транссиба, влияние на экономику и на жизнь людей.
+=== ru_explain
+Объясни простыми словами, как работает протокол TCP: установление соединения, подтверждения, повторная передача и управление перегрузкой.
+=== en_json
+Return a JSON array of 8 fictional employees. Each object has the fields "id" (integer), "name", "department", "salary" (integer), "start_date" (YYYY-MM-DD) and "skills" (array of strings). Output only the JSON, no explanation.
+=== ru_code
+Напиши на C++17 класс потокобезопасной очереди с ограниченной ёмкостью (методы push, pop, try_pop, close) на std::mutex и std::condition_variable. Комментарии в коде пиши по-русски.
+=== en_quote
+Here is a paragraph:
+
+"The committee met on Tuesday to review the budget for the new library. After a long discussion, the members agreed to allocate funds for the children's section, the reading room and the digital archive. The final vote was postponed until the next meeting because two members were absent."
+
+Repeat the paragraph exactly, word for word, but replace every occurrence of the word "members" with "delegates". Then list the three things the funds were allocated for.
+=== en_reason think
+A train leaves the station at 14:35 and arrives at its destination at 17:10. On the way it stops at four stations for 6 minutes each. What is the average speed while moving if the distance is 186 km? Show your reasoning briefly.

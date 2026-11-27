@@ -1,0 +1,64 @@
+=== c1
+Расскажи подробно об истории Санкт-Петербурга от основания до XX века.
+=== c2
+Напиши рассказ о мальчике, который нашёл в лесу старый компас.
+=== c3
+Объясни, как устроена фотосинтетическая цепь у растений, простым языком.
+=== c4
+Сравни преимущества и недостатки удалённой работы для сотрудников и компаний.
+=== c5
+Опиши рецепт борща и расскажи о его истории.
+=== c6
+Напиши письмо другу о поездке на Байкал зимой.
+=== c7
+Какие существуют способы борьбы со стрессом? Дай практические советы.
+=== c8
+Объясни принцип работы двигателя внутреннего сгорания.
+=== c9
+Напиши краткий обзор романа «Война и мир».
+=== c10
+Расскажи о Солнечной системе: планеты, их особенности и интересные факты.
+=== c11
+Как подготовиться к собеседованию на должность программиста? Подробные советы.
+=== c12
+Напиши инструкцию по уходу за комнатными растениями.
+=== c13
+Объясни, что такое инфляция и как она влияет на сбережения.
+=== c14
+Составь план путешествия по Золотому кольцу России на неделю.
+=== c15
+Напиши сказку о хитрой лисе и мудрой сове.
+=== c16
+Объясни основы машинного обучения для школьника.
+=== c17
+Explain how vaccines train the immune system, in plain language.
+=== c18
+Write a travel guide for three days in Lisbon.
+=== c19
+Describe the causes and consequences of the French Revolution.
+=== c20
+Write a cover letter for a junior data analyst position.
+=== c21
+Explain the difference between weather and climate with examples.
+=== c22
+Write a detective story set in a small mountain village.
+=== c23
+Summarize the main ideas of stoic philosophy and how to apply them today.
+=== c24
+Give a beginner's guide to personal budgeting.
+=== c25
+Explain how a database index works and when to use one.
+=== c26
+Write product descriptions for five kitchen gadgets.
+=== c27
+Describe the life cycle of a star.
+=== c28
+Write a speech for a high school graduation ceremony.
+=== c29
+Write a Rust program that implements a simple key-value store with a command-line interface.
+=== c30
+Write a JavaScript function that debounces another function, with tests using Jest.
+=== c31
+Напиши на Python скрипт, который скачивает список файлов по URL с повторными попытками и логированием. Комментарии на русском.
+=== c32
+Write a SQL schema for a library system and five example queries with explanations.

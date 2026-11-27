@@ -1,0 +1,33 @@
+# corpus for the draft-head vocabulary ranking (orn runs; disjoint from spec_prompts.txt)
+-p "Расскажи подробно об истории Санкт-Петербурга от основания до XX века." -n 600
+-p "Напиши рассказ о мальчике, который нашёл в лесу старый компас." -n 600
+-p "Объясни, как устроена фотосинтетическая цепь у растений, простым языком." -n 600
+-p "Сравни преимущества и недостатки удалённой работы для сотрудников и компаний." -n 600
+-p "Опиши рецепт борща и расскажи о его истории." -n 600
+-p "Напиши письмо другу о поездке на Байкал зимой." -n 600
+-p "Какие существуют способы борьбы со стрессом? Дай практические советы." -n 600
+-p "Объясни принцип работы двигателя внутреннего сгорания." -n 600
+-p "Напиши краткий обзор романа «Война и мир»." -n 600
+-p "Расскажи о Солнечной системе: планеты, их особенности и интересные факты." -n 600
+-p "Как подготовиться к собеседованию на должность программиста? Подробные советы." -n 600
+-p "Напиши инструкцию по уходу за комнатными растениями." -n 600
+-p "Объясни, что такое инфляция и как она влияет на сбережения." -n 600
+-p "Составь план путешествия по Золотому кольцу России на неделю." -n 600
+-p "Напиши сказку о хитрой лисе и мудрой сове." -n 600
+-p "Объясни основы машинного обучения для школьника." -n 600
+-p "Explain how vaccines train the immune system, in plain language." -n 600
+-p "Write a travel guide for three days in Lisbon." -n 600
+-p "Describe the causes and consequences of the French Revolution." -n 600
+-p "Write a cover letter for a junior data analyst position." -n 600
+-p "Explain the difference between weather and climate with examples." -n 600
+-p "Write a detective story set in a small mountain village." -n 600
+-p "Summarize the main ideas of stoic philosophy and how to apply them today." -n 600
+-p "Give a beginner's guide to personal budgeting." -n 600
+-p "Explain how a database index works and when to use one." -n 600
+-p "Write product descriptions for five kitchen gadgets." -n 600
+-p "Describe the life cycle of a star." -n 600
+-p "Write a speech for a high school graduation ceremony." -n 600
+-p "Write a Rust program that implements a simple key-value store with a command-line interface." -n 600
+-p "Write a JavaScript function that debounces another function, with tests using Jest." -n 600
+-p "Напиши на Python скрипт, который скачивает список файлов по URL с повторными попытками и логированием. Комментарии на русском." -n 600
+-p "Write a SQL schema for a library system and five example queries with explanations." -n 600

@@ -96,7 +96,8 @@ struct LayerCtx {
     bool out_q8;
     cudaStream_t st;
 };
-inline void enqueue_layer(const LayerCtx& c, const float*& parts, int& nparts, const std::function<void(const char*, const float*, int)>& probe) {
+inline void enqueue_layer(const LayerCtx& c, const float*& parts, int& nparts, const std::function<void(const char*, const float*, int)>& probe,
+                          const std::function<void()>& after_router = nullptr) {
     const Layer& L = *c.L; Scr& s = *c.s; cudaStream_t st = c.st;
     auto P = [&](const char* n, const float* d, int len) { if (probe) probe(n, d, len); };
     const bool pf32 = L.proj[0].w.fmt == F_BF16 || L.proj[0].w.fmt == F_F8;
@@ -142,6 +143,7 @@ inline void enqueue_layer(const LayerCtx& c, const float*& parts, int& nparts, c
     P("ffn_norm", s.xnf, E);
     k_router<<<RT_BLOCKS, RT_NW * 32, 0, st>>>(s, L.router, L.sh_gate_inp, c.il);
     CK(cudaGetLastError());
+    if (after_router) after_router();
     if (L.gate.fmt == F_F8 || L.gate.fmt == F_BF16) {
         if (L.gate.fmt == F_F8) {
             k_ffn_gu_f8<NW_GU><<<dim3(FF / 16, NSLOT), NW_GU * 32, 0, st>>>(L.gate, L.up, L.sh_gate, L.sh_up, s.xnf, s.ids, s.actDf);
@@ -182,6 +184,162 @@ inline void enqueue_layer(const LayerCtx& c, const float*& parts, int& nparts, c
     P("l_out", s.x, E);
 }
 
+
+// ------------------------------------------------------------------------------------------ draft head
+// The trunk head is 87 % of a draft entry's bytes. A draft head only changes which tokens are proposed (verification
+// uses the trunk's own head), so any approximation is lossless: rows = a vocabulary subset (ids ranked by token
+// frequency, the first N) in a requantized format built on the GPU at load:
+//   q6k  rows gathered from the Q6_K head unchanged (4-bit file only)
+//   q8   Q8_0 (32 values, d = amax / 127), from the dequantized head rows (Q6_K or BF16)
+//   q5   Q5_0 (ggml quantize_row_q5_0_ref), same source
+// Logits of the subset -> argmax mapped back to the vocabulary id; for sampled drafts the subset logits are scattered
+// into a full-vocabulary row with -inf elsewhere (q = 0 outside the subset; the lossless rule needs nothing else).
+enum { DH_FULL = 0, DH_Q6K = 1, DH_Q8 = 2, DH_Q5 = 3 };
+__device__ __forceinline__ void head_row32(const WQ& h, long row, int kc, float (&w)[32]) {
+    if (h.fmt == F_BF16) {
+        const uint16_t* p = (const uint16_t*) h.p[0] + row * E + kc * 32;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) w[j] = bf2f(p[j]);
+    } else {
+        const auto f = mv::FQ6K<E>::mk(h.p[0], h.p[1], h.p[2], h.p[3]);
+        typename mv::FQ6K<E>::R r;
+        f.template load<false>(row, kc, r);
+        mv::FQ6K<E>::deq32(r, kc, w);
+    }
+}
+// grid N, block E / 32 (one chunk per thread)
+__global__ void k_dh_build(WQ h, const int* ids, int fmt, void* p0, void* p1, void* p2) {
+    const int j = blockIdx.x, kc = threadIdx.x;
+    const long row = ids[j];
+    if (fmt == DH_Q6K) {   // plane copy: ql 16 B, qh 8 B, sc 2 B per chunk, d per 256
+        const uint8_t* ql = (const uint8_t*) h.p[0]; const uint8_t* qh = (const uint8_t*) h.p[1];
+        const uint8_t* sc = (const uint8_t*) h.p[2]; const half* d = (const half*) h.p[3];
+        for (int b = 0; b < 16; ++b) ((uint8_t*) p0)[(size_t) j * (E / 2) + kc * 16 + b] = ql[row * (E / 2) + kc * 16 + b];
+        for (int b = 0; b < 8; ++b) ((uint8_t*) p1)[(size_t) j * (E / 4) + kc * 8 + b] = qh[row * (E / 4) + kc * 8 + b];
+        for (int b = 0; b < 2; ++b) ((uint8_t*) p2)[(size_t) j * (E / 16) + kc * 2 + b] = sc[row * (E / 16) + kc * 2 + b];
+        (void) d;   // the d plane: k_dh_build_q6d
+        return;
+    }
+    float w[32];
+    head_row32(h, row, kc, w);
+    float amax = 0.f, vmax = 0.f;
+    for (int i = 0; i < 32; ++i) if (fabsf(w[i]) > amax) { amax = fabsf(w[i]); vmax = w[i]; }
+    if (fmt == DH_Q8) {
+        const float dd = amax / 127.f, id = dd ? 1.f / dd : 0.f;
+        int8_t* q = (int8_t*) p0 + (size_t) j * E + kc * 32;
+        for (int i = 0; i < 32; ++i) q[i] = (int8_t) roundf(w[i] * id);
+        ((half*) p1)[(size_t) j * (E / 32) + kc] = __float2half_rn(dd);
+    } else {   // Q5_0
+        const float dd = vmax / -16.f, id = dd ? 1.f / dd : 0.f;
+        uint32_t qhb = 0;
+        uint8_t* qs = (uint8_t*) p0 + ((size_t) j * (E / 32) + kc) * 16;
+        for (int i = 0; i < 16; ++i) {
+            const int x0 = min(31, (int) (w[i] * id + 16.5f)), x1 = min(31, (int) (w[i + 16] * id + 16.5f));
+            qs[i] = (uint8_t) ((x0 & 0xF) | ((x1 & 0xF) << 4));
+            qhb |= ((uint32_t) ((x0 & 0x10) >> 4)) << i;
+            qhb |= ((uint32_t) ((x1 & 0x10) >> 4)) << (i + 16);
+        }
+        ((uint32_t*) p1)[(size_t) j * (E / 32) + kc] = qhb;
+        ((half*) p2)[(size_t) j * (E / 32) + kc] = __float2half_rn(dd);
+    }
+}
+__global__ void k_dh_build_q6d(WQ h, const int* ids, int N, half* dst) {   // Q6_K d plane (one half per 256 values)
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N * (E / 256)) dst[i] = ((const half*) h.p[3])[(long) ids[i / (E / 256)] * (E / 256) + i % (E / 256)];
+}
+template <class F>
+__global__ void __launch_bounds__(HEAD_NW * 32) k_dh_head(F f, const int8_t* a, float* __restrict__ y, int N) {
+    constexpr int RPW = mv::rpw_for(F::CPR);
+    const int row0 = (blockIdx.x * HEAD_NW + (threadIdx.x >> 5)) * RPW;
+    if (row0 >= N) return;
+    float out[RPW];
+    mv::warp_rows<F, E, RPW>(f, row0, mv::Act<E>{a}, out);
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int i = 0; i < RPW; ++i) if (lane == i && row0 + i < N) y[row0 + i] = out[i];
+}
+// argmax over the N subset logits (ties: lower vocabulary id), mapped to the id; pred, tok (feed), pos / rpos += 1
+__global__ void __launch_bounds__(1024) k_dh_argmax(const float* __restrict__ y, const int* __restrict__ ids, int N, Scr s, int feed) {
+    const int t = threadIdx.x;
+    float v = -INFINITY; int id = 1 << 30;
+    for (int j = t; j < N; j += 1024) { const float x = y[j]; const int k = ids[j]; if (x > v || (x == v && k < id)) { v = x; id = k; } }
+    __shared__ float sv[32]; __shared__ int si[32];
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, v, o); const int oi = __shfl_xor_sync(0xffffffffu, id, o);
+        if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+    }
+    if ((t & 31) == 0) { sv[t >> 5] = v; si[t >> 5] = id; }
+    __syncthreads();
+    if (t == 0) {
+        for (int w = 1; w < 32; ++w) if (sv[w] > v || (sv[w] == v && si[w] < id)) { v = sv[w]; id = si[w]; }
+        *s.pred = id;
+        if (feed) *s.tok = id;
+        *s.pos += 1; *s.rpos += 1;
+    }
+}
+__global__ void k_dh_scatter(const float* __restrict__ y, const int* __restrict__ ids, int N, float* full) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < VOCAB) full[i] = -INFINITY;
+}
+__global__ void k_dh_scatter2(const float* __restrict__ y, const int* __restrict__ ids, int N, float* full) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < N) full[ids[j]] = y[j];
+}
+
+struct DraftHead {
+    int fmt = DH_FULL, N = 0;
+    int* ids = nullptr;          // [N] vocabulary ids of the rows
+    void* p[4] = {nullptr, nullptr, nullptr, nullptr};
+    float* y = nullptr;          // [N] subset logits
+    size_t bytes = 0;            // device memory of the weights
+    bool scatter = false;        // also write the full-vocabulary row (-inf outside the subset) to s.logits
+    // rank: vocabulary ids in rank order (most frequent first); the first N are kept (sorted by id for locality)
+    void build(const WQ& head, int f, int n, const std::vector<int>& rank, cudaStream_t st) {
+        fmt = f; N = std::min(n, VOCAB);
+        if (fmt == DH_FULL) return;
+        if (fmt == DH_Q6K && head.fmt != F_Q6_K) { fprintf(stderr, "draft head q6k needs a Q6_K head\n"); exit(1); }
+        std::vector<int> v;
+        std::vector<char> seen(VOCAB, 0);
+        for (int x : rank) if (x >= 0 && x < VOCAB && !seen[x] && (int) v.size() < N) { v.push_back(x); seen[x] = 1; }
+        for (int x = 0; x < VOCAB && (int) v.size() < N; ++x) if (!seen[x]) { v.push_back(x); seen[x] = 1; }
+        std::sort(v.begin(), v.end());
+        ids = zalloc<int>(N); CK(cudaMemcpy(ids, v.data(), (size_t) N * 4, cudaMemcpyHostToDevice));
+        size_t b[4];
+        ink::plane_bytes(fmt == DH_Q6K ? F_Q6_K : fmt == DH_Q8 ? F_Q8_0 : F_Q5_0, N, E, b);
+        bytes = 0;
+        for (int i = 0; i < 4; ++i) if (b[i]) { p[i] = zalloc<uint8_t>(b[i]); bytes += b[i]; }
+        y = zalloc<float>(N);
+        k_dh_build<<<N, E / 32, 0, st>>>(head, ids, fmt, p[0], p[1], p[2]);
+        if (fmt == DH_Q6K) k_dh_build_q6d<<<(N * (E / 256) + 255) / 256, 256, 0, st>>>(head, ids, N, (half*) p[3]);
+        CK(cudaGetLastError());
+        CK(cudaStreamSynchronize(st));
+        fprintf(stderr, "draft head: %s, %d rows, %.1f MB\n", fmt == DH_Q6K ? "Q6_K rows" : fmt == DH_Q8 ? "Q8_0" : "Q5_0", N, bytes / 1e6);
+    }
+    // s.actE = q8_1 of M: subset logits -> pred / tok / pos as k_argmax does
+    void enqueue(Scr& s, int feed, cudaStream_t st) {
+        const int rpb = HEAD_NW;   // rows per block (RPW 1 for K = 2048 in all three formats)
+        const int nb = (N + rpb - 1) / rpb;
+        if (fmt == DH_Q6K) k_dh_head<<<nb, HEAD_NW * 32, 0, st>>>(mv::FQ6K<E>::mk(p[0], p[1], p[2], p[3]), s.actE, y, N);
+        else if (fmt == DH_Q8) k_dh_head<<<nb, HEAD_NW * 32, 0, st>>>(mv::FQ8<E>::mk(p[0], p[1], 0, 0), s.actE, y, N);
+        else k_dh_head<<<nb, HEAD_NW * 32, 0, st>>>(mv::FQ50<E>::mk(p[0], p[1], p[2], 0), s.actE, y, N);
+        CK(cudaGetLastError());
+        if (scatter) {
+            k_dh_scatter<<<(VOCAB + 255) / 256, 256, 0, st>>>(y, ids, N, s.logits);
+            k_dh_scatter2<<<(N + 255) / 256, 256, 0, st>>>(y, ids, N, s.logits);
+        }
+        k_dh_argmax<<<1, 1024, 0, st>>>(y, ids, N, s, feed);
+        CK(cudaGetLastError());
+    }
+};
+static std::vector<int> read_i32(const std::string& p) { auto v = read_file(p); std::vector<int> r(v.size() / 4); memcpy(r.data(), v.data(), v.size()); return r; }
+// --dh q6k|q8|q5|full --dh-n N --dh-rank FILE (ids in rank order; default: id order)
+inline void dh_from_args(DraftHead& dh, const Model& m, const Args& a, cudaStream_t st) {
+    const std::string f = a.str("dh", "full");
+    const int fmt = f == "q6k" ? DH_Q6K : f == "q8" ? DH_Q8 : f == "q5" ? DH_Q5 : DH_FULL;
+    std::vector<int> rank;
+    if (a.has("dh-rank")) rank = read_i32(a.str("dh-rank"));
+    dh.build(m.head, fmt, (int) a.num("dh-n", VOCAB), rank, st);
+}
 // ------------------------------------------------------------------------------------------ the MTP drafter
 template <class T> static T* zalloc(size_t n) { T* p; CK(cudaMalloc(&p, n * sizeof(T))); CK(cudaMemset(p, 0, n * sizeof(T))); return p; }
 
@@ -213,6 +371,7 @@ struct Mtp {
     std::function<void(const char*, const float*, int)> probe;   // eager checks only
     cudaGraphExec_t g_ext = nullptr, g_chain = nullptr;
     const float* h_ext = nullptr;    // h_in of g_ext (the trunk's output-normed state)
+    DraftHead* dh = nullptr;         // cheap draft head (nullptr / DH_FULL: the trunk head)
 
     void init(const Model& mm, int ctx, cudaStream_t stream) {
         m = &mm; st = stream; max_ctx = ctx;
@@ -253,6 +412,7 @@ struct Mtp {
         CK(cudaGetLastError());
         P("shared_head_norm", s.hout, E);
         if (!head) { k_advance<<<1, 1, 0, st>>>(s.pos, s.rpos); CK(cudaGetLastError()); return; }
+        if (dh && dh->fmt != DH_FULL) { dh->enqueue(s, feed ? 1 : 0, st); return; }
         if (m->head.fmt == F_BF16) {
             wf8::k_mv_bf16<E, NW_HEAD, 1, 1, BF_SPLIT><<<VOCAB / 16, NW_HEAD * 32, 0, st>>>(bfw(m->head), s.hout, E, s.logits, 0);
         } else {
@@ -734,10 +894,14 @@ static int cmd_mtpbench(const Args& a) {
     return 0;
 }
 
+static int cmd_routes(const Args& a);
+static int cmd_xbench(const Args& a);
 static bool spec_cmd(const std::string& c, const Args& a, int* rc) {
     if (c == "mtpcheck") { *rc = cmd_mtpcheck(a); return true; }
     if (c == "mtpeval") { *rc = cmd_mtpeval(a); return true; }
     if (c == "mtpbench") { *rc = cmd_mtpbench(a); return true; }
+    if (c == "routes") { *rc = cmd_routes(a); return true; }
+    if (c == "xbench") { *rc = cmd_xbench(a); return true; }
     return false;
 }
 

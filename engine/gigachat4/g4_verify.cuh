@@ -404,7 +404,8 @@ struct Verify {
     static constexpr int ACTDF_STR = (NSLOT * FF > FF0 ? NSLOT * FF : FF0);
     cudaStream_t sr[VR_MAX] = {};
     cudaEvent_t ev_fork = nullptr, ev_join[VR_MAX] = {};
-    cudaGraphExec_t g[VR_MAX + 1] = {};
+    cudaGraphExec_t gs[2][VR_MAX + 1] = {};   // [head mode][R]: graphs per head mode of the engine (full / screened)
+    cudaGraphExec_t* g = gs[0];
     std::vector<GdnState*> gdn_layers;
     bool fork_rows = true;      // per-row small kernels on parallel graph branches (false: one after another)
     long long launches = 0;
@@ -612,7 +613,10 @@ struct Verify {
         const Model& m = e.m;
         cudaStream_t st = e.st;
         pre_rows_to(R, m.out_norm, hout);
-        if (e.fx) {
+        if (e.fx && e.head_mode) {   // screened head (head_screen.cuh), rows as in the decode step with head mode 1
+            for (int t0 = 0; t0 < R; t0 += hs::HS_RMAX)
+                hs::enqueue(e.hsc, m.head.p[0], hout + (size_t) t0 * E, E, std::min(hs::HS_RMAX, R - t0), logits + (size_t) t0 * VOCAB, VOCAB, st);
+        } else if (e.fx) {
             by_chunks(R, [&](auto c, int t0) {
                 k_vhead<decltype(c)::value><<<VOCAB / 16, HD_NW_F * 32, 0, st>>>((const uint16_t*) m.head.p[0], hout, t0, logits);
             });
@@ -645,9 +649,9 @@ struct Verify {
         fprintf(stderr, "verify graph R=%d: %zu nodes\n", R, n);
         CK(cudaGraphDestroy(gr));
     }
-    void capture_all(int rmax) { for (int R = 1; R <= rmax; ++R) capture(R); }
+    void capture_all(int rmax) { g = gs[e.head_mode ? 1 : 0]; for (int R = 1; R <= rmax; ++R) capture(R); }
     // tokens must be in vtok (set_tokens); launches the graph (async)
-    void run(int R) { capture(R); CK(cudaGraphLaunch(g[R], e.st)); }
+    void run(int R) { g = gs[e.head_mode ? 1 : 0]; capture(R); CK(cudaGraphLaunch(g[R], e.st)); }
     void set_tokens(const int* t, int R) { CK(cudaMemcpyAsync(vtok, t, R * 4, cudaMemcpyHostToDevice, e.st)); }
     // keep the first n rows (1..R): GDN replay, pos += n
     void commit(int n) {

@@ -135,10 +135,15 @@ struct Engine {
             hs::build(hsc, m.head.p[0], st);
             fprintf(stderr, "screened head: int8 copy built, %.1f MB\n", hsc.bytes / 1e6);
         }
+        if (capt == 2) { gm[head_mode] = graph; gfdm[head_mode] = graph_fd; }
         head_mode = mode;
         if (capt == 1) capture(capt_feed);
-        else if (capt == 2) capture_all();
+        else if (capt == 2) {
+            if (gm[mode]) { graph = gm[mode]; graph_fd = gfdm[mode]; }
+            else { graph = capture_one(0, true); graph_fd = capture_one(1, true); }
+        }
     }
+    cudaGraphExec_t gm[2] = {}, gfdm[2] = {};   // full-token graphs per head mode (capture_all resets them)
     void set_head_k(int k) {   // K of the screened head (1 = greedy); stream-ordered before the next launch
         if (!hsc.k) return;
         static int kh[64]; static int ki = 0;   // host copies stay valid until the copy has run
@@ -540,6 +545,7 @@ struct Engine {
             CK(cudaHostGetDevicePointer((void**) &s.ring, ring_h, 0));
         }
         graph = capture_one(0, true); graph_pf = capture_one(0, false); graph_fd = capture_one(1, true);
+        gm[0] = gm[1] = gfdm[0] = gfdm[1] = nullptr;
         capt = 2;
     }
     void launch(bool head) { CK(cudaGraphLaunch(head ? graph : graph_pf, st)); }

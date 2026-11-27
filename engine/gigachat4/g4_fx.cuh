@@ -138,6 +138,72 @@ __global__ void __launch_bounds__(NW * 32) k_ffn_dn_fx(WQ d, WQ ds, const float*
     rows_parts(acc_s, row0, 16, g, parts + blockIdx.x * NP);
 }
 
+// MoE gate/up and down with the routed format fixed at compile time (FP8 or Q8_0 banks, BF16 shared expert). The
+// generic kernels above carry all three formats, which costs registers (128 + a 224-byte stack frame for gate/up, one
+// resident block per SM) and serialises the nine slots of the down in one block. Measured with fxbench (exclusive,
+// synthetic banks of the real shapes): FP8 gate/up 299 -> 226 us, down 132 -> 117 us; Q8_0 347 -> 260 and 174 -> 135 us.
+// Every per-slot value is computed by the same block function with the same template arguments, and the slot sum is
+// the same fmaf chain in the same order: outputs are bit-identical to k_ffn_gu_fx / k_ffn_dn_fx (fxbench checks it).
+// The shared slot (BF16, twice the bytes per block) is scheduled first (blockIdx.y = 0) so it does not form the tail.
+inline bool& ffn_generic() { static bool v = getenv("G4_FFN_GENERIC") != nullptr; return v; }   // A/B (env or g4pf bench --tgab)
+inline bool ffn_moe_split(const Layer& L) {
+    return !ffn_generic() && (L.gate.fmt == F_F8 || L.gate.fmt == F_Q8_0) && L.up.fmt == L.gate.fmt && L.down.fmt == L.gate.fmt &&
+           L.sh_gate.fmt == F_BF16 && L.sh_up.fmt == F_BF16 && L.sh_down.fmt == F_BF16;
+}
+template <int RF>
+__global__ void __launch_bounds__(GU_NW_F * 32, 2) k_ffn_gu_moe(WQ g, WQ u, WQ gs, WQ us, const float* __restrict__ x, const int* ids, float* actD) {
+    __shared__ __align__(16) float red[wf8::red_floats<GU_NW_F, 2>()];
+    __shared__ float out[32];
+    const int slot = ((int) blockIdx.y + TOPK) % NSLOT;
+    const bool sh = slot == TOPK;
+    const long r = (sh ? 0 : (long) ids[slot] * FF) + blockIdx.x * 16;
+    const long r0[2] = {r, r};
+    if (!sh) {
+        if constexpr (RF == F_F8) {
+            const wf8::F8W wt[2] = {f8w_d(g, E), f8w_d(u, E)};
+            wf8::mv_block_f8<E, GU_NW_F, 2, 1, 2, wf8::SC_BLK>(wt, r0, x, 0, red, out);
+        } else {
+            const wq8::Q8W wt[2] = {q8w(g), q8w(u)};
+            wq8::mv_block_q8<E, GU_NW_F, 2, 1, 2>(wt, r0, x, 0, red, out);
+        }
+    } else {
+        const wf8::BFW wt[2] = {wf8::BFW{(const uint16_t*) gs.p[0]}, wf8::BFW{(const uint16_t*) us.p[0]}};
+        wf8::mv_block_bf16<E, GU_NW_F, 2, 1, 3>(wt, r0, x, 0, red, out);
+    }
+    if (threadIdx.x < 16) {
+        const float gg = fminf(out[threadIdx.x], SWIGLU_LIM);
+        const float uu = fminf(fmaxf(out[16 + threadIdx.x], -SWIGLU_LIM), SWIGLU_LIM);
+        actD[(long) slot * FF + blockIdx.x * 16 + threadIdx.x] = silu(gg) * uu;
+    }
+}
+// one 16-row tile of one slot per block -> outS[slot][E]
+template <int RF>
+__global__ void __launch_bounds__(DN_NW_F * 32) k_ffn_dn_slots(WQ d, WQ ds, const float* __restrict__ actD, const int* ids, float* __restrict__ outS) {
+    __shared__ __align__(16) float red[wf8::red_floats<DN_NW_F, 1>()];
+    __shared__ float out[16];
+    const int sl = ((int) blockIdx.y + TOPK) % NSLOT;
+    const bool sh = sl == TOPK;
+    const int row0 = blockIdx.x * 16;
+    const float* xs = actD + (long) sl * FF;
+    if (sh) wf8::mv_block_bf16<FF, DN_NW_F, 1, 1, 3>(wf8::BFW{(const uint16_t*) ds.p[0]}, (long) row0, xs, 0, red, out);
+    else if constexpr (RF == F_F8) wf8::mv_block_f8<FF, DN_NW_F, 1, 1, 2, wf8::SC_BLK>(f8w_d(d, FF), (long) ids[sl] * E + row0, xs, 0, red, out);
+    else wq8::mv_block_q8<FF, DN_NW_F, 1, 1, 2>(q8w(d), (long) ids[sl] * E + row0, xs, 0, red, out);
+    if (threadIdx.x < 16) outS[(long) sl * E + row0 + threadIdx.x] = out[threadIdx.x];
+}
+// slot-order weighted sum (routed wts[k], shared 1) into m[E] and the partials of GatedNorm g, 16 rows per block
+__global__ void __launch_bounds__(32) k_ffn_dn_sum(const float* __restrict__ outS, const float* wts, float* __restrict__ m, GNW g, float* parts) {
+    __shared__ float acc_s[16];
+    const int row0 = blockIdx.x * 16;
+    if (threadIdx.x < 16) {
+        float acc = 0.f;
+        for (int sl = 0; sl < NSLOT; ++sl) acc = __fmaf_rn(sl == TOPK ? 1.f : wts[sl], outS[(long) sl * E + row0 + threadIdx.x], acc);
+        m[row0 + threadIdx.x] = acc;
+        acc_s[threadIdx.x] = acc;
+    }
+    __syncthreads();
+    rows_parts(acc_s, row0, 16, g, parts + blockIdx.x * NP);
+}
+
 // ------------------------------------------------------------------------------------------ head
 __global__ void __launch_bounds__(HD_NW_F * 32) k_head_bf(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y) {
     __shared__ __align__(16) float red[wf8::red_floats<HD_NW_F, 1>()];

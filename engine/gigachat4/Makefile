@@ -61,5 +61,10 @@ q8test: $(B)/q8test
 $(B)/q8test: $(D)/q8test.cu $(D)/q8f.cuh $(D)/fp8.cuh engine/mv.cuh | $(B)
 	$(NVCC) $(NVFLAGS) $< -o $@
 
+# FFN decode kernels of the FP8 / Q8_0 pipeline on synthetic banks: timing + bitwise check of the variants (no model)
+fxbench: $(B)/fxbench
+$(B)/fxbench: $(D)/fxbench.cu $(HDR) | $(B)
+	$(NVCC) $(NVFLAGS) -DG4_GDN_REAL -DG4_MLA_REAL $< -o $@
+
 $(B):
 	mkdir -p $(B)

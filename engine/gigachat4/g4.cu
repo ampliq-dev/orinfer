@@ -135,6 +135,7 @@ struct Engine {
         s.ids = dalloc<int>(TOPK); s.wts = dalloc<float>(TOPK); s.ticket = dalloc<int>(4);
         s.actD = dalloc<int8_t>(std::max(NSLOT * ACT_D, ACT_D0));
         s.actDf = dalloc<float>(std::max(NSLOT * FF, FF0));
+        s.dnS = dalloc<float>(NSLOT * E);
         s.hout = dalloc<float>(E); s.logits = dalloc<float>(VOCAB);
         s.bmax = dalloc<float>(AM_BLOCKS); s.bidx = dalloc<int>(AM_BLOCKS);
         ypost = dalloc<float>(E);
@@ -303,10 +304,20 @@ struct Engine {
                 k_router<<<RT_BLOCKS, RT_NW * 32, 0, st>>>(s, L.router, L.exp_b, il);
                 CK(cudaGetLastError());
                 if (D) { dump("router_logits", il, s.logit_r, NEXP); D->puti("topk", il, s.ids, TOPK, st); dump("topk_w", il, s.wts, TOPK); }
-                k_ffn_gu_fx<FF><<<dim3(FF / 16, NSLOT), GU_NW_F * 32, 0, st>>>(L.gate, L.up, L.sh_gate, L.sh_up, s.xnf, s.ids, s.actDf);
-                CK(cudaGetLastError());
                 nparts = E / 16;
-                k_ffn_dn_fx<FF, DN_NW_F, NSLOT><<<nparts, DN_NW_F * 32, 0, st>>>(L.down, L.sh_down, s.actDf, s.ids, s.wts, s.m, L.post_ffw_norm, s.partB);
+                if (ffn_moe_split(L)) {   // same values as the kernels below, bit for bit (fxbench); faster
+                    if (L.gate.fmt == F_F8) k_ffn_gu_moe<F_F8><<<dim3(FF / 16, NSLOT), GU_NW_F * 32, 0, st>>>(L.gate, L.up, L.sh_gate, L.sh_up, s.xnf, s.ids, s.actDf);
+                    else k_ffn_gu_moe<F_Q8_0><<<dim3(FF / 16, NSLOT), GU_NW_F * 32, 0, st>>>(L.gate, L.up, L.sh_gate, L.sh_up, s.xnf, s.ids, s.actDf);
+                    CK(cudaGetLastError());
+                    if (L.down.fmt == F_F8) k_ffn_dn_slots<F_F8><<<dim3(E / 16, NSLOT), DN_NW_F * 32, 0, st>>>(L.down, L.sh_down, s.actDf, s.ids, s.dnS);
+                    else k_ffn_dn_slots<F_Q8_0><<<dim3(E / 16, NSLOT), DN_NW_F * 32, 0, st>>>(L.down, L.sh_down, s.actDf, s.ids, s.dnS);
+                    CK(cudaGetLastError());
+                    k_ffn_dn_sum<<<nparts, 32, 0, st>>>(s.dnS, s.wts, s.m, L.post_ffw_norm, s.partB);
+                } else {
+                    k_ffn_gu_fx<FF><<<dim3(FF / 16, NSLOT), GU_NW_F * 32, 0, st>>>(L.gate, L.up, L.sh_gate, L.sh_up, s.xnf, s.ids, s.actDf);
+                    CK(cudaGetLastError());
+                    k_ffn_dn_fx<FF, DN_NW_F, NSLOT><<<nparts, DN_NW_F * 32, 0, st>>>(L.down, L.sh_down, s.actDf, s.ids, s.wts, s.m, L.post_ffw_norm, s.partB);
+                }
             } else if (L.dense) {
                 auto g = mv::FQ4K<E>::mk(L.gate.p[0], L.gate.p[1], 0, 0), u = mv::FQ4K<E>::mk(L.up.p[0], L.up.p[1], 0, 0);
                 k_ffn_gu<mv::FQ4K<E>, FF0><<<dim3(FF0 / 32, 1), GU_NW * 32, 0, st>>>(g, u, g, u, s.actE, nullptr, s.actD);

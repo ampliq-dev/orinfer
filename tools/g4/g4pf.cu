@@ -11,12 +11,21 @@
 //               files for tools/g4/cmp_dump.py: all-row logits [N][VOCAB] f32, per-layer dumps [N][n] f32
 //   g4pf bench  --pp N [--depth D] [--text F] [--reps R] [--max-ctx M] [--warm W]
 //               one chunk of N tokens after D positions (filled untimed in chunks of 2048), median of R
+//   g4pf study  --plan FILE [--max-ctx M]   (one model load; each line of FILE is one study:)
+//               --tokens F --n N [--gen G] --out DIR [--phases tok,chunk,forced] [--names a,b] [--chunk C]
+//               [--force REFDIR] [--rope R]
+//               tok: token path (eager) over the prompt + G greedy tokens, per-layer dumps DIR/tok, logits of every
+//               row DIR/tok.logits, greedy tokens DIR/tok.gen.i32; chunk: chunk path over the prompt (dumps DIR/chunk),
+//               then the same G tokens teacher-forced by decode steps (logits rows n-1.. in DIR/chunk.logits), per-
+//               layer state differences against the token path; forced: token path with routing + selection from
+//               REFDIR (dumps DIR/forced, DIR/forced.logits)
 #define main g4_cli_main
 #include "../../engine/gigachat4/g4.cu"
 #undef main
 #include "../../engine/gigachat4/g4_prefill.cuh"
 
 #include <cmath>
+#include <fstream>
 #include <random>
 #include <sstream>
 
@@ -351,8 +360,10 @@ static int cmd_pfbench(const Args& a) {
     }
     // --tg N [--tgreps K]: decode benchmark in the same process (one model load): K timed loops of N graph tokens from
     // position 0, as `g4 bench`
-    if (a.has("tg")) {
+    // --tgab: the decode benchmark twice, first with the generic FFN kernels (G4_FFN_GENERIC), then the default ones
+    for (int ab = a.has("tgab") ? 0 : 1; a.has("tg") && ab < 2; ++ab) {
         const int N = (int) a.num("tg", 128), K = (int) a.num("tgreps", 3);
+        if (a.has("tgab")) { dec::ffn_generic() = ab == 0; printf("FFN kernels: %s\n", ab == 0 ? "generic (k_ffn_gu_fx / k_ffn_dn_fx)" : "default"); }
         e.reset();
         e.capture(1);
         int tok = 1;
@@ -369,6 +380,14 @@ static int cmd_pfbench(const Args& a) {
             float t = 0; CK(cudaEventElapsedTime(&t, e0, e1));
             printf("tg%d run %d: %.3f ms/token, %.2f tok/s\n", N, k + 1, t / N, 1000.f * N / t);
             fflush(stdout);
+        }
+        // logits after the last run (N greedy-fed tokens from the same start): the two kernel sets must agree bit for bit
+        static std::vector<float> lab[2];
+        lab[ab].resize(VOCAB);
+        CK(cudaMemcpy(lab[ab].data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost));
+        if (ab == 1 && a.has("tgab")) {
+            long nd = 0; for (int i = 0; i < VOCAB; ++i) nd += memcmp(&lab[0][i], &lab[1][i], 4) != 0;
+            printf("logits after %d greedy tokens, generic vs default FFN kernels: %ld of %d differ\n", N, nd, VOCAB);
         }
     }
     {   // peak memory of the process
@@ -539,6 +558,216 @@ static int cmd_unit(const Args& a) {
     return fails ? 1 : 0;
 }
 
+// ---------------------------------------------------------------------------------------------- study (one load)
+// per-layer state differences of two snapshots (layer order as in snapshot())
+static void print_layer_state_diff(const Engine& e, const Snap& a, const Snap& b, int n) {
+    auto f = [](float v) { return (double) v; };
+    auto h = [](uint16_t v) { return (double) h2f_host(v); };
+    auto rng = [](auto& v, size_t o, size_t len) { return std::vector<typename std::decay_t<decltype(v)>::value_type>(v.begin() + o, v.begin() + o + len); };
+    size_t oS = 0, oc = 0, okv = 0, oik = 0;
+    printf("  per-layer state, chunk vs token path (rel RMS):");
+    for (int il = 0; il < NL; ++il) {
+        if (!e.m.L[il].mla) {
+            const size_t nS = GDN_S_BYTES / 4, nc = GDN_CONV_BYTES / 4;
+            const Diff s = diff_vec(rng(a.S, oS, nS), rng(b.S, oS, nS), f), c = diff_vec(rng(a.conv, oc, nc), rng(b.conv, oc, nc), f);
+            printf("%s L%d S %.2e conv %.2e", il % 4 == 0 ? "\n   " : " |", il, s.rel, c.rel);
+            oS += nS; oc += nc;
+        } else {
+            const size_t nk = (size_t) n * MLA_KV, ni = (size_t) n * IDX_D;
+            const Diff k = diff_vec(rng(a.kv, okv, nk), rng(b.kv, okv, nk), h), i = diff_vec(rng(a.ik, oik, ni), rng(b.ik, oik, ni), h);
+            printf(" | L%d kv %.2e ik %.2e", il, k.rel, i.rel);
+            okv += nk; oik += ni;
+        }
+    }
+    printf("\n");
+}
+static void unforce(Engine& e) {
+    e.s.forced = nullptr;
+    for (int il = 0; il <= NL; ++il) e.sel_all[il] = nullptr;
+    e.sel_T = 0;
+}
+static void set_names(Dumper& d, const std::string& names) {
+    std::stringstream ss(names); std::string x;
+    while (std::getline(ss, x, ',')) if (!x.empty()) d.only.insert(x);
+}
+// token path, eager, over toks[0..n) then G tokens: greedy from its own logits (cont empty) or cont[k] (teacher-forced);
+// logits of every row -> lf; per-layer dumps into d (rows 0..n+G)
+static std::vector<int> token_run(Engine& e, const std::vector<int>& toks, int n, int G, const std::vector<int>& cont, Dumper* d, FILE* lf) {
+    e.reset();
+    e.D = d;
+    std::vector<float> lg(VOCAB);
+    std::vector<int> gen;
+    int next = 0;
+    for (int t = 0; t < n + G; ++t) {
+        const int tok = t < n ? toks[t] : (cont.empty() ? next : cont[t - n]);
+        if (t >= n) gen.push_back(tok);
+        if (d) d->t = t;
+        CK(cudaMemcpyAsync(e.s.tok, &tok, 4, cudaMemcpyHostToDevice, e.st));
+        e.step(0);
+        CK(cudaMemcpyAsync(lg.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaStreamSynchronize(e.st));
+        if (lf) fwrite(lg.data(), 4, VOCAB, lf);
+        next = argmax_row(lg.data());
+    }
+    e.D = nullptr;
+    return gen;
+}
+static int cmd_study_one(Engine& e, const Args& a) {
+    {
+        const std::string r = a.str("rope", "hf32");
+        if (r != "hf32" && r != "f64" && r != "ggml32") { fprintf(stderr, "--rope: hf32 | f64 | ggml32\n"); return 1; }
+        mla::mla_rope_mode() = r == "f64" ? 1 : r == "ggml32" ? 2 : 0;
+    }
+    int n; auto toks = load_tokens(a, n);
+    const int G = (int) a.num("gen", 0);
+    const int chunk = (int) a.num("chunk", std::min(n, 2048));
+    const std::string out = a.str("out"), phases = a.str("phases", "tok,chunk"), names = a.str("names", "l_out,attn_out,ffn_out");
+    if (out.empty()) { fprintf(stderr, "study: --out needed\n"); return 1; }
+    if (n + G + 1 > e.max_ctx) { fprintf(stderr, "study: n + gen exceed max-ctx\n"); return 1; }
+    mkdir(out.c_str(), 0755);
+    auto has = [&](const char* p) { return ("," + phases + ",").find("," + std::string(p) + ",") != std::string::npos; };
+    printf("== study %s: %d tokens + %d, rope %s, phases %s\n", out.c_str(), n, G, a.str("rope", "hf32").c_str(), phases.c_str());
+    fflush(stdout);
+    unforce(e);
+    std::vector<int> gd;
+    Snap sd;
+    std::vector<std::vector<float>> Ltail;   // token path logits of rows n-1 .. n+G-1
+    if (has("tok")) {
+        auto t0 = std::chrono::steady_clock::now();
+        Dumper dmp; dmp.dir = out + "/tok"; dmp.T = n + G; set_names(dmp, names);
+        FILE* lf = fopen((out + "/tok.logits").c_str(), "wb");
+        // prompt first (state snapshot at n), then the greedy continuation
+        gd = token_run(e, toks, n, 0, {}, &dmp, lf);
+        sd = snapshot(e, n);
+        std::vector<float> cur = sd.logits;
+        e.D = &dmp;
+        for (int k = 0; k < G; ++k) {
+            Ltail.push_back(cur);
+            const int t = argmax_row(cur.data());
+            gd.push_back(t);
+            dmp.t = n + k;
+            CK(cudaMemcpyAsync(e.s.tok, &t, 4, cudaMemcpyHostToDevice, e.st));
+            e.step(0);
+            CK(cudaMemcpyAsync(cur.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaStreamSynchronize(e.st));
+            fwrite(cur.data(), 4, VOCAB, lf);
+        }
+        Ltail.push_back(cur);
+        e.D = nullptr;
+        fclose(lf);
+        dmp.write();
+        FILE* g = fopen((out + "/tok.gen.i32").c_str(), "wb"); fwrite(gd.data(), 4, gd.size(), g); fclose(g);
+        printf("token path: %d rows in %.1f s (eager, dumps %s); greedy:", n + G, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), names.c_str());
+        for (int t : gd) printf(" %d", t);
+        printf("\n");
+        fflush(stdout);
+    }
+    if (has("chunk")) {
+        auto t0 = std::chrono::steady_clock::now();
+        Dumper dmp; dmp.dir = out + "/chunk"; dmp.T = n + G; set_names(dmp, names);
+        int c0_cur = 0;
+        pf4::dbg().dump = [&](const char* name, int il, const float* d, int T, int len) {
+            if (dmp.skip(name)) return;
+            auto& ent = dmp.f[Dumper::key(name, il)];
+            if (ent.second.empty()) { ent.first = len; ent.second.assign((size_t) dmp.T * len, 0.f); }
+            for (int t = 0; t < T; ++t) CK(cudaMemcpy(ent.second.data() + (size_t) (c0_cur + t) * len, d + (size_t) t * len, len * 4, cudaMemcpyDeviceToHost));
+        };
+        e.reset();
+        e.D = nullptr;
+        int* d_toks = nullptr; CK(cudaMalloc(&d_toks, (size_t) n * 4));
+        CK(cudaMemcpy(d_toks, toks.data(), (size_t) n * 4, cudaMemcpyHostToDevice));
+        for (int c0 = 0, len = 0; c0 < n; c0 += len) {
+            len = std::min(chunk, n - c0);
+            c0_cur = c0;
+            g4_prefill(e, d_toks + c0, len, c0 + len == n, e.st);
+            CK(cudaStreamSynchronize(e.st));
+        }
+        CK(cudaFree(d_toks));
+        pf4::dbg().dump = nullptr;
+        Snap sp = snapshot(e, n);
+        // continuation: the token path's greedy tokens teacher-forced (own greedy if no token phase)
+        FILE* lf = fopen((out + "/chunk.logits").c_str(), "wb");
+        std::vector<float> cur = sp.logits;
+        std::vector<int> own;
+        std::vector<std::vector<float>> Lc;
+        e.D = &dmp;
+        for (int k = 0; k < G; ++k) {
+            fwrite(cur.data(), 4, VOCAB, lf);
+            Lc.push_back(cur);
+            own.push_back(argmax_row(cur.data()));
+            const int t = gd.size() == (size_t) G ? gd[k] : own.back();
+            dmp.t = n + k;
+            CK(cudaMemcpyAsync(e.s.tok, &t, 4, cudaMemcpyHostToDevice, e.st));
+            e.step(0);
+            CK(cudaMemcpyAsync(cur.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaStreamSynchronize(e.st));
+        }
+        fwrite(cur.data(), 4, VOCAB, lf);
+        e.D = nullptr;
+        fclose(lf);
+        dmp.write();
+        printf("chunk path: %d rows in %.1f s (chunks of %d, then %d teacher-forced decode steps)\n", n + G, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), chunk, G);
+        if (has("tok")) {
+            print_snap_diff("  end-of-prompt state, chunk vs token", sd, sp);
+            print_layer_state_diff(e, sd, sp, n);
+            printf("  continuation (same tokens fed to both): step: KLD(token||chunk), token top-1/top-2 gap (logit), chunk top-1\n");
+            int first = -1;
+            for (int k = 0; k < G; ++k) {
+                const std::vector<float>& lc = Lc[k];
+                const RowCmp c = cmp_row(Ltail[k].data(), lc.data());
+                const float* lt = Ltail[k].data();
+                int a1 = argmax_row(lt), a2 = a1 == 0 ? 1 : 0;
+                for (int i = 0; i < VOCAB; ++i) if (i != a1 && lt[i] > lt[a2]) a2 = i;
+                if (c.t1p != c.t1q && first < 0) first = k;
+                printf("   %2d: KLD %.3e  token %d/%d gap %.4f  chunk %d (its logit gap %d-%d %.4f)%s\n", k, c.kld, a1, a2, lt[a1] - lt[a2], c.t1q, a1, c.t1q,
+                       lc[c.t1q] - lc[a1], c.t1p != c.t1q ? "  <- differs" : "");
+            }
+            printf("  first step where the chunk path would choose differently: %d\n", first);
+        }
+        fflush(stdout);
+    }
+    if (has("forced")) {
+        if (!a.has("force")) { fprintf(stderr, "study: forced phase needs --force\n"); return 1; }
+        load_forced(e, a.str("force"), n);
+        Dumper dmp; dmp.dir = out + "/forced"; dmp.T = n; set_names(dmp, names);
+        FILE* lf = fopen((out + "/forced.logits").c_str(), "wb");
+        auto t0 = std::chrono::steady_clock::now();
+        token_run(e, toks, n, 0, {}, &dmp, lf);
+        fclose(lf);
+        dmp.write();
+        unforce(e);
+        printf("forced token path: %d rows in %.1f s\n", n, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        fflush(stdout);
+    }
+    return 0;
+}
+static int cmd_study(const Args& a) {
+    apply_rope_flag(a);
+    std::vector<std::vector<std::string>> plan;
+    {
+        std::ifstream f(a.str("plan"));
+        if (!f) { fprintf(stderr, "study: cannot read --plan\n"); return 1; }
+        std::string line;
+        while (std::getline(f, line)) {
+            std::stringstream ss(line); std::string w; std::vector<std::string> v{"study"};
+            while (ss >> w) v.push_back(w);
+            if (v.size() > 1 && v[1][0] != '#') plan.push_back(v);
+        }
+    }
+    Engine e;
+    e.init(a.str("model", DEF_MODEL).c_str(), (int) a.num("max-ctx", 4096));
+    for (auto& v : plan) {
+        std::vector<char*> av;
+        for (auto& s : v) av.push_back(const_cast<char*>(s.c_str()));
+        Args la((int) av.size(), av.data(), 1);
+        if (cmd_study_one(e, la)) return 1;
+    }
+    FILE* f = fopen("/proc/self/status", "r"); char line[256];
+    while (f && fgets(line, sizeof line, f)) if (!strncmp(line, "VmHWM", 5)) printf("%s", line);
+    if (f) fclose(f);
+    return 0;
+}
+
 }  // namespace g4
 
 int main(int argc, char** argv) {
@@ -552,6 +781,7 @@ int main(int argc, char** argv) {
     if (c == "run") return g4::cmd_pfrun(a);
     if (c == "bench") return g4::cmd_pfbench(a);
     if (c == "gdnab") return g4::cmd_gdnab(a);
+    if (c == "study") return g4::cmd_study(a);
     if (c == "tok") return g4::cmd_tok(a);
     fprintf(stderr, "unknown command %s\n", c.c_str());
     return 1;

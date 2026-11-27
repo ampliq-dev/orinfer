@@ -114,9 +114,29 @@ Proof of no change [M] (logs `/data/orinfer-core-ref/g0/` and `sass2*.txt`, obje
   instruction (64-bit encodings, so registers, immediates, constant offsets and branch targets included), 0 different;
   the same for the two linked binaries (368 / 368) and `mvbench` (22 / 22). The only name differences are nvcc's
   per-file tags of the anonymous namespace (`..._GLOBAL__N__<hash>_<len>_orinfer_cu_...`), normalised by the tool.
-- Tokenizer: `build/tok_dump` (core interface, llama backend) = `llama-tokenize` of /data/llama.cpp on 20 prompts
-  (specials, code, Cyrillic, CJK, emoji, tabs / newlines, JSON, URLs), UD and AD files: 20 / 20 identical each.
+- The same SASS result for the native-tokenizer build (`build_nat`, the default since 05cc357): 368 / 368 in the objects
+  and in the linked binary (`sass3*.txt`).
+- Tokenizer: `build/tok_dump` = `llama-tokenize` of /data/llama.cpp on 20 prompts (specials, code, Cyrillic, CJK,
+  emoji, tabs / newlines, JSON, URLs), UD and AD files, 20 / 20 each, for the llama backend and for the native one;
+  native = llama backend in ids, pieces and decode on all 20 (both files).
 (continued below as runs finish)
+
+### Native tokenizer on `core` (branch `tokenizer` 10cc32e merged as 77a5ef9; switch-over 05cc357)
+- `make` builds with `TOKENIZER=native` (`engine/tok/`, no llama.cpp for tokenization); `make TOKENIZER=llama` keeps the
+  libllama backend. libmtmd + libllama stay linked for Inkling's optional `--vision-encoder mtmd` only; with the native
+  backend that path loads its own vocab-only libllama model (`fe::model_path()`).
+- Interface corrections asked for by the tokenizer's author, all applied (`engine/core/tokenizer.h`, documented in
+  `docs/core-layout.md`): `encode(text, parse_special, add_special)` (was `add_bos`); `eog_ids()`, `special(TokRole)`,
+  `add_bos_flag()` added (GigaChat4's server needs them); ids outside `[0, n_vocab)` render as "" and are not EOG;
+  `find` = the decoded-text single-token match (what both backends do); `thread_safe()` (native true, llama false);
+  `Utf8Stream` = serve.cuh's `Utf8` rule byte for byte (U+FFFD for malformed bytes; the earlier version passed them
+  through).
+- libllama defects found by the tokenizer's author, guarded in the llama backend: ids >= n_vocab never reach libllama
+  (on `core` serve.cuh's `detokenize` already filtered by ink::VOCAB = 200,058 = n_vocab, so that crash was not
+  reachable here); inputs above 16 KB are tokenized on a thread with 512 bytes of stack per input byte (one word of
+  ~26,100 characters overflowed the 8 MB default in the inkling2 splitter) [M: 30,000 letters and 40,000 spaces
+  tokenize, same ids as native]. The stable `main` binary still has the long-word crash (not changed; inferred).
+- Left as they are (owner's decision): `LoadOptions::publisher_split` off for Inkling, no NFC for Ornith.
 
 ## Draft sources on `develop`: lookup drafting and the DFlash2 drafter (work in progress)
 

@@ -349,6 +349,33 @@ static int cmd_pfbench(const Args& a) {
                1000.0 * Np / med, ms.front(), ms.back(), R);
         fflush(stdout);
     }
+    // --tg N [--tgreps K]: decode benchmark in the same process (one model load): K timed loops of N graph tokens from
+    // position 0, as `g4 bench`
+    if (a.has("tg")) {
+        const int N = (int) a.num("tg", 128), K = (int) a.num("tgreps", 3);
+        e.reset();
+        e.capture(1);
+        int tok = 1;
+        CK(cudaMemcpy(e.s.tok, &tok, 4, cudaMemcpyHostToDevice));
+        for (int i = 0; i < 4; ++i) CK(cudaGraphLaunch(e.graph, e.st));
+        CK(cudaStreamSynchronize(e.st));
+        for (int k = 0; k < K; ++k) {
+            e.reset();
+            CK(cudaMemcpy(e.s.tok, &tok, 4, cudaMemcpyHostToDevice));
+            CK(cudaEventRecord(e0, e.st));
+            for (int i = 0; i < N; ++i) CK(cudaGraphLaunch(e.graph, e.st));
+            CK(cudaEventRecord(e1, e.st));
+            CK(cudaEventSynchronize(e1));
+            float t = 0; CK(cudaEventElapsedTime(&t, e0, e1));
+            printf("tg%d run %d: %.3f ms/token, %.2f tok/s\n", N, k + 1, t / N, 1000.f * N / t);
+            fflush(stdout);
+        }
+    }
+    {   // peak memory of the process
+        FILE* f = fopen("/proc/self/status", "r"); char line[256];
+        while (f && fgets(line, sizeof line, f)) if (!strncmp(line, "VmHWM", 5)) printf("%s", line);
+        if (f) fclose(f);
+    }
     return 0;
 }
 

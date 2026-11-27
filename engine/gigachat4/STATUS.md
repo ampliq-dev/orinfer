@@ -211,14 +211,22 @@ Not done / half-done:
 
   Engine on the Q8_0 file vs engine on the native file, free decode S1 140: logits KLD 2.60e-3 (max 4.9e-2), top-1
   97.14 %, NLL +0.52 % against the text (FP64 vs FP64: KLD 2.80e-3, top-1 98.57 %, NLL +0.67 %): what requantizing
-  FP8 -> Q8_0 costs. Splits / pfcheck / ckcheck / HTTP and the bundle 5ccdfea-q8 (port 8098): `q8/q2.sh`, running.
+  FP8 -> Q8_0 costs.
+  Prompt path on Q8_0 (`q8/q2.log`, 12:01-12:04) [M]: gen en / ru coherent (VmHWM 41.01 GB); S1 140 one chunk vs
+  37 + 35s byte-identical; S2 chunks 35 / 301 / 733 / 37+301s / 13+97s vs 1,100: 0 values differ; pfcheck chunk vs
+  token path: greedy identical 3 of 4 (S2 differs at step 28 of 32, token-path top-2 gap 0.13, not a near-tie; end
+  logits KLD 4.0e-8 - 1.5e-5). The box reset during the following ckcheck; `q8/q3.sh` (ckcheck, then the HTTP smoke of
+  bundle 5ccdfea-q8 on 8097, `wait-free` around the server) is queued. Bundle `bundles/5ccdfea-q8` (port 8098) is frozen
+  (same binary as c6dc7bd) but has no README and no smoke result yet: not usable until q3 passes.
 - Q8_0 decode kernel choice, measured (`build/g4/q8test`, `fp8/q8test1.log`): f32 activations on the tensor cores
   (`q8f.cuh`) rel 0.7-1.3e-7 vs FP64 at 133-154 GB/s; the q8_1 dp4a matvec rel 8.3e-3 - 1.2e-2 at 152-175 GB/s.
   Chosen: f32 activations (80,000x more accurate, ~13 % slower kernels).
 - Requantization cost, FP64 on the native file vs FP64 on the Q8_0 file, S1 140 [M]: logits KLD 2.80e-3 (max 4.9e-2),
   top-1 98.57 %, NLL +0.67 %, l_out rel 7.7e-3 (L0) - 6.1e-2 (L31), routing sets equal 3,858 / 4,340.
-- Step 6 (exclusive speed, three runs, nsys budget) not started; scripts ready: `/data/orinfer-g4a-out/bench6.sh MODEL`
-  and `prof6.sh TAG MODEL` (GPU_RUN_GB=48 gpu-run bench, one file per call).
+- Step 6 (exclusive speed, three runs, nsys budget) not started. `g4pf bench --tg N --tgreps K` now runs the decode
+  benchmark in the same process as the prefill benchmark (one model load); `/data/orinfer-g4a-out/bench6.sh MODEL TAG`
+  = that process, `wait-free`, the nsys budget (GPU_RUN_GB 42 for FP8, 44 for Q8_0; one file per bench call; only after
+  q3 is done, never two of my model jobs queued). Since the 12:04 reset: `wait-free` between any two model loads.
 
 
 

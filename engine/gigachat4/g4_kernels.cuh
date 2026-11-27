@@ -257,7 +257,15 @@ __global__ void __launch_bounds__(NW * 32) k_mv_part_q4kf(WQ w, const float* __r
         c[it] = mv::ldg_stream(reinterpret_cast<const int4*>(qs + (size_t) row * (K / 2)) + kc);
         mm[it] = __ldg(reinterpret_cast<const int4*>(meta + (size_t) row * (K / 256) * 16) + (kc >> 3));
     }
+    __shared__ float gs[K / 16];  // sums of x over 16-value groups (the dmin terms)
     for (int i = threadIdx.x; i < K; i += NW * 32) xs[i] = x[i];
+    __syncthreads();
+    for (int gi = threadIdx.x; gi < K / 16; gi += NW * 32) {
+        float a = 0.f;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) a += xs[gi * 16 + k];
+        gs[gi] = a;
+    }
     __syncthreads();
     float acc = 0.f;
 #pragma unroll
@@ -268,17 +276,19 @@ __global__ void __launch_bounds__(NW * 32) k_mv_part_q4kf(WQ w, const float* __r
         mv::q4k_sm(2 * j, sc, s0, m0);
         mv::q4k_sm(2 * j + 1, sc, s1, m1);
         const float2 dm = __half22float2(*reinterpret_cast<const half2*>(&mm[it].x));
-        const float* xl = xs + sb * 256 + 64 * j + 16 * h;
-        const float* xh = xl + 32;
+        const int ol = sb * 256 + 64 * j + 16 * h, oh = ol + 32;
+        const float4* xl = reinterpret_cast<const float4*>(xs + ol);
+        const float4* xh = reinterpret_cast<const float4*>(xs + oh);
         const uint32_t cw[4] = {(uint32_t) c[it].x, (uint32_t) c[it].y, (uint32_t) c[it].z, (uint32_t) c[it].w};
-        float dl = 0.f, dh = 0.f, sl = 0.f, sh = 0.f;
+        float dl = 0.f, dh = 0.f;
 #pragma unroll
-        for (int b = 0; b < 16; ++b) {
-            const uint32_t byte = (cw[b >> 2] >> (8 * (b & 3))) & 0xFF;
-            dl += (float) (byte & 0xF) * xl[b]; dh += (float) (byte >> 4) * xh[b];
-            sl += xl[b]; sh += xh[b];
+        for (int q = 0; q < 4; ++q) {
+            const float4 a = xl[q], b = xh[q];
+            const uint32_t w = cw[q];
+            dl += (float) (w & 0xF) * a.x + (float) ((w >> 8) & 0xF) * a.y + (float) ((w >> 16) & 0xF) * a.z + (float) ((w >> 24) & 0xF) * a.w;
+            dh += (float) ((w >> 4) & 0xF) * b.x + (float) ((w >> 12) & 0xF) * b.y + (float) ((w >> 20) & 0xF) * b.z + (float) (w >> 28) * b.w;
         }
-        acc += dm.x * ((float) s0 * dl + (float) s1 * dh) - dm.y * ((float) m0 * sl + (float) m1 * sh);
+        acc += dm.x * ((float) s0 * dl + (float) s1 * dh) - dm.y * ((float) m0 * gs[ol / 16] + (float) m1 * gs[oh / 16]);
     }
     acc = warp_sum(acc);
     if (lane == 0) y[row] = acc;

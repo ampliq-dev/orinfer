@@ -76,6 +76,34 @@ reference has no batch-shape noise of its own. Bars are DESIGN §8 "Logits": KLD
 Free-running disagreement comes from expert-choice flips that build up along the sequence. The reference author
 saw the same for llama.cpp vs FP64; with routing forced the engine is at 4e-4.
 
+**Where the error comes from.** The FP64 reference uses exactly the engine's dequantized weights. The engine's
+error is therefore almost entirely the q8_1 rounding of matvec inputs, plus the f16 MLA caches. The largest single
+term is the q8_1 rounding of the attention output before `attn_output`. The unit test fed the exact FP64
+`mla_gated`:
+- attn_out rel. RMS 1.4–1.6e-2 at layers 11 and 15 (q8_1);
+- 6e-3 at layer 3;
+- 9.8e-3 for the GDN `ssm_out` (layer 14);
+- with an f32 activation, 3–8e-7 on all of these.
+
+So the stage is the output projection of this module, not the MLA block's internal q-latent rounding. The block
+already writes `out_f32`; `k_mv_part_q4kf` uses it.
+
+With f32-activation output projections (all 32 layers):
+
+| Run | q8_1 output projection | f32 output projection |
+|---|---|---|
+| S1 forced vs FP64: KLD | 1.48e-3 (miss of ≤ 1e-3) | **3.47e-4 (met)**, top-1 24/24, NLL −0.10 % |
+| S1 forced vs llama.cpp: KLD | 8.1e-4 | 7.1e-4 |
+| 512 forced vs FP64: KLD / top-1 / NLL | 4.33e-4 / 98.83 % / +0.13 % | 3.97e-4 / 99.22 % / +0.04 % |
+| 512 free vs FP64: KLD / top-1 / NLL | 1.67e-2 / 97.85 % / +2.29 % | 1.43e-2 / 98.44 % / +2.19 % (still misses) |
+| S2 free vs llama.cpp: KLD / top-1 / NLL | 2.82e-2 / 96.55 % / −0.12 % | 2.75e-2 / 96.91 % / −0.15 % |
+| decode speed | 62.8 tok/s | 57.1 tok/s (first kernel), 56.0 tok/s (second); about 1.6–1.9 ms per token |
+
+The default stays q8_1 (62.8 tok/s), with `--out-f32` to switch. The f32 kernel (`k_mv_part_q4kf`) stages the
+whole 16 KB input in shared memory in each of its 320 blocks; that staging, not the weight stream, costs the time.
+A version that reads x through L1 with more rows per block should bring it near the q8_1 speed. Open decision
+(coordinator): f32 output projections by default once they are fast; they are needed to meet the S1-vs-FP64 KLD bar.
+
 HTTP end to end [M] (`tools/g4/http_test.sh`):
 - The server came up with `g4_full` at ctx 32768. Engine VmRSS was 23.0 GB, VmHWM 23.2 GB; the load took 14 s.
 - en and ru chat completions were correct. Reasoning is on by default in the profile.

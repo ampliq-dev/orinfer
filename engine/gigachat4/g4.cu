@@ -104,7 +104,7 @@ struct Engine {
     int sel_T = 0;
     int max_ctx = 4096;
     Dumper* D = nullptr;
-    bool out_q8 = false;                 // attention output projections from the q8_1 block output (old path)
+    bool out_q8 = true;                  // attention output projections from the q8_1 block output (fast default)
     cudaGraphExec_t graph = nullptr;     // full token (logits + argmax), feed = 0
     cudaGraphExec_t graph_pf = nullptr;  // prompt position without the head (pos += 1 only)
 
@@ -220,7 +220,7 @@ struct Engine {
 #ifdef G4_MLA_REAL
             if (D && L.mla) D->puti("sel", il, sel_out[il], IDX_TOPK, st);
 #endif
-            // output projection + partials of post_attention_norm; f32 activation by default (--out-q8: q8_1 / dp4a)
+            // output projection + partials of post_attention_norm; q8_1 / dp4a by default, --out-f32: f32 activation
             if (out_q8) {
                 auto f = mv::FQ4K<GDN_VD>::mk(L.out.p[0], L.out.p[1], 0, 0);
                 k_mv_part<mv::FQ4K<GDN_VD>, GDN_VD, 8><<<E / 8, 256, 0, st>>>(f, s.actV, s.m, L.post_attn_norm, s.partB);
@@ -329,9 +329,9 @@ struct Args {
 };
 
 // --rope hf32 (default, the publisher's convention) | f64 (the FP64 reference's default) | ggml32 (llama.cpp CUDA)
-static bool g_out_q8 = false;
+static bool g_out_q8 = true;
 static void apply_rope_flag(const Args& a) {
-    g_out_q8 = a.has("out-q8");
+    g_out_q8 = !a.has("out-f32");  // --out-f32: attention output projections from the f32 block output
 #ifdef G4_MLA_REAL
     const std::string r = a.str("rope", "hf32");
     mla::mla_rope_mode() = r == "f64" ? 1 : r == "ggml32" ? 2 : 0;

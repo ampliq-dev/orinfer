@@ -560,6 +560,7 @@ inline void gemm_any(int K, int fmt, const GemmP& g, int gx, int bn, cudaStream_
         case FF0: gemm_fmt<FF0>(fmt, g, gx, bn, s); break;
         case MLA_KVR: gemm_fmt<MLA_KVR>(fmt, g, gx, bn, s); break;
         case MLA_DN: gemm_fmt<MLA_DN>(fmt, g, gx, bn, s); break;
+        case 2 * E: gemm_fmt<2 * E>(fmt, g, gx, bn, s); break;   // MTP eh_proj (prompt catch-up)
         default: fprintf(stderr, "g4 prefill GEMM: K %d not compiled\n", K); exit(1);
     }
 }

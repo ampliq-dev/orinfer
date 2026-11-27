@@ -3,7 +3,7 @@
 # first-draft catch-up at a 30k prompt, the HTTP bench and the README
 set -u
 cd /data/orinfer-g4s
-BB=/data/orinfer-g4s-out/bundles; OLD=006cc9f
+BB=/data/orinfer-g4s-out/bundles; OLD=bf5d282
 LONG=/data/orinfer-g4s-out/prompts/long_cat.txt
 GPU_RUN_GB=3 /data/locks/gpu-run build make -f engine/gigachat4/Makefile -j6 all full > $BB/build.log 2>&1 || exit 1
 REV=$(git rev-parse --short HEAD)

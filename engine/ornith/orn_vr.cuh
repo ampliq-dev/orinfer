@@ -598,6 +598,7 @@ static int cmd_vtest(const Args& a) {
 // time of a plain step vs a verify pass of R rows (+ commit of 0 rows, so every call starts from the same state; the
 // commit of n rows is timed separately), tokens from --tokens (real text: realistic routing), at --depth D (fast depth:
 // position set, attention reads D cached rows).
+namespace vr8 { inline bool& vr_screen(); }
 static void vbench_core(Engine& e, VScr& v, const std::vector<int>& toks, int depth, int reps, int fill) {
     int* d_n = zalloc<int>(1);
     e.reset();
@@ -624,7 +625,7 @@ static void vbench_core(Engine& e, VScr& v, const std::vector<int>& toks, int de
     };
     const int tok0 = toks[real % toks.size()];
     CK(cudaMemcpy(e.s.tok, &tok0, 4, cudaMemcpyHostToDevice));
-    auto plain1 = [&]() { CK(cudaGraphLaunch(e.graph, e.st)); k_set2<<<1, 1, 0, e.st>>>(e.s.pos, depth, e.s.rpos, depth); };
+    auto plain1 = [&]() { CK(cudaGraphLaunch(e.head_mode && e.graph_hs ? e.graph_hs : e.graph, e.st)); k_set2<<<1, 1, 0, e.st>>>(e.s.pos, depth, e.s.rpos, depth); };
     plain1();
     CK(cudaEventRecord(e0, e.st));
     for (int i = 0; i < reps; ++i) plain1();
@@ -635,6 +636,7 @@ static void vbench_core(Engine& e, VScr& v, const std::vector<int>& toks, int de
     int zero = 0; CK(cudaMemcpy(d_n, &zero, 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(v.tok, toks.data() + real % toks.size(), vr::RMAX * 4, cudaMemcpyHostToDevice));
     static std::vector<GdnState*> L; L.clear(); for (int il : gl) L.push_back(&e.gst[il]);
+    for (int R = 1; R <= vr::RMAX; ++R) { vr_enqueue(e, v, R); CK(cudaStreamSynchronize(e.st)); restore(); }   // attributes outside capture
     for (int R = 1; R <= vr::RMAX; ++R) {
         cudaGraphExec_t gv = capture([&]() { vr_enqueue(e, v, R); vr_commit(e, d_n); });
         const float tv_ = timed(gv, reps);
@@ -659,6 +661,10 @@ static int cmd_vbench(const Args& a) {
     int dmax = 0; for (int d : depths) dmax = std::max(dmax, d);
     e.init(a.str("model", DEF_MODEL).c_str(), std::max(4096, dmax + 512));
     e.capture(0);
+    if (a.num("head-screen", 0) != 0) {   // plain step and verify rows with the screened head (K = 1)
+        e.enable_head_screen();
+        if (e.hs_on) { e.graph_hs = e.capture_one(0, true, true); e.head_mode = 1; e.set_head_k(1); vr8::vr_screen() = true; }
+    }
     vr_alloc_spec(e);
     VScr v; v.init();
     auto tv = read_file(a.str("tokens"));

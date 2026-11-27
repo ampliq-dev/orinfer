@@ -10,6 +10,11 @@ Branch `ornith-spec` (worktree `/data/orinfer-orns`, off `ornith-decode`; merged
 | `orn_mtp.cuh` | MTP block (blk.40) as a drafter: `Mtp` (one entry per call, own scratch and KV cache, two graphs), `enqueue_layer` (the trunk's per-layer body on any scratch set; + BF16 experts for the FP8 file's MTP block), `orn mtpcheck`, `orn mtpeval`, `orn mtpbench` |
 | `orn.cu` | two hooks: `Engine::load_mask` (ALL_LAYERS loads blk.40), `spec_cmd` dispatch |
 | `tools/orn/job_mtpcheck.sh`, `job_mtpeval.sh`, `job_mtpbench.sh` | stage 1 jobs; `spec_prompts.txt` = the 8 task prompts |
+| `orn_vws.cuh`, `vf8bench.cuh` | FP8 verify rows: warp-streaming kernels for NT <= 4 tokens, expert union; `ornpf vf8bench` unit check |
+| `orn_spec.cuh`, `orn_spec_costs.h` | speculation loop (`Spec`), gate and cost tables, MTP catch-up through the chunk path, server binding, `orn hscheck` |
+| `orn_hs.cuh` | screened BF16 head (FP8 file) |
+| `orn_serve.cuh` (hooks) | `--spec none|off|auto`, request fields `speculation`, `head_screen`; `Session::on_fed`, `feed_greedy`, `push_fed` |
+| `tools/orn/spec_check.py`, `job_costs.sh`, `job_dhbench.sh`, `make_spec_bundle.sh`, `bench_client.py` | checks, cost tables, bundles |
 | `tools/orn/mtp_ref.py` | FP64 MTP block alone (ornith_ref.mtp_block unchanged, through ref_fp8's reader) on given trunk states |
 
 ## Stage 1: the MTP layer as a drafter
@@ -97,7 +102,7 @@ Conclusions [I]: (1) the trunk head read dominates the draft (~87 % on Q4_K_M, ~
 worth 1.2-1.5x by itself at D=2-3. (2) D=1-2 for prose, D=2-3 for code / JSON / reasoning: the gate needs per-request
 acceptance tracking. (3) Expert-kernel efficiency at R rows decides between the optimistic and pessimistic columns.
 
-## Stage 2: verify rows (in progress)
+## Stage 2: verify rows
 
 Files: `orn_vr.cuh` (verify pass, union experts, `routes`, `xbench`, `vtest`, `vbench`), `orn_vr8.cuh` (4-token BF16 matvec,
 `bf16test`). Stage-1 checks re-run on the merged binary (stream-ordering fix of ornith-decode 900cd88, plus a device
@@ -162,7 +167,132 @@ of <= 4 rows, gate/up writing [row][entry][FF] so the down needs no gather, the 
 and a BF16 block for 3-4 tokens with one weight load (`/data/orinfer-g4s/engine/gigachat4/g4_vfx.cuh`, checked by
 `vfxbench`). `k_gu_nt` here has STACK 304 (F8W arrays in local memory) and `k_dn_nt` 144: start there.
 
-## Next (state at the stop, 2026-11-27 ~16:45; exact)
+### Verify pass, FP8 file, rewritten (orn_vws.cuh) [M]
+The first FP8 verify used the block functions of fp8.cuh (no overlap of loads and math, 304-byte stack in gate/up, the
+down looping over all union entries inside 128 blocks). `orn_vws.cuh` instead runs the decode's own warp-streaming
+kernels (orn_f8k.cuh `ws::`) with NT <= 4 tokens per weight load, NT fixed at compile time: F8 tokens fill the free
+columns of the same mma (lane t4 holds token t4), BF16 takes two tokens per mma and a second column group on the same
+weight fragment for NT 3-4 (columns 3t..3t+2 of a token summed in the header's order by two shuffles). Experts: union of
+the rows' experts (entry 0 = shared), every entry for all NT tokens; gate/up writes actE[t][entry][FF], the down
+streams its 16-row tile through blocks of 3 entries and writes outS[t][entry][E], `k_vdn_sum` forms the decode's
+slot-order fmaf chain per row, residual and partials. Registers 96-210, stack 0 except gate/up (48 bytes, launch bounds
+of 3 blocks per SM as decode).
+
+Unit level, `ornpf vf8bench` (synthetic banks of the real shapes, 3 experts shared between neighbouring rows; log
+`/data/orinfer-orns-out/s2/vf8bench.log` ): every value of every row bit-identical to R
+decode calls (MoE m / x / partials, output projections F8 and BF16, GDN / attention projections, head), R = 1..4.
+
+| x one decode call | R=1 | R=2 | R=3 | R=4 |
+|---|---|---|---|---|
+| MoE (union 9 / 14 / 19 / 24 entries) | 1.06 | 1.62 | 2.22 | 2.77 |
+| output projection F8 / BF16 | 1.00 / 1.01 | 1.02 / 1.05 | 1.09 / 1.11 | 1.09 / 1.17 |
+| GDN projection BF16 / attention F8 | 0.97 / 0.97 | 0.97 / 0.97 | 0.99 / 0.97 | 1.00 / 0.97 |
+| head BF16 | 0.99 | 0.99 | 0.99 | 0.99 |
+
+The MoE follows the union's bytes (14 / 9 = 1.56 at R = 2); everything else costs nothing per extra row.
+
+Model, `orn vtest` (log `/data/orinfer-orns-out/s2/vt_f8ws.log`): **28 / 28 PASS** (depths 0 / 700, widths 1-4, every
+accept count; logits rows byte-identical, GDN state, KV rows, pos, next plain step). Cost, verify + commit against the plain
+step (28.43 ms at depth 0, 30.39 at 8,192):
+
+| | R=1 | R=2 | R=3 | R=4 |
+|---|---|---|---|---|
+| before (3338bdb), depth 0 | 1.212 | 1.576 | 2.087 | 2.406 |
+| now, depth 0 | **1.022** | **1.253** | **1.414** | **1.592** |
+| now, depth 8,192 | 1.021 | 1.241 | 1.460 | 1.639 |
+
+Bar (about 1.2x for two rows): verify alone 1.225x, with the commit (0.79 ms GDN replay) 1.253x: **missed by 0.05**; the
+remainder above the union's bytes is the per-row work (norms, router, attention / GDN rows, commit).
+
+### Draft head [M]
+`DraftHead` IQ4_NL copy built at load, optionally a vocabulary subset ranked by soft counts (`vocab/soft_rank.i32`, ids by
+summed softmax mass over 32 held-out generations; mass coverage 0.9972 / 0.9977 at 32k / 64k rows). Cost of a draft
+entry (`tools/orn/job_dhbench.sh`, mtpbench, chained, depth 0), acceptance (`mtpeval`, 8 task prompts x 256 tokens,
+logs `mtpeval/dh_f8.log`, `mtpeval/dh_q4.log`; tokens per round for 1 / 2 / 3 drafts, greedy | T = 1):
+
+| head | FP8 ms | FP8 greedy | FP8 T=1 | Q4 ms | Q4 greedy | Q4 T=1 |
+|---|---|---|---|---|---|---|
+| full (BF16 / Q6_K) | 6.61 | 1.784 / 2.273 / 2.534 | 1.780 / 2.280 / 2.569 | 2.69 | 1.777 / 2.290 / 2.531 | 1.746 / 2.212 / 2.444 |
+| Q8_0 all rows | 4.07 | 1.784 / 2.276 / 2.534 | 1.778 / 2.278 / 2.562 | 3.49 | 1.777 / 2.287 / 2.524 | 1.747 / 2.212 / 2.444 |
+| Q5_0 all | 2.93 | 1.782 / 2.284 / 2.538 | 1.776 / 2.280 / 2.553 | 2.35 | 1.784 / 2.276 / 2.517 | 1.752 / 2.208 / 2.450 |
+| IQ4_NL all | 2.64 | 1.778 / 2.278 / 2.521 | 1.778 / 2.275 / 2.549 | 2.08 | 1.779 / 2.278 / 2.501 | 1.744 / 2.205 / 2.424 |
+| Q8_0 65,536 | 1.74 | 1.739 / 2.223 / 2.420 | 1.744 / 2.214 / 2.460 | 1.14 | 1.740 / 2.210 / 2.396 | 1.719 / 2.166 / 2.341 |
+| **IQ4_NL 65,536** | **1.37** | 1.734 / 2.208 / 2.405 | 1.740 / 2.211 / 2.451 | **0.78** | 1.742 / 2.205 / 2.387 | 1.719 / 2.163 / 2.336 |
+| IQ4_NL 32,768 | 1.14 | 1.713 / 2.147 / 2.339 | 1.709 / 2.160 / 2.394 | 0.55 | 1.709 / 2.147 / 2.322 | 1.688 / 2.108 / 2.271 |
+
+Chosen: IQ4_NL of the 65,536 most probable rows on both files (draft entry 1.37 / 0.78 ms against 6.61 / 2.69; 2-3 % fewer
+tokens per round; by the verify costs above the best expected tok/s). Proposals only: outputs cannot change.
+
+## Stage 3: loop, gate, server (orn_spec.cuh) [M]
+`Spec` (copy of the GigaChat4 design: Gate with cost tables `orn_spec_costs.h`, lossless accept / reject on the plain
+sampler's distribution, device argmax for greedy) with Ornith's MTP side: catch-up of MTP pairs through the chunk path's
+layer code (`pf::layer` on blk.40 with the MTP KV cache, inputs from `k_mtp_in_rows` + eh_proj GEMM; any number of rows,
+prompts included, chunk-size independent), the draft entry and chained drafts through the single-row MTP graphs with the
+draft head; trunk hiddens of prompt rows from the chunk path's final residual (`k_hidden_rows`), of generated rows from
+the plain step / verify rows. Validity of hiddens and MTP rows follows their tokens (`stoks`, cut to the common prefix at
+each request): drafts never depend on earlier requests.
+Server: `orn MODEL serve --spec none|off|auto` (MTP block loaded unless none), request field `speculation`, done event
+`spec` (rounds, tokens_per_round, accept_rate, plain_steps, ms); plain greedy without bias / penalties now takes the
+device argmax (`Session::feed_greedy`, no logits copy), as GigaChat4's server.
+
+Screened head (`orn_hs.cuh`, copy of GigaChat4's head_screen.cuh without softcap, E = 2048, recompute with the decode
+head's block function `mv_block_bf16<E, 8, 1, 1, 3>`): `orn hscheck` on the FP8 file's head (24 calls, R = 1-4, K = 1 /
+40 / 1024, random and peaked inputs): **0 violations** (every finite screened logit bit-equal to the full head, the K
+largest always present); 3.10 ms per call (1-4 rows) against 5.67 ms per row for the full head; 25.5 candidates per row
+at K = 1. In the server's decode loop on FP8 (plain and verify rows, K = 1 greedy, top_k or 1024 sampled; full head for
+bias / penalties, prompt logits and requests with "head_screen": false). Not used on the 4-bit file: an int8 copy (508 MB)
+reads more than the Q6_K head (417 MB).
+
+Checks through the engine protocol (`tools/orn/spec_check.py`: 8 task prompts x T = 0 / 0.5 / 1, 256 tokens, seed 11, top_p
+0.95 / top_k 40 sampled; greedy: plain == speculative (and on FP8 also == plain with the full head); sampled: two
+speculative runs with the same seed give the same text):
+
+| file | greedy identical | same seed same text | T=0 plain -> spec tok/s | T=0.5 | T=1.0 |
+|---|---|---|---|---|---|
+| Q4_K_M (`s3/sc_q4.log`, host-argmax plain then) | 8 / 8 | 16 / 16 | 65.45 -> 82.40 (1.26x) | 67.55 -> 76.39 (1.13x) | 67.56 -> 75.74 (1.12x) |
+| native FP8, screened head (`s3/sc_f8.log`; greedy also == plain with the full head) | 8 / 8 | 16 / 16 | 38.54 -> 56.51 (1.47x) | 37.52 -> 52.83 (1.41x) | 37.53 -> 51.28 (1.37x) |
+
+Loop cost per draft (greedy, Q4): 1.49 ms per draft (entry + catch-up + host), verify per round 19.7 ms; sampled
+2.09 ms per draft (logits copy and host sampler per draft).
+
+### Gate cost tables [M] (`tools/orn/job_costs.sh`, logs `/data/orinfer-orns-out/costs/`; values in `orn_spec_costs.h`)
+ms at depth 0 / 2,048 / 8,192 / 30,000; verify = verify + commit; draft = mtpbench entry (IQ4_NL 65,536) + 0.7 ms loop
+share (catch-up and host, from the loop's own statistics).
+
+| | Q4_K_M | FP8 (screened head) |
+|---|---|---|
+| plain | 13.97 / 14.58 / 15.96 / 20.65 | 25.77 / 26.36 / 27.73 / 32.41 |
+| draft entry | 0.78 / 0.84 / 0.98 / 1.44 | 1.36 / 1.42 / 1.55 / 2.03 |
+| verify R=1 | 14.92 / 15.53 / 16.91 / 21.61 (1.07x) | 26.46 / 27.08 / 28.42 / 33.10 (1.03x) |
+| verify R=2 | 20.75 / 20.78 / 23.64 / 32.93 (1.49x) | 33.07 / 31.98 / 34.86 / 44.42 (1.28x) |
+| verify R=3 | 26.18 / 26.57 / 31.00 / 44.93 | 37.66 / 37.24 / 41.48 / 55.66 |
+| verify R=4 | 32.82 / 32.98 / 38.81 / 57.31 | 42.71 / 41.25 / 46.90 / 65.66 |
+
+The screened head makes the FP8 plain step 25.77 ms (38.8 tok/s, from 28.43); the verify ratios rise slightly because
+the head is now a smaller share of the step.
+
+## Perplexity (item 3) [M]
+Ornith: ornith-decode e7e8458, STATUS section 11 (Q4_K_M - FP8 = +0.0039 +- 0.0041 nats per token overall, PPL 6.422 /
+6.397; en_prose +0.028 +- 0.006). GigaChat4: g4-decode 9aec4bf (+0.0192 +- 0.0038 overall, PPL 5.901 / 5.789).
+
+## Next (exact; 2026-11-27 ~20:30)
+
+State: ornith-spec has items 1-3 done (bundles 8103 / 8104 with README and the HTTP table: see "Bundles" if present,
+else build them: `bash tools/orn/make_spec_bundle.sh 8103 <Q4 path> q4 26` and `... 8104 <FP8 path> fp8 44`, start with
+`GPU_RUN_GB=<GB> /data/locks/gpu-run model python3 <B>/serve/run_server.py --config <B>/ornserve.json`, then
+`python3 <B>/bench_client.py <port> <B>/bench.json <B>/prompts/*.txt`, write README.txt from bench.json).
+1. Item 4 (4-bit verify rows, both models): not started. Ornith 4-bit: verify 1.07 / 1.49 / 1.87 / 2.35x; the expert
+   union kernels cost ~R x one decode call (instruction-bound, `xbench`). Lens first: `cuobjdump --dump-resource-usage`
+   of `k_vr_gu` / `k_vr_dn` (registers, stack), resident blocks; then per-row offset sums of Q4_K (exact ints) and int8
+   tensor-core partial sums with decode's float epilogue. GigaChat4 first.
+2. Item 5 (GPU sampling): not started. Host sampler + sampler_dist cost ~0.6 ms per draft and per verify row on top of
+   the 1 MB logits copy (sampled draft 2.09 ms against 1.49 greedy on Q4).
+3. Item 6: statistical check of the sampled lossless rule (both models) not written; prompt catch-up of the MTP cache now
+   runs through the chunk path in passes of 2,048 (not timed at 30k).
+4. Gate: tables have no host-sampler term (sampled rounds cost more than the table says); 4-bit sampled gains only
+   1.12-1.13x.
+
+## Next (old, state at the stop, 2026-11-27 ~16:45)
 
 Binary: `make -f engine/ornith/Makefile -j3 B=build/orn2 build/orn2/orn` under `GPU_RUN_GB=4 gpu-run build`, then copy
 to `build/orn/orn` (jobs run `build/orn/orn`). `ornith-decode` merged through 4ced972 (cd06aab).

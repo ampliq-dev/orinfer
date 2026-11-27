@@ -18,6 +18,15 @@
 #include <thread>
 
 namespace orn {
+static std::string g_spec_mode = "none";   // --spec: none (MTP not loaded) | off | auto (the request default)
+static bool g_head_screen = true;          // --head-screen 0: always the full head
+// K of the screened head (orn_hs.cuh) for a request: the host sampler reads only the top_k (or 1024) largest logits,
+// greedy only the largest; bias and penalties change which logits are largest: full head (0)
+inline int head_k_for(const ornfe::SamplerCfg& sc) {
+    if (!sc.bias.empty() || sc.presence != 0.f || sc.frequency != 0.f) return 0;
+    if (sc.temp <= 0.f) return 1;
+    return (sc.top_k > 0 && sc.top_k < VOCAB) ? sc.top_k : 1024;
+}
 
 // Prompt path (adapted from engine/gigachat4/g4_serve.cuh, branch g4-decode c6c5821). A prompt starts from the live
 // state (exact extension) or from the longest valid prompt checkpoint that is a prefix of it; the rest goes through
@@ -56,6 +65,9 @@ struct Session {
     std::vector<int> gdn_layers;
     int last_reuse = 0, last_chunk_pos = 0, last_token_pos = 0;
     const char* last_src = "cold";
+    // speculative decoding (orn_spec.cuh): called after positions [a, a + T) were fed (tokens already in fed), chunk =
+    // by the chunk path (rows in pf::buf().x), else one token through the decode graph with the head (hidden in e.s.hout)
+    std::function<void(int a, int T, bool chunk)> on_fed;
     explicit Session(Engine& en, int nends = 0, int nmids = 0, int every = 0) : e(en), logits(VOCAB) {
         for (int il = 0; il < NL; ++il) if (!e.m.L[il].attn) gdn_layers.push_back(il);
         CK(cudaMalloc(&d_toks, pf::PF_TMAX * sizeof(int)));
@@ -80,10 +92,31 @@ struct Session {
         if (canon == (int) fed.size() && !chunk_mode()) ++canon;   // token-path rows are canonical only in token mode
         fed.push_back(tok);
         logits_ok = head;
+        if (on_fed && head) on_fed((int) fed.size() - 1, 1, false);
         if (head) {
             CK(cudaMemcpyAsync(logits.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
             CK(cudaStreamSynchronize(e.st));
         }
+    }
+    // greedy without bias / penalties: feed tok through the decode graph, the argmax on the device (k_argmax: ties to the
+    // lower id, as the host sampler's max_element); no logits copy. Returns the next token.
+    int feed_greedy(int tok) {
+        CK(cudaMemcpyAsync(e.s.tok, &tok, 4, cudaMemcpyHostToDevice, e.st));
+        e.launch(true);
+        if (canon == (int) fed.size() && !chunk_mode()) ++canon;
+        fed.push_back(tok);
+        logits_ok = false;
+        if (on_fed) on_fed((int) fed.size() - 1, 1, false);
+        int nx = 0;
+        CK(cudaMemcpyAsync(&nx, e.s.pred, 4, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaStreamSynchronize(e.st));
+        return nx;
+    }
+    // a token whose position was computed outside feed() (verify rows of speculative decoding)
+    void push_fed(int tok) {
+        if (canon == (int) fed.size() && !chunk_mode()) ++canon;
+        fed.push_back(tok);
+        logits_ok = false;
     }
     // ---- checkpoints
     static bool prefix_eq(const std::vector<int>& a, const std::vector<int>& b, int n) {
@@ -149,6 +182,7 @@ struct Session {
         if (canon == (int) a) canon = (int) end;
         fed.insert(fed.end(), ids.begin() + a, ids.begin() + end);
         logits_ok = want_logits;
+        if (on_fed) on_fed((int) a, T, true);
         if (want_logits) CK(cudaMemcpyAsync(logits.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
         CK(cudaStreamSynchronize(e.st));   // d_toks is reused by the next chunk
     }
@@ -280,12 +314,28 @@ struct LineQueue {
     }
 };
 
+// speculative decoding (orn_spec.cuh): created by cmd_serve when the engine runs with --spec auto|off (the MTP block
+// is then loaded); requests choose with "speculation": "auto" | "off"
+struct SpecIface {
+    virtual ~SpecIface() {}
+    // y already sampled and handled; emit(t) handles further tokens (false = stop); stats: JSON for the done event
+    virtual int generate(int y, int maxn, const ornfe::SamplerCfg& sc, ornfe::Sampler& smp, const std::function<bool(int)>& emit, std::string& stats) = 0;
+};
+inline SpecIface* (*g_make_spec)(Session&, const Args&) = nullptr;
+
 struct Server {
     Engine& e; Session ses; FILE* out; LineQueue lq;
+    SpecIface* sp = nullptr;
     std::string cur_id; int cur_gen = 0; long long served = 0;
     std::deque<sj::Value> pending;   // requests that arrived during a generation
     bool cancel_cur = false;
-    Server(Engine& en, FILE* o) : e(en), ses(en, g_ckpts, g_ckpts, g_ckpt_every), out(o) {}
+    Server(Engine& en, FILE* o, const Args& a) : e(en), ses(en, g_ckpts, g_ckpts, g_ckpt_every), out(o) {
+        if (g_spec_mode != "none" && g_make_spec) sp = g_make_spec(ses, a);
+    }
+    std::string spec_info() const {
+        if (!sp) return "{\"default\":\"off\"}";
+        return g_spec_mode == "auto" ? "{\"default\":\"auto\",\"drafter\":\"mtp\"}" : "{\"default\":\"off\",\"drafter\":\"mtp\"}";
+    }
     void emit(const std::string& s) { fputs(s.c_str(), out); fputc('\n', out); fflush(out); }
     void error(const std::string& idk, const std::string& id, const char* code, const std::string& msg) {
         emit(sj::Obj().str("ev", "error").str(idk.c_str(), id).str("code", code).str("msg", msg).done());
@@ -317,7 +367,7 @@ struct Server {
         emit(sj::Obj().str("ev", "status").str("rid", rid).boolean("busy", !cur_id.empty()).str("current", cur_id).integer("gen_tokens", cur_gen)
                  .integer("pos", (long long) ses.fed.size()).integer("ctx", ses.ctx()).integer("queued", (long long) pending.size())
                  .integer("served", served).num("gpu_free_mib", fr / 1048576.0).num("gpu_total_mib", tot / 1048576.0).boolean("vision", false)
-                 .raw("image_cache", "null").raw("speculation", "{\"default\":\"off\"}").raw("checkpoints", ses.ckpt_json()).done());
+                 .raw("image_cache", "null").raw("speculation", spec_info()).raw("checkpoints", ses.ckpt_json()).done());
     }
     // ops answered at once even during a generation; returns true if handled
     bool immediate(const sj::Value& r) {
@@ -390,31 +440,64 @@ struct Server {
         ornfe::Utf8Stream u8;
         std::string reason = "length";
         int fed_dec = 0;
-        for (int g = 0; g < maxn; ++g) {
-            poll();
-            if (cancel_cur) { reason = "cancel"; break; }
-            const int t = smp.sample(ses.logits);
+        auto handle = [&](int t) -> bool {   // count and emit t; false: t ends the turn
             smp.accept(t);
             ++cur_gen;
             const bool is_stop = std::find(stop.begin(), stop.end(), t) != stop.end() || (!ignore_eos && ornfe::is_eog(t));
             if (is_stop) {
                 emit(sj::Obj().str("ev", "tok").str("id", id).integer("t", t).str("s", u8.flush()).boolean("sp", true).boolean("final", true).done());
                 reason = "stop";
-                break;
+                return false;
             }
             emit(sj::Obj().str("ev", "tok").str("id", id).integer("t", t).str("s", u8.push(ornfe::piece(t))).boolean("sp", ornfe::is_control(t)).done());
+            return true;
+        };
+        const int head_k = (e.hs_on && g_head_screen && r.boolean("head_screen", true)) ? head_k_for(sc) : 0;
+        if (head_k > 0) { e.head_mode = 1; e.set_head_k(head_k); }
+        const std::string spec_req = r.str("speculation", g_spec_mode == "auto" ? "auto" : "off");
+        const bool use_spec = sp && spec_req == "auto";
+        std::string spec_json = "{\"mode\":\"off\"}";
+        if (use_spec) {
+            poll();
+            const int t0 = cancel_cur ? -1 : smp.sample(ses.logits);
+            if (cancel_cur) reason = "cancel";
+            else if (handle(t0) && maxn > 1) {
+                if ((int) ses.fed.size() >= ses.ctx()) reason = "context";
+                else {
+                    bool ended = false;
+                    std::string st;
+                    fed_dec = sp->generate(t0, maxn - 1, sc, smp, [&](int t) {
+                        poll();
+                        if (cancel_cur) { reason = "cancel"; ended = true; return false; }
+                        if (!handle(t)) { ended = true; return false; }
+                        return true;
+                    }, st);
+                    spec_json = st;
+                    if (!ended && cur_gen < maxn) reason = "context";
+                }
+            }
+        }
+        const bool dev_greedy = sc.temp <= 0.f && sc.presence == 0.f && sc.frequency == 0.f && sc.bias.empty();
+        int nxt = -1;   // next token from the device argmax (dev_greedy, after the first)
+        for (int g = 0; !use_spec && g < maxn; ++g) {
+            poll();
+            if (cancel_cur) { reason = "cancel"; break; }
+            const int t = nxt >= 0 ? nxt : smp.sample(ses.logits);
+            if (!handle(t)) break;
             if (g + 1 == maxn) break;
             if ((int) ses.fed.size() >= ses.ctx()) { reason = "context"; break; }
-            ses.feed(t, true);
+            if (dev_greedy) nxt = ses.feed_greedy(t);
+            else ses.feed(t, true);
             ++fed_dec;
         }
+        e.head_mode = 0;
         auto t2 = std::chrono::steady_clock::now();
         const double dc_s = std::chrono::duration<double>(t2 - t1).count();
         emit(sj::Obj().str("ev", "done").str("id", id).str("reason", reason).integer("prompt_tokens", (long long) ids.size()).integer("reused", reused)
                  .str("source", src).integer("prefilled", (long long) ids.size() - reused).integer("gen_tokens", cur_gen).num("prefill_s", pf_s)
                  .num("decode_s", dc_s).num("prefill_tps", (ids.size() - reused) / std::max(pf_s, 1e-9)).num("decode_tps", fed_dec / std::max(dc_s, 1e-9))
                  .integer("pos", (long long) ses.fed.size()).integer("seed", (long long) sc.seed).raw("vision", "null")
-                 .raw("spec", "{\"mode\":\"off\"}").done());
+                 .raw("spec", spec_json).done());
         cur_id.clear(); ++served;
     }
     void run(double load_s) {
@@ -422,7 +505,7 @@ struct Server {
         rd.detach();
         emit(sj::Obj().str("ev", "ready").str("model", "ornith").integer("ctx", ses.ctx()).integer("vocab", VOCAB).num("load_s", load_s)
                  .raw("eog", sj::int_array(ornfe::eog_ids())).integer("pid", getpid()).integer("prefill_chunk", g_pf_chunk_flag > 0 ? g_pf_chunk_flag : 1).boolean("vision", false).boolean("add_bos", false)
-                 .raw("speculation", "{\"default\":\"off\"}").done());
+                 .raw("speculation", spec_info()).done());
         for (;;) {
             sj::Value r;
             if (!pending.empty()) { r = pending.front(); pending.pop_front(); }
@@ -449,13 +532,18 @@ static int cmd_serve(const std::string& model, const Args& a) {
     FILE* out = fdopen(proto, "w");
     auto t0 = std::chrono::steady_clock::now();
     apply_flags(a);
+    g_spec_mode = a.str("spec", "none");
+    if (g_spec_mode != "none" && g_spec_mode != "off" && g_spec_mode != "auto") { fprintf(stderr, "--spec: none | off | auto\n"); return 1; }
     if (!ornfe::init(model.c_str())) { fprintf(stderr, "tokenizer: cannot load %s\n", model.c_str()); return 1; }
     Engine e;
     e.out_q8 = g_out_q8;
+    if (g_spec_mode != "none") e.load_mask = ALL_LAYERS;
     e.init(model.c_str(), (int) a.num("ctx", 32768));
+    g_head_screen = a.num("head-screen", 1) != 0;
+    if (g_head_screen) e.enable_head_screen();
     e.capture_all();
+    Server srv(e, out, a);
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    Server srv(e, out);
     srv.ses.reset();
     srv.run(load_s);
     return 0;

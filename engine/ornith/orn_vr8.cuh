@@ -223,10 +223,23 @@ __global__ void __launch_bounds__(NW * 32) k_dn_nt(WQ d, WQ ds, const float* __r
     }
 }
 
+// scratch of the union kernels (orn_vws.cuh): actE [RM][UM][FF], outS [RM][UM][E], the union
+struct VBuf { float* actE = nullptr; float* outS = nullptr; vws::Uni* U = nullptr; };
+inline VBuf& vbuf() {
+    static VBuf b;
+    if (!b.actE) { b.actE = zalloc<float>((size_t) vws::RM * vws::UM * FF); b.outS = zalloc<float>((size_t) vws::RM * vws::UM * E); b.U = zalloc<vws::Uni>(1); }
+    return b;
+}
+constexpr int V_LDE = vws::UM * FF, V_LDS = vws::UM * E;
+// head of the verify rows: the screened head (orn_hs.cuh, exact K largest per row) while set, else the full head
+inline bool& vr_screen() { static bool v = false; return v; }
+constexpr int VMV_GRID_PROJ = 16, VMV_GRID_HEAD = 48;
+
 template <int NT>
 inline void enqueue_rows(Engine& e, VScr& v) {
     cudaStream_t st = e.st;
     const Scr& b = v.row[0];
+    VBuf& vb = vbuf();
     for (int r = 0; r < NT; ++r) k_embed_bf16<<<N_B, NT_N, 0, st>>>(v.row[r], (const uint16_t*) e.m.tok_embd.p[0]);
     const float* parts = b.partA; int nparts = N_B;
     for (int il = 0; il < NL; ++il) {
@@ -234,8 +247,8 @@ inline void enqueue_rows(Engine& e, VScr& v) {
         for (int r = 0; r < NT; ++r) k_norm<<<N_B, NT_N, 0, st>>>(v.row[r].x, parts + r * VScr::SP, nparts, L.attn_norm, v.row[r].actE, v.row[r].xnf);
         for (int k = 0; k < L.nproj; ++k) {
             const WQ& w = L.proj[k].w;
-            if (w.fmt == F_F8) k_mv_f8_nt<E, NW_PROJ, NT><<<w.rows / 16, NW_PROJ * 32, 0, st>>>(f8w(w), b.xnf, VScr::SX, b.proj + L.proj[k].row0, VScr::SPJ);
-            else k_mv_bf16_nt<E, NW_PROJ, 1, NT><<<w.rows / 16, NW_PROJ * 32, 0, st>>>(bfw(w), b.xnf, VScr::SX, b.proj + L.proj[k].row0, VScr::SPJ);
+            if (w.fmt == F_F8) vws::launch_vmv<false, 8, 4, 1, NT>(w, VMV_GRID_PROJ, b.xnf, VScr::SX, b.proj + L.proj[k].row0, VScr::SPJ, st);
+            else vws::launch_vmv<true, 8, 4, 1, NT>(w, VMV_GRID_PROJ, b.xnf, VScr::SX, b.proj + L.proj[k].row0, VScr::SPJ, st);
         }
         CK(cudaGetLastError());
         if (!L.attn) gdn_enqueue_spec(L.gdn, e.gst[il], vr::RMAX, b.proj, (int) VScr::SPJ, NT, v.pos, b.actV, b.vf, st);
@@ -245,21 +258,23 @@ inline void enqueue_rows(Engine& e, VScr& v) {
             attn_enqueue(L.att, e.ast[il], io, st);
         }
         CK(cudaGetLastError());
-        if (L.out.fmt == F_BF16) k_out_nt<NW_OUT, true, NT><<<OUTW_BLOCKS, NW_OUT * 32, 0, st>>>(L.out, b.vf, VScr::SVF, b.m, b.x, VScr::SX, b.partB, VScr::SP);
-        else k_out_nt<NW_OUT, false, NT><<<OUTW_BLOCKS, NW_OUT * 32, 0, st>>>(L.out, b.vf, VScr::SVF, b.m, b.x, VScr::SX, b.partB, VScr::SP);
+        if (L.out.fmt == F_BF16) vws::launch_vout<true, 8, 8, 1, NT>(L.out, b.vf, VScr::SVF, b.m, b.x, VScr::SX, b.partB, VScr::SP, st);
+        else vws::launch_vout<false, 4, 4, 2, NT>(L.out, b.vf, VScr::SVF, b.m, b.x, VScr::SX, b.partB, VScr::SP, st);
         CK(cudaGetLastError());
         for (int r = 0; r < NT; ++r) {
             k_norm<<<N_B, NT_N, 0, st>>>(v.row[r].x, v.row[r].partB, OUTW_BLOCKS, L.ffn_norm, v.row[r].actE, v.row[r].xnf);
             k_router<<<RT_BLOCKS, RT_NW * 32, 0, st>>>(v.row[r], L.router, L.sh_gate_inp, il);
         }
-        vr::k_vr_union<<<1, 32, 0, st>>>(b.ids, TOPK, NT, v.U);
-        k_gu_nt<NW_GU, NT><<<dim3(FF / 16, NT * TOPK + 1), NW_GU * 32, 0, st>>>(L.gate, L.up, L.sh_gate, L.sh_up, b.xnf, VScr::SX, v.U, b.actDf, NSLOT * FF);
-        k_dn_nt<NW_DN, NT><<<E / 16, NW_DN * 32, 0, st>>>(L.down, L.sh_down, b.actDf, NSLOT * FF, v.U, b.wts, NSLOT, b.m, b.x, VScr::SX, b.partA, VScr::SP);
+        vws::k_vuni<<<1, 32, 0, st>>>(b.ids, TOPK, NT, vb.U);
+        vws::launch_vgu<6, 2, 3, NT>(L.gate, L.up, L.sh_gate, L.sh_up, b.xnf, VScr::SX, vb.U, vb.actE, V_LDE, st);
+        vws::launch_vdn<8, 1, 1, NT, 3>(L.down, L.sh_down, vb.actE, V_LDE, vb.U, vb.outS, V_LDS, st);
+        vws::k_vdn_sum<<<dim3(E / 16, NT), 32, 0, st>>>(vb.outS, V_LDS, vb.U, b.wts, NSLOT, b.m, b.x, VScr::SX, b.partA, VScr::SP);
         CK(cudaGetLastError());
         parts = b.partA; nparts = E / 16;
     }
     for (int r = 0; r < NT; ++r) k_norm<<<N_B, NT_N, 0, st>>>(v.row[r].x, parts + r * VScr::SP, nparts, e.m.out_norm, v.row[r].actE, v.row[r].hout);
-    k_mv_bf16_nt<E, NW_HEAD, 1, NT><<<VOCAB / 16, NW_HEAD * 32, 0, st>>>(bfw(e.m.head), b.hout, VScr::SX, b.logits, VOCAB);
+    if (vr_screen() && e.hs_on) hs::enqueue(e.hsc, e.m.head.p[0], b.hout, VScr::SX, NT, b.logits, VOCAB, st);
+    else vws::launch_vmv<true, 8, 4, 1, NT>(e.m.head, VMV_GRID_HEAD, b.hout, VScr::SX, b.logits, VOCAB, st);
     for (int r = 0; r < NT; ++r) k_argmax<<<AM_BLOCKS, 256, 0, st>>>(v.row[r], 0, 0);
     CK(cudaGetLastError());
 }

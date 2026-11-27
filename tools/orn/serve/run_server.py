@@ -11,8 +11,9 @@ import os
 import runpy
 import sys
 
-SERVE = os.environ.get("ORINFER_SERVE", "/data/orinfer-gserve/serve")
 HERE = os.path.dirname(os.path.abspath(__file__))
+# a bundle carries server.py next to this file; otherwise the gigachat4-serve worktree
+SERVE = os.environ.get("ORINFER_SERVE", HERE if os.path.exists(os.path.join(HERE, "server.py")) else "/data/orinfer-gserve/serve")
 sys.path.insert(0, SERVE)
 sys.path.insert(0, HERE)
 import profiles  # noqa: E402,F401

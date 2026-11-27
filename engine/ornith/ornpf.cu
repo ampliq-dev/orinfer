@@ -15,6 +15,7 @@
 //                                              position is set without running the rows; attention reads D + T keys)
 #include "orn_prefill.cuh"
 #include "orn_f8k.cuh"
+#include "orn_vws.cuh"
 
 #include <sys/stat.h>
 
@@ -22,6 +23,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -535,6 +537,7 @@ static int cmd_f8bench(const Args& a) {
     return 0;
 }
 
+#include "vf8bench.cuh"
 }  // namespace orn
 
 int main(int argc, char** argv) {
@@ -546,6 +549,7 @@ int main(int argc, char** argv) {
     if (c == "split") return orn::cmd_split(a);
     if (c == "bench") return orn::cmd_bench(a);
     if (c == "f8bench") return orn::cmd_f8bench(a);
+    if (c == "vf8bench") return orn::cmd_vf8bench(a);
     fprintf(stderr, "unknown command %s\n", c.c_str());
     return 1;
 }

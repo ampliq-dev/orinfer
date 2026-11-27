@@ -376,7 +376,9 @@ class OrnithProfile(profiles.ModelProfile):
         return d
 
     def engine_argv(self, cfg):
-        return [cfg["engine"], cfg["model"], "serve"] + list(cfg.get("engine_args") or [])
+        # --spec: "auto" / "off" load the MTP drafter (request field "speculation" chooses per request); "none" does not
+        argv = [cfg["engine"], cfg["model"], "serve"] + list(cfg.get("engine_args") or [])
+        return argv + ["--spec", cfg.get("speculation") or "none"]
 
     def load_template(self, path):
         return OrnithTemplate(path)

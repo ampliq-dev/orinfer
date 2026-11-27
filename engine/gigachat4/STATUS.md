@@ -183,14 +183,35 @@ the token path.
 Prompt speed through `Session` (shared GPU, first chunk includes the shift scan): S5 3,000 tokens 1,157 tok/s, 2,878-token
 chat 1,134 tok/s, S2 1,100 392 tok/s (first prompt of the process); token path 35 tok/s.
 
-Next, in order:
-1. 4-bit regression of the new binary (`reg4/fx1`, queued) -> merge into g4-decode.
-2. FP64 512-token reference (`ref8/s2_512`, queued) -> forced / free comparison on it; tensor checks.
-3. Bundle `<commit>-fp8`, port 8096, token-by-token prompt path.
-4. Chunk path: FP8 / BF16 tile formats in `g4_pf_gemm.cuh` (`f8x32_to_h` / `bf16x32_to_h`, shift per tensor, epilogue
-   * 2^-shift) and the FP8 k_b / v_b in `g4_pf_mla.cuh`; pfcheck / ckcheck.
-5. llama.cpp's Q8_0 file: Q8_0 decode path (mv.cuh FQ8 with q8_1, or a tensor-core Q8_0 kernel), KLD vs native.
-6. Speed / memory / bundles (8096 native, 8098 Q8_0).
+### State at the stop (2026-11-27, c6dc7bd + this STATUS)
+
+Bundles:
+- **c6dc7bd-fp8** (`/data/orinfer-g4a-out/bundles/c6dc7bd-fp8/`, port 8096, GPU_RUN_GB=43, ctx 32768): native FP8
+  with the chunk path. Its binary gives logits byte-identical to the verified builds (decode = 12e2d08 binary, chunk =
+  `fp8/cv1` build; `fp8/b2.log`). HTTP smoke passed: 2,878-token prompt at 646 tok/s (first prompt, includes the
+  shift scan), decode 30.9 tok/s (shared GPU), VmHWM 39.49 GB. README.txt still needs writing (copy 20e043a-fp8's,
+  drop the long-prompt limitation).
+- 20e043a-fp8: same engine, token-by-token prompts (35 tok/s); superseded by c6dc7bd-fp8.
+- No Q8_0 bundle yet (port 8098).
+
+Not done / half-done:
+- **4-bit regression of the new binary has never run**: the memory watchdog killed `reg4/fx1` at 10:57 when it was
+  admitted beside a 40 GB load. Rerun `tools/g4/reg4.sh` with build/g4/g4_full_c6 (GPU_RUN_GB=26, alone) and compare
+  with `reg4/base/sums.txt`; then merge g4-fp8 into g4-decode. Not merged.
+- FP64 512-token reference (`ref8/s2_512`): never ran (queued CPU job killed at the stop). Requeue it.
+- Q8_0 file (llama.cpp's FP8src-Q8_0), c6dc7bd [M]: loads (arena 39.40 GiB, VmHWM 41.01 GB), `gen` ru coherent, decode
+  graph x2 = eager bit-identical, arena = gguf-py dequantization (0 of 1,036 hashes differ), bytes per token
+  4,370.6 MB. Dumps written but **not yet compared**: `q8/v1/free`, `q8/v1/forced` (+ logits), `q8/v1/c140_forced.logits`
+  vs the FP64 reference on the Q8_0 values `ref8/q8_s1` (done). Next: cmp_dump on them, then the remaining checks of
+  `fp8/b2.sh` after its "Q8_0 forced" section (misaligned chunks, S2 splits, pfcheck, ckcheck), then a bundle on 8098.
+- Q8_0 decode kernel choice, measured (`build/g4/q8test`, `fp8/q8test1.log`): f32 activations on the tensor cores
+  (`q8f.cuh`) rel 0.7-1.3e-7 vs FP64 at 133-154 GB/s; the q8_1 dp4a matvec rel 8.3e-3 - 1.2e-2 at 152-175 GB/s.
+  Chosen: f32 activations (80,000x more accurate, ~13 % slower kernels).
+- Requantization cost, FP64 on the native file vs FP64 on the Q8_0 file, S1 140 [M]: logits KLD 2.80e-3 (max 4.9e-2),
+  top-1 98.57 %, NLL +0.67 %, l_out rel 7.7e-3 (L0) - 6.1e-2 (L31), routing sets equal 3,858 / 4,340.
+- Step 6 (exclusive speed, three runs, nsys budget) not started; scripts ready: `/data/orinfer-g4a-out/bench6.sh MODEL`
+  and `prof6.sh TAG MODEL` (GPU_RUN_GB=48 gpu-run bench, one file per call).
+
 
 
 ## Speculative decoding (MTP drafter): parked for FP8 support, 2026-11-27

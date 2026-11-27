@@ -17,6 +17,7 @@ Tags: **[M]** measured on this box, **[I]** inferred.
 | `g4_check.cuh` | `pfcheck` (token path vs chunk path through `Session`), `ckcheck` (restored vs fresh runs) |
 | `g4_prefill.cuh`, `g4_pf_*.cuh`, `PREFILL.md` | chunk path, merged from branch `g4-prefill` (51b24c4); its own status in PREFILL.md |
 | `g4test.cu` | per-sub-block unit tests against the FP64 reference unit dumps (one layer loaded) |
+| `fxbench.cu`, `rdbench.cu` | FFN kernel variants (timing + bitwise check, synthetic banks); read-only DRAM bandwidth sweep |
 | `fp8.cuh`, `fp8test.cu` | FP8 / BF16 kernels (step 1 of FP8 support) and their unit tests / benchmarks |
 | `Makefile` | `make -f engine/gigachat4/Makefile [GDN=real] [MLA=real]` from the repo root -> `build/g4/` |
 | `../../tools/g4/` | `deq_hash.py` (gguf-py side of the dequantization check), `cmp_dump.py` (dump comparison) |
@@ -192,12 +193,12 @@ Bundles:
   shift scan), decode 30.9 tok/s (shared GPU), VmHWM 39.49 GB. README.txt still needs writing (copy 20e043a-fp8's,
   drop the long-prompt limitation).
 - 20e043a-fp8: same engine, token-by-token prompts (35 tok/s); superseded by c6dc7bd-fp8.
-- No Q8_0 bundle yet (port 8098).
+- 5ccdfea-q8 (port 8098): Q8_0 file; README and smoke passed (see the afternoon section below).
 
 Not done / half-done:
 - 4-bit regression of c6dc7bd (`reg4/c6`, run alone after the stop) [M]: forced FP64 logits, free logits, greedy en / ru:
   sha256 identical to `reg4/base/sums.txt`. g4-fp8 fast-forwarded into g4-decode (5ccdfea).
-- FP64 512-token reference (`ref8/s2_512`): never ran (queued CPU job killed at the stop). Requeue it.
+- FP64 512-token reference (`ref8/s2_512`): done; comparison in the afternoon section below.
 - Q8_0 file (llama.cpp's FP8src-Q8_0), c6dc7bd [M]: loads (arena 39.40 GiB, VmHWM 41.01 GB), arena = gguf-py
   dequantization (0 of 1,036 hashes differ), decode graph x2 = eager bit-identical, bytes per token 4,370.6 MB.
   Against FP64 on the Q8_0 values (`ref8/q8_s1`, S1 140):
@@ -223,12 +224,74 @@ Not done / half-done:
   Chosen: f32 activations (80,000x more accurate, ~13 % slower kernels).
 - Requantization cost, FP64 on the native file vs FP64 on the Q8_0 file, S1 140 [M]: logits KLD 2.80e-3 (max 4.9e-2),
   top-1 98.57 %, NLL +0.67 %, l_out rel 7.7e-3 (L0) - 6.1e-2 (L31), routing sets equal 3,858 / 4,340.
-- Step 6 (exclusive speed, three runs, nsys budget) not started. `g4pf bench --tg N --tgreps K` now runs the decode
+- Step 6 (exclusive speed, three runs, nsys budget): done for the native file, see the afternoon section below. `g4pf bench --tg N --tgreps K` now runs the decode
   benchmark in the same process as the prefill benchmark (one model load); `/data/orinfer-g4a-out/bench6.sh MODEL TAG`
   = that process, `wait-free`, the nsys budget (GPU_RUN_GB 42 for FP8, 44 for Q8_0; one file per bench call; only after
   q3 is done, never two of my model jobs queued). Since the 12:04 reset: `wait-free` between any two model loads.
 
 
+
+### Speed, FFN kernels, 512-token check (2026-11-27 afternoon) [M]
+
+Bundle **5ccdfea-q8** (`bundles/5ccdfea-q8/`, port 8098, declare 44 GB, VmHWM 41.71 GB, ctx 32768): README and
+smoke.log there. `q8/q3.sh` passed: restored vs cold 5/5 bit-identical (S2, A 733), HTTP smoke en / ru, three turns with
+checkpoint reuse, regenerate identical, 2,878-token prompt at 711 tok/s. In use by the comparison run.
+
+Speed under an exclusive hold, jetson_clocks, one process for prefill + decode (`bench6.sh` / `bench6b.sh`, logs
+`b6/nat.log`, `b6/natb.log`, `st/h512.log`; nsys budgets `prof/b6_nat.budget.txt`, `prof/b6b_nat.budget.txt`):
+
+| File | decode tg128 (3 runs) | prefill 256 / 1,024 / 2,048 | process peak |
+|---|---|---|---|
+| native FP8, before (c6dc7bd kernels) | 30.97 / 31.13 / 31.01 tok/s (32.2 ms) | 786 / 1,219 / 1,218 | 38.77 GB |
+| native FP8, a5a4b77 | **36.29 / 36.28 / 36.29** (27.56 ms); again 36.29 / 36.30 / 36.29 | 812 / 1,238 / 1,314 (813 / 1,236 / 1,301) | 38.77 GB |
+| Q4_K_M (for comparison) | 62.0 | 758 / 1,201 / 1,284 | 24 GB |
+| llama.cpp, Q8_0 file | 22.81 | 582 / 734 / 706 | 39.5 GiB |
+
+Q8_0 file in this engine: not benchmarked (dropped in priority; it uses the same new FFN kernels, fxbench below).
+
+Cause of the gap, found with the nsys budget: the generic MoE kernels `k_ffn_gu_fx` / `k_ffn_dn_fx` carry all three
+weight formats; gate/up compiled to 128 registers + a 224-byte stack frame (one resident 320-thread block per SM, 331 us
+= 119 GB/s in the graph), and the down ran its nine slots one after another in each block (169 us = 116 GB/s). Fix
+(a5a4b77): `k_ffn_gu_moe<RF>` (routed format fixed at compile time, launch bounds 2 blocks / SM, BF16 shared slot
+first) and `k_ffn_dn_slots<RF>` + `k_ffn_dn_sum` (slots in parallel, then the same slot-order fmaf chain). Bit-identical:
+fxbench (synthetic banks, FP8 and Q8_0) 0 values differ; in the model, logits after 128 greedy tokens 0 of 128,256
+differ (`g4pf bench --tgab`). `G4_FFN_GENERIC=1` selects the old kernels. fxbench standalone: FP8 gate/up 299 -> 226 us,
+down 132 -> 117 us; Q8_0 347 -> 260 us, 174 -> 135 us.
+
+Native FP8 budget after (27.56 ms, 426 kernels, gaps 0.09 ms): gate/up 7.13 ms (230 us, 171 GB/s), GDN projections 4.61
+(192 us, 166 GB/s), down 3.73 + sum 0.16 (120 us, 164 GB/s), BF16 head 3.69 (179 GB/s), output projections 2.53 (79 us,
+133 GB/s; 65 us standalone), MLA projections 1.40 (157 GB/s), q_b 1.06 (165 GB/s), dense layer 0 0.54 + 0.28 (151-155
+GB/s), GDN 0.77, GatedNorm finishes 0.74, routers 0.39, MLA small kernels ~0.55. Weights 4,195.5 MB per token at an
+average 152 GB/s; fixed work (GDN, GatedNorm, routers, MLA glue / attention) ~2.6 ms, the same as in the 4-bit path.
+
+Read ceiling (`build/g4/rdbench`, `engine/gigachat4/rdbench.cu`, log `st/rdb.log`): 500 read-only configurations (plain /
+__ldg / nc + L1 no-allocate + evict-first / nc + L2::256B prefetch / cg loads; 1, 4, 8 independent 16-byte loads per
+thread; 128-1024 threads; 1-16 blocks per SM; grid-interleaved or one contiguous range per block) all top out at
+178.6-180.3 GB/s; cudaMemcpy D2D in the same run 188 GB/s of read + write traffic. A read-only stream does not reach
+185 on this box. What is left in streaming: each weight kernel to ~178 GB/s, at most ~1-1.5 ms (output projections
+0.65, down 0.3, GDN projections 0.3, gate/up 0.25, MLA projections 0.2) [I].
+
+Native FP8 against FP64 on the first 512 tokens of s2 (`ref8/s2_512`, rope f64; `g4pf study`, logs `st/h512.log`,
+`st/a512.log`; same build as the speed numbers):
+
+| Run | KLD mean (max) | top-1 | NLL vs FP64 | Bar (DESIGN §8: ≤ 3e-3, ≥ 98.5 %, ±0.5 %) | Q4_K_M (x16) |
+|---|---|---|---|---|---|
+| routing + selection forced | 1.02e-7 (1.6e-5) | 100.00 % | +0.00 % | **met**; router 15,872 / 15,872; l_out ≤ 3.0e-4, attn_out ≤ 5.3e-4 | 3.20e-4 / 99.22 % / +0.07 % |
+| free | 8.90e-4 (0.217) | 99.80 % | +0.10 % | **met** (all three); router 97.70 % (layers 1-5 100 %) | 1.26e-2 / 97.85 % / +1.56 % (missed) |
+
+Chunk path on the same 512 tokens (free): l_out vs FP64 4.6e-4 (L0) - 5.0e-2 (L30), token path 6e-7 - 4.0e-2; chunk vs
+token end state S 1.5e-2 - 3.6e-2, kv 3.2e-2 - 3.9e-2 (f16 GEMM inputs vs f32 matvec inputs; free-running divergence).
+
+Open (dropped in priority, not investigated): Q8_0 file, chunk path vs token path greedy differs on S2 at step 28
+(token-path gap 0.13). The code that only this file uses is the Q8_0 GEMM tile dequantizer (`w_store2<F_Q8_0>`), which
+the chunk unit test (`g4pf unit`) does not cover; the native file gives 7 of 7 identical. Tools for it exist:
+`g4pf study --plan st/q8.plan` (per-layer dumps of both paths, teacher-forced continuation) and `tools/g4/ref_keep.py`
+for the FP64 reference on the Q8_0 values (1,100 tokens: ~1.5 h of CPU; the run was stopped at layer 22 to free memory).
+
+Next (owner's priorities): (1) overlap of the fixed work with weight streaming, (2) screened head (FP8 / 8-bit copy with
+a rigorous per-row bound, exact BF16 recompute of the candidates), (3) streaming kernels to ~178 GB/s (output projection
+first), (4) Q4_K_M: routers, GatedNorm finishes, GPU sampler for temperature > 0, (5) prefill at 8k / 32k, (6) fresh
+bundles.
 
 ## Speculative decoding (MTP drafter): parked for FP8 support, 2026-11-27
 

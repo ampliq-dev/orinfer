@@ -448,6 +448,9 @@ void load_model(const char* path, Model& m, uint64_t mask, bool globals, int ver
         ++fmt_count[std::string(fmt_name(r.w.fmt)) + (r.store == 2 ? "(f32)" : "")];
     }
     CK(cudaFree(d_bad));
+    // the device-to-device copies above do not block the host: finish them before kernels on other (non-blocking)
+    // streams read the weights (an MTP check that launched right after the load read half-copied norm weights)
+    CK(cudaDeviceSynchronize());
     auto T1 = std::chrono::steady_clock::now();
     if (verbose) {
         printf("loaded %zu tensors, %.2f GB in %.1f s (read %.1f s, copy %.1f s)\nformats:", recs.size(), ld.total / 1e9,

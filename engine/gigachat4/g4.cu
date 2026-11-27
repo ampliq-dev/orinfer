@@ -122,7 +122,8 @@ struct Engine {
     void init(const char* path, int max_ctx_);
     void init_impl(const char* path, int max_ctx_) {
         max_ctx = max_ctx_;
-        load_model(path, m, TRUNK_LAYERS, true);
+        const uint64_t mask = load_mask ? load_mask : mtp ? ALL_LAYERS : TRUNK_LAYERS;   // MTP block: g4_spec.cuh
+        load_model(path, m, mask, true);
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         s.pos = dalloc<int>(1); s.tok = dalloc<int>(1); s.pred = dalloc<int>(1);
         s.x = dalloc<float>(E);
@@ -140,7 +141,8 @@ struct Engine {
         s.bmax = dalloc<float>(AM_BLOCKS); s.bidx = dalloc<int>(AM_BLOCKS);
         ypost = dalloc<float>(E);
         size_t state = 0;
-        for (int il = 0; il < NL; ++il) {
+        for (int il = 0; il <= NL; ++il) {
+            if (!((mask >> il) & 1)) continue;
             if (!m.L[il].mla) {
                 gst[il].S = dalloc<float>(GDN_S_BYTES / 4); gst[il].conv = dalloc<float>(GDN_CONV_BYTES / 4);
                 state += GDN_S_BYTES + GDN_CONV_BYTES;
@@ -158,20 +160,23 @@ struct Engine {
         if (mla_scratch_bytes(max_ctx)) mla_scr = dalloc<uint8_t>(mla_scratch_bytes(max_ctx));
 #endif
         printf("state: %.1f MB (max_ctx %d)\n", state / 1e6, max_ctx);
-        check_formats();
+        check_formats(mask);
     }
+    bool mtp = false;          // --mtp / --spec: also load the MTP block (blk.32; caches in mst[32]); g4_spec.cuh
+    uint64_t load_mask = 0;    // != 0: load only these layers (+ globals): one-layer checks of the MTP block
     // native FP8 file: FP8 (128 x 128 blocks) + BF16 weights, F32 activations between kernels (g4_fx.cuh)
     bool fx = false;
     bool fxq8 = false;   // fx with Q8_0 in place of FP8 (llama.cpp's FP8-source Q8_0 file)
-    void check_formats() {
+    void check_formats(uint64_t mask = TRUNK_LAYERS) {
         auto need = [](bool ok, const char* what) { if (!ok) { fprintf(stderr, "unexpected format: %s\n", what); exit(1); } };
         fx = m.head.fmt == F_BF16;
         if (fx) {
             need(m.tok_embd.fmt == F_BF16, "token_embd BF16");
-            const int qf = m.L[0].out.fmt;   // F_F8 (native file) or F_Q8_0 (llama.cpp's requantized file)
+            const int qf = m.L[mask & 1 ? 0 : MTP_LAYER].out.fmt;   // F_F8 (native file) or F_Q8_0 (llama.cpp's requantized file)
             need(qf == F_F8 || qf == F_Q8_0, "ssm_out F8_E4M3 or Q8_0");
             fxq8 = qf == F_Q8_0;
             for (int il = 0; il < NL; ++il) {
+                if (!((mask >> il) & 1)) continue;
                 const Layer& L = m.L[il];
                 need(L.out.fmt == qf, "ssm_out / attn_output: one quantized format");
                 for (int k = 0; k < L.nproj; ++k) need(L.proj[k].w.fmt == qf || L.proj[k].w.fmt == F_BF16, "projection F8 / Q8_0 / BF16");
@@ -187,6 +192,7 @@ struct Engine {
         need(m.head.fmt == F_Q6_K, "head Q6_K");
         need(m.tok_embd.fmt == F_Q4_K, "token_embd Q4_K");
         for (int il = 0; il < NL; ++il) {
+            if (!((mask >> il) & 1)) continue;
             const Layer& L = m.L[il];
             need(L.out.fmt == F_Q4_K, "ssm_out / attn_output Q4_K");
             need(L.gate.fmt == F_Q4_K && L.up.fmt == F_Q4_K, "gate/up Q4_K");
@@ -435,6 +441,7 @@ static int g_pf_mode = 1;
 static bool g_pf_shallow = false;
 static bool g_host_sampler = false;   // --host-sampler: greedy through the host sampler too (A/B of device greedy)
 static int g_ckpts = 4, g_ckpt_every = 1024;
+static bool g_mtp = false;            // load the MTP block (drafter, g4_spec.cuh)
 static void apply_rope_flag(const Args& a) {
     {   // attention output projections: --out x16 (default: the block's f32 output rounded to int16 per 16 values,
         // dp2a), f32 (f32 products), q8 (q8_1 input, the earlier default), f32old (first f32 kernel); --out-rows N
@@ -539,7 +546,7 @@ static void load_forced(Engine& e, const std::string& dir, int T) {
     printf("forced routing: %d layers%s\n", nl, ns ? (", selection: " + std::to_string(ns) + " layers").c_str() : "");
 }
 
-void Engine::init(const char* path, int max_ctx_) { out_q8 = g_out_q8; out_rows = g_out_rows; out_x16 = g_out_x16; init_impl(path, max_ctx_); }
+void Engine::init(const char* path, int max_ctx_) { mtp = mtp || g_mtp; out_q8 = g_out_q8; out_rows = g_out_rows; out_x16 = g_out_x16; init_impl(path, max_ctx_); }
 
 static int cmd_run(const Args& a) {
     apply_rope_flag(a);
@@ -670,6 +677,9 @@ static int cmd_bytes(const Args& a) {
 #endif
 #include "g4_serve.cuh"
 #include "g4_check.cuh"
+#if defined(G4_GDN_REAL) && defined(G4_MLA_REAL)
+#include "g4_spec.cuh"
+#endif
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -691,6 +701,9 @@ int main(int argc, char** argv) {
     if (c == "bytes") return g4::cmd_bytes(a);
     if (c == "pfcheck") return g4::cmd_pfcheck(a);
     if (c == "ckcheck") return g4::cmd_ckcheck(a);
+#if defined(G4_GDN_REAL) && defined(G4_MLA_REAL)
+    if (int r = g4::spec_main(c, a); r != -1) return r;
+#endif
     fprintf(stderr, "unknown command %s\n", c.c_str());
     return 1;
 }

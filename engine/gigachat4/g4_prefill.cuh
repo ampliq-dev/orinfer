@@ -85,7 +85,10 @@ __device__ __forceinline__ float bfw(unsigned u, int j) { return __uint_as_float
 // y = 2 * (v * rs * w) * sigmoid(down . silu(rs * (up . (w * v))))   (iface.h GNW; spec §2), one token per block,
 // thread i owns elements 8i .. 8i+7. Block sums of the 17 partials in a fixed order.
 // NT tokens per block: each weight load serves NT tokens; per token the arithmetic and the reduction order are the
-// same whatever NT is (so a token's result does not depend on which tokens share its block).
+// same whatever NT is (so a token's result does not depend on which tokens share its block). Every floating-point
+// operation is an explicit round-to-nearest intrinsic: with plain expressions the compiler contracted the unrolled
+// copies of the per-token code differently, so a token's bytes depended on its index in the block (chunks that did not
+// start at a multiple of NT gave different results; tools/g4/g4pf unit checks this).
 template <int NT>
 struct GnSh { float red[GNW_][NT][17]; float tot[NT][17]; float u[NT][16]; };
 template <int NT>
@@ -105,7 +108,7 @@ __device__ __forceinline__ void gn_apply(const GNW& g, const float (&v)[NT][8], 
         for (int k = 0; k < NT; ++k) {
             float a = 0.f;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) a = fmaf(bfw(uu[j >> 1], j), w[j] * v[k][j], a);
+            for (int j = 0; j < 8; ++j) a = __fmaf_rn(bfw(uu[j >> 1], j), __fmul_rn(w[j], v[k][j]), a);
             p[k][r] = a;
         }
     }
@@ -113,7 +116,7 @@ __device__ __forceinline__ void gn_apply(const GNW& g, const float (&v)[NT][8], 
     for (int k = 0; k < NT; ++k) {
         float a = 0.f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) a = fmaf(v[k][j], v[k][j], a);
+        for (int j = 0; j < 8; ++j) a = __fmaf_rn(v[k][j], v[k][j], a);
         p[k][16] = a;
     }
 #pragma unroll
@@ -131,14 +134,18 @@ __device__ __forceinline__ void gn_apply(const GNW& g, const float (&v)[NT][8], 
         const int k = tid / 17, j = tid % 17;
         float a = 0.f;
 #pragma unroll
-        for (int q = 0; q < GNW_; ++q) a += sh.red[q][k][j];
+        for (int q = 0; q < GNW_; ++q) a = __fadd_rn(a, sh.red[q][k][j]);
         sh.tot[k][j] = a;
     }
     __syncthreads();
     float rs[NT];
 #pragma unroll
-    for (int k = 0; k < NT; ++k) rs[k] = rsqrtf(sh.tot[k][16] / (float) E + EPS);
-    if (tid < 16 * NT) { const int k = tid / 16, r = tid % 16; sh.u[k][r] = dec::silu(rsqrtf(sh.tot[k][16] / (float) E + EPS) * sh.tot[k][r]); }
+    for (int k = 0; k < NT; ++k) rs[k] = rsqrtf(__fadd_rn(__fdiv_rn(sh.tot[k][16], (float) E), EPS));
+    if (tid < 16 * NT) {
+        const int k = tid / 16, r = tid % 16;
+        const float z = __fmul_rn(rsqrtf(__fadd_rn(__fdiv_rn(sh.tot[k][16], (float) E), EPS)), sh.tot[k][r]);
+        sh.u[k][r] = __fdiv_rn(z, __fadd_rn(1.f, expf(-z)));   // silu
+    }
     __syncthreads();
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -149,8 +156,12 @@ __device__ __forceinline__ void gn_apply(const GNW& g, const float (&v)[NT][8], 
         for (int k = 0; k < NT; ++k) {
             float s = 0.f;
 #pragma unroll
-            for (int q = 0; q < 8; ++q) s += __uint_as_float(wd[q] << 16) * sh.u[k][2 * q] + __uint_as_float(wd[q] & 0xFFFF0000u) * sh.u[k][2 * q + 1];
-            y[k][j] = 2.f * (v[k][j] * rs[k] * w[j]) * dec::sigm(s);
+            for (int q = 0; q < 8; ++q) {
+                s = __fmaf_rn(__uint_as_float(wd[q] << 16), sh.u[k][2 * q], s);
+                s = __fmaf_rn(__uint_as_float(wd[q] & 0xFFFF0000u), sh.u[k][2 * q + 1], s);
+            }
+            const float gt = __fdiv_rn(1.f, __fadd_rn(1.f, expf(-s)));   // sigmoid
+            y[k][j] = __fmul_rn(__fmul_rn(2.f, __fmul_rn(__fmul_rn(v[k][j], rs[k]), w[j])), gt);
         }
     }
     __syncthreads();   // sh is reused by the next call
@@ -213,12 +224,12 @@ __global__ void __launch_bounds__(GNT) k_gn_post_pre(const float* m, const float
                 float o[8];
                 load8f(dout + (size_t) pi[q] * E + i0, o);
 #pragma unroll
-                for (int j = 0; j < 8; ++j) acc[j] += w[q] * o[j];
+                for (int j = 0; j < 8; ++j) acc[j] = __fmaf_rn(w[q], o[j], acc[j]);
             }
             float o[8];
             load8f(m + (size_t) t * E + i0, o);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) v[k][j] = acc[j] + 1.f * o[j];
+            for (int j = 0; j < 8; ++j) v[k][j] = __fadd_rn(acc[j], o[j]);   // shared slot, weight 1
         } else {
             load8f(m + (size_t) t * E + i0, v[k]);
         }
@@ -230,7 +241,7 @@ __global__ void __launch_bounds__(GNT) k_gn_post_pre(const float* m, const float
         float xv[8];
         load8f(x + (size_t) t * E + i0, xv);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) v[k][j] = xv[j] + y[k][j];
+        for (int j = 0; j < 8; ++j) v[k][j] = __fadd_rn(xv[j], y[k][j]);
         if (t0 + k < T) store8f(x + (size_t) t * E + i0, v[k]);
     }
     gn_apply<NT>(gnext, v, y, sh);
@@ -304,8 +315,14 @@ __global__ void __launch_bounds__(128) k_router_t(const float* __restrict__ af, 
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const unsigned u[4] = {wv[j].x, wv[j].y, wv[j].z, wv[j].w};
-                a[j][k] += bfw(u[0], 0) * x0.x + bfw(u[0], 1) * x0.y + bfw(u[1], 0) * x0.z + bfw(u[1], 1) * x0.w +
-                           bfw(u[2], 0) * x1.x + bfw(u[2], 1) * x1.y + bfw(u[3], 0) * x1.z + bfw(u[3], 1) * x1.w;
+                // explicit fma chain: a sum of several products leaves the contraction to the compiler, which may
+                // differ between the unrolled (j, k) copies
+                float t = a[j][k];
+                t = __fmaf_rn(bfw(u[0], 0), x0.x, t); t = __fmaf_rn(bfw(u[0], 1), x0.y, t);
+                t = __fmaf_rn(bfw(u[1], 0), x0.z, t); t = __fmaf_rn(bfw(u[1], 1), x0.w, t);
+                t = __fmaf_rn(bfw(u[2], 0), x1.x, t); t = __fmaf_rn(bfw(u[2], 1), x1.y, t);
+                t = __fmaf_rn(bfw(u[3], 0), x1.z, t); t = __fmaf_rn(bfw(u[3], 1), x1.w, t);
+                a[j][k] = t;
             }
         }
     }
@@ -314,7 +331,7 @@ __global__ void __launch_bounds__(128) k_router_t(const float* __restrict__ af, 
 #pragma unroll
         for (int k = 0; k < RPT; ++k) {
             const float z = dec::warp_sum(a[j][k]);
-            if (lane == 0 && k < nt) rp[(size_t) (t0 + k) * NEXP + e0 + j] = dec::sigm(z);
+            if (lane == 0 && k < nt) rp[(size_t) (t0 + k) * NEXP + e0 + j] = __fdiv_rn(1.f, __fadd_rn(1.f, expf(-z)));
         }
 }
 // top 8 by p + bias (ties: lower id), weights p / (sum + 1e-20) * 2.5; forced ids by absolute position (decode's

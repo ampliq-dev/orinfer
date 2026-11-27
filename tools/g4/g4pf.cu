@@ -123,22 +123,23 @@ static std::vector<int> greedy(Engine& e, const float* first, int G, std::vector
 }
 
 // chunk path over the prompt in chunks of `chunk`; all-row logits into lall (host) if non-null
-static double prefill_prompt(Engine& e, const std::vector<int>& toks, int n, int chunk, std::vector<float>* lall, bool want_last = true) {
+static double prefill_prompt(Engine& e, const std::vector<int>& toks, int n, int chunk, std::vector<float>* lall, bool want_last = true, int first = 0) {
     int* d_toks = nullptr;
     CK(cudaMalloc(&d_toks, (size_t) n * 4));
     CK(cudaMemcpy(d_toks, toks.data(), (size_t) n * 4, cudaMemcpyHostToDevice));
     float* d_l = nullptr;
     if (lall) {
         lall->assign((size_t) n * VOCAB, 0.f);
-        CK(cudaMalloc(&d_l, (size_t) std::min(chunk, n) * VOCAB * 4));
+        CK(cudaMalloc(&d_l, (size_t) std::min(std::max(chunk, first), n) * VOCAB * 4));
         pf4::dbg().logits_all = d_l;
     }
     CK(cudaStreamSynchronize(e.st));
     auto t0 = std::chrono::steady_clock::now();
-    for (int c0 = 0; c0 < n; c0 += chunk) {
-        const int len = std::min(chunk, n - c0);
+    for (int c0 = 0; c0 < n;) {   // first chunk of `first` tokens (if > 0), then chunks of `chunk`
+        const int len = std::min(c0 == 0 && first > 0 ? first : chunk, n - c0);
         g4_prefill(e, d_toks + c0, len, want_last && c0 + len == n, e.st);
         if (lall) CK(cudaMemcpyAsync(lall->data() + (size_t) c0 * VOCAB, d_l, (size_t) len * VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+        c0 += len;
     }
     CK(cudaStreamSynchronize(e.st));
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -234,8 +235,10 @@ static int cmd_vs(const Args& a) {
 static int cmd_chunks(const Args& a) {
     apply_rope_flag(a);
     int n; auto toks = load_tokens(a, n);
-    std::vector<int> sizes;
-    { std::stringstream ss(a.str("sizes", "2048")); std::string x; while (std::getline(ss, x, ',')) sizes.push_back(atoi(x.c_str())); }
+    std::vector<int> sizes, firsts;   // entry "a/b": first chunk of a tokens, then chunks of b
+    { std::stringstream ss(a.str("sizes", "2048")); std::string x;
+      while (std::getline(ss, x, ',')) { const size_t sl = x.find('/'); if (sl == std::string::npos) { firsts.push_back(0); sizes.push_back(atoi(x.c_str())); }
+                                         else { firsts.push_back(atoi(x.substr(0, sl).c_str())); sizes.push_back(atoi(x.substr(sl + 1).c_str())); } } }
     const bool lall = a.has("lall");
     Engine e;
     e.init(a.str("model", DEF_MODEL).c_str(), (int) a.num("max-ctx", std::max(4096, n + 8)));
@@ -244,11 +247,11 @@ static int cmd_chunks(const Args& a) {
     std::vector<std::vector<float>> L(sizes.size());
     for (size_t k = 0; k < sizes.size(); ++k) {
         e.reset();
-        const double dt = prefill_prompt(e, toks, n, sizes[k], lall ? &L[k] : nullptr);
+        const double dt = prefill_prompt(e, toks, n, sizes[k], lall ? &L[k] : nullptr, true, firsts[k]);
         snaps.push_back(snapshot(e, n));
-        printf("chunks of %d: %.3f s\n", sizes[k], dt);
+        printf("chunks of %d (first %d): %.3f s\n", sizes[k], firsts[k] ? firsts[k] : sizes[k], dt);
         if (k > 0) {
-            char w[96]; snprintf(w, sizeof w, "chunks %d vs %d", sizes[k], sizes[0]);
+            char w[96]; snprintf(w, sizeof w, "chunks %d/%d vs %d/%d", firsts[k] ? firsts[k] : sizes[k], sizes[k], firsts[0] ? firsts[0] : sizes[0], sizes[0]);
             print_snap_diff(w, snaps[0], snaps[k]);
             if (lall) {
                 long nd = 0; double mx = 0;
@@ -282,9 +285,10 @@ static int cmd_pfrun(const Args& a) {
     int* d_toks = nullptr; CK(cudaMalloc(&d_toks, (size_t) n * 4));
     CK(cudaMemcpy(d_toks, toks.data(), (size_t) n * 4, cudaMemcpyHostToDevice));
     float* d_l = nullptr;
-    if (a.has("logits")) { CK(cudaMalloc(&d_l, (size_t) std::min(chunk, n) * VOCAB * 4)); pf4::dbg().logits_all = d_l; L.assign((size_t) n * VOCAB, 0.f); }
-    for (int c0 = 0; c0 < n; c0 += chunk) {
-        const int len = std::min(chunk, n - c0);
+    if (a.has("logits")) { CK(cudaMalloc(&d_l, (size_t) std::min(std::max(chunk, (int) a.num("first", 0)), n) * VOCAB * 4)); pf4::dbg().logits_all = d_l; L.assign((size_t) n * VOCAB, 0.f); }
+    const int first = (int) a.num("first", 0);
+    for (int c0 = 0, len = 0; c0 < n; c0 += len) {
+        len = std::min(c0 == 0 && first > 0 ? first : chunk, n - c0);
         c0_cur = c0;
         g4_prefill(e, d_toks + c0, len, c0 + len == n, e.st);
         if (d_l) CK(cudaMemcpyAsync(L.data() + (size_t) c0 * VOCAB, d_l, (size_t) len * VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
@@ -370,6 +374,96 @@ static int cmd_gdnab(const Args& a) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------------------------- unit (no model)
+// Row invariance of the chunk kernels whose blocks hold several tokens: the same token must give the same bytes
+// whatever its index inside the launch (chunk start not a multiple of the block's token count). Random weights and
+// inputs; each kernel runs on rows [0, T) and on rows [s, T) for shifts s, and the overlapping rows are compared.
+template <class T> static T* dput(const std::vector<T>& h) { T* d; CK(cudaMalloc(&d, h.size() * sizeof(T))); CK(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice)); return d; }
+template <class T> static std::vector<T> dget(const T* d, size_t n) { std::vector<T> h(n); CK(cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost)); return h; }
+static uint16_t bf16_bits(float f) { uint32_t u; memcpy(&u, &f, 4); return (uint16_t) (u >> 16); }
+static int cmd_unit(const Args& a) {
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const int T = 64;
+    auto rnd = [&](size_t n, float sc, float off = 0.f) { std::vector<float> v(n); for (auto& x : v) x = off + sc * nd(rng); return v; };
+    auto bfv = [&](size_t n, float sc) { std::vector<uint16_t> v(n); for (auto& x : v) x = bf16_bits(sc * nd(rng)); return v; };
+    auto mkgn = [&]() { GNW g; g.d = E; g.w = dput(rnd(E, 0.1f, 1.f)); g.up = dput(bfv(16 * E, 0.05f)); g.down = dput(bfv((size_t) E * 16, 0.3f)); return g; };
+    GNW g1 = mkgn(), g2 = mkgn();
+    auto x0 = rnd((size_t) T * E, 1.f), m0 = rnd((size_t) T * E, 1.f), dout = rnd((size_t) T * TOPK * E, 1.f), wts = rnd((size_t) T * TOPK, 0.2f, 0.3f);
+    std::vector<int> pidx((size_t) T * TOPK);
+    for (size_t i = 0; i < pidx.size(); ++i) pidx[i] = (int) ((i * 7919) % pidx.size());
+    float* d_m = dput(m0); float* d_dout = dput(dout); float* d_w = dput(wts); int* d_p = dput(pidx);
+    float* d_x = nullptr; half* d_ah = nullptr; float* d_af = nullptr;
+    CK(cudaMalloc(&d_x, (size_t) T * E * 4)); CK(cudaMalloc(&d_ah, (size_t) T * E * 2)); CK(cudaMalloc(&d_af, (size_t) T * E * 4));
+    int fails = 0;
+    auto report = [&](const char* what, int s, long nd_, long n) { printf("  %-28s shift %d: %ld of %ld differ\n", what, s, nd_, n); if (nd_) ++fails; };
+    for (int moe = 0; moe < 2; ++moe) {
+        std::vector<float> ref_x, ref_af;
+        for (int s = 0; s < 8; ++s) {
+            CK(cudaMemcpy(d_x, x0.data(), (size_t) T * E * 4, cudaMemcpyHostToDevice));
+            const int n = T - s;
+            const size_t o = (size_t) s * E;
+            if (moe) pf4::k_gn_post_pre<true, pf4::GN_TOK><<<(n + pf4::GN_TOK - 1) / pf4::GN_TOK, pf4::GNT>>>(d_m + o, d_dout, d_p + s * TOPK, d_w + s * TOPK, g1, g2, d_x + o, d_ah + o, d_af + o, n);
+            else pf4::k_gn_post_pre<false, pf4::GN_TOK><<<(n + pf4::GN_TOK - 1) / pf4::GN_TOK, pf4::GNT>>>(d_m + o, nullptr, nullptr, nullptr, g1, g2, d_x + o, d_ah + o, d_af + o, n);
+            CK(cudaDeviceSynchronize());
+            auto hx = dget(d_x, (size_t) T * E), haf = dget(d_af, (size_t) T * E);
+            if (s == 0) { ref_x = hx; ref_af = haf; continue; }
+            long nd_ = 0;
+            for (size_t i = o; i < hx.size(); ++i) nd_ += memcmp(&hx[i], &ref_x[i], 4) != 0 || memcmp(&haf[i], &ref_af[i], 4) != 0;
+            report(moe ? "k_gn_post_pre<MoE>" : "k_gn_post_pre", s, nd_, (long) (hx.size() - o));
+        }
+    }
+    {   // router: 8-token tiles
+        auto W = bfv((size_t) NEXP * E, 0.05f);
+        uint16_t* d_W = dput(W);
+        float* d_rp = nullptr; CK(cudaMalloc(&d_rp, (size_t) T * NEXP * 4));
+        float* d_a = dput(x0);
+        std::vector<float> ref;
+        for (int s = 0; s < 8; ++s) {
+            const int n = T - s;
+            pf4::k_router_t<<<dim3((n + pf4::RPT - 1) / pf4::RPT, NEXP / pf4::RPE), 128>>>(d_a + (size_t) s * E, d_W, d_rp + (size_t) s * NEXP, n);
+            CK(cudaDeviceSynchronize());
+            auto h = dget(d_rp, (size_t) T * NEXP);
+            if (s == 0) { ref = h; continue; }
+            long nd_ = 0;
+            for (size_t i = (size_t) s * NEXP; i < h.size(); ++i) nd_ += memcmp(&h[i], &ref[i], 4) != 0;
+            report("k_router_t", s, nd_, (long) (h.size() - (size_t) s * NEXP));
+        }
+    }
+    {   // attention: pairs of queries (k_pf_attn2) at both parities vs one query per block (k_pf_attn), depth 0
+        const int NQ = 96;
+        std::vector<half> kv((size_t) NQ * MLA_KV), Q((size_t) NQ * MLA_H * MLA_KV);
+        for (auto& v : kv) v = __float2half(0.5f * nd(rng));
+        for (auto& v : Q) v = __float2half(0.08f * nd(rng));
+        half* d_kv = dput(kv); half* d_Q = dput(Q);
+        half* d_lat = nullptr; CK(cudaMalloc(&d_lat, (size_t) NQ * MLA_H * MLA_KVR * 2));
+        std::vector<int> pv(2, 0); int* d_pos = dput(pv);
+        static bool attr = false;
+        if (!attr) {
+            CK(cudaFuncSetAttribute(pfm::k_pf_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pfm::AT_SMEM));
+            CK(cudaFuncSetAttribute(pfm::k_pf_attn2, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) pfm::A2_SMEM));
+            attr = true;
+        }
+        pfm::AtC ac{d_pos, d_kv, d_Q, nullptr, 0, d_lat};
+        pfm::k_pf_attn<<<NQ, pfm::AT_T, pfm::AT_SMEM>>>(ac);
+        CK(cudaDeviceSynchronize());
+        auto ref = dget(d_lat, (size_t) NQ * MLA_H * MLA_KVR);
+        for (int s = 0; s < 2; ++s) {
+            pv[0] = s; CK(cudaMemcpy(d_pos, pv.data(), 4, cudaMemcpyHostToDevice));
+            CK(cudaMemset(d_lat, 0, (size_t) NQ * MLA_H * MLA_KVR * 2));
+            pfm::At2 a2{d_pos, d_kv, d_Q + (size_t) s * MLA_H * MLA_KV, NQ - s, d_lat + (size_t) s * MLA_H * MLA_KVR};
+            pfm::k_pf_attn2<<<(NQ - s + 1) / 2, pfm::AT_T, pfm::A2_SMEM>>>(a2);
+            CK(cudaDeviceSynchronize());
+            auto h = dget(d_lat, (size_t) NQ * MLA_H * MLA_KVR);
+            long nd_ = 0;
+            for (size_t i = (size_t) s * MLA_H * MLA_KVR; i < h.size(); ++i) nd_ += memcmp(&h[i], &ref[i], 2) != 0;
+            report("k_pf_attn2 vs k_pf_attn", s, nd_, (long) (h.size() - (size_t) s * MLA_H * MLA_KVR));
+        }
+    }
+    printf("unit: %s\n", fails ? "FAIL" : "all row-invariant");
+    return fails ? 1 : 0;
+}
+
 }  // namespace g4
 
 int main(int argc, char** argv) {
@@ -377,6 +471,7 @@ int main(int argc, char** argv) {
     const std::string c = argv[1];
     g4::Args a(argc, argv, 2);
     g4::pf4::allow_deep() = true;   // the tests and benches exercise the selection path
+    if (c == "unit") return g4::cmd_unit(a);
     if (c == "vs") return g4::cmd_vs(a);
     if (c == "chunks") return g4::cmd_chunks(a);
     if (c == "run") return g4::cmd_pfrun(a);

@@ -7,7 +7,7 @@
 //   g4 serve [--model M] [--ctx C]   or   g4 MODEL.gguf serve [--ctx C]     JSON-lines protocol (g4_serve.cuh)
 //   g4 deqcheck --out F [--model M]           hash of every tensor dequantized from the arena
 //   g4 pfcheck / ckcheck                      prompt-path and checkpoint checks (g4_check.cuh)
-// Prompt options (gen, serve, checks): --pf token|chunk|deep (default chunk), --ckpts N (4), --ckpt-every N (1024)
+// Prompt options (gen, serve, checks): --pf token|chunk|shallow (default chunk), --ckpts N (4), --ckpt-every N (1024)
 //   g4 bytes [--model M]                      bytes read per decoded token, by class
 //
 // --ref DIR: reference dumps whose lin_gated-<il> / mla_gated-<il> ([T][4096] f64) the attention stubs inject.
@@ -106,7 +106,9 @@ struct Engine {
     int sel_T = 0;
     int max_ctx = 4096;
     Dumper* D = nullptr;
-    bool out_q8 = true;                  // attention output projections from the q8_1 block output (fast default)
+    bool out_q8 = true;                  // attention output projections from the q8_1 block output
+    int out_rows = 32;                   // f32 output projection: rows per block (16 / 32 / 64; 8 = the first kernel)
+    bool out_x16 = false;                // f32 output projection with x rounded to int16 per 16 values (dp2a)
     cudaGraphExec_t graph = nullptr;     // full token (logits + argmax), feed = 0
     cudaGraphExec_t graph_pf = nullptr;  // prompt position without the head (pos += 1 only)
 
@@ -223,15 +225,28 @@ struct Engine {
             if (D && L.mla) D->puti("sel", il, sel_out[il], IDX_TOPK, st);
 #endif
             // output projection + partials of post_attention_norm; q8_1 / dp4a by default, --out-f32: f32 activation
+            int out_parts = E / 8;
             if (out_q8) {
                 auto f = mv::FQ4K<GDN_VD>::mk(L.out.p[0], L.out.p[1], 0, 0);
                 k_mv_part<mv::FQ4K<GDN_VD>, GDN_VD, 8><<<E / 8, 256, 0, st>>>(f, s.actV, s.m, L.post_attn_norm, s.partB);
-            } else {
+            } else if (out_rows == 8) {   // first f32 kernel (x staged in shared memory per 8 rows)
                 k_mv_part_q4kf<GDN_VD, 8><<<E / 8, 256, 0, st>>>(L.out, s.vf, s.m, L.post_attn_norm, s.partB);
+            } else {
+                out_parts = E / out_rows;
+                auto go = [&](auto kern) { kern<<<out_parts, 256, 0, st>>>(L.out, s.vf, s.m, L.post_attn_norm, s.partB); };
+                if (out_x16) {
+                    if (out_rows == 16) go(k_mv_part_q4kf2<GDN_VD, 16, 1>);
+                    else if (out_rows == 64) go(k_mv_part_q4kf2<GDN_VD, 64, 1>);
+                    else go(k_mv_part_q4kf2<GDN_VD, 32, 1>);
+                } else {
+                    if (out_rows == 16) go(k_mv_part_q4kf2<GDN_VD, 16, 0>);
+                    else if (out_rows == 64) go(k_mv_part_q4kf2<GDN_VD, 64, 0>);
+                    else go(k_mv_part_q4kf2<GDN_VD, 32, 0>);
+                }
             }
             CK(cudaGetLastError());
             dump("attn_out", il, s.m, E);
-            post(s.m, s.partB, E / 8, L.post_attn_norm, L.ffn_norm);
+            post(s.m, s.partB, out_parts, L.post_attn_norm, L.ffn_norm);
             dump("attn_post_norm", il, ypost, E);
             dump("attn_residual", il, s.x, E);
             pre(L.ffn_norm, s.xnf);
@@ -332,16 +347,22 @@ struct Args {
 
 // --rope hf32 (default, the publisher's convention) | f64 (the FP64 reference's default) | ggml32 (llama.cpp CUDA)
 static bool g_out_q8 = true;
-// prompt path (Session): 0 = token by token through the decode graph, 1 = chunks while the prompt end is within
-// IDX_TOPK positions (prefill stage 1; deeper positions token by token), 2 = chunks everywhere (stage 2)
+static int g_out_rows = 32;
+static bool g_out_x16 = false;
+// prompt path (Session): 0 = token by token through the decode graph, 1 = chunks wherever g4_prefill_handles()
+// accepts (any depth; --pf shallow: only spans ending within 2,048 positions, deeper ones token by token)
 static int g_pf_mode = 1;
+static bool g_pf_shallow = false;
 static int g_ckpts = 4, g_ckpt_every = 1024;
 static void apply_rope_flag(const Args& a) {
-    g_out_q8 = !a.has("out-f32");  // --out-f32: attention output projections from the f32 block output
+    g_out_q8 = !a.has("out-f32") && !a.has("out-x16");  // --out-f32: attention output projections from the f32 block output
+    g_out_rows = (int) a.num("out-rows", 32);
+    g_out_x16 = a.has("out-x16");   // --out-x16: the output projection's f32 input rounded to int16 per 16 values
     {
         const std::string p = a.str("pf", "chunk");
-        if (p != "token" && p != "chunk" && p != "deep") { fprintf(stderr, "--pf: token | chunk | deep\n"); exit(1); }
-        g_pf_mode = p == "token" ? 0 : p == "chunk" ? 1 : 2;
+        if (p != "token" && p != "chunk" && p != "shallow") { fprintf(stderr, "--pf: token | chunk | shallow\n"); exit(1); }
+        g_pf_mode = p == "token" ? 0 : 1;
+        g_pf_shallow = p == "shallow";
 #if !defined(G4_GDN_REAL) || !defined(G4_MLA_REAL)
         g_pf_mode = 0;
 #endif
@@ -431,7 +452,7 @@ static void load_forced(Engine& e, const std::string& dir, int T) {
     printf("forced routing: %d layers%s\n", nl, ns ? (", selection: " + std::to_string(ns) + " layers").c_str() : "");
 }
 
-void Engine::init(const char* path, int max_ctx_) { out_q8 = g_out_q8; init_impl(path, max_ctx_); }
+void Engine::init(const char* path, int max_ctx_) { out_q8 = g_out_q8; out_rows = g_out_rows; out_x16 = g_out_x16; init_impl(path, max_ctx_); }
 
 static int cmd_run(const Args& a) {
     apply_rope_flag(a);

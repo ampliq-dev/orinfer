@@ -236,6 +236,115 @@ __global__ void __launch_bounds__(NW * 32) k_mv_part(F f, const int8_t* a, float
     }
 }
 
+// Streaming Q4_K matvec with an f32 activation (K = 4096 inputs, R rows per block, 8 warps), partials of GatedNorm g
+// per block (nparts = E / R). Split-K inside the block: warp w owns chunks [16w, 16w + 16) of every row, lane l
+// chunk 16w + (l & 15) of rows r = 2i + (l >> 4). A lane's 32 activation values stay in registers for all its rows,
+// so x is read once per block (E / R blocks x 16 KB) instead of being staged in shared memory per 8 rows. Nibbles
+// become floats exactly through the 2^23 mantissa trick (PRMT, no I2F). Fixed reduction order: 16 lanes by
+// butterfly, then the 8 warps in order.
+// MODE 0: f32 products. MODE 1: the lane's two 16-value groups of x are rounded to int16 with their own absmax scale
+// (rel. rounding <= 1.5e-5 of the group maximum, against ~4e-3 for q8_1 over 32 values) and the nibbles are
+// multiplied with dp2a: about a quarter of MODE 0's instructions per weight byte.
+template <int K, int R, int MODE>
+__global__ void __launch_bounds__(256) k_mv_part_q4kf2(WQ w, const float* __restrict__ x, float* __restrict__ y, GNW g, float* parts) {
+    constexpr int CPR = K / 32;   // 16-byte chunks per row
+    static_assert(CPR == 8 * 16, "K = 4096");
+    static_assert(R % 2 == 0 && R <= 256, "R");
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, hl = lane >> 4;
+    const int kc = warp * 16 + (lane & 15), sb = kc >> 3, j = (kc & 7) >> 1, h = kc & 1;
+    const int ol = sb * 256 + 64 * j + 16 * h, oh = ol + 32;
+    const int row0 = blockIdx.x * R;
+    const uint8_t* qs = (const uint8_t*) w.p[0];
+    const uint8_t* meta = (const uint8_t*) w.p[1];
+    float xl[16], xh[16];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const float4 a = __ldg(reinterpret_cast<const float4*>(x + ol) + q), b = __ldg(reinterpret_cast<const float4*>(x + oh) + q);
+        xl[4 * q] = a.x; xl[4 * q + 1] = a.y; xl[4 * q + 2] = a.z; xl[4 * q + 3] = a.w;
+        xh[4 * q] = b.x; xh[4 * q + 1] = b.y; xh[4 * q + 2] = b.z; xh[4 * q + 3] = b.w;
+    }
+    float gl = 0.f, gh = 0.f;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) { gl += xl[k]; gh += xh[k]; }
+    int XL[8], XH[8];
+    float slo = 0.f, shi = 0.f;
+    if constexpr (MODE == 1) {
+        float ml = 0.f, mh = 0.f;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) { ml = fmaxf(ml, fabsf(xl[k])); mh = fmaxf(mh, fabsf(xh[k])); }
+        slo = ml / 32767.f; shi = mh / 32767.f;
+        const float il = ml > 0.f ? 32767.f / ml : 0.f, ih = mh > 0.f ? 32767.f / mh : 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int a0 = __float2int_rn(xl[2 * k] * il), a1 = __float2int_rn(xl[2 * k + 1] * il);
+            const int b0 = __float2int_rn(xh[2 * k] * ih), b1 = __float2int_rn(xh[2 * k + 1] * ih);
+            XL[k] = (a0 & 0xFFFF) | (a1 << 16);
+            XH[k] = (b0 & 0xFFFF) | (b1 << 16);
+        }
+    }
+    __shared__ float sh[8][R];
+    __shared__ float outs[R];
+#pragma unroll 4
+    for (int i = 0; i < R / 2; ++i) {
+        const int row = row0 + 2 * i + hl;
+        const int4 c = mv::ldg_stream(reinterpret_cast<const int4*>(qs + (size_t) row * (K / 2)) + kc);
+        const int4 mm = __ldg(reinterpret_cast<const int4*>(meta + ((size_t) row * (K / 256) + sb) * 16));
+        const uint8_t* sc = reinterpret_cast<const uint8_t*>(&mm) + 4;
+        int s0, m0, s1, m1;
+        mv::q4k_sm(2 * j, sc, s0, m0);
+        mv::q4k_sm(2 * j + 1, sc, s1, m1);
+        const float2 dm = __half22float2(*reinterpret_cast<const half2*>(&mm.x));
+        const uint32_t cw[4] = {(uint32_t) c.x, (uint32_t) c.y, (uint32_t) c.z, (uint32_t) c.w};
+        float dl = 0.f, dh = 0.f;
+        if constexpr (MODE == 1) {
+            int il = 0, ih = 0;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int lo = (int) (cw[q] & 0x0F0F0F0Fu), hi = (int) ((cw[q] >> 4) & 0x0F0F0F0Fu);
+                il = __dp2a_lo(XL[2 * q], lo, il); il = __dp2a_hi(XL[2 * q + 1], lo, il);
+                ih = __dp2a_lo(XH[2 * q], hi, ih); ih = __dp2a_hi(XH[2 * q + 1], hi, ih);
+            }
+            dl = slo * (float) il; dh = shi * (float) ih;
+        } else {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const uint32_t lo = cw[q] & 0x0F0F0F0Fu, hi = (cw[q] >> 4) & 0x0F0F0F0Fu;
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const uint32_t sel = 0x7540u | b;   // byte b of the nibbles, then 0x00 0x00 0x4B: 2^23 + n
+                    const float vl = __int_as_float(__byte_perm(lo, 0x4B000000u, sel)) - 8388608.f;
+                    const float vh = __int_as_float(__byte_perm(hi, 0x4B000000u, sel)) - 8388608.f;
+                    dl = fmaf(vl, xl[4 * q + b], dl);
+                    dh = fmaf(vh, xh[4 * q + b], dh);
+                }
+            }
+        }
+        float acc = dm.x * ((float) s0 * dl + (float) s1 * dh) - dm.y * ((float) m0 * gl + (float) m1 * gh);
+#pragma unroll
+        for (int o = 8; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        if ((lane & 15) == 0) sh[warp][2 * i + hl] = acc;
+    }
+    __syncthreads();
+    if (threadIdx.x < R) {
+        float v = 0.f;
+#pragma unroll
+        for (int ww = 0; ww < 8; ++ww) v += sh[ww][threadIdx.x];
+        y[row0 + threadIdx.x] = v;
+        outs[threadIdx.x] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < NP) {
+        const int t = threadIdx.x;
+        float p = 0.f;
+        for (int r = 0; r < R; ++r) {
+            const int row = row0 + r;
+            const float o = outs[r];
+            p += t < 16 ? bf2f(g.up[t * E + row]) * (g.w[row] * o) : o * o;
+        }
+        parts[blockIdx.x * NP + t] = p;
+    }
+}
+
 // Q4_K matvec (E output rows, K inputs) against an f32 activation (no q8_1 rounding of the input), with the
 // partials of GatedNorm g. Used for the attention output projections: q8_1 of the MLA block output cost 1.4-1.6e-2
 // rel. RMS on attn_out (unit test, layers 11/15) against 6e-3 for the weights alone.

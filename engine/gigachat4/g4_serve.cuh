@@ -31,7 +31,7 @@ struct Ckpt {
 
 // state = the positions fed so far. A prompt starts from the live state (exact extension) or from the longest valid
 // checkpoint that is a prefix of it; the rest is processed by the chunk path (g4_prefill.cuh) where it applies and
-// token by token through the decode graph elsewhere (--pf token|chunk|deep, see g_pf_mode).
+// token by token through the decode graph elsewhere (--pf token|chunk|shallow, see g_pf_mode).
 struct Session {
     Engine& e;
     std::vector<int> fed;
@@ -54,7 +54,7 @@ struct Session {
     explicit Session(Engine& en, int nends = 0, int nmids = 0, int every = 0) : e(en), logits(VOCAB) {
         pf_mode = g_pf_mode;
 #ifdef G4_HAVE_PREFILL
-        if (pf_mode == 2) pf4::allow_deep() = true;   // unverified selection path (tests only)
+        if (g_pf_shallow) pf4::allow_deep() = false;   // chunks only while the prompt ends within 2,048 positions
         if (pf_mode) pf4::buf_for(e.max_ctx);           // chunk scratch now, not on the first request
 #else
         pf_mode = 0;
@@ -189,7 +189,9 @@ struct Session {
             // everything the chunk path accepts goes through it (also short remainders after a restore): it is
             // byte-independent of where chunks start, so a prompt ends in the same state however it arrived
             size_t end = std::min(n, i + 2048);
-            if (pf_mode == 1) end = std::min(end, std::max(i + 1, (size_t) IDX_TOPK));
+#ifdef G4_HAVE_PREFILL
+            if (!pf4::allow_deep() && i < (size_t) IDX_TOPK) end = std::min(end, (size_t) IDX_TOPK);
+#endif
             if (ckpt_every) end = std::min(end, (i / ckpt_every + 1) * (size_t) ckpt_every);
             bool use_chunk = false;
 #ifdef G4_HAVE_PREFILL

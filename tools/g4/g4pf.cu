@@ -26,6 +26,7 @@
 
 #include <cmath>
 #include <fstream>
+#include <numeric>
 #include <random>
 #include <sstream>
 
@@ -768,14 +769,125 @@ static int cmd_study(const Args& a) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------------------------- score (one load)
+// Weight-quality measurement, the design of the Ornith engine's `orn score` (ornith-decode 485b2f6) so that both
+// models' numbers are computed the same way: per scored token the log-probability of the actual next token and
+// whether it is the argmax (ties -> lower id). Rows go through the chunk path (chunks of <= 2,048) from a fresh
+// context per document; the head is the chunk path's own all-row head (f16 rows, tensor-core GEMM over the head's
+// weight tiles, softcap, f32 logits); k_score (copied from orn.cu) reduces each row on the GPU.
+//   g4pf score --list FILE --score-out DIR [--doc-max 8192] [--model M]      (or dreg ... --score FILE --score-out DIR)
+//   list file: one "<category> <tokens.i32>" per line (# comments); a token file longer than doc_max is cut into
+//   consecutive documents of at most doc_max tokens. Output: DIR/<category>.lp (float32, log p of token t + 1 given
+//   tokens 0..t of its document, in list order), DIR/<category>.hit (uint8 1 = argmax), DIR/summary.txt.
+//   Comparison: tools/orn/score_cmp.py of that branch (copied as tools/g4/score_cmp.py).
+__global__ void __launch_bounds__(256) k_score(const float* __restrict__ lg, const int* __restrict__ tgt, float* lp, uint8_t* hit) {
+    const float* l = lg + (size_t) blockIdx.x * VOCAB;
+    __shared__ float smx[8], ssum[8]; __shared__ int sid[8];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float mx = -INFINITY; int id = 1 << 30;
+    for (int i = threadIdx.x; i < VOCAB; i += 256) { const float v = l[i]; if (v > mx) { mx = v; id = i; } }   // first max (lowest id)
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, mx, o); const int oi = __shfl_xor_sync(0xffffffffu, id, o);
+        if (ov > mx || (ov == mx && oi < id)) { mx = ov; id = oi; }
+    }
+    if (lane == 0) { smx[warp] = mx; sid[warp] = id; }
+    __syncthreads();
+    mx = smx[0]; id = sid[0];
+    for (int w = 1; w < 8; ++w) if (smx[w] > mx || (smx[w] == mx && sid[w] < id)) { mx = smx[w]; id = sid[w]; }
+    float s = 0.f;
+    for (int i = threadIdx.x; i < VOCAB; i += 256) s += expf(l[i] - mx);
+    s = dec::warp_sum(s);
+    if (lane == 0) ssum[warp] = s;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double t = 0; for (int w = 0; w < 8; ++w) t += ssum[w];
+        const int tg = tgt[blockIdx.x];
+        lp[blockIdx.x] = (float) ((double) l[tg] - (double) mx - log(t));
+        hit[blockIdx.x] = id == tg;
+    }
+}
+static int score_run(Engine& e, const std::string& list, const std::string& out, int doc_max) {
+    if (doc_max + 1 > e.max_ctx) { fprintf(stderr, "score: doc_max %d needs max_ctx > %d\n", doc_max, doc_max); return 1; }
+    if (system(("mkdir -p '" + out + "'").c_str())) {}
+    float* lg = dalloc<float>((size_t) 2048 * VOCAB);
+    float* dlp = dalloc<float>(doc_max);
+    uint8_t* dhit = dalloc<uint8_t>(doc_max);
+    int* dt = dalloc<int>(doc_max);
+    FILE* lf = fopen(list.c_str(), "r");
+    if (!lf) { fprintf(stderr, "score: cannot read %s\n", list.c_str()); return 1; }
+    struct Acc { long n = 0, hits = 0; double nll = 0; int docs = 0; };
+    std::map<std::string, Acc> acc;
+    std::vector<std::string> order;
+    std::map<std::string, std::pair<FILE*, FILE*>> outs;
+    char line[4096];
+    const auto t0 = std::chrono::steady_clock::now();
+    while (fgets(line, sizeof line, lf)) {
+        char cat[256], path[3800];
+        if (line[0] == '#' || sscanf(line, "%255s %3799s", cat, path) != 2) continue;
+        auto toks = read_i32(path);
+        const long n = (long) toks.size();
+        if (!outs.count(cat)) {
+            order.push_back(cat);
+            outs[cat] = {fopen((out + "/" + cat + ".lp").c_str(), "wb"), fopen((out + "/" + cat + ".hit").c_str(), "wb")};
+        }
+        Acc& A = acc[cat];
+        for (long d0 = 0; d0 < n; d0 += doc_max) {
+            const int L = (int) std::min<long>(doc_max, n - d0);
+            if (L < 2) continue;
+            CK(cudaMemcpy(dt, toks.data() + d0, (size_t) L * 4, cudaMemcpyHostToDevice));
+            e.reset();
+            pf4::dbg().logits_all = lg;
+            for (int p = 0; p < L; p += 2048) {
+                const int T = std::min(2048, L - p);
+                g4_prefill(e, dt + p, T, false, e.st);
+                const int ns = std::min(T, L - 1 - p);   // rows with a next token in the document
+                if (ns > 0) k_score<<<ns, 256, 0, e.st>>>(lg, dt + p + 1, dlp + p, dhit + p);
+                CK(cudaGetLastError());
+            }
+            pf4::dbg().logits_all = nullptr;
+            std::vector<float> hl(L - 1); std::vector<uint8_t> hh(L - 1);
+            CK(cudaStreamSynchronize(e.st));
+            CK(cudaMemcpy(hl.data(), dlp, (size_t) (L - 1) * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(hh.data(), dhit, (size_t) (L - 1), cudaMemcpyDeviceToHost));
+            fwrite(hl.data(), 4, L - 1, outs[cat].first); fwrite(hh.data(), 1, L - 1, outs[cat].second);
+            for (int i = 0; i < L - 1; ++i) { A.nll -= hl[i]; A.hits += hh[i]; }
+            A.n += L - 1; A.docs++;
+        }
+    }
+    fclose(lf);
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    FILE* sf = fopen((out + "/summary.txt").c_str(), "w");
+    Acc all;
+    for (auto& c : order) {
+        fclose(outs[c].first); fclose(outs[c].second);
+        const Acc& A = acc[c];
+        all.n += A.n; all.hits += A.hits; all.nll += A.nll; all.docs += A.docs;
+        for (FILE* f : {stdout, sf})
+            fprintf(f, "score %-10s docs %3d tokens %7ld  NLL %.5f  PPL %.4f  top-1 %.4f\n", c.c_str(), A.docs, A.n, A.nll / A.n, exp(A.nll / A.n), (double) A.hits / A.n);
+    }
+    for (FILE* f : {stdout, sf})
+        fprintf(f, "score %-10s docs %3d tokens %7ld  NLL %.5f  PPL %.4f  top-1 %.4f  (%.1f s)\n", "all", all.docs, all.n, all.nll / std::max(1L, all.n),
+                exp(all.nll / std::max(1L, all.n)), (double) all.hits / std::max(1L, all.n), secs);
+    fclose(sf);
+    CK(cudaFree(lg)); CK(cudaFree(dlp)); CK(cudaFree(dhit)); CK(cudaFree(dt));
+    return 0;
+}
+static int cmd_score(const Args& a) {
+    apply_rope_flag(a);
+    const int dmax = (int) a.num("doc-max", 8192);
+    Engine e;
+    e.init(a.str("model", DEF_MODEL).c_str(), (int) a.num("max-ctx", dmax + 8));
+    return score_run(e, a.str("list"), a.str("score-out"), dmax);
+}
+
 // ---------------------------------------------------------------------------------------------- dreg (one load)
 // Decode regression and A/B of scheduling options in one process:
 //   g4pf dreg --model M --opts 0,7 [--s1 F --force1 DIR] [--s2 F --n2 512 --force2 DIR] [--gen 256] [--tg 128 --tgreps 2]
-//             [--out DIR]
+//             [--hashdir DIR] [--noseq]   (--noseq: timing only)
 // For every option mask: S1 forced (rope f64, if --force1), S1 free + --gen greedy tokens (rope hf32), s2 first n2
 // forced (rope f64, if --force2) and free, all through the captured decode graph with the logits of every row hashed
 // (FNV-1a 64 over the bytes); then the decode timing (tg from position 0, device-fed greedy). Masks after the first are
-// compared row by row with the first. --out: one file per mask with every row hash and the greedy tokens.
+// compared row by row with the first. --hashdir: one file per mask with every row hash and the greedy tokens.
 static uint64_t fnv_row(const float* p) {
     uint64_t h = 1469598103934665603ull;
     const uint8_t* b = (const uint8_t*) p;
@@ -783,7 +895,7 @@ static uint64_t fnv_row(const float* p) {
     return h;
 }
 static std::vector<uint64_t> dreg_seq(Engine& e, const std::vector<int>& toks, int n, int G, const std::string& force, int rope,
-                                      std::vector<int>* gen) {
+                                      std::vector<int>* gen, FILE* hf = nullptr) {
     mla::mla_rope_mode() = rope;
     unforce(e);
     if (!force.empty()) load_forced(e, force, n);
@@ -801,6 +913,11 @@ static std::vector<uint64_t> dreg_seq(Engine& e, const std::vector<int>& toks, i
         CK(cudaStreamSynchronize(e.st));
         h.push_back(fnv_row(lg.data()));
         next = argmax_row(lg.data());
+        if (hf) {   // output-normed state (head input) of this row
+            std::vector<float> ho(E);
+            CK(cudaMemcpy(ho.data(), e.s.hout, E * 4, cudaMemcpyDeviceToHost));
+            fwrite(ho.data(), 4, E, hf);
+        }
     }
     unforce(e);
     mla::mla_rope_mode() = 0;
@@ -808,8 +925,19 @@ static std::vector<uint64_t> dreg_seq(Engine& e, const std::vector<int>& toks, i
 }
 static int cmd_dreg(const Args& a) {
     apply_rope_flag(a);
-    std::vector<int> opts;
-    { std::stringstream ss(a.str("opts", "0")); std::string x; while (std::getline(ss, x, ',')) opts.push_back(atoi(x.c_str())); }
+    // variants MASK[:KB[:POL]] (OPT_PF size and L2 policy; defaults g4pf_kb / g4pf_pol)
+    std::vector<int> opts, okb, opol, ohm;   // ohm: head mode (timing only: 1 = screened head, K = 1)
+    std::vector<std::string> oname;
+    {
+        std::stringstream ss(a.str("opts", "0")); std::string x;
+        while (std::getline(ss, x, ',')) {
+            int v[4] = {0, dec::g4pf_kb(), dec::g4pf_pol(), 0};
+            std::stringstream s2(x); std::string y; int k = 0;
+            while (std::getline(s2, y, ':') && k < 4) v[k++] = atoi(y.c_str());
+            opts.push_back(v[0]); okb.push_back(v[1]); opol.push_back(v[2]); ohm.push_back(v[3]); oname.push_back(x);
+        }
+    }
+    auto setv = [&](int oi) { dec::g4opt() = opts[oi]; dec::g4pf_kb() = okb[oi]; dec::g4pf_pol() = opol[oi]; };
     const std::string s1 = a.str("s1", "/data/orinfer-gref-out/tok/s1.i32"), s2 = a.str("s2", "/data/orinfer-giga-ref/s2/tokens.i32");
     const int G = (int) a.num("gen", 256), n2 = (int) a.num("n2", 512);
     auto t1 = read_i32(s1), t2 = read_i32(s2);
@@ -819,20 +947,23 @@ static int cmd_dreg(const Args& a) {
     cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
     struct Res { std::vector<std::string> name; std::vector<std::vector<uint64_t>> h; std::vector<int> gen; };
     std::vector<Res> res;
-    for (int oi = 0; oi < (int) opts.size(); ++oi) {
-        dec::g4opt() = opts[oi];
+    for (int oi = 0; oi < (int) opts.size() && !a.has("noseq"); ++oi) {
+        setv(oi);
         Res r;
         auto t0 = std::chrono::steady_clock::now();
         if (a.has("force1")) { r.name.push_back("s1_forced"); r.h.push_back(dreg_seq(e, t1, n1, 0, a.str("force1"), 1, nullptr)); }
-        r.name.push_back("s1_free+gen"); r.h.push_back(dreg_seq(e, t1, n1, G, "", 0, &r.gen));
+        FILE* hf = oi == 0 && a.has("hout") ? fopen(a.str("hout").c_str(), "wb") : nullptr;   // --hout F: head inputs of the free runs
+        r.name.push_back("s1_free+gen"); r.h.push_back(dreg_seq(e, t1, n1, G, "", 0, &r.gen, hf));
         if (a.has("force2")) { r.name.push_back("s2_forced"); r.h.push_back(dreg_seq(e, t2, n2, 0, a.str("force2"), 1, nullptr)); }
-        r.name.push_back("s2_free"); r.h.push_back(dreg_seq(e, t2, n2, 0, "", 0, nullptr));
-        printf("opts %d: sequences in %.1f s; greedy after S1:", opts[oi], std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        r.name.push_back("s2_free"); r.h.push_back(dreg_seq(e, t2, n2, 0, "", 0, nullptr, hf));
+        if (hf) fclose(hf);
+        printf("opts %s: sequences in %.1f s; greedy after S1:", oname[oi].c_str(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         for (int k = 0; k < std::min<int>(16, r.gen.size()); ++k) printf(" %d", r.gen[k]);
         printf(" ...\n");
-        if (a.has("out")) {
-            mkdir(a.str("out").c_str(), 0755);
-            FILE* f = fopen((a.str("out") + "/opt" + std::to_string(opts[oi]) + ".hash").c_str(), "w");
+        if (a.has("hashdir")) {
+            if (system(("mkdir -p '" + a.str("hashdir") + "'").c_str())) {}
+            FILE* f = fopen((a.str("hashdir") + "/opt" + oname[oi] + ".hash").c_str(), "w");
+            if (!f) { fprintf(stderr, "dreg: cannot write into %s\n", a.str("hashdir").c_str()); exit(1); }
             for (size_t s = 0; s < r.h.size(); ++s) for (size_t t = 0; t < r.h[s].size(); ++t) fprintf(f, "%s %zu %016llx\n", r.name[s].c_str(), t, (unsigned long long) r.h[s][t]);
             fprintf(f, "gen"); for (int x : r.gen) fprintf(f, " %d", x); fprintf(f, "\n");
             fclose(f);
@@ -841,7 +972,7 @@ static int cmd_dreg(const Args& a) {
             for (size_t s = 0; s < r.h.size(); ++s) {
                 long nd = 0; int first = -1;
                 for (size_t t = 0; t < r.h[s].size(); ++t) if (r.h[s][t] != res[0].h[s][t]) { ++nd; if (first < 0) first = (int) t; }
-                printf("  %-12s opts %d vs %d: %ld of %zu rows differ%s\n", r.name[s].c_str(), opts[oi], opts[0], nd, r.h[s].size(),
+                printf("  %-12s opts %s vs %s: %ld of %zu rows differ%s\n", r.name[s].c_str(), oname[oi].c_str(), oname[0].c_str(), nd, r.h[s].size(),
                        nd ? (" (first " + std::to_string(first) + ")").c_str() : "");
             }
         }
@@ -857,7 +988,7 @@ static int cmd_dreg(const Args& a) {
             printf("scaling_min_freq %s", b);
         }
         std::vector<cudaGraphExec_t> gs;
-        for (int o : opts) { dec::g4opt() = o; e.reset(); e.capture(1); gs.push_back(e.graph); }
+        for (size_t oi = 0; oi < opts.size(); ++oi) { setv((int) oi); e.set_head_mode(ohm[oi]); e.reset(); e.capture(1); gs.push_back(e.graph); }
         int tok = 1;
         for (int k = 0; k < K; ++k)
             for (size_t oi = 0; oi < opts.size(); ++oi) {
@@ -871,14 +1002,108 @@ static int cmd_dreg(const Args& a) {
                 CK(cudaEventRecord(e1, e.st));
                 CK(cudaEventSynchronize(e1));
                 float t = 0; CK(cudaEventElapsedTime(&t, e0, e1));
-                printf("tg%d opts %d round %d: %.3f ms/token, %.2f tok/s\n", N, opts[oi], k + 1, t / N, 1000.f * N / t);
+                printf("tg%d opts %-10s round %d: %.3f ms/token, %.2f tok/s\n", N, oname[oi].c_str(), k + 1, t / N, 1000.f * N / t);
                 fflush(stdout);
             }
     }
+    if (a.has("score")) score_run(e, a.str("score"), a.str("score-out"), (int) a.num("doc-max", 8192));   // same load (needs --max-ctx > doc-max)
     FILE* f = fopen("/proc/self/status", "r"); char line[256];
     while (f && fgets(line, sizeof line, f)) if (!strncmp(line, "VmHWM", 5)) printf("%s", line);
     if (f) fclose(f);
     return 0;
+}
+
+// ---------------------------------------------------------------------------------------------- hscheck (one load)
+// Screened head vs full head (native FP8 file):
+//   g4pf hscheck --model M [--s1 F] [--s2 F --n2 512] [--gen 256] [--ks 1,40,1024]
+// Pass "full" (head_mode 0) over S1 + greedy continuation (own tokens) and the first n2 tokens of s2 (teacher-forced)
+// records per row the K largest logits (index and bits, ties -> lower id) for every K of --ks and the tokens two host
+// samplers draw (temp 1, top-p 0.95, seed 7; temp 0.5, top-k 40, min-p 0.05, seed 11). Pass "screen K" (head_mode 1)
+// repeats it with the screen's K: the K largest must be identical (indices and bits), as must the greedy tokens and,
+// at K = 1024 / 40, the sampled tokens. Also: candidates per row (finite logits) and the time per pass.
+static std::vector<std::pair<int, float>> topk_row(const float* l, int K) {
+    std::vector<int> idx(VOCAB);
+    std::iota(idx.begin(), idx.end(), 0);
+    std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) { return l[a] > l[b] || (l[a] == l[b] && a < b); });
+    std::vector<std::pair<int, float>> r(K);
+    for (int i = 0; i < K; ++i) r[i] = {idx[i], l[idx[i]]};
+    return r;
+}
+static int cmd_hscheck(const Args& a) {
+    apply_rope_flag(a);
+    const std::string s1 = a.str("s1", "/data/orinfer-gref-out/tok/s1.i32"), s2 = a.str("s2", "/data/orinfer-giga-ref/s2/tokens.i32");
+    const int G = (int) a.num("gen", 256), n2 = (int) a.num("n2", 512);
+    std::vector<int> ks;
+    { std::stringstream ss(a.str("ks", "1,40,1024")); std::string x; while (std::getline(ss, x, ',')) ks.push_back(atoi(x.c_str())); }
+    auto t1 = read_i32(s1), t2 = read_i32(s2);
+    Engine e;
+    e.init(a.str("model", DEF_MODEL).c_str(), (int) a.num("max-ctx", 4096));
+    if (!e.fx) { fprintf(stderr, "hscheck: the screened head exists for the BF16 head (native FP8 file) only\n"); return 1; }
+    struct Pass { std::vector<std::vector<std::vector<std::pair<int, float>>>> top; std::vector<int> greedy, samp1, samp2, ncand; double sec = 0; };
+    auto run = [&](int mode, int K) {
+        Pass P; P.top.resize(ks.size());
+        e.set_head_mode(mode);
+        if (mode) e.set_head_k(K);
+        g4fe::SamplerCfg c1; c1.temp = 1.f; c1.top_p = 0.95f; c1.seed = 7;
+        g4fe::SamplerCfg c2; c2.temp = 0.5f; c2.top_k = 40; c2.min_p = 0.05f; c2.seed = 11;
+        g4fe::Sampler sm1, sm2; sm1.reset(c1, VOCAB); sm2.reset(c2, VOCAB);
+        std::vector<float> lg(VOCAB), tmp(VOCAB);
+        auto t0 = std::chrono::steady_clock::now();
+        for (int seq = 0; seq < 2; ++seq) {
+            const std::vector<int>& toks = seq == 0 ? t1 : t2;
+            const int n = seq == 0 ? (int) t1.size() : n2, g = seq == 0 ? G : 0;
+            e.reset();
+            e.capture(0);
+            int next = 0;
+            for (int t = 0; t < n + g; ++t) {
+                const int tok = t < n ? toks[t] : next;
+                CK(cudaMemcpyAsync(e.s.tok, &tok, 4, cudaMemcpyHostToDevice, e.st));
+                e.step(0);
+                CK(cudaMemcpyAsync(lg.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+                CK(cudaStreamSynchronize(e.st));
+                next = argmax_row(lg.data());
+                if (seq == 0 && t >= n - 1) P.greedy.push_back(next);
+                int nc = 0; for (int i = 0; i < VOCAB; ++i) nc += std::isfinite(lg[i]) ? 1 : 0;
+                P.ncand.push_back(nc);
+                for (size_t ki = 0; ki < ks.size(); ++ki) if (!mode || ks[ki] <= K) P.top[ki].push_back(topk_row(lg.data(), ks[ki]));
+                tmp = lg; P.samp1.push_back(sm1.sample(tmp));
+                tmp = lg; P.samp2.push_back(sm2.sample(tmp));
+            }
+        }
+        P.sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return P;
+    };
+    Pass F = run(0, 0);
+    printf("full head: %zu rows in %.1f s\n", F.ncand.size(), F.sec);
+    int fails = 0;
+    for (int K : ks) {
+        Pass S = run(1, K);
+        std::vector<int> nc = S.ncand; std::sort(nc.begin(), nc.end());
+        double mean = 0; for (int x : nc) mean += x; mean /= nc.size();
+        long bad = 0, badrows = 0;
+        for (size_t ki = 0; ki < ks.size(); ++ki) {
+            if (ks[ki] > K) continue;
+            for (size_t r = 0; r < S.top[ki].size(); ++r) {
+                long b = 0;
+                for (int i = 0; i < ks[ki]; ++i)
+                    if (S.top[ki][r][i].first != F.top[ki][r][i].first || memcmp(&S.top[ki][r][i].second, &F.top[ki][r][i].second, 4)) ++b;
+                bad += b; badrows += b != 0;
+            }
+        }
+        const bool g_ok = S.greedy == F.greedy;
+        const bool s1_ok = S.samp1 == F.samp1, s2_ok = S.samp2 == F.samp2;
+        printf("screen K=%d: %zu rows in %.1f s; candidates per row mean %.0f, p50 %d, p90 %d, p99 %d, max %d; top-k (k <= K) entries differing %ld (rows %ld); "
+               "greedy %s; sampler top-p 0.95 %s; sampler top-k 40 %s\n", K, S.ncand.size(), S.sec, mean, nc[nc.size() / 2], nc[nc.size() * 9 / 10],
+               nc[nc.size() * 99 / 100], nc.back(), bad, badrows, g_ok ? "identical" : "DIFFERS", K >= 1024 ? (s1_ok ? "identical" : "DIFFERS") : "(n/a)",
+               K >= 40 ? (s2_ok ? "identical" : "DIFFERS") : "(n/a)");
+        fails += bad != 0 || !g_ok || (K >= 1024 && !s1_ok) || (K >= 40 && !s2_ok);
+        fflush(stdout);
+    }
+    printf("hscheck: %s\n", fails ? "FAILED" : "passed");
+    FILE* f = fopen("/proc/self/status", "r"); char line[256];
+    while (f && fgets(line, sizeof line, f)) if (!strncmp(line, "VmHWM", 5)) printf("%s", line);
+    if (f) fclose(f);
+    return fails != 0;
 }
 
 }  // namespace g4
@@ -896,6 +1121,8 @@ int main(int argc, char** argv) {
     if (c == "gdnab") return g4::cmd_gdnab(a);
     if (c == "study") return g4::cmd_study(a);
     if (c == "dreg") return g4::cmd_dreg(a);
+    if (c == "hscheck") return g4::cmd_hscheck(a);
+    if (c == "score") return g4::cmd_score(a);
     if (c == "tok") return g4::cmd_tok(a);
     fprintf(stderr, "unknown command %s\n", c.c_str());
     return 1;

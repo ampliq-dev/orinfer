@@ -240,7 +240,7 @@ logits bit-identical to the previous binary with `--att 1` and with `--att 2`.
 | Check | Result | Bar |
 |---|---|---|
 | dequantization hashes, engine arena vs gguf-py (`deq_hash.py`, E4M3 x row scale), trunk + globals | 1,013 tensors (incl. the scale tensors), **0 differ** | bit-identical: met |
-| engine values vs the publisher's safetensors (`fp8_pubcheck.py hash`) | running (`nat/pubhash.txt`) | |
+| engine values vs the publisher's safetensors (`fp8_pubcheck.py hash`, `nat/pubhash.txt`) | 983 / 1,013 tensors hash-equal; the 30 others are the `ssm_a` vectors (-exp(A_log), computed by the converter): `stats` 76 of 960 values differ, rel. RMS <= 8.5e-8 (last-bit exp differences, as on the 4-bit file) | met (ssm_a to 1 ulp) |
 | s1, token path, forced to FP64: per-layer | l_out worst 3.5e-4, ffn_out 1.1e-3, mixer 8.8e-4 | <= 2.5e-2: met (70x margin) |
 | s1 logits, forced | **KLD 1.2e-7** (max 1.4e-6), top-1 23/23 | <= 1e-3: met (8,000x) |
 | s1 free vs FP64 | KLD 7.8e-4 (max 1.7e-2), top-1 23/23, router 99.35 % (6 mismatches, largest reference gap 2.5e-2) | 4-bit: 1.0e-2 |
@@ -421,6 +421,8 @@ by the decode graph ends it (chunk rows and token rows differ), so reuse never d
 2,401), A again (2,401), B again with its own checkpoint stale (2,401), D (interval checkpoint 1,024), turn 2 = A + its
 answer + new tail vs cold (2,401): **state (S, ring, KV rows), logits and 16 greedy tokens bit-identical in all 5
 cases**. VmHWM 22.5 GB with 8 checkpoints and the chunk scratch.
+
+Load / stream ordering (900cd88): `load_model` ends with a device synchronisation (its vector copies are device-to-device `cudaMemcpy` that do not block the host), as do `Engine::init` (legacy-stream memsets), the chunk scratch and the checkpoint allocation; the engine stream is non-blocking. 4-bit s1 logits after the change: token path bit-identical to 2decc14, chunk path bit-identical to 54cd6bd.
 
 ## Next (in the coordinator's order)
 

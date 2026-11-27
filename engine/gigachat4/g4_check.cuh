@@ -120,9 +120,24 @@ static int cmd_pfcheck(const Args& a) {
     Session ses(e);
     const int mode = g_pf_mode;
     int all_same = 0, all_n = 0; long split_diffs = 0;
+    std::vector<int> splits;
+    for (auto& x : split_list(a.str("splits"))) splits.push_back(atoi(x.c_str()));
     for (auto& p : ps) {
         const int n = (int) p.ids.size();
         printf("== %s: %d tokens\n", p.name.c_str(), n);
+        if (!splits.empty()) {   // --splits a,b,...: chunk boundaries every S positions vs every 2048 only (no token path)
+            ses.pf_mode = mode; ses.ckpt_every = 0;
+            ses.prefill(p.ids, false, false);
+            const SesSnap s0 = ses_snap(ses);
+            for (int S : splits) {
+                ses.ckpt_every = S;
+                ses.prefill(p.ids, false, false);
+                ses.ckpt_every = 0;
+                char w[64]; snprintf(w, sizeof w, "chunks every %d vs every 2048", S);
+                split_diffs += print_sdiff(w, s0, ses_snap(ses));
+            }
+            continue;
+        }
         ses.pf_mode = 0; ses.ckpt_every = 0;
         auto t0 = std::chrono::steady_clock::now();
         ses.prefill(p.ids, false, false);

@@ -20,28 +20,54 @@ Tags: **[M]** measured on this box, **[I]** inferred.
 | `Makefile` | `make -f engine/gigachat4/Makefile [GDN=real] [MLA=real]` from the repo root -> `build/g4/` |
 | `../../tools/g4/` | `deq_hash.py` (gguf-py side of the dequantization check), `cmp_dump.py` (dump comparison) |
 
-## Where the work stands (2026-11-27 04:40)
+## Where the work stands
 
-- Done:
-  - Chunked prefill at any depth, with chunk starts aligned to multiples of 4.
-  - Prompt checkpoints.
+- Done, measured:
+  - Chunked prefill at any depth. The fixed chunk path (g4-prefill 43e350c) is merged; chunk starts are free again
+    (`pf_align` 1).
+  - Prompt checkpoints, and cancel / disconnect during a long prefill.
   - Native tokenizer.
-  - Bundle cab354b (`/data/orinfer-g4a-out/bundles/cab354b/`), handed to the comparison run.
-- Half-done, step 3 (output projection):
-  - Kernels and timings are in; the table is below.
-  - The FP64 accuracy run of `--out-x16` has not run yet. Job: `GPU_RUN_GB=26 gpu-run model bash /data/orinfer-g4a-out/job_out3.sh`,
-    then `GPU_RUN_GB=4 gpu-run mem bash /data/orinfer-g4a-out/ana_out3.sh`.
-  - If it matches true f32 within noise, make x16 with 64 rows per block the default (Engine::out_q8 / out_x16 / out_rows in g4.cu) and
-    record the three-way table. The default changes greedy text.
-- Next, in order:
-  1. Cancel or disconnect during a long prefill. By code reading [I], `Session::prefill` polls cancel between
-     chunks, leaves a canonical prefix, saves no end-of-prompt checkpoint, and keeps interval checkpoints, which are
-     valid states of the prefix. Not yet tested through HTTP.
-  2. Depth tests S5/S6 with the indexer-selection bar, and a 30k-token prompt followed by a few hundred tokens:
-     decode tok/s at depth, memory.
-  3. Sampling on the GPU (server decode ~60 tok/s vs 62.8 in the benchmark).
-  4. Set `G4_PF_ALIGN` to 1 once the prefill author fixes split dependence at starts that are not multiples of 4, and re-run
-     `tools/g4/job_ck.sh`.
+  - Output projection from the f32 block output rounded to int16 (default `--out x16`).
+  - Greedy decoding on the device for `gen` / `serve`.
+  - Depth checks at 3,000 positions (S5) and a 30k-token prompt; see "Depth" below.
+- Bundles:
+  - cab354b: in use by the comparison run.
+  - The next one is frozen after the split checks pass (see the end of this file for its commit).
+- Next:
+  1. S6 (≥ 6,000 tokens) needs a llama.cpp dump; there is none yet. Run its g4dump tool read-only into
+     `/data/orinfer-g4a-out`.
+  2. Near-tie analysis of the remaining selection differences (needs the reference's indexer scores).
+  3. Decode budget: routers (31 × 12.5 µs), GatedNorm finishes (129 × 6 µs), the head (1.5 ms).
+  4. A GPU sampler for temperature > 0 (greedy already runs on the device).
+
+## Depth beyond 2,048 positions [M]
+
+S5 = 3,000 tokens of text.txt; the llama.cpp reference dumps it in 2 × 1,500 calls (`/data/orinfer-giga-ref/s5`).
+Decode path, `run` (output projection q8_1 for these two runs).
+
+| Check | Result | Bar (DESIGN §8) |
+|---|---|---|
+| Indexer selection, routing forced from llama.cpp, rows ≥ 2,048 (952 × 8 layers) | mean overlap 99.81 %; (token, layer) with ≥ 99 % overlap: 99.99 % (1 of 7,616 below: 98.68 %) | ≥ 99 % per (token, layer): **met** with routing forced; the near-tie condition is not checked (no reference scores) |
+| Indexer selection, free-running | mean 99.45 %; ≥ 99 % on 84.6 % of (token, layer); layer 3: 99.88 %, layer 31: 99.16 % mean | **missed** free-running; the gap grows with depth in the stack, i.e. it follows the routing-flip divergence (forced: 99.99 %) |
+| Logits S5 free vs llama.cpp, all rows | KLD 2.57e-2 (max 12.0), top-1 97.23 %, NLL −0.34 % | KLD ≤ 3e-3 or 2 × llama.cpp's own noise (6.6e-2 from S2): met by the noise reading; top-1 ≥ 98.5 %: **miss** (as on S2, where llama.cpp misses it against itself); NLL ±0.5 %: met |
+| — rows ≥ 2,048 only | KLD 4.76e-3, top-1 97.58 %, NLL +0.21 % | no rise where real selection starts |
+| 30,030-token prompt + 512 tokens, `gen` (device greedy, x16) | prompt 843 tok/s (35.6 s); decode at depth 30k 59.3 tok/s; VmHWM 23.6 GB; sensible reasoning about both documents | – |
+
+Cancel during a long prefill through HTTP (`tools/g4/http_cancel.py`, port 8093) [M]: **PASS**.
+- The client disconnected 6.2 s into a 30k-token prompt. The engine stopped at position 6,144, a chunk boundary,
+  and stayed ready.
+- The same prompt again reused those 6,144 positions (live: canonical, no end checkpoint was taken) and gave
+  reasoning text identical to a cold `gen` run.
+- A short question afterwards gave the same answer as before the cancel.
+
+Decode speed, exclusive hold (`/data/orinfer-g4a-out/bench_dec.sh`) [M]:
+
+| Path | tok/s |
+|---|---|
+| benchmark loop, x16 | 61.95 |
+| benchmark loop, q8 | 62.80 |
+| `gen` with device greedy (256 tokens) | 62.00 |
+| `gen` with `--host-sampler` | 59.46 |
 
 ## Prompt path and prompt checkpoints [M]
 
@@ -52,14 +78,20 @@ Tags: **[M]** measured on this box, **[I]** inferred.
 - **token path** (decode graph without head): only a fallback for what the chunk path refuses (nothing today).
   `--pf token` forces it everywhere; `--pf shallow` restores the stage-1 limit (chunks only up to 2,048 positions).
 
-**Chunk-start alignment.** Stage 1 was byte-independent of where chunks start. Stage 2 (b37ca51) is byte-independent
+**Chunk-start alignment (history; alignment is 1 again since the merge of g4-prefill 43e350c).** Cause, found by the
+prefill author: the 4-token GatedNorm kernel `k_gn_post_pre<MOE,4>` let the compiler contract multiply-adds into
+FMAs differently in its four unrolled copies. Every floating-point operation there and in the router dot is now an
+explicit round-to-nearest intrinsic (f2d8f16). Greedy text from builds with the fix can differ from bundle cab354b's
+at near-ties (GatedNorm rounding changed in the last bit): do not mix results of the two in one table.
+Stage 1 was byte-independent of where chunks start. Stage 2 (b37ca51) is byte-independent
 only when chunks start at multiples of 4 [M]:
 - `pfcheck --split S` on S2, boundaries every S positions vs every 2,048: S = 64 → 0 values differ; S = 35, 301,
   733 → S rel 5.8e-3 – 1.4e-2, logits rel 5e-3 – 2.6e-2.
 - The earlier passing splits (300, 700, 1,000, 2,400) were all multiples of 4.
 - Likely source (inferred, not located): the 4-token GatedNorm blocks or another 4-row tiling.
 
-So `Session` starts every chunk at a multiple of `pf_align` = 4 (env `G4_PF_ALIGN`; 1 once the chunk path is fixed):
+Until the fix, `Session` started every chunk at a multiple of `pf_align` = 4. The default is now 1; `G4_PF_ALIGN=N`
+brings the old rule back for tests:
 - a prompt's last piece starts at n − n mod 4;
 - the end-of-prompt checkpoint is taken there, with logits only when n mod 4 = 0;
 - live reuse needs an aligned position.
@@ -311,6 +343,11 @@ Commands (the full model needs a slot: `GPU_RUN_GB=26 /data/locks/gpu-run model 
   2,048-token chunk; DESIGN §4.3 assumed about 15 ms. The author's estimate with the per-row inputs built in parallel
   first is 1.5–2 µs per row. Until then, prefill estimates in the design are optimistic by roughly 100–160 ms per
   2,048-token chunk.
+- Verify (G5), contraction hazard (from the prefill fix): any hand-unrolled per-row code whose rows must match a
+  single-row path can differ in the last bit when the compiler contracts multiply-adds into FMAs differently per
+  unrolled copy. `k_mv_part_q4kf2` processes several rows per warp under `#pragma unroll 4` and finishes each row with
+  plain `*`/`+` (dm, scales, mins). Decode always runs one token, so nothing differs today. A verify kernel over R rows
+  must either use explicit `__fmaf_rn` / `__fmul_rn` / `__fadd_rn` there or be checked byte-for-byte against R decode steps.
 - Verify (G5): `mla_enqueue_rows` takes R ≤ 8 rows laid out contiguously (proj [R][6400], out_q8 [R][4608], sel
   [R][2048]). `gdn_enqueue_spec` / `gdn_commit` use eager replay with a per-layer stash `GdnState::spec`
   (`gdn_spec_bytes(8)` = 660 KB). The pipeline's projection and scratch buffers must become [R][...] for verify.

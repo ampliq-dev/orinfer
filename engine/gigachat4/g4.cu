@@ -350,7 +350,9 @@ struct Args {
             const bool lng = a.rfind("--", 0) == 0, shrt = !lng && a.size() == 2 && a[0] == '-';
             if (lng || shrt) {
                 const std::string k = a.substr(lng ? 2 : 1);
-                if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) kv[k] = argv[++i];
+                const std::string nx = i + 1 < argc ? argv[i + 1] : "";
+                const bool nx_opt = nx.rfind("--", 0) == 0 || (nx.size() == 2 && nx[0] == '-' && isalpha((unsigned char) nx[1]));
+                if (i + 1 < argc && !nx_opt) kv[k] = argv[++i];
                 else kv[k] = "1";
             }
         }

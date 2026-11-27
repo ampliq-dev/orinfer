@@ -42,10 +42,10 @@ struct Session {
     // token fed through the decode graph at a position the chunk path accepts ends the canonical prefix. Reuse (live
     // state, checkpoints) starts only from canonical positions, so greedy output never depends on request history.
     int canon = 0;
-    // chunk-start alignment: every chunk starts at a multiple of pf_align (restores and live reuse included). The
-    // chunk path of g4-prefill b37ca51 is bit-identical across chunk splits only when chunks start at multiples of 4
-    // (measured: splits every 64 positions identical, every 35 / 301 / 733 not), so 4 until that is fixed (G4_PF_ALIGN).
-    int pf_align = 4;
+    // chunk-start alignment: every chunk starts at a multiple of pf_align (restores and live reuse included). 1 since
+    // g4-prefill f2d8f16 (43e350c): the chunk path is byte-independent of chunk starts. b37ca51 needed 4 (its 4-token
+    // GatedNorm blocks contracted FMAs differently per slot). G4_PF_ALIGN=N restores an alignment for tests.
+    int pf_align = 1;
     int pf_mode = 0;
     int* d_toks = nullptr;       // chunk token ids (device)
     std::vector<Ckpt> ends, mids;   // end-of-prompt checkpoints (LRU) and checkpoints every ckpt_every positions

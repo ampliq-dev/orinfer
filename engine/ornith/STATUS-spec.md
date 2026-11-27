@@ -271,16 +271,27 @@ share (catch-up and host, from the loop's own statistics).
 The screened head makes the FP8 plain step 25.77 ms (38.8 tok/s, from 28.43); the verify ratios rise slightly because
 the head is now a smaller share of the step.
 
+## Stage 4: bundles [M]
+`/data/orinfer-orns-out/bundles/27ba464-q4` (port 8103, declare 26 GB) and `27ba464-fp8` (port 8104, declare 44 GB):
+engine 27ba464 + gigachat4-serve 4183db5 with the ornith profile (`--spec auto`), default "auto", README in each
+(start command, table), `bench_client.py` over `prompts/` (8 tasks, 256 tokens, reasoning on, seed 11, top_p 0.95 /
+top_k 20 sampled). Through the HTTP server, plain -> speculative decode tok/s (harmonic over tasks):
+
+| file | T = 0 | T = 0.5 | T = 1.0 |
+|---|---|---|---|
+| Q4_K_M | 70.7 -> 84.3 (1.19x) | 67.5 -> 77.3 (1.15x) | 67.5 -> 76.7 (1.14x) |
+| FP8 | 38.6 -> 57.7 (1.50x) | 37.6 -> 53.1 (1.41x) | 37.6 -> 51.9 (1.38x) |
+
+Same run: greedy text off == auto on all 8 tasks, same-seed auto runs identical at T = 0.5 / 1: **0 mismatches** (both).
+
 ## Perplexity (item 3) [M]
 Ornith: ornith-decode e7e8458, STATUS section 11 (Q4_K_M - FP8 = +0.0039 +- 0.0041 nats per token overall, PPL 6.422 /
 6.397; en_prose +0.028 +- 0.006). GigaChat4: g4-decode 9aec4bf (+0.0192 +- 0.0038 overall, PPL 5.901 / 5.789).
 
 ## Next (exact; 2026-11-27 ~20:30)
 
-State: ornith-spec has items 1-3 done (bundles 8103 / 8104 with README and the HTTP table: see "Bundles" if present,
-else build them: `bash tools/orn/make_spec_bundle.sh 8103 <Q4 path> q4 26` and `... 8104 <FP8 path> fp8 44`, start with
-`GPU_RUN_GB=<GB> /data/locks/gpu-run model python3 <B>/serve/run_server.py --config <B>/ornserve.json`, then
-`python3 <B>/bench_client.py <port> <B>/bench.json <B>/prompts/*.txt`, write README.txt from bench.json).
+State: items 1-3 done (bundles 27ba464-q4 / -fp8, Stage 4). New bundle: commit, `bash tools/orn/make_spec_bundle.sh PORT
+MODEL TAG GB`, `/data/orinfer-orns-out/bundles/run_bench.sh B PORT` under gpu-run model, `write_readme.sh B PORT GB DESC`.
 1. Item 4 (4-bit verify rows, both models): not started. Ornith 4-bit: verify 1.07 / 1.49 / 1.87 / 2.35x; the expert
    union kernels cost ~R x one decode call (instruction-bound, `xbench`). Lens first: `cuobjdump --dump-resource-usage`
    of `k_vr_gu` / `k_vr_dn` (registers, stack), resident blocks; then per-row offset sums of Q4_K (exact ints) and int8

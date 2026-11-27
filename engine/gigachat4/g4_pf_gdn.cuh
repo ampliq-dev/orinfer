@@ -6,7 +6,7 @@
 //                    k.q partials), written to global memory [T][32][ROWF] f32. Conv history comes from the chunk's
 //                    own projection rows and, for its first three rows, from the conv ring.
 //   2 k_pf_gdn_scan  32 blocks (one per value head): state in registers, gdn.cuh gdn_core() once per row in order,
-//                    records prefetched with cp.async (double-buffered tiles of 8 rows); raw o rows [T][32][128] f32
+//                    records prefetched with cp.async (double-buffered tiles of 16 rows); raw o rows [T][32][128] f32
 //                    to global memory; the state is stored once at the end.
 //   3 k_pf_gdn_out   all rows in parallel: per-head RMSNorm x ssm_norm x sigmoid(z) x 2 -> f16 row (+ f32).
 //   4 gdn::k_gdn_ring (the decode block's kernel): ring rows of the last min(T, 4) positions.
@@ -115,14 +115,17 @@ __global__ void __launch_bounds__(NT) k_pf_gdn_rec(RecP p) {
 
 // ---- the sequential scan
 struct ScanP { const float* rec; int T; float* S; float* o; };
+constexpr int ST = 16;   // rows per staged record tile of the scan (dynamic smem, 2 tiles + o)
+constexpr size_t SCAN_SMEM = (2 * ST * ROWF + ST * GDN_D) * 4;
 __global__ void __launch_bounds__(NT, 2) k_pf_gdn_scan(ScanP p) {
-    __shared__ __align__(16) float rec[2][TILE][ROWF];
-    __shared__ __align__(16) float o[TILE][GDN_D];
+    extern __shared__ __align__(16) float scan_sm[];
+    float (*rec)[ST][ROWF] = reinterpret_cast<float (*)[ST][ROWF]>(scan_sm);          // [2][ST][ROWF]
+    float (*o)[GDN_D] = reinterpret_cast<float (*)[GDN_D]>(scan_sm + 2 * ST * ROWF); // [ST][GDN_D]
     const int h = blockIdx.x, tid = threadIdx.x, w = tid >> 5, l = tid & 31;
     const int rg = l & 15, j0 = 4 * (2 * w + (l >> 4));
     float* Sh = p.S + (size_t) h * GDN_D * GDN_D;
     auto stage = [&](int r0, int buf) {
-        const int nr = min(TILE, p.T - r0);
+        const int nr = min(ST, p.T - r0);
         for (int idx = tid; idx < nr * (ROWF / 4); idx += NT) {
             const int rr = idx / (ROWF / 4), q4 = idx % (ROWF / 4);
             gdn::cp16(&rec[buf][rr][q4 * 4], p.rec + ((size_t) (r0 + rr) * GDN_NV + h) * ROWF + q4 * 4);
@@ -133,9 +136,9 @@ __global__ void __launch_bounds__(NT, 2) k_pf_gdn_scan(ScanP p) {
     float4 S[8];
     gdn::load_S(S, Sh, rg, j0);
     int buf = 0;
-    for (int r0 = 0; r0 < p.T; r0 += TILE) {
-        const int nr = min(TILE, p.T - r0);
-        if (r0 + TILE < p.T) { stage(r0 + TILE, buf ^ 1); asm volatile("cp.async.wait_group 1;" ::: "memory"); }
+    for (int r0 = 0; r0 < p.T; r0 += ST) {
+        const int nr = min(ST, p.T - r0);
+        if (r0 + ST < p.T) { stage(r0 + ST, buf ^ 1); asm volatile("cp.async.wait_group 1;" ::: "memory"); }
         else asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
         for (int rr = 0; rr < nr; ++rr) gdn::gdn_core(S, rec[buf][rr], rg, j0, o[rr]);
@@ -177,7 +180,9 @@ inline void gdn_chunk(const GdnW& w, GdnState& st, const float* proj, int stride
     RecP rp{proj, stride, T, pos, st.conv, w, rec};
     k_pf_gdn_rec<<<dim3((T + TILE - 1) / TILE, GDN_NV), NT, 0, s>>>(rp);
     ScanP sp{rec, T, st.S, o};
-    k_pf_gdn_scan<<<GDN_NV, NT, 0, s>>>(sp);
+    static bool attr = false;
+    if (!attr) { CK(cudaFuncSetAttribute(k_pf_gdn_scan, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) SCAN_SMEM)); attr = true; }
+    k_pf_gdn_scan<<<GDN_NV, NT, SCAN_SMEM, s>>>(sp);
     OutP op{o, proj, stride, w.norm, out_h, out_f32};
     k_pf_gdn_out<<<dim3(GDN_NV / 4, T), 512, 0, s>>>(op);
     gdn::k_gdn_ring<<<GDN_QKV / 256, 256, 0, s>>>(proj, stride, T, pos, st.conv);

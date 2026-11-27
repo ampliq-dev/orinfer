@@ -50,7 +50,7 @@ struct Buf {
     half* vh;        // [T][4096]
     int8_t* vq;      // [T][q8_bytes(4096)] (the GDN rows call writes it)
     float* rp;       // [T][NEXP]
-    int *ids; float* wts; int *perm, *pidx; int4* jobs; int* njobs;
+    int *ids; float* wts; int *perm, *pidx; int4* jobs; int* njobs; int4* tjobs;
     half* act;       // [max(8T x FF, T x FF0)]
     half* acts;      // [T][FF]
     float* dout;     // [8T][E]; the MLA latent [T][32][512] aliases it
@@ -373,7 +373,9 @@ __global__ void __launch_bounds__(256) k_topk8(const float* rp, const float* __r
 // deterministic grouping of (token, slot) pairs by expert (Inkling's k_pf_group with NEXP = 192): pair order
 // (token, then slot) within an expert; jobs of <= jb pairs. perm[pos] = token, pidx[t * 8 + k] = pos.
 constexpr int GRP_T = 1024;
-__global__ void __launch_bounds__(GRP_T) k_group(const int* ids, int T, int jb, int* perm, int* pidx, int4* jobs, int* njobs) {
+__global__ void __launch_bounds__(GRP_T) k_group(const int* ids, int T, int jb, int jt, int* perm, int* pidx, int4* jobs, int* njobs, int4* tjobs) {
+    // jt > 0: an expert's last jobs remainder of <= jt pairs goes to the tail list tjobs (run with a jt-token tile);
+    // njobs[0] = main jobs, njobs[1] = tail jobs. The pair order and positions do not depend on jb / jt.
     __shared__ int cnt[NEXP], run[NEXP];
     __shared__ int wc[GRP_T / 32][NEXP];
     const int n = T * TOPK, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -382,13 +384,16 @@ __global__ void __launch_bounds__(GRP_T) k_group(const int* ids, int T, int jb, 
     for (int i = tid; i < n; i += GRP_T) atomicAdd(&cnt[ids[i]], 1);
     __syncthreads();
     if (tid == 0) {
-        int a = 0, j = 0;
+        int a = 0, j = 0, jj = 0;
         for (int x = 0; x < NEXP; ++x) {
             const int c = cnt[x];
-            for (int q = 0; q * jb < c; ++q) jobs[j + q] = make_int4(x, a + q * jb, min(jb, c - q * jb), 0);
-            run[x] = a; a += c; j += (c + jb - 1) / jb;
+            int full = c / jb, rem = c % jb;
+            if (rem > 0 && (jt == 0 || rem > jt)) { ++full; rem = 0; }
+            for (int q = 0; q < full; ++q) jobs[j + q] = make_int4(x, a + q * jb, min(jb, c - q * jb), 0);
+            if (rem > 0) tjobs[jj++] = make_int4(x, a + full * jb, rem, 0);
+            run[x] = a; a += c; j += full;
         }
-        *njobs = j;
+        njobs[0] = j; njobs[1] = jj;
     }
     for (int b = 0; b < n; b += GRP_T) {
         for (int x = tid; x < GRP_T / 32 * NEXP; x += GRP_T) (&wc[0][0])[x] = 0;
@@ -451,7 +456,7 @@ inline Buf& buf_for(int max_ctx) {
     b->rp = pf_alloc<float>(T * NEXP, a);
     b->ids = pf_alloc<int>(T * TOPK, a); b->wts = pf_alloc<float>(T * TOPK, a);
     b->perm = pf_alloc<int>(T * TOPK, a); b->pidx = pf_alloc<int>(T * TOPK, a);
-    b->jobs = pf_alloc<int4>(MAXJOBS, a); b->njobs = pf_alloc<int>(1, a);
+    b->jobs = pf_alloc<int4>(MAXJOBS, a); b->njobs = pf_alloc<int>(2, a); b->tjobs = pf_alloc<int4>(NEXP, a);
     b->act = pf_alloc<half>(std::max(T * TOPK * FF, T * FF0), a); b->acts = pf_alloc<half>(T * FF, a);
     b->dout = pf_alloc<float>(std::max(T * TOPK * E, T * MLA_H * MLA_KVR), a);
     b->qa = pf_alloc<half>(T * MLA_QR, a); b->qb = pf_alloc<float>(T * MLA_QBROWS, a); b->qbh = pf_alloc<half>(T * MLA_QBROWS, a);
@@ -602,8 +607,8 @@ inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cu
             Rg rr_("router");
             k_router_t<<<dim3((T + RPT - 1) / RPT, NEXP / RPE), 128, 0, s>>>(B.af, L.router, B.rp, T);
             k_topk8<<<(T + 7) / 8, 256, 0, s>>>(B.rp, L.exp_b, e.s.forced, e.s.pos, il, T, B.ids, B.wts);
-            const int jb = pfg::bn_exp(T);
-            k_group<<<1, GRP_T, 0, s>>>(B.ids, T, jb, B.perm, B.pidx, B.jobs, B.njobs);
+            const int jb = pfg::bn_exp(T), jt = pfg::bn_tail(T) < jb ? pfg::bn_tail(T) : 0;
+            k_group<<<1, GRP_T, 0, s>>>(B.ids, T, jb, jt, B.perm, B.pidx, B.jobs, B.njobs, B.tjobs);
             CK(cudaGetLastError());
             const int gx = (T * TOPK + jb - 1) / jb + NEXP;
             {   // routed gate | up (SwiGLU) -> act [pair][FF]
@@ -612,6 +617,7 @@ inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cu
                 g.w = pfg::planes(L.gate); g.u = pfg::planes(L.up); g.dual = 1; g.M = 2 * FF; g.X = B.ah; g.ldx = E; g.gather = B.perm;
                 g.jobs = B.jobs; g.njobs = B.njobs; g.rows_per_exp = FF; g.act = B.act; g.ldact = FF; g.epi = pfg::EPI_SWIGLU;
                 pfg::gemm_any(E, L.gate.fmt, g, gx, jb, s);
+                if (jt) { g.jobs = B.tjobs; g.njobs = B.njobs + 1; pfg::gemm_any(E, L.gate.fmt, g, NEXP, jt, s); }
             }
             { Rg r_("gemm.sh"); pfg::dense_swiglu(L.sh_gate, L.sh_up, FF, B.ah, T, B.acts, s); }
             {   // routed down -> dout [pair][E]
@@ -620,6 +626,7 @@ inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cu
                 g.w = pfg::planes(L.down); g.M = E; g.X = B.act; g.ldx = FF;
                 g.jobs = B.jobs; g.njobs = B.njobs; g.rows_per_exp = E; g.Y = B.dout; g.ldy = E; g.epi = pfg::EPI_F32;
                 pfg::gemm_any(FF, L.down.fmt, g, gx, jb, s);
+                if (jt) { g.jobs = B.tjobs; g.njobs = B.njobs + 1; pfg::gemm_any(FF, L.down.fmt, g, NEXP, jt, s); }
             }
             { Rg r_("gemm.sh"); pfg::dense(L.sh_down, FF, B.acts, FF, T, B.m, E, s); }
             Rg rn_("norm");

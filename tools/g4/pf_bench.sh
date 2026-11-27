@@ -14,5 +14,6 @@ case ${1:-d0r} in
        $G bench --pp 256,2048 --depth 8192 --reps 2 --text $TXT 2>&1 | grep -E "^pp|depth fill" ;;
   d32r) $G bench --pp 256,2048 --depth 32768 --reps 2 2>&1 | grep -E "^pp|depth fill" ;;
   d32t) $G bench --pp 256,2048 --depth 32768 --reps 2 --text $TXT 2>&1 | grep -E "^pp|depth fill" ;;
+  tail) for v in "G4PF_TAIL=0" "G4PF_TAIL=16" "G4PF_TAIL=32" "G4PF_TAIL=16 G4PF_BNX=32"; do echo "$v"; env $v $G bench --pp 256,1024,2048 --reps 2 --text $TXT 2>&1 | grep -E "^pp"; done ;;
   sweep) for v in "G4PF_BNX=32" "G4PF_BNX=16" "G4PF_FD=0" "G4PF_BN=32"; do echo "$v"; env $v $G bench --pp 256,2048 --reps 2 --text $TXT 2>&1 | grep -E "^pp"; done ;;
 esac

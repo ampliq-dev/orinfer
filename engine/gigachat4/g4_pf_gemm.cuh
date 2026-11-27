@@ -452,6 +452,14 @@ inline int bn_exp(int T) {
     if (o) return o;
     return T <= 160 ? 16 : T <= 320 ? 32 : 64;
 }
+// tail tile of the expert jobs: an expert's remainder of <= bn_tail tokens runs in a launch with that token tile
+// instead of a mostly empty bn_exp tile (0 = off; G4PF_TAIL overrides)
+inline int bn_tail(int T) {
+    static const int o = getenv("G4PF_TAIL") ? atoi(getenv("G4PF_TAIL")) : -1;
+    if (o >= 0) return o;
+    const int jb = bn_exp(T);   // measured (tools/g4/pf_bench.sh tail): 32 for 64-token jobs, 16 for 32-token jobs, +0.5-1.5 %
+    return jb == 64 ? 32 : jb == 32 ? 16 : 0;
+}
 inline int& pf_fd_mode() { static int m = getenv("G4PF_FD") ? atoi(getenv("G4PF_FD")) : 1; return m; }  // 1: FD for 16-token Q4_K tiles
 
 template <int FMT, int K>

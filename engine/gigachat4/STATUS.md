@@ -17,6 +17,7 @@ Tags: **[M]** measured on this box, **[I]** inferred.
 | `g4_check.cuh` | `pfcheck` (token path vs chunk path through `Session`), `ckcheck` (restored vs fresh runs) |
 | `g4_prefill.cuh`, `g4_pf_*.cuh`, `PREFILL.md` | chunk path, merged from branch `g4-prefill` (51b24c4); its own status in PREFILL.md |
 | `g4test.cu` | per-sub-block unit tests against the FP64 reference unit dumps (one layer loaded) |
+| `fp8.cuh`, `fp8test.cu` | FP8 / BF16 kernels (step 1 of FP8 support) and their unit tests / benchmarks |
 | `Makefile` | `make -f engine/gigachat4/Makefile [GDN=real] [MLA=real]` from the repo root -> `build/g4/` |
 | `../../tools/g4/` | `deq_hash.py` (gguf-py side of the dequantization check), `cmp_dump.py` (dump comparison) |
 
@@ -42,6 +43,67 @@ Tags: **[M]** measured on this box, **[I]** inferred.
   2. Near-tie analysis of the remaining selection differences (needs the reference's indexer scores).
   3. Decode budget: routers (31 × 12.5 µs), GatedNorm finishes (129 × 6 µs), the head (1.5 ms).
   4. A GPU sampler for temperature > 0 (greedy already runs on the device).
+
+## FP8 weights (publisher release `/data/models/gigachat4-fp8/`), started 2026-11-27
+
+Source format [R, transformers `integrations/finegrained_fp8.py` 5.24.1 in `/data/deps/pyconv`]: E4M3FN codes,
+F32 `weight_scale_inv` per 128 x 128 block, `w = code * scale_inv` (a multiplier). The publisher's model code has no
+FP8 code. `activation_scheme dynamic` = per-token, per-128-group FP8 activations in the W8A8 serving kernels (H100).
+On compute capability < 8.9 transformers does not quantize activations: it dequantizes the weights to BF16 at load
+(`(q * s).to(bf16)`, a second rounding) and runs BF16 activations. Full-precision activations are therefore the
+publisher's own path on this GPU class; the engine keeps the exact product (no BF16 rounding of the weights).
+
+### Step 1: kernels, `fp8.cuh` (self-contained; copy it into other modules)
+
+- Decode matvec for 1..8 tokens on the tensor cores (mma m16n8k16, f32 accumulate), F32 activations split inside the
+  kernel into f16 hi + lo (FP8 weights) or bf16 hi + mid + lo (BF16 weights). Weights enter the mma exactly (E4M3 -> f16
+  by a shift; the 2^8 goes into the scale). Scale schemes: 128 x 128 F32 blocks (GigaChat4), per-row BF16 or F32
+  (Ornith), MXFP8 UE8M0 per 1 x 32 (Inkling L20-23, applied exactly in the decode), none.
+- Block functions `mv_block_f8` / `mv_block_bf16` (RT tiles of 16 rows, per-tile matrix and row base, split-K over NW
+  warps, fixed-order reduction) for fused epilogues; plain kernels `k_mv_f8` / `k_mv_bf16`.
+- Chunk-GEMM tile dequantizers `f8x32_to_h` / `bf16x32_to_h`: f16(w * scale * 2^shift); `gemm_shift()` per tensor.
+- Activations, decided by measurement: q8_1 was not implemented. The f32-activation kernel already streams at the
+  memory limit (below), and q8_1 rounding is what limited the 4-bit file's accuracy (attn_out 6e-3 - 1.6e-2).
+
+Accuracy, `fp8test acc` (log `/data/orinfer-g4a-out/fp8/acc1.log`): publisher tensors, x = N(0,1) with 1 % of
+values x10, 4 tokens, rel. RMS vs FP64 of the same dequantized weights (max |err| / RMS(y) in brackets) [M]:
+
+| Tensor (shape) | FP8 hi+lo (default) | FP8 f16 only | CUDA-core f32 FMA (comparison) |
+|---|---|---|---|
+| L0 in_proj_qkvz 12288 x 2560 | 1.43e-7 (2.1e-6) | 2.14e-4 (2.6e-3) | 1.05e-7 |
+| L1 expert 0 down 2560 x 768 | 1.35e-7 (1.1e-6) | 2.10e-4 | 1.01e-7 |
+| L1 expert 7 gate, L3 kv_a (576 rows, partial block), L3 o_proj, L4 out_proj, L3 q_b, wq_b, kv_b | 1.18e-7 - 1.45e-7 | 1.95e-4 - 2.19e-4 | 0.98e-7 - 1.15e-7 |
+| per-row BF16 / MX / no-scale schemes (synthetic scales on qkvz, down) | 2.2e-7 - 6.3e-7 | ~2.1e-4 | - |
+
+| BF16 tensor | hi+mid+lo (default) | hi+lo |
+|---|---|---|
+| lm_head 128256 x 2560 | 2.93e-7 (2.2e-6) | 2.12e-6 |
+| shared expert down / gate, MLA gate_proj, dense down (K 8192), router | 2.2e-7 - 5.5e-7 | 2.4e-6 - 2.9e-6 |
+
+- Token independence: NT = 4 (FP8) / NT = 2 (BF16) give rows bit-identical to NT = 1; RT = 2 equals RT = 1 bit for bit.
+- GEMM tile dequant: every f16 equals the host's f16(f32(w) * f32(scale * 2^shift)) (0 mismatches on all FP8 tensors;
+  shift 13 - 17, every product in the f16 normal range; max rel 4.18e-4 = f16 rounding). BF16: exact except 2 of 328 M
+  head values (below the f16 normal range at shift 15).
+
+Bandwidth, `tools/g4/fp8_bench.sh` (exclusive hold, jetson_clocks, rotating copies > L2, graph of 120 launches;
+log `/data/orinfer-g4a-out/fp8/bench_e067a74.log`) [M]:
+
+| Shape | best config | us | GB/s | CUDA-core FP8 |
+|---|---|---|---|---|
+| FP8 12288 x 2560 (qkvz; 8 experts gate+up) | NW10, or NW5 RT2 | 181.7 | 173 | 145 |
+| FP8 same, 4 tokens at once | NW5 NT4 | 187.3 | 168 | - |
+| FP8 20480 x 768 (8 experts down) | NW6 | 91.0 | 173 | 138 |
+| FP8 2560 x 4096 (out_proj / o_proj) | NW4 | 65.1 | 161 | 131 |
+| FP8 14336 x 1536 (q_b + wq_b) | NW6 | 129.2 | 171 | - |
+| FP8 8192 x 512 (kv_b) | NW4 | 26.6 | 158 | - |
+| FP8 576 x 2560 / 1536 x 2560 alone (latency-bound; concatenated in the engine) | NW20 / NW10 | 13.1 / 27.8 | 112 / 142 | - |
+| BF16 128256 x 2560 (head) | NW10 | 3663 | 179 | - |
+| BF16 4096 x 2560 (MLA gate) / 16384 x 2560 (dense gate+up) / 2560 x 8192 (dense down) | NW20 / NW10 / NW16 | 131 / 484 / 260 | 160 / 173 / 162 | - |
+| BF16 1536 x 2560 / 2560 x 768 (shared expert, alone) | NW20 / NW12 | 55.9 / 25.1 | 141 / 157 | - |
+
+Head: BF16 is 0.66 GB per token, 3.66 ms at 179 GB/s (inferred: about 14 % of an FP8 token). It stays BF16: any
+smaller encoding changes the logits. An exact alternative exists only for greedy decoding (screen with an FP8 copy plus
+an error bound, recompute the candidate rows in BF16); not done.
 
 ## Speculative decoding (MTP drafter): parked for FP8 support, 2026-11-27
 

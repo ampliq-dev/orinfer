@@ -168,15 +168,20 @@ __global__ void __launch_bounds__(GU_NW * 32, 2) k_vr_gu(F g, F u, F gs, F us, c
     const long row0 = (sh ? 0 : (long) ex * FF) + blockIdx.x * 32 + warp * RPW;
     const F fg = sh ? gs : g;
     const F fu = sh ? us : u;
-    mv::Tile<F, RPW> tg, tu;
-    mv::tile_load<F, E, RPW>(fg, row0, tg);
-    mv::tile_load<F, E, RPW>(fu, row0, tu);
     const int8_t* ar[NR];
 #pragma unroll
     for (int p = 0; p < NR; ++p) ar[p] = act0 + (long) (U->pair[ue][p < np ? p : 0] / NSLOT) * act_stride;
     float og[RPW][NR], ou[RPW][NR];
-    tile_dot_rows<F, E, RPW, NR>(fg, tg, ar, np, og);
-    tile_dot_rows<F, E, RPW, NR>(fu, tu, ar, np, ou);
+    {   // one weight tile live at a time (two spill at 64 registers)
+        mv::Tile<F, RPW> tg;
+        mv::tile_load<F, E, RPW>(fg, row0, tg);
+        tile_dot_rows<F, E, RPW, NR>(fg, tg, ar, np, og);
+    }
+    {
+        mv::Tile<F, RPW> tu;
+        mv::tile_load<F, E, RPW>(fu, row0, tu);
+        tile_dot_rows<F, E, RPW, NR>(fu, tu, ar, np, ou);
+    }
     __shared__ float v[NR][32];
 #pragma unroll
     for (int p = 0; p < NR; ++p)
@@ -496,6 +501,7 @@ inline void vr_alloc_spec(Engine& e) {
 // saved / restored), R plain steps record logits; the verify call's logits must equal them row by row (memcmp), and
 // after vr_commit(n) the state (GDN S + conv ring of every layer, KV rows of the n positions, pos) must equal the state
 // after n plain steps; finally one plain step after the commit must give the same logits as the plain step n.
+static void vbench_core(Engine& e, VScr& v, const std::vector<int>& toks, int depth, int reps, int fill);
 static int cmd_vtest(const Args& a) {
     apply_flags(a);
     Engine e; e.out_q8 = g_out_q8;
@@ -504,7 +510,9 @@ static int cmd_vtest(const Args& a) {
     std::vector<int> depths;
     { std::string v = a.str("depths", "0"); size_t q = 0; while (q < v.size()) { size_t z = v.find(',', q); if (z == std::string::npos) z = v.size(); depths.push_back(atoi(v.substr(q, z - q).c_str())); q = z + 1; } }
     int dmax = 0; for (int d : depths) dmax = std::max(dmax, d);
-    e.init(a.str("model", DEF_MODEL).c_str(), std::max(2048, dmax + 64));
+    int bmax = 0;
+    if (a.has("bench")) { std::string bv = a.str("bench"); size_t q = 0; while (q < bv.size()) { size_t z = bv.find(',', q); if (z == std::string::npos) z = bv.size(); bmax = std::max(bmax, atoi(bv.substr(q, z - q).c_str())); q = z + 1; } }
+    e.init(a.str("model", DEF_MODEL).c_str(), std::max(std::max(2048, dmax + 64), bmax + 512));
     e.capture(0);
     vr_alloc_spec(e);
     VScr v; v.init();
@@ -576,6 +584,11 @@ static int cmd_vtest(const Args& a) {
         }
     }
     printf("vtest: %d / %d PASS\n", checks - fails, checks);
+    fflush(stdout);
+    if (a.has("bench")) {
+        std::string bv = a.str("bench"); size_t q = 0;
+        while (q < bv.size()) { size_t z = bv.find(',', q); if (z == std::string::npos) z = bv.size(); vbench_core(e, v, toks, atoi(bv.substr(q, z - q).c_str()), (int) a.num("reps", 20), 256); q = z + 1; }
+    }
     print_mem("vtest");
     return fails ? 1 : 0;
 }
@@ -585,25 +598,17 @@ static int cmd_vtest(const Args& a) {
 // time of a plain step vs a verify pass of R rows (+ commit of 0 rows, so every call starts from the same state; the
 // commit of n rows is timed separately), tokens from --tokens (real text: realistic routing), at --depth D (fast depth:
 // position set, attention reads D cached rows).
-static int cmd_vbench(const Args& a) {
-    apply_flags(a);
-    Engine e; e.out_q8 = g_out_q8;
-    const int depth = (int) a.num("depth", 256), reps = (int) a.num("reps", 20);
-    e.init(a.str("model", DEF_MODEL).c_str(), std::max(4096, depth + 512));
-    e.capture(0);
-    vr_alloc_spec(e);
-    VScr v; v.init();
-    auto tv = read_file(a.str("tokens"));
-    std::vector<int> toks(tv.size() / 4); memcpy(toks.data(), tv.data(), tv.size());
+static void vbench_core(Engine& e, VScr& v, const std::vector<int>& toks, int depth, int reps, int fill) {
     int* d_n = zalloc<int>(1);
     e.reset();
-    const int real = std::min<int>(depth, (int) a.num("fill", 256));   // real tokens first (state), then fast depth
+    const int real = std::min(depth, fill);   // real tokens first (state), then fast depth
     for (int t = 0; t < real; ++t) { CK(cudaMemcpyAsync(e.s.tok, &toks[t % toks.size()], 4, cudaMemcpyHostToDevice, e.st)); e.step(0); }
     CK(cudaStreamSynchronize(e.st));
     CK(cudaMemcpy(e.s.pos, &depth, 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(e.s.rpos, &depth, 4, cudaMemcpyHostToDevice));
     std::vector<int> gl; for (int il = 0; il < NL; ++il) if (!e.m.L[il].attn) gl.push_back(il);
     uint8_t* ck = zalloc<uint8_t>(gl.size() * GDN_CKPT_BYTES);
     for (size_t j = 0; j < gl.size(); ++j) gdn_save(e.gst[gl[j]], ck + j * GDN_CKPT_BYTES, e.st);
+    auto restore = [&]() { for (size_t j = 0; j < gl.size(); ++j) gdn_restore(e.gst[gl[j]], ck + j * GDN_CKPT_BYTES, e.st); };
     cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
     auto timed = [&](cudaGraphExec_t g, int n) {
         CK(cudaGraphLaunch(g, e.st));
@@ -617,7 +622,6 @@ static int cmd_vbench(const Args& a) {
         CK(cudaStreamBeginCapture(e.st, cudaStreamCaptureModeThreadLocal)); f(); CK(cudaStreamEndCapture(e.st, &g));
         CK(cudaGraphInstantiate(&ge, g, 0)); CK(cudaGraphDestroy(g)); return ge;
     };
-    // plain step: the decode graph with the position reset after each step (k_set2 on pos / rpos)
     const int tok0 = toks[real % toks.size()];
     CK(cudaMemcpy(e.s.tok, &tok0, 4, cudaMemcpyHostToDevice));
     auto plain1 = [&]() { CK(cudaGraphLaunch(e.graph, e.st)); k_set2<<<1, 1, 0, e.st>>>(e.s.pos, depth, e.s.rpos, depth); };
@@ -626,26 +630,40 @@ static int cmd_vbench(const Args& a) {
     for (int i = 0; i < reps; ++i) plain1();
     CK(cudaEventRecord(e1, e.st)); CK(cudaEventSynchronize(e1));
     float tp; CK(cudaEventElapsedTime(&tp, e0, e1)); tp /= reps;
-    for (size_t j = 0; j < gl.size(); ++j) gdn_restore(e.gst[gl[j]], ck + j * GDN_CKPT_BYTES, e.st);
+    restore();
     printf("depth %d: plain step %.3f ms\n", depth, tp);
     int zero = 0; CK(cudaMemcpy(d_n, &zero, 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(v.tok, toks.data() + real % toks.size(), vr::RMAX * 4, cudaMemcpyHostToDevice));
+    static std::vector<GdnState*> L; L.clear(); for (int il : gl) L.push_back(&e.gst[il]);
     for (int R = 1; R <= vr::RMAX; ++R) {
         cudaGraphExec_t gv = capture([&]() { vr_enqueue(e, v, R); vr_commit(e, d_n); });
         const float tv_ = timed(gv, reps);
-        // commit of R rows (state changes: restored afterwards)
         int nR = R; CK(cudaMemcpy(d_n, &nR, 4, cudaMemcpyHostToDevice));
-        static std::vector<GdnState*> L; if (L.empty()) for (int il : gl) L.push_back(&e.gst[il]);
         cudaGraphExec_t gc = capture([&]() { gdn_commit(L.data(), (int) L.size(), vr::RMAX, d_n, e.st); });
         const float tc = timed(gc, 5);
         CK(cudaMemcpy(d_n, &zero, 4, cudaMemcpyHostToDevice));
-        for (size_t j = 0; j < gl.size(); ++j) gdn_restore(e.gst[gl[j]], ck + j * GDN_CKPT_BYTES, e.st);
+        restore();
         CK(cudaStreamSynchronize(e.st));
         printf("depth %d: verify R=%d %.3f ms (%.3f x plain step) + commit of %d rows %.3f ms -> %.3f ms = %.3f x plain\n", depth, R, tv_, tv_ / tp, R, tc,
                tv_ + tc, (tv_ + tc) / tp);
         fflush(stdout);
         CK(cudaGraphExecDestroy(gv)); CK(cudaGraphExecDestroy(gc));
     }
+    CK(cudaFree(d_n)); CK(cudaFree(ck));
+}
+static int cmd_vbench(const Args& a) {
+    apply_flags(a);
+    Engine e; e.out_q8 = g_out_q8;
+    std::vector<int> depths;
+    { std::string v = a.str("depths", a.str("depth", "256")); size_t q = 0; while (q < v.size()) { size_t z = v.find(',', q); if (z == std::string::npos) z = v.size(); depths.push_back(atoi(v.substr(q, z - q).c_str())); q = z + 1; } }
+    int dmax = 0; for (int d : depths) dmax = std::max(dmax, d);
+    e.init(a.str("model", DEF_MODEL).c_str(), std::max(4096, dmax + 512));
+    e.capture(0);
+    vr_alloc_spec(e);
+    VScr v; v.init();
+    auto tv = read_file(a.str("tokens"));
+    std::vector<int> toks(tv.size() / 4); memcpy(toks.data(), tv.data(), tv.size());
+    for (int d : depths) vbench_core(e, v, toks, d, (int) a.num("reps", 20), (int) a.num("fill", 256));
     print_mem("vbench");
     return 0;
 }

@@ -148,6 +148,7 @@ struct Engine {
         att_scr = dalloc<uint8_t>(attn_scratch_bytes());
         printf("state: %.1f MB (max_ctx %d)\n", state / 1e6, max_ctx);
         check_formats();
+        CK(cudaDeviceSynchronize());   // the cudaMemset of dalloc run on the legacy stream; st is non-blocking
     }
     // Accepted format sets (one binary, format per tensor class from the file):
     //   4-bit file: embedding Q4_K, head Q6_K, output projections Q4_K, experts gate/up Q4_K, down Q4_K / Q6_K
@@ -250,7 +251,9 @@ struct Engine {
             if (D) { dump("router_logits", il, s.logit_r, NEXP); D->puti("topk", il, s.ids, TOPK, st); dump("topk_w", il, s.wts, TOPK);
                      dump("moe_shared_gate", il, s.wts + TOPK, 1); }
             if (L.gate.fmt == F_F8) {
-                k_ffn_gu_f8<NW_GU><<<dim3(FF / 16, NSLOT), NW_GU * 32, 0, st>>>(L.gate, L.up, L.sh_gate, L.sh_up, s.xnf, s.ids, s.actDf);
+                // two row tiles of gate and of up per block, shared slot first (same NW: bit-identical to k_ffn_gu_f8;
+                // ornpf f8bench: 219 -> 153 us)
+                k_ffn_gu_f8t<NW_GU, 2, 1><<<dim3(FF / 32, NSLOT), NW_GU * 32, 0, st>>>(L.gate, L.up, L.sh_gate, L.sh_up, s.xnf, s.ids, s.actDf);
                 CK(cudaGetLastError());
                 if (ffn_serial()) k_ffn_dn_f8<NW_DN><<<E / 16, NW_DN * 32, 0, st>>>(L.down, L.sh_down, s.actDf, s.ids, s.wts, s.m, s.x, s.partA);
                 else {
@@ -392,7 +395,7 @@ static int g_ckpts = 4, g_ckpt_every = 1024;   // serve: --ckpts N (end-of-promp
 static void apply_flags(const Args& a) {
     g_out_q8 = !a.has("out-f32");                       // --out-f32: output projections from the f32 mixer output
     attn_version() = (int) a.num("att", attn_version());  // --att 1|2: attention kernel (attn.cuh; default 2)
-    if (a.has("ffn-serial")) ffn_serial() = true;         // FP8 path: k_ffn_dn_f8 (slots in sequence) instead of slots + sum
+    if (a.has("ffn-slots")) ffn_serial() = false;         // FP8 path: expert down slots in parallel + sum (slower, A/B)
     g_pf_chunk_flag = a.has("token-prompt") ? 0 : (int) a.num("pf-chunk", 2048);   // gen / serve prompt path
     g_ckpts = (int) a.num("ckpts", 4);
     g_ckpt_every = (int) a.num("ckpt-every", 1024);
@@ -430,7 +433,7 @@ static void load_forced(Engine& e, const std::string& dir, int T) {
 }
 
 static int run_one(Engine& e, const Args& a) {
-    ffn_serial() = a.has("ffn-serial") || getenv("ORN_FFN_SERIAL");   // per run (the graph is recaptured below)
+    ffn_serial() = !(a.has("ffn-slots") || getenv("ORN_FFN_SLOTS"));   // per run (the graph is recaptured below)
     auto tv = read_file(a.str("tokens"));
     std::vector<int> toks(tv.size() / 4);
     memcpy(toks.data(), tv.data(), toks.size() * 4);

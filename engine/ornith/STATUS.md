@@ -269,7 +269,8 @@ Bytes per token (`orn bytes`): 4,495 MB (4-bit file: 1,934 MB).
 |---|---|---|---|---|---|---|
 | b7d0701 (bundle b7d0701-nat): gate/up 1 tile, down slots + sum | 27.04 tok/s (36.99 ms) | 989 | 1,492 | 1,648 | 1,086 | 919 |
 | same binary, down slots in sequence | 29.69 (33.68 ms) | | | | | |
-| 07fe7f3: gate/up 2 tiles per block, down in sequence | **31.73 tok/s (31.52 ms)** | 990 | 1,491 | 1,650 | 1,086 | 919 |
+| 07fe7f3: gate/up 2 tiles per block, down in sequence | 31.73 tok/s (31.52 ms) | 990 | 1,491 | 1,650 | 1,086 | 919 |
+| 678359c: warp-streaming gate/up, down, output projections (`ws/bench.log`) | **35.14 tok/s (28.46 ms)**; same process with `--f8-block` 31.72, back 35.00 | 989 | 1,489 | 1,658 | 1,085 | 918 |
 
 07fe7f3's s1 logits are bit-identical to the verified b7d0701 binary (`nat/bench2.log`). The chunk path is as fast as
 on the 4-bit file (weight tiles are dequantized to f16 either way).
@@ -297,6 +298,54 @@ the output projections would save ~3.5 ms (-> ~36 tok/s). The block function (fp
 warp's weights, then computes, then reduces across warps through shared memory: no overlap of loads and math inside a
 block, and few blocks per SM. Next: a pipelined variant (prefetch of the next k-units while the current ones are
 multiplied) for gate/up and down, then the output projections.
+
+#### Warp-streaming FP8 / BF16 kernels (678359c) [M]
+
+`orn_f8k.cuh` namespace `ws` + `k_ffn_gu_ws`, `k_ffn_dn_ws`, `k_out_ws` (in use), `k_ffn_gu_ws2`, `k_mv_ws` (not in
+use). Same arithmetic as `fp8.cuh`'s block functions, different layout: the block function splits K over NW warps
+("chains": warp c takes k-units c, c + NW, ... ascending, one mma accumulator) and sums the chains through shared
+memory in chain order. Here one warp computes all NW chains of a 16-row tile itself, chain after chain (one live
+accumulator; each finished chain is folded into the row sums at once, in chain order: column 0 + 1 of the C fragment
+on lane t4 = 0, BF16 also column 2 from lane t4 = 1 by a shuffle), so rows are bit-identical without a shared-memory
+reduction or a `__syncthreads` per tile. Each warp runs its tiles as one stream of 128-byte k-units with D units in
+flight across tile boundaries; the activation fragments (the same `split_h2` / `split_b2` calls) are built once per
+block in shared memory while the first loads are in flight. `--f8-block` / `ORN_F8_BLOCK=1` selects the block kernels
+(A/B, regression); `bench --ab-f8` times both in one process.
+
+Standalone (`ornpf f8bench`, exclusive, synthetic banks of the real shapes, `ws_bench2.log`; read-only kernel in the
+same run 171 GB/s), all variants checked bit-identical against the block kernels:
+
+| kernel | block kernel | warp-streaming (in use) | registers / residency | other configurations |
+|---|---|---|---|---|
+| gate/up (18.9 MB) | `k_ffn_gu_f8t<8,2,1>` 153.8 us (198 regs + 384 B stack) | `k_ffn_gu_ws<6,2,1,3>` **110.6 us, 171 GB/s** | 96, 3 x 6 warps / SM | 18-24 warps / SM all 110.5-112.8; 12 warps / SM 196 |
+| down (9.4 MB) | `k_ffn_dn_f8<4>` 70.6 | `k_ffn_dn_ws<8,1,1>` **58.8, 161** | 106, 1 x 8 | 58.8-64.9 over W 2-16, D 1-4 |
+| out F8 (8.4 MB) | `k_out_w` 58.2 | `k_out_ws<F8,4,4,2>` **51.4, 163** | 158, 2 x 4 | 51.4-54.0 |
+| out BF16 (16.8 MB) | `k_out_w` 113.8 | `k_out_ws<BF16,8,8,1>` **101.0, 166** | 210, 1 x 8 | 101-113 |
+| GDN projections BF16 (50.6 MB), attention F8, head | `k_mv_bf16` / `k_mv_f8` | `k_mv_ws` (contiguous or interleaved tiles): 0-10 % slower than the block kernels (shared GPU) | | not used: the plain block kernels already reach 170-178 GB/s |
+
+What mattered: resident warps per SM (in-flight bytes), not the prefetch depth; D = 4 with 8 chains fully unrolled
+made ptxas hoist far more loads (up to 255 registers) without gain.
+
+Verification (`ws/chk.log`, one load of the native file): s1 logits with the new kernels (graph and eager) and with
+`--f8-block` are bit-identical to the verified binary (`nat/g1.logits`); 400-token token path all-row logits and the
+32 generated tokens after it bit-identical (`nat/t400_tok.*`); chunk path + 32 generated tokens bit-identical
+(`nat/t400_free.tail`). Rows of a multi-token call stay bit-identical to a one-token call: the block functions are
+unchanged and the new kernels give the same bits as them.
+
+nsys budget after (`prof/ws_nat.budget.txt`, 28.54 ms/token, 344 kernels, gaps 0.07 ms):
+
+| kernel | before (ms/token) | after | us each | GB/s |
+|---|---|---|---|---|
+| GDN projections `k_mv_bf16` | 8.93 | 8.93 | 298 | 170 |
+| head BF16 | 5.70 | 5.70 | 5,705 | 178 |
+| expert gate/up | 8.55 | **4.46** | 111.6 | 169 |
+| output projections BF16 (30) / F8 (10) | 4.07 | **3.16 / 0.57** | 105 / 57 | 159 / 148 |
+| expert down | 3.61 | **2.44** | 60.9 | 154 |
+| attention projections `k_mv_f8` | 1.21 | 1.20 | 120 | 157 |
+| k_gdn / router / norms / attention | 0.96 / 0.57 / 0.21 / 0.27 | 0.96 / 0.55 / 0.22 / 0.27 | | |
+
+Weights stream at ~166 GB/s on average now (4,495 MB in ~27 ms of weight kernels); what is left in streaming is
+~1 ms (output projections and down to ~175 GB/s); the rest is the head (screen, item 4 of Next) and the fixed work.
 
 ### 7b. llama.cpp's Q8_0 file
 
@@ -424,13 +473,22 @@ cases**. VmHWM 22.5 GB with 8 checkpoints and the chunk scratch.
 
 Load / stream ordering (900cd88): `load_model` ends with a device synchronisation (its vector copies are device-to-device `cudaMemcpy` that do not block the host), as do `Engine::init` (legacy-stream memsets), the chunk scratch and the checkpoint allocation; the engine stream is non-blocking. 4-bit s1 logits after the change: token path bit-identical to 2decc14, chunk path bit-identical to 54cd6bd.
 
+## 10. Scoring (`orn score`) [M: smoke test only]
+
+`orn score --list FILE --out DIR [--doc-max 8192]` (or `orn bench ... --score FILE --score-out DIR` on the bench's
+load): per token the log-probability of the actual next token and whether it is the argmax, prompt rows through the
+chunk path from a fresh context per document (chunks of 2,048, documents of at most 8,192 tokens), head applied to the
+final rows with the chunk path's arithmetic (RMSNorm x out_norm -> f16 rows -> head GEMM over its weight tiles, f32
+logits, 256 rows at a time), reduced on the GPU (`k_score`: first max = lowest id on ties, log-sum-exp in f32 per
+thread, double across warps). Outputs `<cat>.lp` (float32), `<cat>.hit` (uint8), `summary.txt`;
+`tools/orn/score_cmp.py A B` gives the paired difference with a naive and a 256-token batch-means standard error.
+Smoke test on the native file (text400 + p3k, 3,975 tokens): NLL 1.327, top-1 72.4 %, 4.4 s.
+
 ## Next (in the coordinator's order)
 
-1. Native FP8 decode speed (31.7 tok/s at 07fe7f3): pipelined FP8 expert gate/up and down (load the next k-units while
-   multiplying; or per-warp full-K rows like the 4-bit k_ffn_gu with a deterministic reduction), output projections
-   (143 GB/s), then a fresh 8097 bundle. Ideas from the GigaChat4 worker: overlap compute-bound fixed work with weight
-   streaming; screened BF16 head (5.7 ms, already at ~178 GB/s, so only a screen can shorten it). The read ceiling is
-   ~178-180 GB/s (rdbench sweep, /data/orinfer-g4a/tools/g4/).
+1. Native FP8 decode: 35.1 tok/s at 678359c (warp-streaming kernels, above); fresh bundle (test port 8105). Left: overlap
+   of the fixed work with weight streaming; screened BF16 head (5.7 ms, at ~178 GB/s, so only a screen can shorten
+   it). The read ceiling is ~178-180 GB/s (rdbench sweep, /data/orinfer-g4a/tools/g4/).
 2. 4-bit decode: expert down (k_ffn_dn, 9 slots per block in sequence, ~120 GB/s), output projections k_mv_res (133),
    router (75); GPU sampling in gen / serve (server ~59-64 tok/s vs 71 in the bench). Keep the 4-bit logits bit-identical.
 3. Real-fill prefill timing at 8k / 32k on both files (`orn bench --pp 512@8192 --fill 2048`), decode at 8k / 30k on FP8.

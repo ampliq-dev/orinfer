@@ -202,12 +202,22 @@ the logits KLD is the same (6.96e-4 vs 6.8e-4); the 23-token s1 mean is dominate
 output projections (less q8_1 rounding) v2 is as good or better (s1 9.3e-4, 400 4.0e-4).
 
 Speed, exclusive (`tools/orn/job_depth2.sh A|B`, logs `/data/orinfer-orn-out/depth2_A.log`, `depth2_B.log`):
-NOT MEASURED YET: the two exclusive calls queued 75 minutes behind memory admission and were stopped at the end of
-the session. Next: `GPU_RUN_GB=24 gpu-run bench bash tools/orn/job_depth2.sh A`, then `... B` (depth 0 x3, 8k real
-fill vs --fast-depth, 30k fast with both kernels, --both-att switch at 8k: confirms the crash fix). Until then the
-v2 numbers are the earlier ones above (71.31 / 62.57 exclusive; 48.68 at 30k shared). No new 4-bit bundle on 8093
-yet (made after these timings: `tools/orn/make_bundle.sh 8093 <4-bit gguf> q4 24 NOTES.txt`, then
-`tools/orn/http_test.sh <bundle>/ornserve.json`).
+
+| tg (exclusive) | v2 (default) | v1 | llama.cpp |
+|---|---|---|---|
+| depth 0, tg128 | **71.26 / 71.13 tok/s** (14.03 / 14.06 ms) | 71.40 | 46.35 |
+| depth 8192, tg64, real fill | **62.63** (15.97 ms) | 52.55 (fast) | 44.46 |
+| depth 8192, tg64, `--fast-depth` | 62.64 / 63.21 | 52.55 / 52.63 | |
+| depth 30000, tg64, `--fast-depth` | **49.18** (20.33 ms) | 31.05 (32.20 ms) | 39.42 (at 32k) |
+
+`--fast-depth` (position set without running the prompt) is validated by the 8k pair: 62.64 vs 62.63 with a real
+8,192-token fill. `--both-att` (kernel switch and recapture in one process, after the cache-size fix): v2 -> v1 and
+v1 -> v2 at 8k both run and give the same numbers as separate processes: the crash is fixed.
+Since UPDATE 6 of locks/README.txt the job waits for memory (`wait-free 44`) between its model loads.
+
+4-bit bundle with v2 (port 8093): `/data/orinfer-orn-out/bundles/93313b1-q4/` (README there). Its HTTP test
+(`tools/orn/http_test.sh <bundle>/ornserve.json`, log `/data/orinfer-orn-out/http93.log`) was queued at the end of this
+session: read that log before handing the bundle over.
 
 4-bit regression of the FP8-capable binary (`tools/orn/job_regress.sh`, `/data/orinfer-orn-out/regress.log`) [M]: s1
 logits bit-identical to the previous binary with `--att 1` and with `--att 2`.

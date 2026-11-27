@@ -121,6 +121,19 @@ Standing regression for any change (`tools/g4/pf_job_split.sh`, one model slot; 
   37 then 2,048 (odd starting positions on both sides of 2,048);
 - FP64 s140, routing forced: one chunk vs a first chunk of 37 followed by chunks of 35.
 
+Results [M, `/data/orinfer-g4p-out/js.log`]:
+
+| | b37ca51 (defect) | f2d8f16 (fix) |
+|---|---|---|
+| S2, one chunk vs chunks of 35 / 301 / 733 / 1 / 37 | S rel 1.4e-2 / 8.5e-3 / 5.8e-3 / 2.0e-2 / 1.5e-2; last logits rel 2.6e-2 / 2.5e-2 / 5.1e-3 / 8.3e-3 / 1.0e-2 | — |
+| S2, one chunk vs 35, 301, 733, 1, 37 + 301s, 4, 13 + 97s | | **0 bytes differ** (S, conv, kv, ik, last logits), every split |
+| S5, 2048 + 952 vs 35, 301, 733, 1001 + 1000s, 2047 + 301s, 37 + 2048s | | **0 bytes differ**, every split |
+| FP64 s140 forced, one chunk / first 37 then 35s: logits KLD | 1.52e-6 / 1.23e-6 (top-1 140/140 both) | 9.7e-7, the two runs bit-identical |
+
+Misaligned chunks at b37ca51 were different, not worse: against FP64 the misaligned split was as close as the aligned
+one (KLD 1.23e-6 vs 1.52e-6). The difference was compiler-chosen rounding inside the norm, which the free-running
+model amplifies into 0.5–2.6 % logit differences, as any other last-bit change does.
+
 ## Correctness, stage 2 (selection beyond 2,048 positions) [M]
 
 Job: `tools/g4/pf_job_s2.sh` (log `/data/orinfer-g4p-out/j4.log`). S5 = 3,000 tokens of text (llama.cpp set).

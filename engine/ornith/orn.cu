@@ -19,6 +19,7 @@
 //              [T][8]) replacing the router's choice by position.
 #include "orn_kernels.cuh"
 #include "orn_f8k.cuh"
+#include "orn_hs.cuh"
 #include "gdn.cuh"
 #include "attn.cuh"
 #include "orn_prefill.cuh"
@@ -116,6 +117,19 @@ struct Engine {
     cudaGraphExec_t graph = nullptr;     // full token (logits + argmax), feed = 0
     cudaGraphExec_t graph_pf = nullptr;  // prompt position without the head (pos += 1 only)
     uint64_t load_mask = TRUNK_LAYERS;   // ALL_LAYERS: also the MTP block (orn_mtp.cuh)
+    // screened head (orn_hs.cuh, BF16 head only): graph_hs = the token graph with the screened head; head_mode 1 makes
+    // launch(true) use it (K largest logits exact, the rest -inf; K = hsc.k on the device)
+    hs::HeadScreen hsc;
+    bool hs_on = false;
+    int head_mode = 0;
+    cudaGraphExec_t graph_hs = nullptr;
+    void enable_head_screen() {
+        if (m.head.fmt != F_BF16 || hs_on) return;
+        hs::build(hsc, m.head.p[0], st);
+        hs_on = true;
+        fprintf(stderr, "head screen: int8 copy %.1f MB\n", hsc.bytes / 1e6);
+    }
+    void set_head_k(int K) { CK(cudaMemcpyAsync(hsc.k, &K, 4, cudaMemcpyHostToDevice, st)); CK(cudaStreamSynchronize(st)); }
 
     void init(const char* path, int max_ctx_) {
         max_ctx = max_ctx_;
@@ -195,7 +209,7 @@ struct Engine {
     }
 
     // one token: s.tok at s.pos -> s.logits, s.pred; pos += 1 (feed: tok = pred)
-    void enqueue_token(int feed, bool head = true) {
+    void enqueue_token(int feed, bool head = true, bool screen = false) {
         if (m.tok_embd.fmt == F_BF16) k_embed_bf16<<<N_B, NT_N, 0, st>>>(s, (const uint16_t*) m.tok_embd.p[0]);
         else k_embed<<<N_B, NT_N, 0, st>>>(s, m.tok_embd);
         CK(cudaGetLastError());
@@ -287,16 +301,17 @@ struct Engine {
             dump("l_out", il, s.x, E);
         }
         if (!head) { k_advance<<<1, 1, 0, st>>>(s.pos, s.rpos); CK(cudaGetLastError()); return; }
-        enqueue_head(parts, nparts);
+        enqueue_head(parts, nparts, screen);
         k_argmax<<<AM_BLOCKS, 256, 0, st>>>(s, feed, 1);
         CK(cudaGetLastError());
     }
 
     // output norm (from the partials of x^2 over s.x) + head -> s.logits
-    void enqueue_head(const float* parts, int nparts) {
+    void enqueue_head(const float* parts, int nparts, bool screen = false) {
         norm(parts, nparts, m.out_norm, s.hout);
         dump("result_norm", -1, s.hout, E);
-        if (m.head.fmt == F_BF16) {
+        if (screen && hs_on) hs::enqueue(hsc, m.head.p[0], s.hout, E, 1, s.logits, VOCAB, st);
+        else if (m.head.fmt == F_BF16) {
             wf8::k_mv_bf16<E, NW_HEAD, 1, 1, BF_SPLIT><<<VOCAB / 16, NW_HEAD * 32, 0, st>>>(bfw(m.head), s.hout, E, s.logits, 0);
             CK(cudaGetLastError());
         } else {
@@ -337,7 +352,7 @@ struct Engine {
     }
 
     bool warmed = false;
-    cudaGraphExec_t capture_one(int feed, bool head) {
+    cudaGraphExec_t capture_one(int feed, bool head, bool screen = false) {
         if (!warmed) {  // one eager token first (kernel attributes, lazy module loading)
             enqueue_token(feed, head);
             CK(cudaStreamSynchronize(st));
@@ -347,7 +362,7 @@ struct Engine {
         cudaGraph_t g;
         cudaGraphExec_t ex;
         CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-        enqueue_token(feed, head);
+        enqueue_token(feed, head, screen);
         CK(cudaStreamEndCapture(st, &g));
         CK(cudaGraphInstantiate(&ex, g, 0));
         size_t n = 0; CK(cudaGraphGetNodes(g, nullptr, &n));
@@ -356,8 +371,11 @@ struct Engine {
         return ex;
     }
     void capture(int feed) { graph = capture_one(feed, true); }
-    void capture_all() { graph = capture_one(0, true); graph_pf = capture_one(0, false); }
-    void launch(bool head) { CK(cudaGraphLaunch(head ? graph : graph_pf, st)); }
+    void capture_all() {
+        graph = capture_one(0, true); graph_pf = capture_one(0, false);
+        if (hs_on) graph_hs = capture_one(0, true, true);
+    }
+    void launch(bool head) { CK(cudaGraphLaunch(head ? (head_mode && graph_hs ? graph_hs : graph) : graph_pf, st)); }
     void step(int feed) {
         if (graph && !D) CK(cudaGraphLaunch(graph, st));
         else enqueue_token(feed);
@@ -897,7 +915,9 @@ static int cmd_bytes(const Args& a) {
 #include "orn_check.cuh"
 #include "orn_mtp.cuh"
 #include "orn_vr.cuh"
+#include "orn_vws.cuh"
 #include "orn_vr8.cuh"
+#include "orn_spec.cuh"
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -911,6 +931,7 @@ int main(int argc, char** argv) {
     }
     orn::Args a(argc, argv, 2);
     { int rc = 0; if (orn::spec_cmd(c, a, &rc)) return rc; }
+    if (c == "hscheck") return orn::cmd_hscheck(a);
     if (c == "gen") return orn::cmd_gen(a);
     if (c == "tok") return orn::cmd_tok(a);
     if (c == "serve") return orn::cmd_serve(a.str("model", orn::DEF_MODEL), a);

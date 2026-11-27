@@ -34,7 +34,9 @@
 #include <cstdlib>
 
 #include "iface.h"
-#include "../mv.cuh"
+#include "base/mv.cuh"
+#include "fp8.cuh"
+#include "q8f.cuh"
 
 namespace g4 {
 
@@ -75,6 +77,7 @@ struct Scr {
     float* pm;         // [R][NSPLIT][32]
     float* pl;         // [R][NSPLIT][32]
     float* po;         // [R][NSPLIT][32][512]
+    float* qa_f;       // [R][1536] f32 of the q latent (FP8 weights: q_b | iq_b take f32 activations)
 };
 __host__ __device__ inline size_t al256(size_t x) { return (x + 255) & ~(size_t) 255; }
 inline size_t scr_layout(int max_ctx, int R, char* base, Scr* s) {
@@ -96,6 +99,7 @@ inline size_t scr_layout(int max_ctx, int R, char* base, Scr* s) {
     t.pm = (float*) take((size_t) R * MLA_NSPLIT * MLA_H * 4);
     t.pl = (float*) take((size_t) R * MLA_NSPLIT * MLA_H * 4);
     t.po = (float*) take((size_t) R * MLA_NSPLIT * MLA_H * MLA_KVR * 4);
+    t.qa_f = (float*) take((size_t) R * MLA_QR * 4);
     if (s) *s = t;
     return o;
 }
@@ -270,7 +274,10 @@ __global__ void __launch_bounds__(G1_T) k_mla_glue1(G1P p) {
     const bool wr = pos < p.max_ctx;
     if (b < G1_QB) {
         const float v = gn_block<MLA_QR>(x + MLA_P_QA, p.qn, b * 128, (float) MLA_ALPHA_Q, sh);
-        if (tid < 128) q8_group(p.s.qa_q8 + (size_t) r * q8_bytes(MLA_QR), MLA_QR, b * 4 + (tid >> 5), v);
+        if (tid < 128) {
+            q8_group(p.s.qa_q8 + (size_t) r * q8_bytes(MLA_QR), MLA_QR, b * 4 + (tid >> 5), v);
+            p.s.qa_f[(size_t) r * MLA_QR + b * 128 + tid] = v;
+        }
         return;
     }
     if (b < G1_QB + G1_KB) {
@@ -335,7 +342,7 @@ __global__ void __launch_bounds__(QB_NW * 32) k_mla_qb(const uint8_t* qs, const 
 }
 
 // ------------------------------------------------------------------------------------------ 3: glue2
-struct G2P { const uint8_t* kb_qs; const uint32_t* kb_qh; const half* kb_d; Scr s; };
+struct G2P { const uint8_t* kb_qs; const uint32_t* kb_qh; const half* kb_d; Scr s; int abs_done; };  // abs_done: Q[c] written by k_mla_abs_f8
 constexpr int G2_NB = MLA_H * 4 + IDX_H / 8;  // 128 absorption blocks + 8 indexer-query blocks
 
 __global__ void __launch_bounds__(128) k_mla_glue2(G2P p) {
@@ -347,6 +354,15 @@ __global__ void __launch_bounds__(128) k_mla_glue2(G2P p) {
         const int h = b >> 2, qtr = b & 3;
         __shared__ float qn[4 * 33];
         half* Q = p.s.Q + ((size_t) r * MLA_H + h) * MLA_KV;
+        if (p.abs_done) {   // FP8 weights: only the q_rope part here
+            if (qtr == 0 && tid < 32) {
+                const float a = qb[h * MLA_QHD + MLA_DN + 2 * tid], bb = qb[h * MLA_QHD + MLA_DN + 2 * tid + 1];
+                const float c = cs[2 * tid], s = cs[2 * tid + 1];
+                Q[MLA_KVR + 2 * tid] = __float2half_rn((a * c - bb * s) * sc);
+                Q[MLA_KVR + 2 * tid + 1] = __float2half_rn((a * s + bb * c) * sc);
+            }
+            return;
+        }
         const int chunk = lane & 3;
         int4 q[4]; uint32_t qh[4]; float d[4];
 #pragma unroll
@@ -969,6 +985,82 @@ __global__ void __launch_bounds__(256) k_mla_out(OutP p) {
     }
 }
 
+// ------------------------------------------------------------------------------------------ FP8 weights (fp8.cuh)
+// 2f: q_b | iq_b (14336 x 1536 FP8), f32 q latent; 16 rows per block, rows of a call share nothing but the code
+constexpr int QB_NW_F = 6;
+template <bool Q8>
+__global__ void __launch_bounds__(QB_NW_F * 32) k_mla_qb_f8(wf8::F8W w, wq8::Q8W wq, const float* qa, int R, float* out) {
+    __shared__ __align__(16) float red[wf8::red_floats<QB_NW_F, 1>()];
+    __shared__ float o[16];
+    const long row0 = (long) blockIdx.x * 16;
+    for (int r = 0; r < R; ++r) {
+        if constexpr (Q8) wq8::mv_block_q8<MLA_QR, QB_NW_F, 1, 1, 2>(wq, row0, qa + (size_t) r * MLA_QR, 0, red, o);
+        else wf8::mv_block_f8<MLA_QR, QB_NW_F, 1, 1, 2, wf8::SC_BLK>(w, row0, qa + (size_t) r * MLA_QR, 0, red, o);
+        if (threadIdx.x < 16) out[(size_t) r * MLA_QBROWS + row0 + threadIdx.x] = o[threadIdx.x];
+    }
+}
+// 3f: q_abs_h[c] = k_b[h][c] . q_nope_h (FP8 k_b, rows h * 512 + c, K = 128), scaled to f16 into Q; 64 rows per block
+template <bool Q8>
+__global__ void __launch_bounds__(32) k_mla_abs_f8(wf8::F8W w, wq8::Q8W wq, Scr s) {
+    __shared__ __align__(16) float red[wf8::red_floats<1, 4>()];
+    __shared__ float o[64];
+    const int r = blockIdx.y;
+    const int row0 = blockIdx.x * 64, h = row0 / MLA_KVR, c0 = row0 % MLA_KVR;
+    if constexpr (Q8) wq8::mv_block_q8<MLA_DN, 1, 4, 1, 2>(wq, row0, s.qb + (size_t) r * MLA_QBROWS + h * MLA_QHD, 0, red, o);
+    else wf8::mv_block_f8<MLA_DN, 1, 4, 1, 2, wf8::SC_BLK>(w, row0, s.qb + (size_t) r * MLA_QBROWS + h * MLA_QHD, 0, red, o);
+    half* Q = s.Q + ((size_t) r * MLA_H + h) * MLA_KV;
+    for (int i = threadIdx.x; i < 64; i += 32) Q[c0 + i] = __float2half_rn(o[i] * (float) MLA_SCALE);
+}
+// 9f: per (head, half, row): merge the 16 splits (as k_mla_out), 64 rows of v_b[h] (FP8, K = 512, f32 latent),
+// * sigmoid(gate), f32 + q8_1 out
+template <bool Q8>
+__global__ void __launch_bounds__(128) k_mla_out_f8(OutP p, wf8::F8W w, wq8::Q8W wq) {
+    const int h = blockIdx.x >> 1, hf = blockIdx.x & 1, r = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ __align__(16) float lat[MLA_KVR];
+    __shared__ __align__(16) float red[wf8::red_floats<4, 4>()];
+    __shared__ float ov[64];
+    __shared__ float fs[MLA_NSPLIT];
+    __shared__ float invL;
+    const float* pm = p.s.pm + (size_t) r * MLA_NSPLIT * MLA_H;
+    const float* pl = p.s.pl + (size_t) r * MLA_NSPLIT * MLA_H;
+    const float* po = p.s.po + (size_t) r * MLA_NSPLIT * MLA_H * MLA_KVR;
+    if (warp == 0) {
+        const float m = lane < MLA_NSPLIT ? __ldcg(pm + lane * MLA_H + h) : -INFINITY;
+        const float l = lane < MLA_NSPLIT ? __ldcg(pl + lane * MLA_H + h) : 0.f;
+        float M = m;
+#pragma unroll
+        for (int o = 8; o; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
+        const float f = m == -INFINITY ? 0.f : __expf(m - M);
+        float L = 0.f;
+#pragma unroll
+        for (int s = 0; s < MLA_NSPLIT; ++s) L += __shfl_sync(0xffffffffu, l * f, s);
+        if (lane < MLA_NSPLIT) fs[lane] = f;
+        if (lane == 0) invL = 1.f / L;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int cc = 0; cc < MLA_KVR / 128; ++cc) {
+        const int c = tid + 128 * cc;
+        float a = 0.f;
+#pragma unroll
+        for (int s = 0; s < MLA_NSPLIT; ++s) if (fs[s] != 0.f) a = __fmaf_rn(__ldcg(po + ((size_t) s * MLA_H + h) * MLA_KVR + c), fs[s], a);
+        lat[c] = a * invL;
+    }
+    __syncthreads();
+    const int d0 = h * MLA_DV + hf * 64;
+    if constexpr (Q8) wq8::mv_block_q8<MLA_KVR, 4, 4, 1, 2>(wq, d0, lat, 0, red, ov);
+    else wf8::mv_block_f8<MLA_KVR, 4, 4, 1, 2, wf8::SC_BLK>(w, d0, lat, 0, red, ov);
+    if (tid < 64) {
+        const int d = d0 + tid;
+        const float g = p.proj[(size_t) r * MLA_PROJ + MLA_P_GATE + d];
+        const float v = ov[tid] / (1.f + expf(-g));
+        if (p.out_f32) p.out_f32[(size_t) r * (MLA_H * MLA_DV) + d] = v;
+        q8_group(p.out_q8 + (size_t) r * q8_bytes(MLA_H * MLA_DV), MLA_H * MLA_DV, d0 / 32 + (tid >> 5), v);
+    }
+}
+inline wf8::F8W f8w_h(const ink::WQ& w, int K) { wf8::F8W f; f.q = (const uint8_t*) w.p[0]; f.s = w.p[1]; f.lds = K / 128; f.br = 128; return f; }
+inline wq8::Q8W q8w_h(const ink::WQ& w) { return wq8::Q8W{(const int8_t*) w.p[0], (const half*) w.p[1]}; }
+
 }  // namespace mla
 
 // ------------------------------------------------------------------------------------------ host side
@@ -979,7 +1071,9 @@ inline size_t mla_scratch_bytes(int max_ctx) { return mla_scratch_bytes_rows(max
 // io.out_f32 [R][4096] or null, io.force_sel / io.sel_out [R][2048] or null; scratch sized for >= R rows.
 inline void mla_enqueue_rows(const MlaW& w, MlaState& st, const MlaIO& io, int R, cudaStream_t s) {
     using namespace mla;
-    if (R < 1 || R > MLA_RMAX || w.qb_cat.fmt != ink::F_Q4_K || w.k_b.fmt != ink::F_Q5_0 || w.v_b.fmt != ink::F_Q4_K ||
+    const bool q8 = w.qb_cat.fmt == ink::F_Q8_0 && w.k_b.fmt == ink::F_Q8_0 && w.v_b.fmt == ink::F_Q8_0;
+    const bool f8 = q8 || (w.qb_cat.fmt == F_F8 && w.k_b.fmt == F_F8 && w.v_b.fmt == F_F8);   // f32-activation kernels
+    if (R < 1 || R > MLA_RMAX || (!f8 && (w.qb_cat.fmt != ink::F_Q4_K || w.k_b.fmt != ink::F_Q5_0 || w.v_b.fmt != ink::F_Q4_K)) ||
         w.q_a_norm.d != MLA_QR || w.kv_a_norm.d != MLA_KVR) {
         fprintf(stderr, "mla_enqueue: unsupported R %d or weight formats (qb %d, k_b %d, v_b %d)\n", R, w.qb_cat.fmt, w.k_b.fmt, w.v_b.fmt);
         exit(1);
@@ -997,8 +1091,19 @@ inline void mla_enqueue_rows(const MlaW& w, MlaState& st, const MlaIO& io, int R
     k_mla_glue1<<<dim3(G1_NB, R), G1_T, 0, s>>>(g1);
     constexpr int qb_blocks = (MLA_QBROWS / mv::rpw_for(MLA_QR / 32) + QB_NW - 1) / QB_NW;
     if (g_stage_events) cudaEventRecord(g_stage_events[1], s);
-    k_mla_qb<<<qb_blocks, QB_NW * 32, 0, s>>>((const uint8_t*) w.qb_cat.p[0], (const uint8_t*) w.qb_cat.p[1], sc.qa_q8, R, sc.qb);
-    G2P g2{(const uint8_t*) w.k_b.p[0], (const uint32_t*) w.k_b.p[1], (const half*) w.k_b.p[2], sc};
+    G2P g2{(const uint8_t*) w.k_b.p[0], (const uint32_t*) w.k_b.p[1], (const half*) w.k_b.p[2], sc, 0};
+    if (f8) {
+        if (q8) {
+            k_mla_qb_f8<true><<<MLA_QBROWS / 16, QB_NW_F * 32, 0, s>>>(wf8::F8W{}, q8w_h(w.qb_cat), sc.qa_f, R, sc.qb);
+            k_mla_abs_f8<true><<<dim3(MLA_H * MLA_KVR / 64, R), 32, 0, s>>>(wf8::F8W{}, q8w_h(w.k_b), sc);
+        } else {
+            k_mla_qb_f8<false><<<MLA_QBROWS / 16, QB_NW_F * 32, 0, s>>>(f8w_h(w.qb_cat, MLA_QR), wq8::Q8W{}, sc.qa_f, R, sc.qb);
+            k_mla_abs_f8<false><<<dim3(MLA_H * MLA_KVR / 64, R), 32, 0, s>>>(f8w_h(w.k_b, MLA_DN), wq8::Q8W{}, sc);
+        }
+        g2.abs_done = 1;
+    } else {
+        k_mla_qb<<<qb_blocks, QB_NW * 32, 0, s>>>((const uint8_t*) w.qb_cat.p[0], (const uint8_t*) w.qb_cat.p[1], sc.qa_q8, R, sc.qb);
+    }
     if (g_stage_events) cudaEventRecord(g_stage_events[2], s);
     k_mla_glue2<<<dim3(G2_NB, R), 128, 0, s>>>(g2);
     ScanP sp{io.pos, st.ik, st.max_ctx, R, io.force_sel, mla_scan_threshold(), sc};
@@ -1017,7 +1122,9 @@ inline void mla_enqueue_rows(const MlaW& w, MlaState& st, const MlaIO& io, int R
     k_mla_attn<<<dim3(R, MLA_NSPLIT), AT_T, AT_SMEM, s>>>(ap);
     OutP op{io.proj, (const uint8_t*) w.v_b.p[0], (const uint8_t*) w.v_b.p[1], io.out_q8, io.out_f32, sc};
     if (g_stage_events) cudaEventRecord(g_stage_events[8], s);
-    k_mla_out<<<dim3(MLA_H * OUT_Q, R), 256, 0, s>>>(op);
+    if (q8) k_mla_out_f8<true><<<dim3(MLA_H * 2, R), 128, 0, s>>>(op, wf8::F8W{}, q8w_h(w.v_b));
+    else if (f8) k_mla_out_f8<false><<<dim3(MLA_H * 2, R), 128, 0, s>>>(op, f8w_h(w.v_b, MLA_KVR), wq8::Q8W{});
+    else k_mla_out<<<dim3(MLA_H * OUT_Q, R), 256, 0, s>>>(op);
     if (g_stage_events) cudaEventRecord(g_stage_events[9], s);
 }
 

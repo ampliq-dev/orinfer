@@ -17,6 +17,12 @@ constexpr int MTP_LAYER = 32;
 
 inline bool is_mla(int il) { return il % 4 == 3 || il == MTP_LAYER; }
 
+// F_F8 (iface.h): FP8 E4M3 with 128 x 128 F32 block scales (native FP8 GGUF): p[0] codes [rows][K] (bytes as in the file),
+// p[1] scales [ceil(rows / 128)][K / 128] (the file's <base>.weight_scale_blk, a multiplier). Not an ink::Fmt value:
+// plane sizes and row views of every format go through fplanes() / frows() below.
+void fplanes(int fmt, size_t R, size_t K, size_t (&b)[4]);
+WQ frows(const WQ& w, size_t K, long r0);   // view from row r0 (F_F8: r0 must be a multiple of 128)
+
 // one segment of a concatenated projection: rows [row0, row0 + w.rows) of the output vector, one format
 struct Seg { int row0; WQ w; };
 constexpr int MAX_SEG = 4;

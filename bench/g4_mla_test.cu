@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-#include "../engine/gguf.h"
+#include "../engine/gigachat4/base/gguf.h"
 #include "../engine/gigachat4/mla.cuh"
 
 #undef CK

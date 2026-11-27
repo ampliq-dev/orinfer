@@ -1,5 +1,4 @@
-// g4_front.h — GigaChat4 tokenizer (libllama of /data/llama.cpp-gigachat4, vocab only), chat prompt, host sampler.
-// Interim: a native tokenizer (engine/tok/) will replace the libllama dependency.
+// g4_front.h — GigaChat4 tokenizer (the engine's own, engine/tok), chat prompt, host sampler.
 #pragma once
 #include <cstdint>
 #include <random>
@@ -25,13 +24,14 @@ struct SamplerCfg {
     float presence = 0.f, frequency = 0.f;   // over the tokens generated so far
     std::vector<std::pair<int, float>> bias;
     uint64_t seed = 1;
+    int spec_k = -1;         // speculation: drafts per round, -1 = the gate (request "speculation": "k1".."k4" fixes it)
 };
 struct Sampler {
     SamplerCfg c;
     std::mt19937_64 rng;
     std::vector<int> counts;  // generated-token counts (penalties)
     void reset(const SamplerCfg& cfg, int vocab) { c = cfg; rng.seed(cfg.seed); counts.assign(vocab, 0); }
-    int sample(std::vector<float>& logits);  // modifies logits (bias, penalties)
+    int sample(std::vector<float>& logits);  // greedy: modifies logits (bias, penalties)
     void accept(int tok) { if (tok >= 0 && tok < (int) counts.size()) ++counts[tok]; }
 };
 

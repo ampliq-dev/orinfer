@@ -150,11 +150,14 @@ inline bool ffn_moe_split(const Layer& L) {
     return !ffn_generic() && (L.gate.fmt == F_F8 || L.gate.fmt == F_Q8_0) && L.up.fmt == L.gate.fmt && L.down.fmt == L.gate.fmt &&
            L.sh_gate.fmt == F_BF16 && L.sh_up.fmt == F_BF16 && L.sh_down.fmt == F_BF16;
 }
+// y0: first slot index of this launch in the order (shared, routed 0..7): the plain launch has gridDim.y = 9, y0 = 0;
+// OPT_SIDE launches the shared slot alone (y = 1, y0 = 0) on the side stream and the routed ones with y = 8, y0 = 1.
 template <int RF>
-__global__ void __launch_bounds__(GU_NW_F * 32, 2) k_ffn_gu_moe(WQ g, WQ u, WQ gs, WQ us, const float* __restrict__ x, const int* ids, float* actD) {
+__global__ void __launch_bounds__(GU_NW_F * 32, 2) k_ffn_gu_moe(WQ g, WQ u, WQ gs, WQ us, const float* __restrict__ x, const int* ids, float* actD,
+                                                                  int y0 = 0) {
     __shared__ __align__(16) float red[wf8::red_floats<GU_NW_F, 2>()];
     __shared__ float out[32];
-    const int slot = ((int) blockIdx.y + TOPK) % NSLOT;
+    const int slot = ((int) blockIdx.y + y0 + TOPK) % NSLOT;
     const bool sh = slot == TOPK;
     const long r = (sh ? 0 : (long) ids[slot] * FF) + blockIdx.x * 16;
     const long r0[2] = {r, r};
@@ -177,11 +180,17 @@ __global__ void __launch_bounds__(GU_NW_F * 32, 2) k_ffn_gu_moe(WQ g, WQ u, WQ g
     }
 }
 // one 16-row tile of one slot per block -> outS[slot][E]
-template <int RF>
-__global__ void __launch_bounds__(DN_NW_F * 32) k_ffn_dn_slots(WQ d, WQ ds, const float* __restrict__ actD, const int* ids, float* __restrict__ outS) {
+// SUM (OPT_DNSUM): the last of the nine blocks of row tile blockIdx.x to finish (counter tick[blockIdx.x], reset by it)
+// also does what k_ffn_dn_sum does for that tile (same slot-order fmaf chain, same partials), reading the other slots
+// through L2. The arrivals may come from two launches (OPT_SIDE: shared slot on the side stream); the routed blocks
+// run after the router, so whichever block arrives ninth sees wts complete.
+struct DnSum { const float* wts; float* m; GNW g; float* parts; int* tick; };
+template <int RF, bool SUM = false>
+__global__ void __launch_bounds__(DN_NW_F * 32) k_ffn_dn_slots(WQ d, WQ ds, const float* __restrict__ actD, const int* ids, float* __restrict__ outS,
+                                                                int y0 = 0, DnSum S = DnSum{}) {
     __shared__ __align__(16) float red[wf8::red_floats<DN_NW_F, 1>()];
     __shared__ float out[16];
-    const int sl = ((int) blockIdx.y + TOPK) % NSLOT;
+    const int sl = ((int) blockIdx.y + y0 + TOPK) % NSLOT;
     const bool sh = sl == TOPK;
     const int row0 = blockIdx.x * 16;
     const float* xs = actD + (long) sl * FF;
@@ -189,6 +198,25 @@ __global__ void __launch_bounds__(DN_NW_F * 32) k_ffn_dn_slots(WQ d, WQ ds, cons
     else if constexpr (RF == F_F8) wf8::mv_block_f8<FF, DN_NW_F, 1, 1, 2, wf8::SC_BLK>(f8w_d(d, FF), (long) ids[sl] * E + row0, xs, 0, red, out);
     else wq8::mv_block_q8<FF, DN_NW_F, 1, 1, 2>(q8w(d), (long) ids[sl] * E + row0, xs, 0, red, out);
     if (threadIdx.x < 16) outS[(long) sl * E + row0 + threadIdx.x] = out[threadIdx.x];
+    if constexpr (SUM) {
+        __shared__ int last;
+        __shared__ float acc_s[16];
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) last = atomicAdd(S.tick + blockIdx.x, 1) == NSLOT - 1;
+        __syncthreads();
+        if (!last) return;
+        __threadfence();
+        if (threadIdx.x < 16) {
+            float acc = 0.f;
+            for (int k = 0; k < NSLOT; ++k) acc = __fmaf_rn(k == TOPK ? 1.f : __ldcg(S.wts + k), __ldcg(outS + (long) k * E + row0 + threadIdx.x), acc);
+            S.m[row0 + threadIdx.x] = acc;
+            acc_s[threadIdx.x] = acc;
+        }
+        if (threadIdx.x == 0) S.tick[blockIdx.x] = 0;
+        __syncthreads();
+        rows_parts(acc_s, row0, 16, S.g, S.parts + blockIdx.x * NP);
+    }
 }
 // slot-order weighted sum (routed wts[k], shared 1) into m[E] and the partials of GatedNorm g, 16 rows per block
 __global__ void __launch_bounds__(32) k_ffn_dn_sum(const float* __restrict__ outS, const float* wts, float* __restrict__ m, GNW g, float* parts) {

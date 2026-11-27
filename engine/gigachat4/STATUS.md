@@ -23,19 +23,32 @@ Tags: **[M]** measured on this box, **[I]** inferred.
 ## Prompt path and prompt checkpoints [M]
 
 `Session::prefill` (g4_serve.cuh) processes a prompt from the best start (live state or checkpoint), then:
-- **chunk path** (`g4_prefill`, ≤ 2,048 rows per call) for every span `g4_prefill_handles()` accepts. Today that is
-  any span ending at or before position 2,048 (stage 1 of the chunk path). This includes short remainders after a
-  restore. Chunks also end at multiples of `--ckpt-every`.
-- **token path** (decode graph without head) for what it refuses, i.e. positions beyond 2,048 until stage 2 is
-  verified. `--pf token` forces the token path everywhere. `--pf deep` enables the unverified stage-2 chunks (tests only).
+- **chunk path** (`g4_prefill`, ≤ 2,048 rows per call) for every span `g4_prefill_handles()` accepts. Since stage 2
+  of the chunk path (g4-prefill b37ca51, merged) that is any span at any depth. This includes short remainders after
+  a restore. Chunks also end at multiples of `--ckpt-every`.
+- **token path** (decode graph without head): only a fallback for what the chunk path refuses (nothing today).
+  `--pf token` forces it everywhere; `--pf shallow` restores the stage-1 limit (chunks only up to 2,048 positions).
 
-The chunk path is byte-independent of where chunks start, so a prompt ends in the same state however the request
-arrived. Chunk-path and token-path rows of the same tokens differ, though (f16 GEMM vs q8_1 matvec inputs). So
+**Chunk-start alignment.** Stage 1 was byte-independent of where chunks start. Stage 2 (b37ca51) is byte-independent
+only when chunks start at multiples of 4 [M]:
+- `pfcheck --split S` on S2, boundaries every S positions vs every 2,048: S = 64 → 0 values differ; S = 35, 301,
+  733 → S rel 5.8e-3 – 1.4e-2, logits rel 5e-3 – 2.6e-2.
+- The earlier passing splits (300, 700, 1,000, 2,400) were all multiples of 4.
+- Likely source (inferred, not located): the 4-token GatedNorm blocks or another 4-row tiling.
+
+So `Session` starts every chunk at a multiple of `pf_align` = 4 (env `G4_PF_ALIGN`; 1 once the chunk path is fixed):
+- a prompt's last piece starts at n − n mod 4;
+- the end-of-prompt checkpoint is taken there, with logits only when n mod 4 = 0;
+- live reuse needs an aligned position.
+
+Reported to the coordinator.
+
+With that rule, a prompt ends in the same state however the request arrived. Chunk-path and token-path rows of the same tokens differ, though (f16 GEMM vs q8_1 matvec inputs). So
 `Session` keeps a **canonical prefix**: positions whose state equals what a cold run of the same tokens builds. A
 generated token fed by the decode graph at a position the chunk path accepts ends the canonical prefix. Reuse
 starts only from canonical positions:
-- the live state, when the new prompt extends it and it is canonical (beyond 2,048 positions decode-fed tokens are
-  canonical, because a cold run would process them token by token too);
+- the live state, when the new prompt extends it and it is canonical (with the chunk path at every depth this
+  happens only for a prompt that extends the previous prompt with nothing generated in between);
 - otherwise the longest valid checkpoint that is a prefix of the prompt.
 
 Greedy output therefore never depends on request history.
@@ -62,7 +75,21 @@ Checks (`tools/g4/job_pf.sh`, `tools/g4/job_ck.sh`; log `/data/orinfer-g4a-out/p
 | greedy continuation, chunk vs token | identical on 13 of 15 prompts (32–48 tokens; en / ru chat, tool calls, multi-turn, S1, S2, 3 long prompts of 2,019–2,506 tokens); s140 differs at step 0 (gap 0.012), S5 at step 14 (gap 0.023) | first differences only at near-ties |
 | restored vs fresh run (S2, A = 733, D = 550 + tail; S5, A = 2,400, D = 1,500 + tail): B after A + 24 generated, regenerate A, B after A's answer (B's checkpoint stale), D from an interval checkpoint, turn 2 = A + answer + new text | state, logits, 24 greedy tokens: 0 values differ in all 10 cases; sources prompt_ckpt (733 / 2,400 / 512 / 1,024) and live (2,423, beyond 2,048) | bit-identical: **met** |
 
-Prompt speed through `Session` (eager chunk path, graph token path, shared GPU, not exclusive):
+The table above was measured with stage 1 (51b24c4). **With stage 2 merged (b37ca51) and the alignment rule**
+(`tools/g4/job_s2check.sh`, log `s2c.log`; alignment checks `al.log`) [M]:
+
+| Check | Result |
+|---|---|
+| pfcheck, 7 prompts (S2, S5 3,000, 3 chat prompts, 2,506- and 2,878-token chat prompts): every position by the chunk path | end logits KLD 1.0e-7 – 1.5e-3 vs the token path, top-1 equal 7/7; greedy identical 5/7 (S2 differs at step 9, top-2 gap 0.0020; S5 at step 13, gap 0.095) |
+| chunk boundaries at multiples of 4 (4, 36, 700, 732) vs every 2,048 | 0 values differ |
+| ckcheck, 15 restored-vs-fresh cases (S2 A = 733 / 1,001; S5 A = 2,401; restores at 732, 1,000, 2,400, 512, 1,024) | 0 values differ, greedy identical in all 15 |
+| HTTP (`g4serve`, ctx 32768, binary before the alignment rule): three-turn chat, reasoning on | turn 2 reused 26 (prompt_ckpt), turn 3 reused 50 (prompt_ckpt); regenerate of turn 2 = same text; decode 60 tok/s |
+| HTTP: 2,878-token prompt (reasoning on) | prompt 1,046 tok/s (2.75 s), 998 tokens at 59.2 tok/s, sensible answer |
+| HTTP: 30,030-token prompt (two documents, reasoning on) | prompt 785 tok/s (38.2 s), 932 tokens at 57.7 tok/s; correct summary of both documents |
+| HTTP: same 30k prompt, reasoning off | reused 30,030 from the prompt checkpoint, 2 tokens prefilled, TTFT 62 ms |
+| engine RSS with ctx 32768, 8 checkpoints, chunk scratch | 24.07 GB (VmHWM) |
+
+Prompt speed through `Session` with stage 1 (eager chunk path, graph token path, shared GPU, not exclusive):
 
 | Prompt | token path | chunk path |
 |---|---|---|

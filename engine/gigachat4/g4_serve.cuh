@@ -42,6 +42,10 @@ struct Session {
     // token fed through the decode graph at a position the chunk path accepts ends the canonical prefix. Reuse (live
     // state, checkpoints) starts only from canonical positions, so greedy output never depends on request history.
     int canon = 0;
+    // chunk-start alignment: every chunk starts at a multiple of pf_align (restores and live reuse included). The
+    // chunk path of g4-prefill b37ca51 is bit-identical across chunk splits only when chunks start at multiples of 4
+    // (measured: splits every 64 positions identical, every 35 / 301 / 733 not), so 4 until that is fixed (G4_PF_ALIGN).
+    int pf_align = 4;
     int pf_mode = 0;
     int* d_toks = nullptr;       // chunk token ids (device)
     std::vector<Ckpt> ends, mids;   // end-of-prompt checkpoints (LRU) and checkpoints every ckpt_every positions
@@ -62,7 +66,8 @@ struct Session {
         for (int il = 0; il < NL; ++il) if (!e.m.L[il].mla) gdn_layers.push_back(il);
         CK(cudaMalloc(&d_toks, 2048 * sizeof(int)));
         ends.resize(nends); mids.resize(every > 0 ? nmids : 0);
-        ckpt_every = every > 0 && nmids > 0 ? every : 0;
+        if (const char* a = getenv("G4_PF_ALIGN")) pf_align = std::max(1, atoi(a));
+        ckpt_every = every > 0 && nmids > 0 ? (every + pf_align - 1) / pf_align * pf_align : 0;
         for (auto* pool : {&ends, &mids})
             for (auto& c : *pool) CK(cudaMalloc(&c.gdn, ckpt_bytes()));
         if (nends + (int) mids.size())
@@ -141,7 +146,7 @@ struct Session {
                 if (!c.used) continue;
                 if (!first) s += ',';
                 first = false;
-                s += sj::Obj().str("kind", c.end ? "prompt" : "interval").integer("pos", c.pos).boolean("valid", ck_valid(c)).done();
+                s += sj::Obj().str("kind", pool == &ends ? "prompt" : "interval").integer("pos", c.pos).boolean("valid", ck_valid(c)).done();
             }
         return s + "]";
     }
@@ -173,7 +178,7 @@ struct Session {
         last_src = "cold";
         if (allow_reuse) {
             const int L = (int) fed.size();
-            if (L > 0 && canon == L && L <= (int) n && prefix_eq(fed, ids, L) && (L < (int) n || logits_ok)) { reuse = L; last_src = "live"; }
+            if (L > 0 && canon == L && L <= (int) n && prefix_eq(fed, ids, L) && (L < (int) n ? L % pf_align == 0 : logits_ok)) { reuse = L; last_src = "live"; }
             for (auto* pool : {&ends, &mids})
                 for (auto& c : *pool)
                     if (c.pos > reuse && c.pos <= (int) n && ck_valid(c) && prefix_eq(c.toks, ids, c.pos) && (c.pos < (int) n || c.end)) {
@@ -193,6 +198,8 @@ struct Session {
             if (!pf4::allow_deep() && i < (size_t) IDX_TOPK) end = std::min(end, (size_t) IDX_TOPK);
 #endif
             if (ckpt_every) end = std::min(end, (i / ckpt_every + 1) * (size_t) ckpt_every);
+            const size_t n_al = n - n % pf_align;   // the prompt's last aligned position: the final piece starts there
+            if (end == n && n_al > i) end = n_al;
             bool use_chunk = false;
 #ifdef G4_HAVE_PREFILL
             use_chunk = pf_mode > 0 && g4_prefill_handles(e, (int) i, (int) (end - i));
@@ -207,9 +214,10 @@ struct Session {
                 last_token_pos += (int) (end - i);
             }
             if (keep_ckpt && ckpt_every && end < n && end % ckpt_every == 0) { Ckpt* c = pick(mids); if (c) save(*c, false); }
+            else if (keep_ckpt && end < n && end == n_al && (int) end > reuse) { Ckpt* c = pick(ends); if (c) save(*c, false); }   // prompt end, aligned
         }
         CK(cudaStreamSynchronize(e.st));
-        if (keep_ckpt && fed.size() == n && (size_t) reuse < n) { Ckpt* c = pick(ends); if (c) save(*c, true); }
+        if (keep_ckpt && fed.size() == n && (size_t) reuse < n && n % pf_align == 0) { Ckpt* c = pick(ends); if (c) save(*c, true); }
         return reuse;
     }
 };

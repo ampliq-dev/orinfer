@@ -14,8 +14,14 @@ Tags: **[M]** measured on this box, **[I]** inferred.
 | `gdn.cuh` | Gated DeltaNet block: copy of the GigaChat4 `gdn.cuh` with two changes (below) |
 | `attn.cuh` | gated GQA attention, decode: q/k RMSNorm, partial NEOX RoPE (FP64 angles), f16 KV cache, split-K over positions, deterministic merge, sigmoid output gate |
 | `orn_kernels.cuh` | embedding, RMSNorm finish, concatenated projection, output projection + residual, router (softmax top-8 + shared gate), experts, head, argmax |
-| `orn.cu` | program `orn` (`run`, `bench`, `gen`, `serve`, `tok`, `deqcheck`, `bytes`) |
-| `orn_serve.cuh` | session, `gen`, `serve` (JSON-lines protocol of the GigaChat4 binary) |
+| `orn.cu` | program `orn` (`run`, `runs`, `bench`, `gen`, `serve`, `ckcheck`, `tok`, `deqcheck`, `bytes`) |
+| `orn_serve.cuh` | session (prompt path: chunk path / token path, prompt checkpoints, canonical prefix), `gen`, `serve` (JSON-lines protocol of the GigaChat4 binary) |
+| `orn_prefill.cuh` | chunk path (prefill): buffers, row norms, embedding, router / top-8 / grouping, layer loop (§8) |
+| `orn_pf_gemm.cuh` | f16 tensor-core weight GEMMs, copy of the GigaChat4 `g4_pf_gemm.cuh` (Q4_K, Q6_K, Q8_0, BF16, FP8 per-row scale) |
+| `orn_pf_gdn.cuh` | GDN over a chunk, copy of the GigaChat4 `g4_pf_gdn.cuh` with the two Ornith changes |
+| `orn_pf_attn.cuh` | gated GQA attention over a chunk: q/k/v rows + tensor-core flash attention (new) |
+| `orn_check.cuh` | `orn ckcheck`: restored-from-checkpoint runs vs fresh runs |
+| `ornpf.cu` | chunk-path unit tests on single layers (`layer`, `lout`, `split`, `bench`) |
 | `orn_front.{h,cpp}` | native tokenizer (`engine/tok`, branch `tokenizer` 10cc32e, copied in unchanged), chat prompt, host sampler |
 | `orntest.cu` | per-sub-block unit tests against the FP64 unit dumps (one layer loaded) |
 | `orn_tok.cpp` | host-only token tool |
@@ -254,14 +260,97 @@ Done (2decc14):
   0.27 GB, shared 0.13 GB) + KV 0.67 GB at ctx 32768 + 0.5 GB staging during load: declare 42 GB until measured.
   `deqcheck` also loads the MTP block (BF16 experts, ~1.6 GB more).
 
+## 8. Chunked prefill (orn_prefill.cuh) [M]
+
+Entry `Engine::prefill(d_toks, T, want_logits)` (orn.cu): T <= 2,048 tokens at the current position, any depth
+(`prefill_handles`: 1 <= T <= 2048, pos + T <= max_ctx); state as T decode steps leave it (GDN S + ring, KV rows),
+logits of the last row through the decode head kernels, pos and rpos += T. Scratch 416 MB, allocated on the first call
+(never inside a capture; `Session` allocates it at start). Per layer: row RMSNorm -> f16 rows -> concatenated
+projection GEMMs (per segment, weight tiles dequantized to f16 from the file's format) -> GDN chunk kernels (records,
+gdn_core scan, output with SiLU gate) | attention (q/k/v rows into Q and the cache; flash attention, block = 16 tokens
+x the 8 query heads of one KV head, key tiles of 32 at absolute positions, f16 Q / P, f32 accumulate) -> output
+projection GEMM -> residual + RMSNorm (one row per block, explicit rounding) -> router (bf16 x f32 rows, explicit fma
+chain) + shared gate, top-8 softmax, grouping, grouped gate|up GEMM (SwiGLU), shared gate|up, grouped down, shared
+down -> slot-order combine + residual + next norm. Everything the chunk path accepts goes through it (Session).
+
+### Unit level (`ornpf`, one layer loaded, `build` slot)
+
+FP64 unit dumps s1 (23 tokens), one chunk, routing forced (`ornpf layer`):
+
+| Stage | layer 0 (GDN) | layer 1 (GDN) | layer 3 (attention) |
+|---|---|---|---|
+| projections (f16 GEMM) | qkv 1.1e-4, z 1.4e-4, beta 4.6e-5, alpha 1.0e-4 | 1.5e-4 / 1.5e-4 / 1.0e-4 / 1.7e-4 | q 2.1e-4, gate 7.7e-5, k 2.6e-4, v 2.7e-4 |
+| mixer, own projection | 9.2e-5 | 3.1e-4 | 4.0e-4 |
+| mixer, fed the reference projection | **1.1e-7** | **1.3e-7** | **2.3e-4** (decode kernel: 2.8e-4, f16 cache) |
+| attn_out / attn_residual | 2.0e-4 / 1.7e-4 | 3.0e-4 / 1.2e-4 | 3.8e-4 / 1.1e-4 |
+| ffn_norm / router logits / top-8 weights | 2.2e-4 / 9.0e-5 / 1.6e-4 | 1.8e-4 / 5.1e-5 / 1.4e-4 | 1.9e-4 / 7.8e-5 / 1.5e-4 |
+| ffn_out / l_out | 3.7e-4 / 1.9e-4 | 3.5e-4 / 1.3e-4 | 4.0e-4 / 1.4e-4 |
+
+(decode path, same test: projections 2.5e-3 – 1.7e-2, ffn_out 1.2e-2, l_out 4–5e-3: q8_1 activations.)
+400-token reference (`ornpf lout`, l_in = FP64 l_out of the layer before): l_out 1.7e-4 (layer 7), 2.9e-4 (39),
+1.4e-4 (30).
+
+Split independence (`ornpf split`, free routing, l_out rows and the layer state byte for byte; splits: 1s, 1 + rest,
+3s, 4s, 5,7,11 then 13s, 37 then 35s, 13 then 97s, 301s, 733s, rest - 1 + 1): **0 values / bytes differ in every case**
+for layer 3 and 1 on s1 (23 rows), layers 7 and 2 on 400 rows at position 0, layer 7 on 1,500 rows at position 8,191
+(fill 8,191), layer 3 on 700 rows at 32,767 (fill 32,767), layer 5 (GDN) on 1,100 rows at 3,001.
+
+### Full model, 4-bit file (`tools/orn/job_pf.sh` + `pf_s1.txt`, `orn runs`, one load; analysis `analyze_pf.sh` -> `/data/orinfer-orn-out/pf/analyze.txt`)
+
+| Check | Result | Bar |
+|---|---|---|
+| s1, one chunk, routing forced to FP64: per-layer | l_out worst 7.2e-4 (L37); mixer 8.4e-4, attn_out 8.9e-4 | <= 2.5e-2: **met** (token path 2.46e-2) |
+| s1 logits vs FP64 (head of every row) | **KLD 5.1e-5** (max 1.6e-4), top-1 23/23, NLL -0.01 % | <= 1e-3: **met** (token path 4.8e-3) |
+| 400 tokens, one chunk, forced: per-layer l_out | worst 1.13e-3 (L32) | <= 2.5e-2: **met** (token path missed from L27) |
+| 400 logits vs FP64 | **KLD 1.65e-5** (max 3.6e-4), top-1 99.25 %, NLL -0.01 % | <= 1e-3: **met** (token path 7.0e-4) |
+| split independence, all-row logits: s1 23 vs 5,7,11; 400 vs 37,35... vs 400 chunks of 1 | **byte-identical** | met |
+| split independence, last prompt row + 32 greedy steps: 400 (one chunk vs 13,97...); 3,577 tokens (2048 + 1529 vs 301s, 733s, 37 + 2048s, 1001 + 1000s) | **byte-identical** | met |
+| greedy continuation after the prompt, chunk vs token path: 400 tokens (32 steps), 3,577 tokens (32 steps) | **identical** | met |
+| chunk vs token path, 400 free all-row logits | KLD 1.2e-2 (the token path's q8_1 noise; token path vs FP64 free: 1.0e-2) | |
+| 8,969-token needle prompt (chat) through `gen` | "The secret launch code ... is **7341-ALPHA**. The document is mainly about how to build and configure llama.cpp ... with various hardware backends" — correct; prompt 5.94 s = 1,510 tok/s (shared GPU) | |
+| memory | VmHWM 21.55 GB (ctx 4096, scratch 0.42 GB), 23.2 GB with the 400-row host logits buffer | |
+
+Bug found on the way: `orn runs` captured the graph for a run while the position was still at the previous run's end,
+so the capture's warm-up token read forced ids beyond their array (illegal address); `run_one` resets first now.
+
+### Speed (exclusive, `tools/orn/job_pfbench.sh`, `orn bench --pp`, log `/data/orinfer-orn-out/pf/bench1.log`)
+
+One chunk, eager launches, median of 3, text tokens (p3k cycled):
+
+| | engine | llama.cpp | ratio |
+|---|---|---|---|
+| pp256 | **917.2 tok/s** (279 ms) | 693.3 | 1.32x |
+| pp1024 | **1,459.4** (702 ms) | 925.5 | 1.58x |
+| pp2048 | **1,633.8** (1,254 ms) | 916.6 | 1.78x |
+| pp512 @ 8,192 (fast depth) | **1,064.5** (481 ms) | 859.9 | 1.24x |
+| pp512 @ 32,768 (fast depth) | **903.3** (567 ms) | 738.2 | 1.22x |
+
+Fast depth (position set, cache rows zero) does the same work as a real fill (attention reads all keys; no
+data-dependent skipping); a real-fill timing is still to be run. Per-layer unit timings (`ornpf bench`, shared GPU):
+GDN layer 8.2 / 18.7 / 33.0 ms at 256 / 1,024 / 2,048 rows, attention layer 7.3 / 15.9 / 28.2 ms; attention at 512 rows
+14.3 ms at depth 8,192 and 26.5 ms at 32,768 (QK + PV ~16.8 TFLOP/s).
+
+## 9. Prompt checkpoints (orn_serve.cuh, as in the GigaChat4 module) [M]
+
+A prompt starts from the live state (exact extension, canonical) or the longest valid checkpoint that is a prefix of
+it; the rest goes through the chunk path (chunks of <= 2,048, ending at multiples of `--ckpt-every`). Checkpoint = GDN S
++ ring of the 30 GDN layers (66.8 MB) + tokens (+ logits at prompt ends); the KV cache is positional, so a checkpoint
+is valid while the live tokens start with its tokens; restore = copy back + pos / rpos. Canonical prefix: a token fed
+by the decode graph ends it (chunk rows and token rows differ), so reuse never depends on request history. `serve`:
+`--ckpts 4` (4 end-of-prompt + 4 interval), `--ckpt-every 1024`; `source` cold | live | prompt_ckpt in the protocol,
+`status.checkpoints`, cancel polled between chunks. No chunk alignment (split independence above).
+
+`orn ckcheck` on 3,577 tokens (A = 2,401, D = 1,500 + 40 other tokens; `job1a.log`): B after A + 24 generated (restored
+2,401), A again (2,401), B again with its own checkpoint stale (2,401), D (interval checkpoint 1,024), turn 2 = A + its
+answer + new tail vs cold (2,401): **state (S, ring, KV rows), logits and 16 greedy tokens bit-identical in all 5
+cases**. VmHWM 22.5 GB with 8 checkpoints and the chunk scratch.
+
 ## Next (in the coordinator's order)
 
-1. FP8, when the files exist: `deqcheck` + `fp8_pubcheck.py hash` (native) / `deq_hash.py` + `stats` (Q8_0); FP64
-   reference on the native file (`ref_fp8.py run`, s1 and 400 tokens) and on the Q8_0 file (`ornith_ref.py`
-   directly); `job_s1.sh` / `job_400.sh` with `--model`; gen / HTTP en + ru; decode timing, `orn bytes`, nsys budget,
-   VmHWM; tune NW; bundles on 8097 (native) and 8099 (Q8_0). Expected bytes per token [I]: ~4.5 GB -> ~32–35 tok/s.
-2. Chunked prefill from the GigaChat4 module (`g4_prefill.cuh` and `g4_pf_*.cuh` at g4-decode head) + own GQA chunk
-   attention (model: orinfer-main prefill.cuh), for all three files; split independence byte for byte; vs llama.cpp
-   693 / 925 / 917.
-3. Prompt checkpoints; decode kernels: expert down (~120 GB/s), output projections (133), router (75); q8_1 accuracy
-   items (per-layer misses from layer 27-30, s1 logits KLD).
+1. 4-bit bundle with the chunk path and checkpoints on port 8093 + HTTP test (in progress).
+2. FP8-class files (both exist): Q8_0 file and native file, one model hold each: `orn runs` with `tools/orn/pf_fp8.txt`
+   (engine deq hashes vs `deq_hash.py`, token path vs FP64 on the file's values (refq8/, refnat/), determinism, chunk
+   path vs FP64, gen en / ru); `fp8_pubcheck.py` hash (native) / stats (Q8_0); decode + prefill timings, bytes per
+   token, VmHWM; bundles on 8097 (native) and 8099 (Q8_0).
+3. Real-fill prefill timing at depth; the three slow decode kernels: expert down (~120 GB/s), output projections
+   (133), router (75); q8_1 accuracy items of the token path.

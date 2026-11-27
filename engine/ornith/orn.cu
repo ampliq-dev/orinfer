@@ -10,6 +10,7 @@
 //        kernels on the chunk path's residual rows), and --gen continues with decode steps
 //   orn gen -p "text" [--think] [--system S] [--raw] [-n N] [--temp T --top-k K --top-p P --min-p M --seed S] [--ctx C]
 //   orn serve [--model M] [--ctx C]   or   orn MODEL.gguf serve [--ctx C]     JSON-lines protocol (orn_serve.cuh)
+//   orn ckcheck --tokens f.i32 [--a NA] [--d ND] [--gen G]   prompt checkpoints: restored runs vs fresh runs (orn_check.cuh)
 //   orn tok (--text T | --file F) [--chat [--think] [--system S]] [--out F]   token ids, no weights loaded
 //   orn deqcheck --out F [--model M]           hash of every tensor dequantized from the arena
 //   orn bytes [--model M]                      bytes read per decoded token, by class
@@ -21,6 +22,7 @@
 #include "gdn.cuh"
 #include "attn.cuh"
 #include "orn_prefill.cuh"
+#include "orn_front.h"
 #include "../gguf.h"
 
 namespace orn { using namespace dec; }   // after the mixer headers (see orn_kernels.cuh)
@@ -381,10 +383,13 @@ struct Args {
 
 static bool g_out_q8 = true;
 static int g_pf_chunk_flag = 2048;
+static int g_ckpts = 4, g_ckpt_every = 1024;   // serve: --ckpts N (end-of-prompt and interval pools), --ckpt-every N
 static void apply_flags(const Args& a) {
     g_out_q8 = !a.has("out-f32");                       // --out-f32: output projections from the f32 mixer output
     attn_version() = (int) a.num("att", attn_version());  // --att 1|2: attention kernel (attn.cuh; default 2)
     g_pf_chunk_flag = a.has("token-prompt") ? 0 : (int) a.num("pf-chunk", 2048);   // gen / serve prompt path
+    g_ckpts = (int) a.num("ckpts", 4);
+    g_ckpt_every = (int) a.num("ckpt-every", 1024);
 }
 
 // an i32 dump: <name>.i32 (FP64 reference) or <name>.c<call>.i32 of every call concatenated (llama.cpp orndump)
@@ -431,6 +436,7 @@ static int run_one(Engine& e, const Args& a) {
     const bool eager = a.has("eager") || a.has("dump");
     // the graph holds the Scr arguments (incl. the forced-ids pointer) of its capture: capture for this run
     if (e.graph) { CK(cudaGraphExecDestroy(e.graph)); e.graph = nullptr; }
+    e.reset();   // the capture's warm-up token runs at the current position (forced ids exist for [0, T + G) only)
     if (!eager) e.capture(0);
     if (a.has("dump")) e.D = &dmp;
     e.reset();
@@ -507,7 +513,20 @@ static int cmd_run(const Args& a) {
     return run_one(e, a);
 }
 
-// several runs in one process (one model load): --script F, one run's options per line (# comments)
+static int gen_with(Engine& e, const Args& a, FILE* txt);   // orn_serve.cuh
+// dequantization hash of every tensor the engine loaded (trunk + globals), sorted by name
+static void deq_hashes(const Model& m, const std::string& out) {
+    FILE* o = fopen(out.c_str(), "w");
+    std::vector<std::pair<std::string, uint64_t>> v;
+    for (auto& r : m.recs) v.push_back({r.name, deq_hash(r)});
+    std::sort(v.begin(), v.end());
+    for (auto& p : v) fprintf(o, "%s %016llx\n", p.first.c_str(), (unsigned long long) p.second);
+    fclose(o);
+    printf("deq hashes of %zu tensors -> %s\n", v.size(), out.c_str());
+}
+// several runs in one process (one model load): --script F, one run's options per line (# comments). A line with
+// -p / --prompt-file is a generation (gen options; chat template unless --raw), a line "--deqcheck F" writes the
+// dequantization hashes of the loaded tensors.
 static int cmd_runs(const Args& a) {
     apply_flags(a);
     Engine e;
@@ -521,50 +540,75 @@ static int cmd_runs(const Args& a) {
         const std::string line = text.substr(q, e2 - q); q = e2 + 1;
         if (line.empty() || line[0] == '#') continue;
         std::vector<std::string> w; size_t i = 0;
-        while (i < line.size()) { while (i < line.size() && line[i] == ' ') ++i; size_t j = i; while (j < line.size() && line[j] != ' ') ++j; if (j > i) w.push_back(line.substr(i, j - i)); i = j; }
+        while (i < line.size()) {   // words; "..." is one word
+            while (i < line.size() && line[i] == ' ') ++i;
+            if (i >= line.size()) break;
+            if (line[i] == '"') { size_t j = line.find('"', i + 1); if (j == std::string::npos) j = line.size(); w.push_back(line.substr(i + 1, j - i - 1)); i = j + 1; continue; }
+            size_t j = i; while (j < line.size() && line[j] != ' ') ++j;
+            w.push_back(line.substr(i, j - i)); i = j;
+        }
         std::vector<char*> av; av.push_back((char*) "orn"); av.push_back((char*) "run");
         for (auto& x : w) av.push_back(&x[0]);
         Args la((int) av.size(), av.data(), 2);
         printf("== run %s\n", line.c_str()); fflush(stdout);
+        if (la.has("deqcheck")) { deq_hashes(e.m, la.str("deqcheck")); continue; }
+        if (la.has("p") || la.has("prompt") || la.has("prompt-file")) {
+            static bool tok_ok = false;
+            if (!tok_ok && !(tok_ok = ornfe::init(a.str("model", DEF_MODEL).c_str()))) { fprintf(stderr, "tokenizer\n"); return 1; }
+            if (e.graph) { CK(cudaGraphExecDestroy(e.graph)); e.graph = nullptr; }
+            e.reset();
+            if (!e.graph_pf) e.capture_all(); else e.capture(0);
+            fflush(stdout);
+            bad += gen_with(e, la, stdout) != 0;
+            continue;
+        }
         bad += run_one(e, la) != 0;
         fflush(stdout);
     }
     return bad ? 1 : 0;
 }
 
-// chunked prefill timing: one chunk of --pp T tokens at position --depth D (position set without running the
-// earlier tokens unless --fill: then D tokens of the same text are prefilled first in chunks of --fill), median of
-// --reps runs; tokens from --tokens F.i32 (cycled) or ids 1000 + 37 i mod 200000
-static int bench_pp(Engine& e, const Args& a, int depth) {
-    const int T = (int) a.num("pp", 512), reps = (int) a.num("reps", 3), fill = (int) a.num("fill", 0);
+// chunked prefill timing: --pp "T[@D][,T@D...]": one chunk of T tokens at position D (default --depth), the position
+// set without running the earlier tokens (fast depth: attention reads all D + T keys, values are zeros), or with
+// --fill C the D tokens prefilled first in chunks of C (real fill); median of --reps runs. Tokens from --tokens F.i32
+// (cycled) or ids 1000 + 37 i mod 200000.
+static int bench_pp(Engine& e, const Args& a, int depth0) {
+    const int reps = (int) a.num("reps", 3), fill = (int) a.num("fill", 0);
+    std::vector<std::pair<int, int>> cases;
+    { std::string v = a.str("pp"); size_t q = 0;
+      while (q < v.size()) { size_t e2 = v.find(',', q); if (e2 == std::string::npos) e2 = v.size(); std::string it = v.substr(q, e2 - q); q = e2 + 1;
+          const size_t at = it.find('@'); cases.push_back({atoi(it.c_str()), at == std::string::npos ? depth0 : atoi(it.c_str() + at + 1)}); } }
     std::vector<int> toks;
     if (a.has("tokens")) { auto v = read_file(a.str("tokens")); toks.resize(v.size() / 4); memcpy(toks.data(), v.data(), v.size()); }
-    const int N = depth + T;
+    int N = 0; for (auto& c : cases) N = std::max(N, c.first + c.second);
+    if (N > e.max_ctx) { fprintf(stderr, "bench pp: %d positions > max_ctx %d\n", N, e.max_ctx); return 1; }
     std::vector<int> ids(N);
     for (int i = 0; i < N; ++i) ids[i] = toks.empty() ? 1000 + (37 * i) % 200000 : toks[i % toks.size()];
     int* dt = dalloc<int>(N);
     CK(cudaMemcpy(dt, ids.data(), (size_t) N * 4, cudaMemcpyHostToDevice));
     auto setpos = [&](int p) { CK(cudaMemcpy(e.s.pos, &p, 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(e.s.rpos, &p, 4, cudaMemcpyHostToDevice)); };
-    e.reset();
-    setpos(depth);
-    e.prefill(dt + depth, T, true);   // warm-up (scratch, attributes)
-    CK(cudaStreamSynchronize(e.st));
     cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
-    std::vector<float> ms;
-    for (int r = 0; r < reps; ++r) {
-        e.reset();
-        if (fill) { for (int p = 0; p < depth; p += fill) e.prefill(dt + p, std::min(fill, depth - p), false); }
-        else setpos(depth);
-        CK(cudaStreamSynchronize(e.st));
-        CK(cudaEventRecord(e0, e.st));
-        e.prefill(dt + depth, T, true);
-        CK(cudaEventRecord(e1, e.st));
-        CK(cudaEventSynchronize(e1));
-        float t; CK(cudaEventElapsedTime(&t, e0, e1)); ms.push_back(t);
+    bool warm = false;
+    for (auto& cs : cases) {
+        const int T = cs.first, depth = cs.second;
+        if (!warm) { e.reset(); setpos(depth); e.prefill(dt + depth, T, true); CK(cudaStreamSynchronize(e.st)); warm = true; }   // scratch, attributes
+        std::vector<float> ms;
+        for (int r = 0; r < reps; ++r) {
+            e.reset();
+            if (fill && depth) { for (int p = 0; p < depth; p += fill) e.prefill(dt + p, std::min(fill, depth - p), false); }
+            else setpos(depth);
+            CK(cudaStreamSynchronize(e.st));
+            CK(cudaEventRecord(e0, e.st));
+            e.prefill(dt + depth, T, true);
+            CK(cudaEventRecord(e1, e.st));
+            CK(cudaEventSynchronize(e1));
+            float t; CK(cudaEventElapsedTime(&t, e0, e1)); ms.push_back(t);
+        }
+        std::sort(ms.begin(), ms.end());
+        printf("pp%d @ depth %d%s: median %.1f ms = %.1f tok/s (min %.1f ms, %d runs)\n", T, depth, depth ? (fill ? " (real fill)" : " (fast depth)") : "",
+               ms[reps / 2], 1000.0 * T / ms[reps / 2], ms[0], reps);
+        fflush(stdout);
     }
-    std::sort(ms.begin(), ms.end());
-    printf("pp%d @ depth %d%s: median %.1f ms = %.1f tok/s (min %.1f ms, %d runs)\n", T, depth, fill ? " (real fill)" : " (fast depth)", ms[reps / 2],
-           1000.0 * T / ms[reps / 2], ms[0], reps);
     print_mem("bench pp");
     return 0;
 }
@@ -576,7 +620,7 @@ static int cmd_bench(const Args& a) {
     const int depth = (int) a.num("depth", 0);
     // --both-att times a second N tokens on the same state: the cache must hold depth + 2N positions (it held only
     // depth + N + 16, and the second measurement wrote K/V rows past the end of the cache: the illegal-address crash)
-    const int need = depth + (a.has("pp") ? (int) a.num("pp", 512) : N * (a.has("both-att") ? 2 : 1)) + 16;
+    const int need = depth + (a.has("pp") ? 2048 : N * (a.has("both-att") ? 2 : 1)) + 16;   // --pp: give --max-ctx for deep cases
     const int ctx = (int) a.num("max-ctx", std::max(4096, need));
     if (ctx < need) { fprintf(stderr, "bench: --max-ctx %d < %d positions needed\n", ctx, need); return 1; }
     Engine e;
@@ -673,6 +717,7 @@ static int cmd_bytes(const Args& a) {
 }  // namespace orn
 
 #include "orn_serve.cuh"
+#include "orn_check.cuh"
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -690,6 +735,7 @@ int main(int argc, char** argv) {
     if (c == "serve") return orn::cmd_serve(a.str("model", orn::DEF_MODEL), a);
     if (c == "run") return orn::cmd_run(a);
     if (c == "runs") return orn::cmd_runs(a);
+    if (c == "ckcheck") return orn::cmd_ckcheck(a);
     if (c == "bench") return orn::cmd_bench(a);
     if (c == "deqcheck") return orn::cmd_deqcheck(a);
     if (c == "bytes") return orn::cmd_bytes(a);

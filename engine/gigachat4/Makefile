@@ -51,5 +51,10 @@ $(B)/g4test.o: $(D)/g4test.cu $(HDR) | $(B)
 $(B)/g4test: $(B)/g4test.o $(B)/g4_model.o
 	$(NVCC) $(NVFLAGS) $^ -o $@
 
+# FP8 / BF16 kernel unit tests and benchmarks (single tensors of the safetensors; no model slot)
+fp8test: $(B)/fp8test
+$(B)/fp8test: $(D)/fp8test.cu $(D)/fp8.cuh | $(B)
+	$(NVCC) $(NVFLAGS) $< -o $@
+
 $(B):
 	mkdir -p $(B)

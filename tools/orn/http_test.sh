@@ -39,6 +39,11 @@ echo "== sampled (model card defaults)"; req '{"model":"ornith","messages":[{"ro
 echo "== image (must be refused cleanly)"; req '{"model":"ornith","messages":[{"role":"user","content":[{"type":"text","text":"What is in this image?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="}}]}],"max_tokens":20}'
 echo "== after the image request, still serving"; req '{"model":"ornith","messages":[{"role":"user","content":"Say OK."}],"max_tokens":10,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}'
 echo "== tool result turn"; req '{"model":"ornith","messages":[{"role":"user","content":"What is the weather in Paris right now?"},{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},{"role":"tool","tool_call_id":"call_1","content":"{\"temp_c\":14,\"sky\":\"cloudy\"}"}],"tools":[{"type":"function","function":{"name":"get_weather","description":"Current weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"max_tokens":200,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}'
+echo "== en, reasoning off, again (regenerate: prompt checkpoint)"; req '{"model":"ornith","messages":[{"role":"user","content":"Explain in two sentences why the sky is blue."}],"max_tokens":200,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}'
+echo "== 8,969-token needle prompt (chunk path)"
+/data/venv/bin/python -I -c "import json,sys; print(json.dumps({'model':'ornith','messages':[{'role':'user','content':open(sys.argv[1]).read()}],'max_tokens':200,'temperature':0,'chat_template_kwargs':{'enable_thinking':False}}))" /data/orinfer-orn-out/pf/p9k.txt > /tmp/orn_needle_req.json
+curl -s -m 600 http://127.0.0.1:$PORT/v1/chat/completions -H 'Content-Type: application/json' -d @/tmp/orn_needle_req.json; echo
+rm -f /tmp/orn_needle_req.json
 echo "== status"; curl -s -m 10 http://127.0.0.1:$PORT/status.json | head -c 1500; echo
 A2=$(avail)
 echo "MemAvailable drop at the end: $((A0 - A2)) MiB"

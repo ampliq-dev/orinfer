@@ -12,7 +12,7 @@ Branch `main` (worktree `/data/orinfer-main`) merges the development branches: `
 `vision` (images), `serve` (server) and `spec` (speculative decoding). `STATUS.md` holds the detailed state, with measured numbers and what
 is still open. Everything below was re-verified on `main` on both weights files (see "Verified on `main`" in `STATUS.md`). This file is the short version.
 
-Everything runs on the Jetson (`ssh orin@192.168.0.84`). The box is shared with other agents. Any run that
+Everything runs on the Jetson (`ssh orin@192.168.0.84`). The box is shared with other jobs. Any run that
 loads a model goes through `/data/locks/gpu-run` (see "Shared machine" below).
 
 ## Models (branch v0.2-rc)
@@ -143,7 +143,7 @@ fraction. `serve/README.md`, "Speculative decoding", has the details, the per-op
 `serve/orinfer.json` has `"weights": "ud"` (the default) or `"ad"`. Restart after changing it
 (`orinfer-off; orinfer-on`). For a one-off foreground run, `server.py --weights ad` does the same.
 
-**The `ud` default was picked by the agent that did the merge, not by the owner.** Reasons:
+**The `ud` default was picked during the merge, not by the owner.** Reasons:
 
 - decode is faster (37.7 vs 36.4 tok/s);
 - the expert weights are the publisher's own NVFP4 codes, not a re-quantization.

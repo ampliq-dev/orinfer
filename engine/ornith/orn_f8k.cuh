@@ -91,6 +91,39 @@ __global__ void __launch_bounds__(NW * 32) k_ffn_dn_f8(WQ d, WQ ds, const float*
     if (threadIdx.x == 0) parts[blockIdx.x] = p;
 }
 
+// Down with the slots in parallel (as GigaChat4 a5a4b77 k_ffn_dn_slots + k_ffn_dn_sum): k_ffn_dn_f8 runs the 9 slots
+// one after another inside each block (128 blocks of 4 warps). Here one block per (16-row tile, slot) writes the slot's
+// unweighted rows to outS[NSLOT][E]; k_ffn_dn_sum forms the same slot-order fmaf chain, the residual and the partials
+// (16 rows per block: the same 128 partials). The per-slot values come from the same block function with the same
+// template arguments, so m, x and the partials are bit-identical to k_ffn_dn_f8 (checked: bench --ab-ffn compares the
+// logits). ffn_serial() = true (ORN_FFN_SERIAL=1 or --ffn-serial) selects k_ffn_dn_f8.
+inline bool& ffn_serial() { static bool v = getenv("ORN_FFN_SERIAL") != nullptr; return v; }
+template <int NW>
+__global__ void __launch_bounds__(NW * 32) k_ffn_dn_f8_slots(WQ d, WQ ds, const float* __restrict__ actDf, const int* ids, float* __restrict__ outS) {
+    __shared__ __align__(16) float red[wf8::red_floats<NW, 1>()];
+    __shared__ float out[16];
+    const int sl = ((int) blockIdx.y + TOPK) % NSLOT;   // the shared slot first
+    const bool sh = sl == TOPK;
+    const long row0 = (long) blockIdx.x * 16;
+    wf8::mv_block_f8<FF, NW, 1, 1, F8_SPLIT, wf8::SC_ROWF>(f8w(sh ? ds : d), (sh ? 0 : (long) ids[sl] * E) + row0, actDf + sl * FF, FF, red, out);
+    if (threadIdx.x < 16) outS[(long) sl * E + row0 + threadIdx.x] = out[threadIdx.x];
+}
+__global__ void __launch_bounds__(32) k_ffn_dn_sum(const float* __restrict__ outS, const float* wts, float* __restrict__ m, float* __restrict__ x,
+                                                   float* parts) {
+    const long row0 = (long) blockIdx.x * 16;
+    float p = 0.f;
+    if (threadIdx.x < 16) {
+        float acc = 0.f;
+        for (int sl = 0; sl < NSLOT; ++sl) acc = __fmaf_rn(wts[sl], outS[(long) sl * E + row0 + threadIdx.x], acc);
+        const long r = row0 + threadIdx.x;
+        m[r] = acc;
+        const float xn = x[r] + acc;
+        x[r] = xn; p = xn * xn;
+    }
+    p = block_sum<1>(p);
+    if (threadIdx.x == 0) parts[blockIdx.x] = p;
+}
+
 // y[0 .. w.rows) = W xin, F8 (per-row F32 scales) or BF16, K = E
 inline void mv_e(const WQ& w, const float* xin, float* y, cudaStream_t st) {
     if (w.fmt == F_F8) wf8::k_mv_f8<E, NW_PROJ, 1, 1, F8_SPLIT, wf8::SC_ROWF><<<w.rows / 16, NW_PROJ * 32, 0, st>>>(f8w(w), xin, E, y, 0);

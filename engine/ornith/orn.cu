@@ -130,7 +130,7 @@ struct Engine {
         s.m = dalloc<float>(E);
         s.logit_r = dalloc<float>(NEXP + 1);
         s.ids = dalloc<int>(TOPK); s.wts = dalloc<float>(NSLOT); s.ticket = dalloc<int>(4);
-        s.actD = dalloc<int8_t>(NSLOT * ACT_D); s.actDf = dalloc<float>(NSLOT * FF);
+        s.actD = dalloc<int8_t>(NSLOT * ACT_D); s.actDf = dalloc<float>(NSLOT * FF); s.dnS = dalloc<float>(NSLOT * E);
         s.hout = dalloc<float>(E); s.logits = dalloc<float>(VOCAB);
         s.bmax = dalloc<float>(AM_BLOCKS); s.bidx = dalloc<int>(AM_BLOCKS);
         size_t state = 0;
@@ -252,7 +252,11 @@ struct Engine {
             if (L.gate.fmt == F_F8) {
                 k_ffn_gu_f8<NW_GU><<<dim3(FF / 16, NSLOT), NW_GU * 32, 0, st>>>(L.gate, L.up, L.sh_gate, L.sh_up, s.xnf, s.ids, s.actDf);
                 CK(cudaGetLastError());
-                k_ffn_dn_f8<NW_DN><<<E / 16, NW_DN * 32, 0, st>>>(L.down, L.sh_down, s.actDf, s.ids, s.wts, s.m, s.x, s.partA);
+                if (ffn_serial()) k_ffn_dn_f8<NW_DN><<<E / 16, NW_DN * 32, 0, st>>>(L.down, L.sh_down, s.actDf, s.ids, s.wts, s.m, s.x, s.partA);
+                else {
+                    k_ffn_dn_f8_slots<NW_DN><<<dim3(E / 16, NSLOT), NW_DN * 32, 0, st>>>(L.down, L.sh_down, s.actDf, s.ids, s.dnS);
+                    k_ffn_dn_sum<<<E / 16, 32, 0, st>>>(s.dnS, s.wts, s.m, s.x, s.partA);
+                }
                 CK(cudaGetLastError());
                 nparts = E / 16;
                 parts = s.partA;
@@ -388,6 +392,7 @@ static int g_ckpts = 4, g_ckpt_every = 1024;   // serve: --ckpts N (end-of-promp
 static void apply_flags(const Args& a) {
     g_out_q8 = !a.has("out-f32");                       // --out-f32: output projections from the f32 mixer output
     attn_version() = (int) a.num("att", attn_version());  // --att 1|2: attention kernel (attn.cuh; default 2)
+    if (a.has("ffn-serial")) ffn_serial() = true;         // FP8 path: k_ffn_dn_f8 (slots in sequence) instead of slots + sum
     g_pf_chunk_flag = a.has("token-prompt") ? 0 : (int) a.num("pf-chunk", 2048);   // gen / serve prompt path
     g_ckpts = (int) a.num("ckpts", 4);
     g_ckpt_every = (int) a.num("ckpt-every", 1024);
@@ -425,6 +430,7 @@ static void load_forced(Engine& e, const std::string& dir, int T) {
 }
 
 static int run_one(Engine& e, const Args& a) {
+    ffn_serial() = a.has("ffn-serial") || getenv("ORN_FFN_SERIAL");   // per run (the graph is recaptured below)
     auto tv = read_file(a.str("tokens"));
     std::vector<int> toks(tv.size() / 4);
     memcpy(toks.data(), tv.data(), toks.size() * 4);
@@ -515,6 +521,7 @@ static int cmd_run(const Args& a) {
 }
 
 static int gen_with(Engine& e, const Args& a, FILE* txt);   // orn_serve.cuh
+static int ckcheck_with(Engine& e, const Args& a);         // orn_check.cuh
 // dequantization hash of every tensor the engine loaded (trunk + globals), sorted by name
 static void deq_hashes(const Model& m, const std::string& out) {
     FILE* o = fopen(out.c_str(), "w");
@@ -553,6 +560,13 @@ static int cmd_runs(const Args& a) {
         Args la((int) av.size(), av.data(), 2);
         printf("== run %s\n", line.c_str()); fflush(stdout);
         if (la.has("deqcheck")) { deq_hashes(e.m, la.str("deqcheck")); continue; }
+        if (la.has("ckcheck")) {
+            if (e.graph) { CK(cudaGraphExecDestroy(e.graph)); e.graph = nullptr; }
+            e.reset();
+            if (!e.graph_pf) e.capture_all(); else e.capture(0);
+            bad += ckcheck_with(e, la) != 0;
+            continue;
+        }
         if (la.has("p") || la.has("prompt") || la.has("prompt-file")) {
             static bool tok_ok = false;
             if (!tok_ok && !(tok_ok = ornfe::init(a.str("model", DEF_MODEL).c_str()))) { fprintf(stderr, "tokenizer\n"); return 1; }
@@ -653,7 +667,7 @@ static int cmd_bench(const Args& a) {
     CK(cudaEventSynchronize(e1));
     float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
     const char* fd = a.has("fast-depth") ? ", fast depth" : "";
-    printf("tg%d @ depth %d (att v%d%s): %.3f ms/token, %.2f tok/s\n", N, depth, attn_version(), fd, ms / N, 1000.f * N / ms);
+    printf("tg%d @ depth %d (att v%d%s%s): %.3f ms/token, %.2f tok/s\n", N, depth, attn_version(), fd, ffn_serial() ? ", ffn serial" : "", ms / N, 1000.f * N / ms);
     if (a.has("both-att")) {   // the other attention kernel on the same state (graph recaptured; depth grows by N)
         attn_version() = attn_version() == 1 ? 2 : 1;
         CK(cudaGraphExecDestroy(e.graph));
@@ -664,6 +678,18 @@ static int cmd_bench(const Args& a) {
         CK(cudaEventSynchronize(e1));
         CK(cudaEventElapsedTime(&ms, e0, e1));
         printf("tg%d @ depth %d (att v%d%s): %.3f ms/token, %.2f tok/s\n", N, depth + N, attn_version(), fd, ms / N, 1000.f * N / ms);
+    }
+    if (a.has("ab-ffn")) {   // the other FFN-down variant (orn_f8k.cuh ffn_serial), graph recaptured
+        ffn_serial() = !ffn_serial();
+        CK(cudaGraphExecDestroy(e.graph));
+        e.capture(1);
+        CK(cudaEventRecord(e0, e.st));
+        for (int i = 0; i < N; ++i) CK(cudaGraphLaunch(e.graph, e.st));
+        CK(cudaEventRecord(e1, e.st));
+        CK(cudaEventSynchronize(e1));
+        CK(cudaEventElapsedTime(&ms, e0, e1));
+        printf("tg%d (ffn %s): %.3f ms/token, %.2f tok/s\n", N, ffn_serial() ? "serial" : "slots", ms / N, 1000.f * N / ms);
+        ffn_serial() = !ffn_serial();
     }
     print_mem("bench tg");
     if (a.has("pp")) return bench_pp(e, a, 0);

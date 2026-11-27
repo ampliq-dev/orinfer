@@ -17,6 +17,7 @@ echo; echo "== determinism"
 cmp $O/g1.logits $O/g2.logits && echo "graph run 1 == graph run 2 (bit-identical logits)"
 cmp $O/g1.logits $O/e.logits && echo "graph == eager (bit-identical logits)"
 cmp $O/e.logits $O/s1_free.logits && echo "eager == eager with dumps (bit-identical logits)"
+cmp $O/g1.logits $O/g_serial.logits && echo "FFN down slots + sum == slots in sequence (bit-identical logits)"
 echo; echo "== chunk path, one chunk, forced, vs FP64 (s1)"
 $P $C $O/s1_pf_fp $R1 --names l_out --logits $R1/logits.f32 $O/s1_pf_fp.logits --tokens $S1
 cmp $O/s1_pf_fp.logits $O/s1_pf_fp_5711.logits && echo "chunk path s1: one chunk == chunks 5,7,11 (all-row logits)"

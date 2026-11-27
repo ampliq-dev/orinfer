@@ -228,7 +228,45 @@ session: read that log before handing the bundle over.
 4-bit regression of the FP8-capable binary (`tools/orn/job_regress.sh`, `/data/orinfer-orn-out/regress.log`) [M]: s1
 logits bit-identical to the previous binary with `--att 1` and with `--att 2`.
 
-## 7. FP8 files (in progress)
+## 7. FP8 files
+
+### 7a. Native FP8 file: running and verified [M]
+
+`/data/models/ornith-1.5-35b-a3b-fp8-gguf/Ornith-1.5-35B-A3B-FP8-native.gguf` (38.58 GB). One model hold
+(`job_pf.sh tools/orn/pf_fp8.txt /data/orinfer-orn-out/nat --model ... --max-ctx 16384`, log `nat/job.log`; analysis
+`tools/orn/analyze_fp8.sh` -> `nat/analyze.txt`). FP64 reference on the file's values: `tools/orn/ref_fp8.py`
+(`/data/orinfer-orn-out/refnat/s1`, `t400`, rope f64).
+
+| Check | Result | Bar |
+|---|---|---|
+| dequantization hashes, engine arena vs gguf-py (`deq_hash.py`, E4M3 x row scale), trunk + globals | 1,013 tensors (incl. the scale tensors), **0 differ** | bit-identical: met |
+| engine values vs the publisher's safetensors (`fp8_pubcheck.py hash`) | running (`nat/pubhash.txt`) | |
+| s1, token path, forced to FP64: per-layer | l_out worst 3.5e-4, ffn_out 1.1e-3, mixer 8.8e-4 | <= 2.5e-2: met (70x margin) |
+| s1 logits, forced | **KLD 1.2e-7** (max 1.4e-6), top-1 23/23 | <= 1e-3: met (8,000x) |
+| s1 free vs FP64 | KLD 7.8e-4 (max 1.7e-2), top-1 23/23, router 99.35 % (6 mismatches, largest reference gap 2.5e-2) | 4-bit: 1.0e-2 |
+| 400 tokens, token path, forced: per-layer / logits | l_out worst 5.0e-4; **KLD 3.3e-8**, top-1 100 %, router 100 % | met (wide) |
+| determinism: graph x2, graph vs eager, dumps on / off; FFN down slots + sum vs slots in sequence | bit-identical logits | met |
+| chunk path (FP8 + BF16 tiles), s1 forced: l_out worst 1.36e-3, logits KLD 2.4e-6; 400 forced: l_out 1.38e-3, KLD 6.8e-7 | | met (the chunk path has f16 activations, the token path f32 here) |
+| chunk split independence: s1 23 vs 5,7,11 (all-row logits); 400 one chunk vs 37,35 (tail logits); `ornpf split` layers 2 and 3 (400 rows) | byte-identical | met |
+| greedy 32 after a 400-token prompt: chunk path vs token path | identical | met |
+| checkpoints (`ckcheck`, 3,577 tokens, 5 cases) | state, logits, 16 greedy tokens bit-identical | met |
+| gen en (sky), ru (rivers, system prompt), en reasoning on (train: 2 h 35 min), 8,969-token needle | correct, fluent; needle 7341-ALPHA | |
+| memory | VmHWM 37.1 GB (ctx 16384, decode), 38.8 GB with the 400-row host logits buffer and checkpoints | |
+
+Decode in this hold (shared GPU, not a timing): 26.3 tok/s; prompt 1,530 tok/s on 8,969 tokens. Bundle:
+`/data/orinfer-orn-out/bundles/b7d0701-nat` (port 8097, declare 41 GB).
+Chunk-path note: rows of routed experts whose BF16 scale is subnormal (dead rows, scale down to 1.8e-40) become 0 in the
+f16 weight tiles (their values are below the f16 range anyway); the decode path multiplies the F32 scale in f32 and keeps
+them.
+
+### 7b. llama.cpp's Q8_0 file
+
+Brought up only at unit level (owner's priority: native first): `ornpf layer` on layers 0 / 3 vs the FP64 unit dumps of
+this file (`refq8/s1`): mixer fed the reference projection 8.6e-8 (GDN) / 2.4e-4 (attention), l_out 1.9e-4 / 1.5e-4;
+`ornpf split` layers 2 / 3: byte-identical. gguf-py hashes `q8/deq_gguf.txt` (733 tensors); FP64 s1 reference
+`refq8/s1`; its 400-token reference was stopped at layer 22 and the full-model hold was cancelled.
+
+### 7c. Preparation (earlier)
 
 Formats: `/data/orinfer-fp8/FORMATS.md`. Two files will be loaded by the same binary:
 - native (bit-exact): F8_E4M3 code bytes + `<base>.weight_scale_blk` F32 [1, rows] (KV `orinfer.fp8.block_rows` 1,

@@ -20,6 +20,29 @@ Tags: **[M]** measured on this box, **[I]** inferred.
 | `Makefile` | `make -f engine/gigachat4/Makefile [GDN=real] [MLA=real]` from the repo root -> `build/g4/` |
 | `../../tools/g4/` | `deq_hash.py` (gguf-py side of the dequantization check), `cmp_dump.py` (dump comparison) |
 
+## Where the work stands (2026-11-27 04:40)
+
+- Done:
+  - Chunked prefill at any depth, with chunk starts aligned to multiples of 4.
+  - Prompt checkpoints.
+  - Native tokenizer.
+  - Bundle cab354b (`/data/orinfer-g4a-out/bundles/cab354b/`), handed to the comparison run.
+- Half-done, step 3 (output projection):
+  - Kernels and timings are in; the table is below.
+  - The FP64 accuracy run of `--out-x16` has not run yet. Job: `GPU_RUN_GB=26 gpu-run model bash /data/orinfer-g4a-out/job_out3.sh`,
+    then `GPU_RUN_GB=4 gpu-run mem bash /data/orinfer-g4a-out/ana_out3.sh`.
+  - If it matches true f32 within noise, make x16 with 64 rows per block the default (Engine::out_q8 / out_x16 / out_rows in g4.cu) and
+    record the three-way table. The default changes greedy text.
+- Next, in order:
+  1. Cancel or disconnect during a long prefill. By code reading [I], `Session::prefill` polls cancel between
+     chunks, leaves a canonical prefix, saves no end-of-prompt checkpoint, and keeps interval checkpoints, which are
+     valid states of the prefix. Not yet tested through HTTP.
+  2. Depth tests S5/S6 with the indexer-selection bar, and a 30k-token prompt followed by a few hundred tokens:
+     decode tok/s at depth, memory.
+  3. Sampling on the GPU (server decode ~60 tok/s vs 62.8 in the benchmark).
+  4. Set `G4_PF_ALIGN` to 1 once the prefill author fixes split dependence at starts that are not multiples of 4, and re-run
+     `tools/g4/job_ck.sh`.
+
 ## Prompt path and prompt checkpoints [M]
 
 `Session::prefill` (g4_serve.cuh) processes a prompt from the best start (live state or checkpoint), then:

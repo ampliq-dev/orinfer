@@ -68,8 +68,21 @@ for other workers: `/data/orinfer-core-ref/merged-75bacf0/README.txt`.
 - `stest` 1,000 seeds per side: UD DFlash2 story T=1 qflat and AD lookup repetition T=1 — both outputs identical,
   digit for digit, to develop's (`corr_stest_*` in `/data/orinfer-develop-ref/`); deep's DSpark T=0.8 case skipped
   (DSpark's sampling path is unchanged by the merge).
-- Server: mock suite `test_server.py` 36 / 36.
-(continued below as runs finish)
+- Server (own instances, ports 1847x): mock suite `test_server.py` 36 / 36; `spec_server_check.py` UD 23 / 23, AD 23 / 23;
+  `spec_engine_check.py --file ud --long` 24 / 24; `spec_task_check.py --weights ud` 6 / 6 (rounds and lookup rounds
+  equal to develop's own run).
+- Speed, UD, exclusive holds, MAXN + jetson_clocks:
+  - plain (`tools/bench_all.sh ud dec|pp`): tg128 37.77 tok/s, 34.36 at depth 8,192; pp39 / 256 / 1024 / 2048 = 266.3 /
+    685.7 / 998.5 / 1058.8, pp256 @ 8192 657.3 — the bars (37.7; 686 / 999 / 1060).
+  - speculative, default configuration (DFlash2 + lookup), greedy, seval: code / essay / facts (256 tokens) 57.34 /
+    50.03 / 49.02 tok/s (develop 57.64 / 50.11 / 49.11, same round counts: within noise); edit / quote / json /
+    summary (512) 61.77 / 59.36 / 58.76 / 49.96 (develop 61.79 / 59.78 / 58.78 / 50.02); greedy identity 7 / 7.
+  - deep, server (`tools/deep_e2e.sh ud 32768`, 320 tokens, effort 0.2): needle greedy auto 40.64 vs off 29.43 (1.381 x;
+    deep's branch 39.29, 1.333 x), T=1 39.16 vs 29.22 (1.340 x, worst seed pair 1.286; deep 35.03, 1.197 x); prose
+    greedy 37.45 vs 29.41 (1.273 x; deep 31.24, 1.059 x), T=1 35.26 vs 29.20 (1.208 x, worst 1.166; deep 31.34, 1.071 x).
+- Skipped (recorded on the branches, kernels unchanged by the merge): S5; AD speed tables; T=1 shallow speeds; deep's
+  DSpark T=0.8 `stest`; deep points at 8k and 65k (deep's table); `e2e_real.py`, `engine_reuse_check.py`, the vision
+  checks (serve and vision code unchanged by both branches except develop's lookup fields).
 
 ### Restructure: shared core + Inkling module (design §7.5, leg G0)
 

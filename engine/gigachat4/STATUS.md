@@ -130,12 +130,37 @@ Done (code):
 - `tools/g4/reg4.sh`: 4-bit regression (forced FP64 logits S1 140, free decode logits S1 140, greedy en / ru);
   baseline from 1f0aa90's code in `/data/orinfer-g4a-out/reg4/base/sums.txt`.
 
+Native file in the decode path, binary of 12e2d08 (`fp8/v1.sh`, log `/data/orinfer-g4a-out/fp8/v1.log`) [M]:
+
+| Check | Result | Bar (DESIGN §8) | 4-bit file (same check) |
+|---|---|---|---|
+| `gen` en / ru, 48 tokens | coherent answers in both languages; VmHWM 38.78 GB (max_ctx 8192); arena 35.86 GiB | – | – |
+| Per layer, routing + selection forced from FP64 (S1 140), rel. RMS | layers 0-2: 7.8e-8 - 1.3e-6; from layer 3 (first MLA) 1e-4: worst attn_out 3.7e-4 (L15), l_out <= 1.7e-4 | <= 2.5e-2: **met** (x70 margin) | worst 2.24e-2, l_out <= 1.72e-2 |
+| Logits S1 140 forced vs FP64 | KLD 2.83e-8 (max 3.2e-7), top-1 100 %, rel RMS 1.1e-4 | KLD <= 1e-3, top-1 =: **met** | 2.5e-4, 99.29 % |
+| Router, forced run | top-8 equal 4340/4340 | – | – |
+| Logits S1 140 free vs FP64 | KLD 1.04e-4 (max 8.3e-3), top-1 139/140 = 99.29 % | KLD <= 3e-3, top-1 >= 98.5 %: **met** | 1.56e-3, 96.43 % (miss) |
+| Router, free | layers 1-5: 700/700 = 100 %; all layers 98.87 % | >= 90 % at layers 1-5: **met** | – |
+| Determinism | two graph runs, eager, eager with dumps: logits bit-identical | identical: **met** | met |
+
+- The 1e-4 level from layer 3 on comes with the MLA block (layers 0-2 are at 1e-7). Inferred cause: the f16 stages
+  of the MLA block (Q and the latent / indexer caches are f16; one f16 rounding is 2^-12 relative, rel. RMS ~1.4e-4).
+  Not changed: the caches are f16 in llama.cpp too, and the bars pass by a wide margin.
+- Free-running routing differences: 11 tokens. In each token the first differing layer is a reference near-tie
+  where the engine's state has not yet diverged (t51 L13 gap 3.6e-5, t120 L13 1.2e-5, t133 L6 6.9e-6; router logit
+  error there 2-4e-4, the same as in the forced run). Later tokens (t134-137) inherit the changed state through
+  attention and differ with larger gaps. The one top-1 difference (t135: reference gap 0.065, engine 0.008) is
+  downstream of those flips.
+- Tensor checks (`tools/g4/st_check.py`: every GGUF tensor rebuilt from the publisher's safetensors with the
+  converter's transforms written out independently; `g4 deqcheck` vs `tools/g4/deq_hash.py`): running.
+  `deqcheck` loads 1,264 tensors; arena 37.286 GiB for 37.339 GiB of file tensors.
+- Bytes read per decoded token (`g4 bytes`): 4,195.5 MB (GDN projections 1,017.8, experts gate+up 975.3, down 487.6,
+  head 656.7, MLA projections 404.0, shared expert 365.7, dense FFN 125.8, MLA indexer 108.5, router 30.5,
+  GatedNorm 23.6). At 170 GB/s that is a floor of 24.7 ms = 40.5 tok/s [I].
+
 Next, in order:
-1. Smoke `gen` on the native file (`/data/orinfer-g4a-out/fp8/smoke.sh`, GPU_RUN_GB=44), memory.
-2. Check of every loaded tensor: arena bytes vs file bytes (codes, scales, BF16), plus every GGUF tensor rebuilt
-   from the safetensors with the converter's transforms (qkvz split, kv_b split / transpose, expert stacking).
-3. FP64 on FP8 weights: S1 140 is running (`/data/orinfer-g4a-out/ref8/s1`), then s2 512. Engine vs it with
-   routing + selection forced (per layer, logits KLD) and free; determinism.
+1. 4-bit regression of the new binary (`reg4/fx1`, queued) -> merge into g4-decode.
+2. FP64 512-token reference (`ref8/s2_512`, queued) -> forced / free comparison on it; tensor checks.
+3. Bundle `<commit>-fp8`, port 8096, token-by-token prompt path.
 4. Chunk path: FP8 / BF16 tile formats in `g4_pf_gemm.cuh` (`f8x32_to_h` / `bf16x32_to_h`, shift per tensor, epilogue
    * 2^-shift) and the FP8 k_b / v_b in `g4_pf_mla.cuh`; pfcheck / ckcheck.
 5. llama.cpp's Q8_0 file: Q8_0 decode path (mv.cuh FQ8 with q8_1, or a tensor-core Q8_0 kernel), KLD vs native.

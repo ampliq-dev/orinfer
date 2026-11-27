@@ -404,7 +404,10 @@ struct VScr {
 // R rows (tokens v.tok[0..R-1] at the engine's position .. + R - 1): logits of every row (v.row[r].logits, pred), the
 // rows' output-normed states (hout, MTP input); GDN layers speculative (stash), KV rows written at their positions;
 // e.s.pos not advanced. vr_commit(n) then makes the state that of n plain steps.
+inline void vr_enqueue_f8(Engine& e, VScr& v, int R);   // orn_vr8.cuh (native FP8 file)
 inline void vr_enqueue(Engine& e, VScr& v, int R) {
+    if (e.m.L[0].gate.fmt == F_F8) { vr_enqueue_f8(e, v, R); return; }
+    if (e.m.L[0].gate.fmt != F_Q4_K || e.m.head.fmt != F_Q6_K) { fprintf(stderr, "verify: formats of this file not supported\n"); exit(1); }
     cudaStream_t st = e.st;
     vr::k_vr_setpos<<<1, 32, 0, st>>>(e.s.pos, e.s.rpos, v.pos, v.rpos, R);
     for (int r = 0; r < R; ++r) {

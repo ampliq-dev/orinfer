@@ -86,7 +86,7 @@ values x10, 4 tokens, rel. RMS vs FP64 of the same dequantized weights (max |err
   head values (below the f16 normal range at shift 15).
 
 Bandwidth, `tools/g4/fp8_bench.sh` (exclusive hold, jetson_clocks, rotating copies > L2, graph of 120 launches;
-log `/data/orinfer-g4a-out/fp8/bench_e067a74.log`) [M]:
+log `/data/orinfer-g4a-out/fp8/bench_65ddf14.log`) [M]:
 
 | Shape | best config | us | GB/s | CUDA-core FP8 |
 |---|---|---|---|---|

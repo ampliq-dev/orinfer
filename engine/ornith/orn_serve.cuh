@@ -64,6 +64,7 @@ struct Session {
         ckpt_every = every > 0 && nmids > 0 ? every : 0;
         for (auto* pool : {&ends, &mids})
             for (auto& c : *pool) CK(cudaMalloc(&c.gdn, ckpt_bytes()));
+        CK(cudaDeviceSynchronize());   // allocations above are on the legacy stream; the engine works on a non-blocking one
         if (nends + (int) mids.size())
             fprintf(stderr, "session: %d end-of-prompt + %d interval checkpoints (every %d positions), %.1f MB each\n", nends, (int) mids.size(),
                     ckpt_every, ckpt_bytes() / 1e6);

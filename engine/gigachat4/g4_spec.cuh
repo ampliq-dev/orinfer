@@ -924,7 +924,15 @@ struct Gate {
         prior = kAccPrior[sc.temp <= 0.f ? 0 : sc.temp <= 0.75f ? 1 : 2];
         backoff = 8; plain_left = 0; probe_next = false;
     }
-    double a(int i) const { const double p = i < 3 ? prior[i] : prior[2]; return (p * w + acc[i]) / (w + n[i]); }
+    // acceptance of draft i given drafts 0..i-1 accepted: prior pseudo-counts + this request's counts. The prior of a
+    // deeper draft follows the request's own first-draft rate (deeper drafts are only observed once they are drafted,
+    // so a request that runs k = 1 would otherwise never learn that k = 2 pays)
+    double a(int i) const {
+        const double p0 = prior[0];
+        if (i == 0) return (p0 * w + acc[0]) / (w + n[0]);
+        const double p = std::min(0.98, (i < 3 ? prior[i] : prior[2]) * a(0) / p0);
+        return (p * w + acc[i]) / (w + n[i]);
+    }
     // drafts for the next round at position pos (0 = plain step)
     int pick(int pos, int kmax) {
         if (plain_left > 0) { if (--plain_left == 0) probe_next = true; return 0; }
@@ -1373,6 +1381,7 @@ static int cmd_vbench(const Args& a) {
         }
         need = std::max(need, mx + a.num("n", 96) + a.num("tail", 8) + RMAX + 64);
     }
+    { std::stringstream ss(a.str("depths", "")); std::string x; while (std::getline(ss, x, ',')) if (!x.empty()) need = std::max(need, atol(x.c_str()) + RMAX + 64); }
     e.init(model.c_str(), (int) a.num("ctx", need));
     e.capture_all();
     apply_head_mode(e, a, 1);
@@ -1417,22 +1426,40 @@ static int cmd_vbench(const Args& a) {
         printf("verify R=%d: %.3f ms\n", R, v);
         return 0;
     }
-    // plain step at this depth: run the graph without advancing (pos restored each time)
-    int pos0 = 0; CK(cudaMemcpy(&pos0, e.s.pos, 4, cudaMemcpyDeviceToHost));
-    const float plain = time_it([&] { CK(cudaMemcpyAsync(e.s.pos, &pos0, 4, cudaMemcpyHostToDevice, e.st)); e.launch(true); });
-    CK(cudaMemcpy(e.s.pos, &pos0, 4, cudaMemcpyHostToDevice));
-    printf("vbench: depth %d, plain step %.3f ms (%s)\n", pos0, plain, e.fx ? "FP8" : "4-bit");
-    if (e.mtp) {
-        Mtp M(e);
-        M.capture();
-        M.set(nullptr, 1, pos0 > 0 ? pos0 - 1 : 0);
-        const float dh = time_it([&] { M.step(true); });
-        const float dn = time_it([&] { M.step(false); });
-        printf("  draft step (MTP with head%s): %.3f ms = %.3f x plain; catch-up step %.3f ms\n", M.head8.p[0] ? ", FP8 copy" : "", dh, dh / plain, dn);
-    }
-    for (int R = 1; R <= RMAX; ++R) {
-        const float v = time_it([&] { V.run(R); });
-        printf("  verify R=%d: %.3f ms = %.3f x plain\n", R, v, v / plain);
+    // --depths D1,D2,..: the timings at each depth (prompt cut to D tokens, prefilled anew; one load), else at the prompt
+    std::vector<long> depths;
+    { std::stringstream ss(a.str("depths", "")); std::string x; while (std::getline(ss, x, ',')) if (!x.empty()) depths.push_back(atol(x.c_str())); }
+    if (depths.empty()) depths.push_back(-1);
+    std::unique_ptr<Mtp> M;
+    if (e.mtp) { M.reset(new Mtp(e)); M->capture(); }
+    for (long dep : depths) {
+        if (dep >= 0) {
+            ses.reset();
+            ses.prefill(std::vector<int>(ids.begin(), ids.begin() + std::min<size_t>(ids.size(), (size_t) std::max(1L, dep))), false, false);
+            V.set_tokens(t.data(), VR_MAX);
+            CK(cudaMemcpy(e.s.tok, &t[0], 4, cudaMemcpyHostToDevice));
+        }
+        // plain step at this depth: run the graph without advancing (pos restored each time)
+        int pos0 = 0; CK(cudaMemcpy(&pos0, e.s.pos, 4, cudaMemcpyDeviceToHost));
+        const float plain = time_it([&] { CK(cudaMemcpyAsync(e.s.pos, &pos0, 4, cudaMemcpyHostToDevice, e.st)); e.launch(true); });
+        CK(cudaMemcpy(e.s.pos, &pos0, 4, cudaMemcpyHostToDevice));
+        printf("vbench: depth %d, plain step %.3f ms (%s)\n", pos0, plain, e.fx ? "FP8" : "4-bit");
+        float dh = 0;
+        if (M) {
+            M->set(nullptr, 1, pos0 > 0 ? pos0 - 1 : 0);
+            dh = time_it([&] { M->step(true); });
+            const float dn = time_it([&] { M->step(false); });
+            printf("  draft step (MTP with head%s): %.3f ms = %.3f x plain; catch-up step %.3f ms\n", M->head8.p[0] ? ", FP8 copy" : "", dh, dh / plain, dn);
+        }
+        std::string tab;
+        for (int R = 1; R <= RMAX; ++R) {
+            const float v = time_it([&] { V.run(R); });
+            CK(cudaMemcpy(e.s.pos, &pos0, 4, cudaMemcpyHostToDevice));
+            printf("  verify R=%d: %.3f ms = %.3f x plain\n", R, v, v / plain);
+            char b[32]; snprintf(b, sizeof b, "%s%.2f", R > 1 ? ", " : "", v); tab += b;
+        }
+        printf("COSTS depth %d: plain %.2f draft %.2f ver {%s}\n", pos0, plain, dh, tab.c_str());
+        fflush(stdout);
     }
     return 0;
 }
@@ -1514,6 +1541,8 @@ static int cmd_sgen(const Args& a) {
             tot_t[ki] += ts; tot_n[ki] += B.size() - 1;
             SpecStats& T = tot_s[ki];
             T.rounds += S.rounds; T.plain += S.plain; T.drafted += S.drafted; T.accepted += S.accepted; T.ms_draft += S.ms_draft; T.ms_verify += S.ms_verify; T.ms_plain += S.ms_plain;
+            uint64_t hb = 1469598103934665603ull; for (int t : B) hb = (hb ^ (uint64_t) t) * 1099511628211ull;
+            printf("  hash k=%d: %016llx\n", ks[ki], (unsigned long long) hb);
             bool same = A.empty() || A == B;
             size_t fd = 0; while (fd < std::min(A.size(), B.size()) && A[fd] == B[fd]) ++fd;
             printf("  k=%d: %zu tokens %.2f tok/s (x%.3f), accept %.3f, %.2f tokens/round, draft %.1f ms verify %.1f ms; %s\n", ks[ki], B.size(),

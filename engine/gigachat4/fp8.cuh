@@ -130,12 +130,13 @@ __device__ __forceinline__ unsigned mx_factor(unsigned e, int bias) {
 inline bool mx_ok(int emin, int emax, int bias) { return emin + bias >= 105 && emax + bias <= 134 && 448.0 * std::ldexp(1.0, emax - 127 + bias) < 65504.0; }
 
 // ------------------------------------------------------------------------------------------------ FP8 block
-// One block computes rows [row0, row0 + 16 RT) for NT tokens over the full K (split-K over NW warps).
-// X: f32 [NT][ldx] (16-byte aligned rows). On return (after a __syncthreads) out[r * NT + t] holds the result of
-// local row r, token t, for every thread. Shared memory: red [NW * RT * 16 * 8] floats, out [RT * 16 * NT].
-// Requirements: K % 128 == 0; row0 + 16 RT <= N; SC_BLK: br % 16 == 0 and row0 % 16 == 0.
+// One block computes RT tiles of 16 rows for NT tokens over the full K (split-K over NW warps). Tile rt is rows
+// [row0[rt], row0[rt] + 16) of matrix wt[rt] (one matrix: see the overload below; two: e.g. gate and up of an expert).
+// X: f32 [NT][ldx], 16-byte aligned rows, global or shared memory (generic loads). On return (after a __syncthreads)
+// out[r * NT + t] holds local row r (tile r / 16), token t, for every thread. Shared memory: red [NW * RT * 16 * 8]
+// floats, out [RT * 16 * NT]. Requirements: K % 128 == 0; rows exist; SC_BLK: br % 16 == 0 and row0 % 16 == 0.
 template <int K, int NW, int RT, int NT, int SPLIT, int SC>
-__device__ __forceinline__ void mv_block_f8(const F8W& w, long row0, const float* __restrict__ X, long ldx, float* red, float* out) {
+__device__ __forceinline__ void mv_block_f8(const F8W* wt, const long* row0, const float* X, long ldx, float* red, float* out) {
     static_assert(K % 128 == 0, "FP8 matvec: K multiple of 128");
     static_assert(SPLIT == 1 || SPLIT == 2, "FP8 matvec: SPLIT 1 or 2");
     static_assert(NT >= 1 && NT * SPLIT <= 8, "FP8 matvec: NT * SPLIT <= 8");
@@ -164,10 +165,10 @@ __device__ __forceinline__ void mv_block_f8(const F8W& w, long row0, const float
                     for (int h = 0; h < 2; ++h)
 #pragma unroll
                         for (int rr = 0; rr < 2; ++rr) {
-                            const long r = row0 + rt * 16 + g + 8 * rr;
+                            const long r = row0[rt] + g + 8 * rr;
                             const int c = ku * 128 + h * 64 + 16 * t4;
-                            wr[i][rt][h][rr] = ld_stream(w.q + r * K + c);
-                            if constexpr (SC == SC_MX) ex[i][rt][h][rr] = __ldg(reinterpret_cast<const uint8_t*>(w.s) + r * w.lds + c / 32);
+                            wr[i][rt][h][rr] = ld_stream(wt[rt].q + r * K + c);
+                            if constexpr (SC == SC_MX) ex[i][rt][h][rr] = __ldg(reinterpret_cast<const uint8_t*>(wt[rt].s) + r * wt[rt].lds + c / 32);
                         }
             }
         }
@@ -184,7 +185,7 @@ __device__ __forceinline__ void mv_block_f8(const F8W& w, long row0, const float
                 float v[16];
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
-                    const float4 f = __ldg(xp + q);
+                    const float4 f = xp[q];
                     v[4 * q] = f.x; v[4 * q + 1] = f.y; v[4 * q + 2] = f.z; v[4 * q + 3] = f.w;
                 }
                 unsigned b0[4], b1[4];
@@ -204,8 +205,8 @@ __device__ __forceinline__ void mv_block_f8(const F8W& w, long row0, const float
                         e4m3x4_h2(wa[j], la, ha);
                         e4m3x4_h2(wb[j], lb, hb);
                         if constexpr (SC == SC_MX) {
-                            const half2 fa = bits_h2(mx_factor(ex[i][rt][h][0], w.mx_bias));
-                            const half2 fb = bits_h2(mx_factor(ex[i][rt][h][1], w.mx_bias));
+                            const half2 fa = bits_h2(mx_factor(ex[i][rt][h][0], wt[rt].mx_bias));
+                            const half2 fb = bits_h2(mx_factor(ex[i][rt][h][1], wt[rt].mx_bias));
                             la = h2_bits(__hmul2(bits_h2(la), fa)); ha = h2_bits(__hmul2(bits_h2(ha), fa));
                             lb = h2_bits(__hmul2(bits_h2(lb), fb)); hb = h2_bits(__hmul2(bits_h2(hb), fb));
                         }
@@ -217,7 +218,7 @@ __device__ __forceinline__ void mv_block_f8(const F8W& w, long row0, const float
             if constexpr (SC == SC_BLK) {
 #pragma unroll
                 for (int rt = 0; rt < RT; ++rt) {
-                    const float s = __fmul_rn(blk_scale<SC>(w, row0 + rt * 16, ku), 256.f);
+                    const float s = __fmul_rn(blk_scale<SC>(wt[rt], row0[rt], ku), 256.f);
 #pragma unroll
                     for (int e = 0; e < 4; ++e) acc[rt][e] = __fmaf_rn(s, cb[rt][e], acc[rt][e]);
                 }
@@ -242,17 +243,25 @@ __device__ __forceinline__ void mv_block_f8(const F8W& w, long row0, const float
             s = __fadd_rn(s, SPLIT == 2 ? __fadd_rn(p[0], p[1]) : p[0]);
         }
         if constexpr (SC == SC_BLK || SC == SC_NONE) out[o] = SC == SC_NONE ? __fmul_rn(s, 256.f) : s;
-        else if constexpr (SC == SC_MX) out[o] = __fmul_rn(s, row_scale<SC>(w, 0));
-        else out[o] = __fmul_rn(s, __fmul_rn(row_scale<SC>(w, row0 + r), 256.f));
+        else if constexpr (SC == SC_MX) out[o] = __fmul_rn(s, row_scale<SC>(wt[r / 16], 0));
+        else out[o] = __fmul_rn(s, __fmul_rn(row_scale<SC>(wt[r / 16], row0[r / 16] + r % 16), 256.f));
     }
     __syncthreads();
+}
+// one matrix, RT consecutive tiles from row0
+template <int K, int NW, int RT, int NT, int SPLIT, int SC>
+__device__ __forceinline__ void mv_block_f8(const F8W& w, long row0, const float* X, long ldx, float* red, float* out) {
+    F8W wt[RT]; long r0[RT];
+#pragma unroll
+    for (int rt = 0; rt < RT; ++rt) { wt[rt] = w; r0[rt] = row0 + 16 * rt; }
+    mv_block_f8<K, NW, RT, NT, SPLIT, SC>(wt, r0, X, ldx, red, out);
 }
 
 // ------------------------------------------------------------------------------------------------ BF16 block
 // As mv_block_f8 for BF16 weights (64-column units, 128 B per row per unit). SPLIT 3: x = hi + mid + lo in bf16
 // (24 bits), NT <= 2; SPLIT 2: 16 bits, NT <= 4. Requirements: K % 64 == 0, row0 + 16 RT <= N.
 template <int K, int NW, int RT, int NT, int SPLIT>
-__device__ __forceinline__ void mv_block_bf16(const BFW& w, long row0, const float* __restrict__ X, long ldx, float* red, float* out) {
+__device__ __forceinline__ void mv_block_bf16(const BFW* wt, const long* row0, const float* X, long ldx, float* red, float* out) {
     static_assert(K % 64 == 0, "BF16 matvec: K multiple of 64");
     static_assert(SPLIT >= 1 && SPLIT <= 3 && NT >= 1 && NT * SPLIT <= 8, "BF16 matvec: NT * SPLIT <= 8");
     constexpr int KU = K / 64;
@@ -278,7 +287,7 @@ __device__ __forceinline__ void mv_block_bf16(const BFW& w, long row0, const flo
                     for (int h = 0; h < 2; ++h)
 #pragma unroll
                         for (int rr = 0; rr < 2; ++rr)
-                            wr[i][rt][h][rr] = ld_stream(w.w + (row0 + rt * 16 + g + 8 * rr) * K + ku * 64 + h * 32 + 8 * t4);
+                            wr[i][rt][h][rr] = ld_stream(wt[rt].w + (row0[rt] + g + 8 * rr) * K + ku * 64 + h * 32 + 8 * t4);
             }
         }
 #pragma unroll
@@ -288,7 +297,7 @@ __device__ __forceinline__ void mv_block_bf16(const BFW& w, long row0, const flo
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const float4* xp = reinterpret_cast<const float4*>(xt + ku * 64 + h * 32);
-                const float4 f0 = __ldg(xp), f1 = __ldg(xp + 1);
+                const float4 f0 = xp[0], f1 = xp[1];
                 const unsigned b00 = split_b2(f0.x, f0.y, part), b01 = split_b2(f0.z, f0.w, part);
                 const unsigned b10 = split_b2(f1.x, f1.y, part), b11 = split_b2(f1.z, f1.w, part);
 #pragma unroll
@@ -322,6 +331,13 @@ __device__ __forceinline__ void mv_block_bf16(const BFW& w, long row0, const flo
         out[o] = s;
     }
     __syncthreads();
+}
+template <int K, int NW, int RT, int NT, int SPLIT>
+__device__ __forceinline__ void mv_block_bf16(const BFW& w, long row0, const float* X, long ldx, float* red, float* out) {
+    BFW wt[RT]; long r0[RT];
+#pragma unroll
+    for (int rt = 0; rt < RT; ++rt) { wt[rt] = w; r0[rt] = row0 + 16 * rt; }
+    mv_block_bf16<K, NW, RT, NT, SPLIT>(wt, r0, X, ldx, red, out);
 }
 
 template <int NW, int RT> __host__ __device__ constexpr int red_floats() { return NW * RT * 16 * 8; }

@@ -7,6 +7,7 @@
 --tokens S1 --logits O/g1.logits
 --tokens S1 --logits O/g2.logits
 --tokens S1 --eager --logits O/e.logits
+--tokens S1 --ffn-serial --logits O/g_serial.logits
 --tokens S1 --force R1 --prefill 23 --dump O/s1_pf_fp --logits O/s1_pf_fp.logits
 --tokens S1 --force R1 --prefill 5,7,11 --logits O/s1_pf_fp_5711.logits
 --tokens T4 --force R4 --dump O/t400_fp --logits O/t400_fp.logits
@@ -17,3 +18,6 @@
 -p "Explain in two sentences why the sky is blue." -n 120
 -p "Назови три крупнейших реки России и кратко опиши каждую." --system "Ты полезный ассистент." -n 300
 -p "A train leaves at 14:35 and arrives at 17:10. How long is the trip? Answer briefly." --think -n 700
+# prompt checkpoints (restored vs fresh) and the 8,969-token needle prompt (run with --max-ctx 16384)
+--ckcheck --tokens P3 --a 2401 --d 1500 --gen 16
+-p "" --prompt-file /data/orinfer-orn-out/pf/p9k.txt -n 100

@@ -48,6 +48,6 @@ echo "== status"; curl -s -m 10 http://127.0.0.1:$PORT/status.json | head -c 150
 A2=$(avail)
 echo "MemAvailable drop at the end: $((A0 - A2)) MiB"
 kill $SP; sleep 3; kill -9 $SP 2>/dev/null; [ -n "$EP" ] && kill $EP 2>/dev/null
-sleep 1; [ -n "$EP" ] && kill -0 $EP 2>/dev/null && echo "WARNING: engine still running"
+for i in $(seq 1 60); do [ -n "$EP" ] && kill -0 $EP 2>/dev/null || break; sleep 1; done; [ -n "$EP" ] && kill -0 $EP 2>/dev/null && echo "WARNING: engine still running after 60 s"
 EL=$(/data/venv/bin/python -I -c "import json,sys; print(json.load(open(sys.argv[1]))['engine_log'])" $CFG)
 tail -20 $EL

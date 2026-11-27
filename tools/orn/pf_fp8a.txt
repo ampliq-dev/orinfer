@@ -1,0 +1,18 @@
+# pf_fp8.txt without the 400-token runs forced to FP64 (their reference was not ready)
+# FP8-class file bring-up in one model load (job_pf.sh SCRIPT OUTDIR --model M, with R1 / R4 = FP64 references on
+# that file's values, EXTRA=0): engine dequantization hashes, token path vs FP64 (forced, free), determinism, chunk
+# path vs FP64 and vs the token path, gen in English and Russian.
+--deqcheck O/deq_engine.txt
+--tokens S1 --force R1 --dump O/s1_fp --logits O/s1_fp.logits
+--tokens S1 --dump O/s1_free --logits O/s1_free.logits
+--tokens S1 --logits O/g1.logits
+--tokens S1 --logits O/g2.logits
+--tokens S1 --eager --logits O/e.logits
+--tokens S1 --force R1 --prefill 23 --dump O/s1_pf_fp --logits O/s1_pf_fp.logits
+--tokens S1 --force R1 --prefill 5,7,11 --logits O/s1_pf_fp_5711.logits
+--tokens T4 --gen 32 --logits O/t400_tok.logits --tail-logits O/t400_tok.tail
+--tokens T4 --prefill 400 --gen 32 --logits O/t400_free.logits --tail-logits O/t400_free.tail
+--tokens T4 --prefill 37,35 --gen 32 --tail-logits O/t400_free_3735.tail
+-p "Explain in two sentences why the sky is blue." -n 120
+-p "Назови три крупнейших реки России и кратко опиши каждую." --system "Ты полезный ассистент." -n 300
+-p "A train leaves at 14:35 and arrives at 17:10. How long is the trip? Answer briefly." --think -n 700

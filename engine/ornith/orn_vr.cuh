@@ -9,6 +9,7 @@
 // per row. `orn routes` records the trunk's routing on a token file; `orn xbench` times and memcmp-checks the expert
 // path against R decode calls on that routing.
 #pragma once
+#include <type_traits>
 
 namespace orn {
 namespace vr {
@@ -273,6 +274,297 @@ inline int vr_experts(int R, const Layer& L, const VrExpIO& io, cudaStream_t st)
         case 3: return vr_experts_q<3>(L, io, st);
         default: return vr_experts_q<4>(L, io, st);
     }
+}
+
+
+// ========================================================================================== the verify pass (4-bit file)
+namespace vr {
+// multi-row matvec kernels: decode's k_mv_seg / k_mv_res / k_head with R activations (tile loaded once)
+template <class F, int NR>
+__device__ __forceinline__ void seg_rows_r(const F& f, int lb, int rows, const int8_t* a0, long as, float* y0, long ys, int R) {
+    constexpr int RPW = mv::rpw_for(F::CPR);
+    const int wg = lb * SEG_NW + (threadIdx.x >> 5);
+    if (wg * RPW >= rows) return;
+    mv::Tile<F, RPW> t;
+    mv::tile_load<F, E, RPW>(f, (long) wg * RPW, t);
+    const int8_t* ar[NR];
+#pragma unroll
+    for (int r = 0; r < NR; ++r) ar[r] = a0 + (long) r * as;
+    float out[RPW][NR];
+    tile_dot_rows<F, E, RPW, NR>(f, t, ar, R, out);
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        if (r >= R) break;
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) if (lane == i && wg * RPW + i < rows) y0[r * ys + wg * RPW + i] = out[i][r];
+    }
+}
+template <int NR>
+__global__ void __launch_bounds__(SEG_NW * 32) k_vr_seg(SegP P, long as, long ys, int R) {
+    int s = 0;
+    while (s + 1 < P.nseg && (int) blockIdx.x >= P.blk0[s + 1]) ++s;
+    const WQ& w = P.w[s];
+    const int lb = blockIdx.x - P.blk0[s];
+    float* y = P.y + P.row0[s];
+    if (w.fmt == F_Q4_K) seg_rows_r<mv::FQ4K<E>, NR>(mv::FQ4K<E>::mk(w.p[0], w.p[1], 0, 0), lb, w.rows, P.a, as, y, ys, R);
+    else if (w.fmt == F_Q8_0) seg_rows_r<mv::FQ8<E>, NR>(mv::FQ8<E>::mk(w.p[0], w.p[1], 0, 0), lb, w.rows, P.a, as, y, ys, R);
+    else if (w.fmt == F_Q6_K) seg_rows_r<mv::FQ6K<E>, NR>(mv::FQ6K<E>::mk(w.p[0], w.p[1], w.p[2], w.p[3]), lb, w.rows, P.a, as, y, ys, R);
+}
+template <class F, int K, int NW, int NR>
+__global__ void __launch_bounds__(NW * 32) k_vr_mvres(F f, const int8_t* a0, long as, float* m0, float* x0, long xs, float* parts0, long ps, int R) {
+    constexpr int RPW = mv::rpw_for(F::CPR);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * NW + warp) * RPW;
+    mv::Tile<F, RPW> t;
+    mv::tile_load<F, K, RPW>(f, row0, t);
+    const int8_t* ar[NR];
+#pragma unroll
+    for (int r = 0; r < NR; ++r) ar[r] = a0 + (long) r * as;
+    float out[RPW][NR];
+    tile_dot_rows<F, K, RPW, NR>(f, t, ar, R, out);
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        if (r >= R) break;
+        float* m = m0 + r * xs; float* x = x0 + r * xs;
+        float p = 0.f;
+#pragma unroll
+        for (int i = 0; i < RPW; ++i)
+            if (lane == i) { m[row0 + i] = out[i][r]; const float xn = x[row0 + i] + out[i][r]; x[row0 + i] = xn; p = xn * xn; }
+        p = block_sum<NW>(p);
+        if (threadIdx.x == 0) parts0[r * ps + blockIdx.x] = p;
+        __syncthreads();
+    }
+}
+template <class F, int NR>
+__global__ void __launch_bounds__(HEAD_NW * 32) k_vr_head(F f, const int8_t* a0, long as, float* y0, int R) {
+    constexpr int RPW = mv::rpw_for(F::CPR);
+    const int row0 = (blockIdx.x * HEAD_NW + (threadIdx.x >> 5)) * RPW;
+    if (row0 >= VOCAB) return;
+    mv::Tile<F, RPW> t;
+    mv::tile_load<F, E, RPW>(f, row0, t);
+    const int8_t* ar[NR];
+#pragma unroll
+    for (int r = 0; r < NR; ++r) ar[r] = a0 + (long) r * as;
+    float out[RPW][NR];
+    tile_dot_rows<F, E, RPW, NR>(f, t, ar, R, out);
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        if (r >= R) break;
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) if (lane == i && row0 + i < VOCAB) y0[(long) r * VOCAB + row0 + i] = out[i][r];
+    }
+}
+// row positions: pos[r] = *spos + r, rpos[r] = *srpos + r
+__global__ void k_vr_setpos(const int* spos, const int* srpos, int* pos, int* rpos, int R) {
+    const int r = threadIdx.x;
+    if (r < R) { pos[r] = *spos + r; rpos[r] = *srpos + r; }
+}
+}  // namespace vr
+
+// per-row scratch: every field is [RMAX][n] contiguous, row r = base + r * n (strides below)
+struct VScr {
+    Scr row[vr::RMAX];
+    int *pos, *rpos, *tok, *pred;   // [RMAX]
+    vr::Union* U;
+    static constexpr long SX = E, SP = MAX_PARTS, SA = ACT_E, SPJ = PROJ_MAX, SV = ACT_V, SVF = GDN_VD;
+    void init() {
+        auto f = [](auto*& base, long n) { using T = std::remove_reference_t<decltype(*base)>; base = zalloc<T>((size_t) vr::RMAX * n); };
+        Scr b{};
+        int *ticket;
+        f(pos, 1); f(rpos, 1); f(tok, 1); f(pred, 1);
+        f(b.x, SX); f(b.partA, SP); f(b.partB, SP); f(b.actE, SA); f(b.xnf, SX); f(b.proj, SPJ); f(b.actV, SV); f(b.vf, SVF); f(b.m, SX);
+        f(b.logit_r, NEXP + 1); f(b.ids, TOPK); f(b.wts, NSLOT); f(ticket, 4); f(b.actD, NSLOT * ACT_D); f(b.actDf, NSLOT * FF);
+        f(b.dnS, (long) NSLOT * E); f(b.hout, SX); f(b.logits, VOCAB); f(b.bmax, AM_BLOCKS); f(b.bidx, AM_BLOCKS);
+        U = zalloc<vr::Union>(1);
+        for (int r = 0; r < vr::RMAX; ++r) {
+            Scr& s = row[r];
+            s.pos = pos + r; s.rpos = rpos + r; s.tok = tok + r; s.pred = pred + r;
+            s.x = b.x + r * SX; s.partA = b.partA + r * SP; s.partB = b.partB + r * SP; s.actE = b.actE + r * SA; s.xnf = b.xnf + r * SX;
+            s.proj = b.proj + r * SPJ; s.actV = b.actV + r * SV; s.vf = b.vf + r * SVF; s.m = b.m + r * SX;
+            s.logit_r = b.logit_r + r * (NEXP + 1); s.ids = b.ids + r * TOPK; s.wts = b.wts + r * NSLOT; s.ticket = ticket + r * 4;
+            s.actD = b.actD + r * NSLOT * ACT_D; s.actDf = b.actDf + r * NSLOT * FF; s.dnS = b.dnS + (long) r * NSLOT * E;
+            s.hout = b.hout + r * SX; s.logits = b.logits + (long) r * VOCAB; s.bmax = b.bmax + r * AM_BLOCKS; s.bidx = b.bidx + r * AM_BLOCKS;
+            s.forced = nullptr;
+        }
+    }
+};
+
+// R rows (tokens v.tok[0..R-1] at the engine's position .. + R - 1): logits of every row (v.row[r].logits, pred), the
+// rows' output-normed states (hout, MTP input); GDN layers speculative (stash), KV rows written at their positions;
+// e.s.pos not advanced. vr_commit(n) then makes the state that of n plain steps.
+inline void vr_enqueue(Engine& e, VScr& v, int R) {
+    cudaStream_t st = e.st;
+    vr::k_vr_setpos<<<1, 32, 0, st>>>(e.s.pos, e.s.rpos, v.pos, v.rpos, R);
+    for (int r = 0; r < R; ++r) {
+        if (e.m.tok_embd.fmt == F_BF16) k_embed_bf16<<<N_B, NT_N, 0, st>>>(v.row[r], (const uint16_t*) e.m.tok_embd.p[0]);
+        else k_embed<<<N_B, NT_N, 0, st>>>(v.row[r], e.m.tok_embd);
+    }
+    CK(cudaGetLastError());
+    const float* parts = v.row[0].partA; int nparts = N_B;   // row r's partials: parts + r * SP
+    const Scr& b = v.row[0];
+    for (int il = 0; il < NL; ++il) {
+        const Layer& L = e.m.L[il];
+        for (int r = 0; r < R; ++r) k_norm<<<N_B, NT_N, 0, st>>>(v.row[r].x, parts + r * VScr::SP, nparts, L.attn_norm, v.row[r].actE, v.row[r].xnf);
+        {
+            SegP Pp{}; Pp.nseg = L.nproj; Pp.a = b.actE; Pp.y = b.proj;
+            int nb = 0;
+            for (int k = 0; k < L.nproj; ++k) { Pp.blk0[k] = nb; Pp.row0[k] = L.proj[k].row0; Pp.w[k] = L.proj[k].w; nb += seg_blocks(L.proj[k].w); }
+            Pp.blk0[L.nproj] = nb;
+            switch (R) {
+                case 1: vr::k_vr_seg<1><<<nb, SEG_NW * 32, 0, st>>>(Pp, VScr::SA, VScr::SPJ, R); break;
+                case 2: vr::k_vr_seg<2><<<nb, SEG_NW * 32, 0, st>>>(Pp, VScr::SA, VScr::SPJ, R); break;
+                case 3: vr::k_vr_seg<3><<<nb, SEG_NW * 32, 0, st>>>(Pp, VScr::SA, VScr::SPJ, R); break;
+                default: vr::k_vr_seg<4><<<nb, SEG_NW * 32, 0, st>>>(Pp, VScr::SA, VScr::SPJ, R); break;
+            }
+        }
+        CK(cudaGetLastError());
+        if (!L.attn) {
+            gdn_enqueue_spec(L.gdn, e.gst[il], vr::RMAX, b.proj, (int) VScr::SPJ, R, v.pos, b.actV, b.vf, st);
+        } else {
+            for (int r = 0; r < R; ++r) {
+                AttIO io; io.pos = v.pos + r; io.rpos = v.rpos + r; io.proj = v.row[r].proj; io.out_q8 = v.row[r].actV; io.out_f32 = v.row[r].vf;
+                io.scratch = e.att_scr; io.layer = il;
+                attn_enqueue(L.att, e.ast[il], io, st);
+            }
+        }
+        CK(cudaGetLastError());
+        // output projection (q8_1 activations; the 4-bit default)
+        {
+            auto f = mv::FQ4K<GDN_VD>::mk(L.out.p[0], L.out.p[1], 0, 0);
+            switch (R) {
+                case 1: vr::k_vr_mvres<mv::FQ4K<GDN_VD>, GDN_VD, 8, 1><<<E / 8, 256, 0, st>>>(f, b.actV, VScr::SV, b.m, b.x, VScr::SX, b.partB, VScr::SP, R); break;
+                case 2: vr::k_vr_mvres<mv::FQ4K<GDN_VD>, GDN_VD, 8, 2><<<E / 8, 256, 0, st>>>(f, b.actV, VScr::SV, b.m, b.x, VScr::SX, b.partB, VScr::SP, R); break;
+                case 3: vr::k_vr_mvres<mv::FQ4K<GDN_VD>, GDN_VD, 8, 3><<<E / 8, 256, 0, st>>>(f, b.actV, VScr::SV, b.m, b.x, VScr::SX, b.partB, VScr::SP, R); break;
+                default: vr::k_vr_mvres<mv::FQ4K<GDN_VD>, GDN_VD, 8, 4><<<E / 8, 256, 0, st>>>(f, b.actV, VScr::SV, b.m, b.x, VScr::SX, b.partB, VScr::SP, R); break;
+            }
+        }
+        CK(cudaGetLastError());
+        for (int r = 0; r < R; ++r) {
+            k_norm<<<N_B, NT_N, 0, st>>>(v.row[r].x, v.row[r].partB, E / 8, L.ffn_norm, v.row[r].actE, v.row[r].xnf);
+            k_router<<<RT_BLOCKS, RT_NW * 32, 0, st>>>(v.row[r], L.router, L.sh_gate_inp, il);
+        }
+        CK(cudaGetLastError());
+        VrExpIO io{b.actE, VScr::SA, b.ids, TOPK, b.wts, NSLOT, b.actD, NSLOT * ACT_D, b.m, b.x, VScr::SX, b.partA, VScr::SP, v.U};
+        nparts = vr_experts(R, L, io, st);
+        parts = b.partA;
+    }
+    // output norm + head of every row, argmax per row (no feed, no advance)
+    for (int r = 0; r < R; ++r) k_norm<<<N_B, NT_N, 0, st>>>(v.row[r].x, parts + r * VScr::SP, nparts, e.m.out_norm, v.row[r].actE, v.row[r].hout);
+    auto f = mv::FQ6K<E>::mk(e.m.head.p[0], e.m.head.p[1], e.m.head.p[2], e.m.head.p[3]);
+    const int rpb = HEAD_NW * mv::rpw_for(E / 32), nb = (VOCAB + rpb - 1) / rpb;
+    switch (R) {
+        case 1: vr::k_vr_head<mv::FQ6K<E>, 1><<<nb, HEAD_NW * 32, 0, st>>>(f, b.actE, VScr::SA, b.logits, R); break;
+        case 2: vr::k_vr_head<mv::FQ6K<E>, 2><<<nb, HEAD_NW * 32, 0, st>>>(f, b.actE, VScr::SA, b.logits, R); break;
+        case 3: vr::k_vr_head<mv::FQ6K<E>, 3><<<nb, HEAD_NW * 32, 0, st>>>(f, b.actE, VScr::SA, b.logits, R); break;
+        default: vr::k_vr_head<mv::FQ6K<E>, 4><<<nb, HEAD_NW * 32, 0, st>>>(f, b.actE, VScr::SA, b.logits, R); break;
+    }
+    CK(cudaGetLastError());
+    for (int r = 0; r < R; ++r) k_argmax<<<AM_BLOCKS, 256, 0, st>>>(v.row[r], 0, 0);
+    CK(cudaGetLastError());
+}
+// accept the first n rows (device int n_dev): GDN replay of n stashed rows, pos / rpos += n
+__global__ void k_pos_add_dev(int* pos, int* rpos, const int* n) { *pos += *n; *rpos += *n; }
+inline void vr_commit(Engine& e, const int* n_dev) {
+    static std::vector<GdnState*> L;
+    if (L.empty()) for (int il = 0; il < NL; ++il) if (!e.m.L[il].attn) L.push_back(&e.gst[il]);
+    gdn_commit(L.data(), (int) L.size(), vr::RMAX, n_dev, e.st);
+    k_pos_add_dev<<<1, 1, 0, e.st>>>(e.s.pos, e.s.rpos, n_dev);
+    CK(cudaGetLastError());
+}
+inline void vr_alloc_spec(Engine& e) {
+    for (int il = 0; il < NL; ++il) if (!e.m.L[il].attn && !e.gst[il].spec) e.gst[il].spec = zalloc<uint8_t>(gdn_spec_bytes(vr::RMAX));
+}
+
+// ------------------------------------------------------------------------------------------ orn vtest
+// Verify rows vs plain decode steps, bit for bit. Tokens from --tokens F (a prompt of --depth tokens is fed first by
+// plain steps), then for each width R in --widths and each accept count n = 0..R: from the same state (GDN layers
+// saved / restored), R plain steps record logits; the verify call's logits must equal them row by row (memcmp), and
+// after vr_commit(n) the state (GDN S + conv ring of every layer, KV rows of the n positions, pos) must equal the state
+// after n plain steps; finally one plain step after the commit must give the same logits as the plain step n.
+static int cmd_vtest(const Args& a) {
+    apply_flags(a);
+    Engine e; e.out_q8 = g_out_q8;
+    auto tv = read_file(a.str("tokens"));
+    std::vector<int> toks(tv.size() / 4); memcpy(toks.data(), tv.data(), tv.size());
+    std::vector<int> depths;
+    { std::string v = a.str("depths", "0"); size_t q = 0; while (q < v.size()) { size_t z = v.find(',', q); if (z == std::string::npos) z = v.size(); depths.push_back(atoi(v.substr(q, z - q).c_str())); q = z + 1; } }
+    int dmax = 0; for (int d : depths) dmax = std::max(dmax, d);
+    e.init(a.str("model", DEF_MODEL).c_str(), std::max(2048, dmax + 64));
+    e.capture(0);
+    vr_alloc_spec(e);
+    VScr v; v.init();
+    int* d_n = zalloc<int>(1);
+    std::vector<int> gl; for (int il = 0; il < NL; ++il) if (!e.m.L[il].attn) gl.push_back(il);
+    const size_t ckb = gl.size() * GDN_CKPT_BYTES;
+    uint8_t *ck0 = zalloc<uint8_t>(ckb), *ckA = zalloc<uint8_t>(ckb), *ckB = zalloc<uint8_t>(ckb);
+    auto save = [&](uint8_t* dst) { for (size_t j = 0; j < gl.size(); ++j) gdn_save(e.gst[gl[j]], dst + j * GDN_CKPT_BYTES, e.st); };
+    auto restore = [&](const uint8_t* src) { for (size_t j = 0; j < gl.size(); ++j) gdn_restore(e.gst[gl[j]], src + j * GDN_CKPT_BYTES, e.st); };
+    auto setpos = [&](int p) { CK(cudaMemcpyAsync(e.s.pos, &p, 4, cudaMemcpyHostToDevice, e.st)); CK(cudaMemcpyAsync(e.s.rpos, &p, 4, cudaMemcpyHostToDevice, e.st)); };
+    auto plain = [&](int tok) { CK(cudaMemcpyAsync(e.s.tok, &tok, 4, cudaMemcpyHostToDevice, e.st)); e.step(0); };
+    auto kv_rows = [&](int p0, int n, std::vector<char>& out) {   // KV rows [p0, p0 + n) of every attention layer
+        const size_t rb = (size_t) ATT_KV * ATT_D * 2;
+        out.assign(0, 0);
+        for (int il = 0; il < NL; ++il) if (e.m.L[il].attn) {
+            const size_t o = out.size(); out.resize(o + 2 * n * rb);
+            CK(cudaMemcpy(out.data() + o, (const char*) e.ast[il].k + p0 * rb, n * rb, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(out.data() + o + n * rb, (const char*) e.ast[il].v + p0 * rb, n * rb, cudaMemcpyDeviceToHost));
+        }
+    };
+    auto host = [&](const void* d, size_t n) { std::vector<char> h(n); CK(cudaStreamSynchronize(e.st)); CK(cudaMemcpy(h.data(), d, n, cudaMemcpyDeviceToHost)); return h; };
+    int fails = 0, checks = 0;
+    std::vector<int> widths;
+    { std::string w = a.str("widths", "1,2,3,4"); size_t q = 0; while (q < w.size()) { size_t z = w.find(',', q); if (z == std::string::npos) z = w.size(); widths.push_back(atoi(w.substr(q, z - q).c_str())); q = z + 1; } }
+    for (int depth : depths) {
+        if (depth + 8 > (int) toks.size()) { fprintf(stderr, "vtest: %zu tokens < depth %d + 8\n", toks.size(), depth); return 1; }
+        e.reset();
+        for (int t = 0; t < depth; ++t) plain(toks[t]);
+        CK(cudaStreamSynchronize(e.st));
+        save(ck0);
+        for (int R : widths) {
+            // R plain steps from the saved state: logits rows, states after n steps
+            std::vector<std::vector<char>> pl(R), st_after(R + 1), kv_after(R + 1);
+            restore(ck0); setpos(depth);
+            st_after[0] = host(ck0, ckb);
+            for (int r = 0; r < R; ++r) {
+                plain(toks[depth + r]);
+                pl[r] = host(e.s.logits, VOCAB * 4);
+                save(ckA); st_after[r + 1] = host(ckA, ckb);
+                kv_rows(depth, r + 1, kv_after[r + 1]);
+            }
+            for (int n = 0; n <= R; ++n) {
+                restore(ck0); setpos(depth);
+                CK(cudaMemcpyAsync(v.tok, toks.data() + depth, R * 4, cudaMemcpyHostToDevice, e.st));
+                vr_enqueue(e, v, R);
+                int rows_bad = 0;
+                for (int r = 0; r < R; ++r) {
+                    auto h = host(v.row[r].logits, VOCAB * 4);
+                    rows_bad += memcmp(h.data(), pl[r].data(), VOCAB * 4) != 0;
+                }
+                CK(cudaMemcpyAsync(d_n, &n, 4, cudaMemcpyHostToDevice, e.st));
+                vr_commit(e, d_n);
+                save(ckB);
+                auto sb = host(ckB, ckb);
+                const bool st_ok = memcmp(sb.data(), st_after[n].data(), ckb) == 0;
+                std::vector<char> kv; bool kv_ok = true;
+                if (n) { kv_rows(depth, n, kv); kv_ok = kv == kv_after[n]; }
+                int pos_now = 0; CK(cudaMemcpy(&pos_now, e.s.pos, 4, cudaMemcpyDeviceToHost));
+                // one plain step after the commit (n < R: the token the plain path saw at that position)
+                bool next_ok = true;
+                if (n < R) { plain(toks[depth + n]); auto h = host(e.s.logits, VOCAB * 4); next_ok = memcmp(h.data(), pl[n].data(), VOCAB * 4) == 0; }
+                const bool ok = rows_bad == 0 && st_ok && kv_ok && pos_now == depth + n && next_ok;
+                ++checks; fails += !ok;
+                printf("depth %5d R=%d accept %d: logits rows differing %d / %d, GDN state %s, KV rows %s, pos %s, next plain step %s -> %s\n", depth, R, n,
+                       rows_bad, R, st_ok ? "equal" : "DIFFERENT", kv_ok ? "equal" : "DIFFERENT", pos_now == depth + n ? "ok" : "WRONG",
+                       next_ok ? "equal" : "DIFFERENT", ok ? "PASS" : "FAIL");
+                fflush(stdout);
+            }
+        }
+    }
+    printf("vtest: %d / %d PASS\n", checks - fails, checks);
+    print_mem("vtest");
+    return fails ? 1 : 0;
 }
 
 // ------------------------------------------------------------------------------------------ orn routes

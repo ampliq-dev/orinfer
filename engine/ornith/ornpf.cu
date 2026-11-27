@@ -14,6 +14,7 @@
 //                                              time of one layer over a chunk of T rows at position D (fast depth: the
 //                                              position is set without running the rows; attention reads D + T keys)
 #include "orn_prefill.cuh"
+#include "orn_f8k.cuh"
 
 #include <sys/stat.h>
 
@@ -361,6 +362,73 @@ static int cmd_bench(const Args& a) {
     return 0;
 }
 
+// ---- FP8 expert kernel variants on synthetic banks of the real shapes (no model): time per call and bit identity
+__global__ void k_fill_f8(uint8_t* q, long n, unsigned seed) {
+    for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) {
+        unsigned h = (unsigned) i * 2654435761u ^ seed; h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+        uint8_t c = (uint8_t) h; if ((c & 0x7F) == 0x7F) c ^= 1;   // no NaN codes
+        q[i] = c;
+    }
+}
+__global__ void k_fill_f32(float* p, long n, unsigned seed, float a, float b) {
+    for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) {
+        unsigned h = (unsigned) i * 2246822519u ^ seed; h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+        p[i] = a + (b - a) * (h & 0xFFFFFF) / 16777216.f;
+    }
+}
+static int cmd_f8bench(const Args& a) {
+    using namespace dec;
+    const int reps = (int) a.num("reps", 40);
+    auto mkw = [](long rows, int K, unsigned seed) {
+        WQ w; w.fmt = ink::F_F8; w.rows = (int) rows;
+        uint8_t* q; float* sc;
+        CK(cudaMalloc(&q, rows * K)); CK(cudaMalloc(&sc, rows * 4));
+        k_fill_f8<<<1024, 256>>>(q, rows * K, seed); k_fill_f32<<<256, 256>>>(sc, rows, seed + 7, 2e-4f, 2e-3f);
+        w.p[0] = q; w.p[1] = sc; return w;
+    };
+    WQ g = mkw((long) NEXP * FF, E, 1), u = mkw((long) NEXP * FF, E, 2), d = mkw((long) NEXP * E, FF, 3);
+    WQ gs = mkw(FF, E, 4), us = mkw(FF, E, 5), ds = mkw(E, FF, 6);
+    float *x, *act, *act2, *outS, *wts, *m, *xr, *parts;
+    int* ids;
+    CK(cudaMalloc(&x, E * 4)); k_fill_f32<<<8, 256>>>(x, E, 9, -1.f, 1.f);
+    CK(cudaMalloc(&act, NSLOT * FF * 4)); CK(cudaMalloc(&act2, NSLOT * FF * 4)); CK(cudaMalloc(&outS, NSLOT * E * 4));
+    CK(cudaMalloc(&wts, reps * NSLOT * 4)); k_fill_f32<<<8, 256>>>(wts, reps * NSLOT, 11, 0.05f, 0.3f);
+    CK(cudaMalloc(&m, E * 4)); CK(cudaMalloc(&xr, E * 4)); CK(cudaMalloc(&parts, 512 * 4));
+    std::vector<int> hid(reps * TOPK);
+    for (int i = 0; i < reps * TOPK; ++i) hid[i] = (i * 97 + (i / TOPK) * 31) % NEXP;
+    CK(cudaMalloc(&ids, hid.size() * 4)); CK(cudaMemcpy(ids, hid.data(), hid.size() * 4, cudaMemcpyHostToDevice));
+    cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    auto timeit = [&](const char* name, double mb, auto&& launch) {
+        launch(0); CK(cudaDeviceSynchronize());
+        CK(cudaEventRecord(e0));
+        for (int r = 0; r < reps; ++r) launch(r);
+        CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+        float ms; CK(cudaEventElapsedTime(&ms, e0, e1));
+        const double us = 1000.0 * ms / reps;
+        printf("  %-44s %8.1f us  %6.1f GB/s\n", name, us, mb / us * 1e-3 * 1e6 / 1e6);
+        CK(cudaGetLastError());
+    };
+    const double mb_gu = 2.0 * NSLOT * FF * E / 1e6, mb_dn = 1.0 * NSLOT * E * FF / 1e6;   // code bytes (MB)
+    printf("gate/up (%.1f MB of codes per call):\n", mb_gu);
+    timeit("k_ffn_gu_f8<8> (current)", mb_gu, [&](int r) { k_ffn_gu_f8<8><<<dim3(FF / 16, NSLOT), 256>>>(g, u, gs, us, x, ids + r * TOPK, act); });
+    std::vector<float> ref(NSLOT * FF), v(NSLOT * FF);
+    k_ffn_gu_f8<8><<<dim3(FF / 16, NSLOT), 256>>>(g, u, gs, us, x, ids, act); CK(cudaMemcpy(ref.data(), act, ref.size() * 4, cudaMemcpyDeviceToHost));
+    auto same = [&](float* dptr, std::vector<float>& rv) { CK(cudaMemcpy(v.data(), dptr, rv.size() * 4, cudaMemcpyDeviceToHost)); return memcmp(v.data(), rv.data(), rv.size() * 4) == 0; };
+#define GUV(NW, T2, MB) { timeit("k_ffn_gu_f8t<" #NW "," #T2 "," #MB ">", mb_gu, [&](int r) { k_ffn_gu_f8t<NW, T2, MB><<<dim3(FF / (16 * T2), NSLOT), NW * 32>>>(g, u, gs, us, x, ids + r * TOPK, act2); }); \
+        k_ffn_gu_f8t<NW, T2, MB><<<dim3(FF / (16 * T2), NSLOT), NW * 32>>>(g, u, gs, us, x, ids, act2); printf("    same bits as current: %s\n", same(act2, ref) ? "yes" : "no"); }
+    GUV(8, 1, 1) GUV(8, 1, 2) GUV(8, 2, 1) GUV(8, 2, 2) GUV(4, 1, 2) GUV(4, 1, 4) GUV(4, 2, 2) GUV(4, 2, 3) GUV(16, 1, 1) GUV(16, 2, 1)
+    printf("down (%.1f MB of codes per call):\n", mb_dn);
+    std::vector<float> mref(E), mv(E);
+    timeit("k_ffn_dn_f8<4> (slots in sequence)", mb_dn, [&](int r) { k_ffn_dn_f8<4><<<E / 16, 128>>>(d, ds, act, ids + r * TOPK, wts + r * NSLOT, m, xr, parts); });
+    CK(cudaMemset(xr, 0, E * 4)); k_ffn_dn_f8<4><<<E / 16, 128>>>(d, ds, act, ids, wts, m, xr, parts); CK(cudaMemcpy(mref.data(), m, E * 4, cudaMemcpyDeviceToHost));
+#define DNV(NW, RT) { timeit("slots<" #NW "," #RT "> + sum", mb_dn, [&](int r) { k_ffn_dn_f8_slots<NW, RT><<<dim3(E / (16 * RT), NSLOT), NW * 32>>>(d, ds, act, ids + r * TOPK, outS); \
+        k_ffn_dn_sum<<<E / 16, 32>>>(outS, wts + r * NSLOT, m, xr, parts); }); \
+        k_ffn_dn_f8_slots<NW, RT><<<dim3(E / (16 * RT), NSLOT), NW * 32>>>(d, ds, act, ids, outS); k_ffn_dn_sum<<<E / 16, 32>>>(outS, wts, m, xr, parts); \
+        CK(cudaMemcpy(mv.data(), m, E * 4, cudaMemcpyDeviceToHost)); printf("    same bits as slots in sequence: %s\n", memcmp(mv.data(), mref.data(), E * 4) ? "no" : "yes"); }
+    DNV(4, 1) DNV(4, 2) DNV(4, 4) DNV(2, 1) DNV(2, 2) DNV(2, 4) DNV(1, 4)
+    return 0;
+}
+
 }  // namespace orn
 
 int main(int argc, char** argv) {
@@ -371,6 +439,7 @@ int main(int argc, char** argv) {
     if (c == "lout") return orn::cmd_layer(a, false);
     if (c == "split") return orn::cmd_split(a);
     if (c == "bench") return orn::cmd_bench(a);
+    if (c == "f8bench") return orn::cmd_f8bench(a);
     fprintf(stderr, "unknown command %s\n", c.c_str());
     return 1;
 }

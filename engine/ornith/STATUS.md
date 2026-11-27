@@ -31,7 +31,7 @@ Tags: **[M]** measured on this box, **[I]** inferred.
 - Every tensor the text model needs is placed (753 tensors; `deqcheck` loads all 41 blocks incl. the MTP block and
   fails on any unplaced tensor). Quantized blocks are moved into mv.cuh planes unchanged; the router (`ffn_gate_inp`,
   F32 in the file) is stored as BF16 after an exactness check of every value (the load refuses otherwise; it passes for
-  the 40 trunk routers; the MTP block's is checked by `deqcheck`). Norms, conv taps, dt_bias, ssm_a, ssm_norm, the shared-expert gate vector
+  all 41). Norms, conv taps, dt_bias, ssm_a, ssm_norm, the shared-expert gate vector
   stay F32.
 - Concatenated projections (one matvec per layer and input): GDN qkv | z | beta | alpha (1 segment where qkv is Q4_K,
   2 where it is Q6_K); attention q+gate | k | v (1 segment where v is Q4_K, 2 where it is Q6_K).
@@ -39,7 +39,9 @@ Tags: **[M]** measured on this box, **[I]** inferred.
   (1,975.7 MB with the router as F32, = DESIGN §1.1's 1,975.7 MB); GDN projections 626.8, head 417.2, experts
   gate+up 377.5, experts down 232.0, attention projections 155.0, shared experts 76.5, router 41.9, small GDN 6.2,
   norms 0.7. State: 129.8 MB per token (GDN S read + write, conv ring); KV 20,480 B per cached position.
-- Dequantization hash check against gguf-py: see stage 3 job (`job_s1.sh`).
+- Dequantization hash check against gguf-py (`orn deqcheck` vs `tools/orn/deq_hash.py`): **all 753 tensors
+  bit-identical** (0 differing hashes; arena 20.172 GiB for 20.212 GiB of file tensors). All 41 routers (incl. MTP) are
+  exactly bf16.
 
 ### 2. Pipeline stage by stage on single layers (orntest vs FP64 unit dumps `ref64/s1`, 23 tokens, all 40 layers) [M]
 
@@ -76,26 +78,79 @@ position is a separate device scalar (`rpos`, = cache index for text). Two kerne
 splits per KV head, one warp per query head, ticket merge) and v2 (64 splits, a warp computes all 8 query heads of
 its KV head per position, separate merge kernel) for depth; both give identical errors in the unit test.
 
-### Where the work stopped (session ended by the usage limit)
 
-Verified [M]: stage 1 except the hash check (loader works on all 40 trunk layers in the unit tests; bytes per token
-above), stage 2 (all 40 layers + head, table above), the HTTP profile's prompt rendering (8/8 recorded text cases of
-`/data/orinfer-ornith-ref/chat` render identically, `tools/orn/serve/check_render.py`).
+### 3. The whole token (one CUDA graph, 334 kernels) [M]
 
-NOT run yet (no full-model slot was admitted in ~2 h of queueing; the job was cancelled, nothing of this branch runs
-on the box):
-- stage 1 hash check: `orn deqcheck` vs `/data/orinfer-orn-out/deq_gguf.txt` (gguf-py side DONE, 753 tensors);
-- stage 3: `GPU_RUN_GB=24 /data/locks/gpu-run model bash tools/orn/job_s1.sh`, then
-  `bash tools/orn/analyze_s1.sh > /data/orinfer-orn-out/s1/analyze.txt` (deqcheck, s1 forced to FP64 / to
-  llama.cpp steps, free, determinism, --out-f32); then `tools/orn/job_400.sh` + `analyze_400.sh` (FP64 reference on
-  400 tokens is DONE: `/data/orinfer-orn-out/ref400`, rope f64, topk + l_out + logits);
-- stage 4/5: `tools/orn/job_gen.sh` (gen en/ru, reasoning on/off, serve_smoke.py), then `tools/orn/http_test.sh`
-  (server via `tools/orn/serve/run_server.py --config tools/orn/serve/ornserve.json`, port 8092);
-- stage 6: `tools/orn/bench_var.sh 128 "" "" "" "--out-f32" "--att 2"` under `gpu-run bench`, `prof_dec.sh`;
-  llama.cpp baseline already measured by the ornith branch: tg128 46.35 tok/s (`orinfer-ornith-ref/bench/d0_f16.md`).
+Jobs `tools/orn/job_s1.sh`, `job_400.sh`; analyses `analyze_s1.sh` -> `/data/orinfer-orn-out/s1/analyze.txt`,
+`analyze_400.sh` -> `.../t400/analyze.txt`. Bars: DESIGN-ornith O2 (per-layer l_out <= 2.5e-2 forced, vs llama.cpp and
+vs FP64; logits KLD <= 1e-3); free-running bars of DESIGN §8 (KLD <= 3e-3 or 2x llama.cpp's own noise, top-1 >= 98.5 %).
+Engine VmHWM 21.6 GB (22.7 GB at 400 tokens with dumps).
 
-`orn` binary has never run end to end: `run`/`gen`/`serve` are written (adapted from g4.cu / g4_serve.cuh) and
-compile, but are unverified. `gen` takes `--think` for reasoning on (default off, as `g4 gen`); `serve` reports
-`add_bos false` and the tokenizer's EOG ids. The HTTP server needs no change of its own: `run_server.py` registers the
-`ornith` profile (`tools/orn/serve/ornith.py`: publisher's template, `enable_thinking` switch, Qwen3-XML tool calls,
-stop id 248046) before running server.py; a permanent integration would add `import ornith` to `profiles.get()`.
+| Check | Result | Bar |
+|---|---|---|
+| s1 (23 tok), routing forced to FP64, rope f64: per-layer l_out | worst 2.38e-2 (L37); attn_out/ffn_out boundaries up to 3.2e-2 (small vectors, relative to themselves) | <= 2.5e-2: **met (l_out)** |
+| s1, forced to llama.cpp decode steps, vs llama.cpp | l_out worst 2.47e-2 (L37); layer 0 attn_out 4.6e-6 (same q8_1 arithmetic) | **met (narrowly)** |
+| s1 logits vs FP64, forced | KLD 1.33e-3 (max 6.5e-3), top-1 22/23, NLL +0.31 % | <= 1e-3: **miss** |
+| — same with `--out-f32` (f32-activation output projections) | KLD 1.02e-3, top-1 23/23, NLL +0.06 % | **miss (narrow)** |
+| s1 logits vs llama.cpp steps, forced to its routing | KLD 1.84e-3, top-1 21/23 | (llama.cpp's own forced-vs-FP64: 2.9e-3) |
+| s1 free vs FP64 | KLD 2.36e-2, top-1 21/23; router 85.2 % (L1-5 96.5 %), 66 of 136 mismatches at gap < 1e-2 | llama.cpp free vs FP64 on the same rows: KLD 3.65e-2, top-1 20/23 |
+| 400 tok (text, = llama.cpp s2 rows 0..399), forced vs FP64: logits | **KLD 6.8e-4** (max 3.4e-2), top-1 99.50 %, NLL +0.39 % | <= 1e-3: **met** |
+| — per-layer l_out | <= 2.5e-2 up to layer 29; 2.56e-2 (L30) ... 3.36e-2 (L32) from L30 on | <= 2.5e-2: **miss from layer 30 on** |
+| — `--out-f32` | KLD 4.6e-4, top-1 99.25 %, NLL +0.29 % | |
+| 400 tok free vs FP64 | KLD 1.20e-2 (max 0.48), top-1 97.50 %, NLL +0.71 %; router 61.4 % (L1-5 84.6 %) | llama.cpp on the same rows: KLD 1.15e-2, top-1 97.25 %, NLL -0.35 %: same band; top-1 >= 98.5 % missed by both |
+| determinism: graph x2, graph vs eager, eager with/without dumps | bit-identical logits | **met** |
+
+Error source [I]: the FP64 reference uses the engine's exact dequantized weights, so the error is the q8_1 rounding of
+matvec inputs (projections, output projections, expert gate/up and down) plus the f16 KV cache; f32 output
+projections remove about a third of the logits KLD. The per-layer misses start where the residual norm drops
+(|h| 0.28 -> 0.11 at layer 31 on s1), which inflates relative errors. Accuracy work on q8_1 activations is deferred
+until speed is in place.
+
+### 4. gen [M] (`/data/orinfer-orn-out/job_gen.log`)
+
+`orn gen -p TEXT [--think] [--system S] [-n N] [--temp T --top-k K --top-p P --min-p M --seed S] [--raw] [--ctx C]`.
+The prompt is the publisher's template (reasoning off by default in `gen`, `--think` = the template's default
+`<think>\n`); stop at any EOG id of the vocabulary (<|im_end|> 248046, <|endoftext|> 248044, ...).
+English (sky, reasoning off): correct two sentences. Russian (sky, reasoning off): correct two sentences in Russian.
+English, reasoning on (train 14:35 -> 17:10): reasoning, `</think>`, "2 hours and 35 minutes." (= llama.cpp's
+recorded answer). Russian with system prompt, reasoning on: sane reasoning (cut at 512 tokens by a parser bug since
+fixed: `--think -n 900` took "-n" as the flag's value; inherited from g4.cu). Sampled haiku: fine.
+
+### 5. serve [M] (`tools/orn/serve_smoke.py`, same log)
+
+JSON-lines protocol as the GigaChat4 binary: ready (model ornith, eog ids, add_bos false), tokenize (= llama.cpp's ids
+for the s1 prompt), greedy turn, second turn reusing 75 live positions, sampled Russian turn, reasoning turn, cancel
+(76 tokens), detokenize, status, reset, quit. One fault found and fixed: after `bye` the process did not exit (main
+thread blocked in exit); it now calls `_exit(0)` after bye / EOF.
+HTTP: `tools/orn/serve/` — `ornith.py` (profile: publisher's template copied as `Ornith-1.5.jinja`, enable_thinking
+switch, Qwen3-XML tool calls, stop id 248046, model-card sampling defaults 0.6/0.95/20), `run_server.py` (registers the
+profile, then runs the unchanged server.py), `ornserve.json` (port 8092), `check_render.py` (8/8 recorded text cases
+render identically to llama-server's prompts). End-to-end HTTP test (`tools/orn/http_test.sh`): not run yet.
+What the server needs for a permanent integration: `profiles.get()` must import `ornith` (as it imports gigachat4).
+
+### 6. Speed
+
+llama.cpp baseline (ornith branch, `/data/orinfer-ornith-ref/bench/`): tg128 46.35 tok/s at depth 0, 44.46 at 8k,
+39.42 at 32k. Engine [M] (`tools/orn/job_bench.sh` under `gpu-run bench`, log `/data/orinfer-orn-out/job_bench.log`): **tg128 at
+depth 0: 70.06 / 71.18 / 71.20 tok/s (14.0–14.3 ms)** = 1.53x llama.cpp; design estimate 68–71 (DESIGN §1.3).
+(gen/serve showed ~31 tok/s while another model process shared the GPU.)
+
+nsys budget (`/data/orinfer-orn-out/prof/d0.budget.txt`, 16 tokens): wall 14.10 ms, GPU busy 14.09, gaps 0.007 ms,
+334 kernels. GB/s from file bytes [I]:
+
+| Kernel | ms/token | calls | µs each | GB/s |
+|---|---|---|---|---|
+| k_mv_seg, GDN projections | 2.856 | 30 | 95.2 | ~171 |
+| k_ffn_gu (8 routed + shared) | 2.693 | 40 | 67.3 | ~158 |
+| k_head (Q6_K 248,320 rows) | 2.338 | 1 | 2338 | ~178 |
+| k_mv_res (output projections, q8_1) | 1.418 | 40 | 35.5 | ~133 |
+| k_ffn_dn Q6_K / Q4_K | 1.231 / 0.898 | 20 / 20 | 61.5 / 44.9 | ~126 / ~118 |
+| k_gdn | 0.955 | 30 | 31.8 | (state) |
+| k_mv_seg, attention projections | 0.638 | 10 | 63.8 | ~172 |
+| k_router | 0.557 | 40 | 13.9 | ~75 |
+| k_norm | 0.225 | 81 | 2.8 | |
+| k_att / k_att_pre | 0.201 / 0.059 | 10 / 10 | 20.1 / 5.9 | |
+| k_argmax, k_embed | 0.022 | | | |
+
+Candidates: expert down (2.1 ms at ~120 GB/s), output projections (1.4 ms at 133), router (0.56 ms at 75), k_att's
+single-block merge (20 µs at tiny depth). Depth not measured yet (llama.cpp: 44.46 at 8k, 39.42 at 32k).

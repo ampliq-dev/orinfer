@@ -383,6 +383,18 @@ First-draft catch-up at a 30,000-token prompt (`tools/catchup.py`, exclusive): Q
 
 Greedy identity 8 / 8 on both files (gate and k1); same seed, same text at T = 0.5: 8 / 8 on both files.
 
+## Stage 4 update: bundles 1ab7680-q4 (8101) / 1ab7680-fp8 (8102), chunk-path catch-up [M]
+
+`/data/orinfer-g4s-out/bundles/1ab7680-{q4,fp8}` supersede bf5d282-* on the same ports (old bundles kept); built by
+`tools/g4/bundle_job.sh`. Through the server (bench_client.py, 5 tasks x 256 tokens, exclusive), plain -> speculative:
+
+| file | T = 0 | T = 0.5 | T = 1 | catch-up at 30k |
+|---|---|---|---|---|
+| Q4_K_M | 61.5 -> 64.3 (1.05x) | 61.1 -> 64.6 (1.06x) | 61.1 -> 64.2 (1.05x) | 8.7 s -> 0.19 s |
+| FP8 | 38.4 -> 47.8 (1.25x) | 38.4 -> 48.6 (1.27x) | 38.4 -> 48.3 (1.26x) | 17.4 s -> 0.13 s |
+
+Mismatches 0 (greedy off == auto, same-seed auto runs identical); GPU sampler check mode PASSED on both files.
+
 ## Next (2026-11-27 ~23:20)
 
 1. 4-bit extra rows: template-R rewrite of `k_ffn_gu_u` / `k_ffn_dn_u` (expected R = 2 from 1.49 to ~1.40x [I]); the

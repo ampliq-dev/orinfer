@@ -4,7 +4,7 @@ sentence with a secret number in the middle, then the question.  usage: depth_pr
 import sys
 n, out = int(sys.argv[1]), sys.argv[2]
 t = open("/data/orinfer-giga-ref/text.txt", encoding="utf-8").read()
-chars = int(n * 4.0)
+chars = int(n * 3.6)   # measured: 33,264 tokens for 4.0 x 29,500 chars
 body = (t * (chars // len(t) + 1))[:chars]
 mid = len(body) // 2
 mid = body.rfind("\n", 0, mid) + 1

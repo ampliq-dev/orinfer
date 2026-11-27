@@ -125,7 +125,12 @@ thread blocked in exit); it now calls `_exit(0)` after bye / EOF.
 HTTP: `tools/orn/serve/` — `ornith.py` (profile: publisher's template copied as `Ornith-1.5.jinja`, enable_thinking
 switch, Qwen3-XML tool calls, stop id 248046, model-card sampling defaults 0.6/0.95/20), `run_server.py` (registers the
 profile, then runs the unchanged server.py), `ornserve.json` (port 8092), `check_render.py` (8/8 recorded text cases
-render identically to llama-server's prompts). End-to-end HTTP test (`tools/orn/http_test.sh`): not run yet.
+render identically to llama-server's prompts). End-to-end HTTP test (`tools/orn/http_test.sh`, log `/data/orinfer-orn-out/http.log`) [M]: en / ru correct,
+reasoning on -> `reasoning_content` + `content` ("2 hours and 35 minutes."), reasoning off, streaming, multi-turn
+("Your name is Anna."), tool call (`get_weather {"city": "Paris"}`, finish_reason tool_calls) and the tool-result turn
+("cloudy, 14°C"), image part -> 400 `unsupported_content` and the server keeps serving. Through the server: decode
+~64 tok/s, prompt ~84 tok/s (token by token). Engine VmHWM 21.6 GB at ctx 32768.
+Bundle for the comparison run: `/data/orinfer-orn-out/bundles/3ebb8f2/` (README there; `tools/orn/make_bundle.sh`).
 What the server needs for a permanent integration: `profiles.get()` must import `ornith` (as it imports gigachat4).
 
 ### 6. Speed
@@ -154,3 +159,34 @@ nsys budget (`/data/orinfer-orn-out/prof/d0.budget.txt`, 16 tokens): wall 14.10 
 
 Candidates: expert down (2.1 ms at ~120 GB/s), output projections (1.4 ms at 133), router (0.56 ms at 75), k_att's
 single-block merge (20 µs at tiny depth). Depth not measured yet (llama.cpp: 44.46 at 8k, 39.42 at 32k).
+
+Depth [M] (`tools/orn/job_depth_bench.sh`, `job_depth.sh`; logs `/data/orinfer-orn-out/depthb.log`, `depth.log`):
+- exclusive, tg64 at depth 8192, attention v1 (default): **52.10 tok/s (19.19 ms)**; llama.cpp 44.46. The v1
+  kernel's KV read costs ~5 ms per token at 8k (19.2 - 14.1), i.e. ~33 GB/s on 168 MB: far from bandwidth, but
+  already ahead of llama.cpp here.
+- attention v2 (`--att 2`), exclusive (`/data/orinfer-orn-out/att.log`): depth 0 **71.31 tok/s** (v1 71.36, same
+  run), depth 8192 **62.57 tok/s** (v1 52.10). At depth 30,000, non-exclusive (`depth.log`): v1 30.70, v2 48.68 tok/s
+  (llama.cpp exclusive at 32k: 39.42). v2 is the kernel to use at depth; it is NOT the default yet because its
+  full-model logits have not been compared (unit test: same error as v1). Next: rerun `job_s1.sh` with `--att 2`,
+  check bit-identical determinism and the same FP64 numbers, then make v2 the default.
+- `bench --both-att` (switching kernels in one process and recapturing) crashes with an illegal memory access on the
+  second measurement in some orders (v2 -> v1 at 8k; v1 -> v2 at 8k printed nothing; v1 -> v2 at 30k worked). Only
+  this bench switch is affected; separate processes per kernel are fine. Not investigated.
+- needle test, 8,961-token prompt (README copies + "secret launch code 7341-ALPHA" in the middle): "The secret
+  launch code mentioned in the document is **7341-ALPHA**. The document is mainly about how to build and install
+  llama.cpp ... on different hardware backends" — correct.
+- needle test at ~30k: the first prompt came out at 33,264 tokens (> ctx 32,768, refused); `job_needle30k.sh`
+  (29,000-token target) was queued (`/data/orinfer-orn-out/n30.log`); result not read yet.
+
+## Next (in the coordinator's order)
+
+1. FP8 (`/data/orinfer-fp8/FORMATS.md`): loader chooses the format per tensor (E4M3 + per-row BF16 scale in the
+   native GGUF; llama.cpp's `--fp8-as-q8` Q8_0 file via mv.cuh's FQ8), arena / ctx for ~37 GiB (declare ~40 GB),
+   deq_hash.py and ornith_ref.py on the FP8 file; the FP8 / BF16 matvec header comes from the GigaChat4 module
+   (do not write one). Expected bytes per token [I, from shapes]: GDN projections BF16 2.02 GB, head BF16 1.02 GB,
+   routed experts FP8 1.01 GB, attention FP8 0.27 GB, shared FP8 0.13 GB, router 0.04 GB: ~4.5 GB + 0.13 GB state
+   -> ~29–31 ms at 150–160 GB/s, ~32–35 tok/s.
+2. Chunked prefill from `g4-prefill` (43e350c) + own GQA chunk attention (model: orinfer-main prefill.cuh), for both
+   files; split independence byte for byte; vs llama.cpp 693 / 925 / 917.
+3. Decode kernels: expert down (~120 GB/s), output projections (133), router (75); attention v2 default; prompt
+   checkpoints; q8_1 accuracy items (per-layer misses from layer 30, s1 logits KLD 1.3e-3).

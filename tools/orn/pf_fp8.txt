@@ -7,6 +7,7 @@
 --tokens S1 --logits O/g1.logits
 --tokens S1 --logits O/g2.logits
 --tokens S1 --eager --logits O/e.logits
+--tokens S1 --ffn-serial --logits O/g_serial.logits
 --tokens S1 --force R1 --prefill 23 --dump O/s1_pf_fp --logits O/s1_pf_fp.logits
 --tokens S1 --force R1 --prefill 5,7,11 --logits O/s1_pf_fp_5711.logits
 --tokens T4 --force R4 --dump O/t400_fp --logits O/t400_fp.logits

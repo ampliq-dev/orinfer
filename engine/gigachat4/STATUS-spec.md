@@ -184,33 +184,48 @@ seed 7, top-p 1, FP8 with the screened head; logs `s1/sw_{f8,q4}_{t0,t05,t1}.log
 - Sampled plain decode pays the host sampler (~0.85 ms per token on 4-bit: 61.8 greedy vs 58.7 sampled).
 - Not written: a statistical test of the lossless rule (chi-square of sampled tokens, plain vs speculative).
 
-## Stage 3/4 code present, not yet measured
+## Stage 4: server and bundles [M]
 
-- `Spec::generate`: MTP draft (catch-up rows + draft row in one `MtpRows` pass, greedy chain on the device), verify,
-  greedy accept or the lossless rule (host; target = `g4fe::Sampler`'s distribution: top-k / 1024 cap, T, min_p,
-  top_p, penalties), commit, MTP state bookkeeping (`hall` = trunk hiddens by position, `mtp_n`).
-- `Gate`: deterministic, cost table x acceptance prior + per-request counts, back-off 8..256 plain steps with probes.
-- `g4_spec_costs.h`: **provisional** values (estimates). Replace them with vbench measurements.
-- Server: `g4_full MODEL serve --spec auto|off` loads the MTP block; request field `speculation`; done event `spec`
-  holds the statistics. The HTTP server in `/data/orinfer-gserve` already forwards both.
-- The MTP prompt catch-up runs lazily at the first draft, 8 pairs per pass (no chunked form yet: about 2–3 s at 30k
-  [I]).
+`g4_full MODEL serve --spec auto|off` loads the MTP block; request field `speculation` ("auto" | "off"); done event
+`spec` -> HTTP `timings.speculation`. The decode loop of a request uses the screened head on the FP8 file
+(`head_k_for`: K = 1 greedy, top_k or 1024 sampled; full head for bias / penalties; prompt logits and checkpoints
+always from the full head; engine and verify graphs kept per head mode, switching is a pointer swap). `--head-screen 0`
+turns it off.
+
+Bundles (`/data/orinfer-g4s-out/bundles/`, README in each): **006cc9f-q4** (port 8101, declare 28 GB) and
+**006cc9f-fp8** (port 8102, declare 44 GB), engine 006cc9f + gigachat4-serve 4183db5, default "auto".
+Through the server (`bench_client.py`: 5 tasks x T = 0 / 0.5 / 1 x off / auto, 256 tokens, top_p 0.95 top_k 40 when
+sampled, seed 11; greedy off == auto text on every task, same-seed auto runs identical: 0 mismatches):
+
+### 006cc9f-fp8/bench.json  mismatches 0
+| task | T=0.0 off / auto | T=0.5 off / auto | T=1.0 off / auto |
+|---|---|---|---|
+| en_code | 38.0 / 48.5 | 38.0 / 45.9 | 38.0 / 48.2 |
+| en_json | 38.6 / 50.6 | 38.0 / 49.0 | 38.0 / 50.0 |
+| en_prose | 38.6 / 44.3 | 38.0 / 45.5 | 38.0 / 43.9 |
+| ru_prose | 38.6 / 47.6 | 38.0 / 47.5 | 38.0 / 47.2 |
+| ru_code | 38.6 / 48.3 | 38.0 / 48.8 | 38.0 / 48.2 |
+| all | 38.5 / 47.8 (1.24x) | 38.0 / 47.3 (1.24x) | 38.0 / 47.4 (1.25x) |
+### 006cc9f-q4/bench.json  mismatches 0
+| task | T=0.0 off / auto | T=0.5 off / auto | T=1.0 off / auto |
+|---|---|---|---|
+| en_code | 61.7 / 65.4 | 60.3 / 61.0 | 60.3 / 62.7 |
+| en_json | 61.7 / 65.5 | 60.3 / 65.6 | 60.3 / 60.2 |
+| en_prose | 61.8 / 62.8 | 60.4 / 61.5 | 60.3 / 59.7 |
+| ru_prose | 61.8 / 63.5 | 60.3 / 60.6 | 60.3 / 61.0 |
+| ru_code | 61.8 / 62.6 | 60.3 / 60.9 | 60.3 / 61.1 |
+| all | 61.7 / 64.0 (1.04x) | 60.3 / 61.9 (1.03x) | 60.3 / 60.9 (1.01x) |
 
 ## Next (in this order)
 
-1. **FP8 identity + cost + MTP-head copy, one 42 GB hold** (build at a clean tree first):
-   - `GPU_RUN_GB=42 gpu-run bench bash -c 'B=build/g4/g4_full; F8=/data/models/gigachat4-fp8-gguf/GigaChat4-37B-A4B-FP8-native.gguf; $B vbench --model $F8 --mtp --check --check-tokens /data/orinfer-giga-ref/s5/tokens.i32 --check-n0 2040 --prompt-file /data/orinfer-g4s-out/prompts/en_code.txt --n 64 --rmax 8 --reps 1 --iters 10'`
-     (jetson_clocks first). It prints vcheck RESULT lines, then the plain / verify R = 1..8 / draft-step ms.
-   - Then, in another hold:
-     `$B mtpeval --model $F8 --prompts $(cat /data/orinfer-g4s-out/ev1/prompts.lst) --n 256 --temps 0 --both-heads --ctx 4096`
-     (acceptance with the FP8 head copy against the BF16 head).
-   - If vcheck mismatches: the likely place is `blk_nt` for BF16 with NT 3–4 (pairs gathered) or the union kernels.
-     Compare stage by stage.
-2. Same vbench at depths 2k / 8k / 30k on both files (`--prompt-file /data/orinfer-g4a-out/pf/long_big.txt --raw --n0 8192`, ctx follows).
-   Put the numbers into `g4_spec_costs.h` (plain, draft, ver[R]).
-3. `sgen --k -1,1,2` on both files: greedy identity (expect all identical) and tok/s with the gate. Then
-   `--temp 0.5` / `1.0`. A statistical unbiasedness test (χ² of sampled tokens, plain vs spec) is not written.
-4. 4-bit expert kernels: offset sums once per row, then int8 mma for the integer partial sums with decode's float
-   epilogue. Target: an extra row <= 0.25 of a plain step. Re-run vcheck after each change.
-5. Server bundles (8101 4-bit, 8102 FP8) with `--spec auto`; task-set benchmarks; chunked MTP prompt catch-up;
-   lookup drafting; stage 5 (block-diffusion drafter).
+1. 4-bit extra rows (owner's item 5): the 4-bit verify costs 1.07 / 1.50 / 1.97 / 2.37x for R = 1..4 and the loop pays
+   only 1.01-1.04x through the server. Exact route: the activation-only part of the Q4_K offset term once per row; the
+   integer partial sums on the int8 tensor-core instruction (mma.m16n8k32.s8, s32 accumulators: check the width bound
+   for K = 2560 / 768 sub-blocks) with decode's float epilogue unchanged; vcheck after each change. Target: an extra
+   row <= 0.25 of a plain step; if the exact route cannot reach it, report and stop (changing decode arithmetic is the
+   owner's call).
+2. GPU sampling for T > 0 (host sampler costs ~0.85 ms per token on 4-bit: 61.8 greedy vs 58.7-60.3 sampled).
+3. A statistical test of the lossless rule (chi-square of sampled first tokens, plain vs speculative, many seeds).
+4. Chunked MTP prompt catch-up (lazy, 8 pairs per pass: ~2-3 s at 30k [I]); block drafter (dflash_draft) later.
+5. Port to g4-decode: the head-mode graph cache in g4.cu and the serve wiring (`head_k_for`) live only on g4-spec.
+

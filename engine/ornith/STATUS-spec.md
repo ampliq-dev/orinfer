@@ -424,9 +424,26 @@ remaining route is exact int8 tensor-core partial sums (mma.m16n8k32.s8, s32 acc
 epilogue unchanged. Not started in this pass (GigaChat4 first, and its bound below the bar was not reachable either);
 it is the next item for this file.
 
-## Next (2026-11-27 ~21:10)
+## Stage 4 update: bundles d95dffe-q4 (8103) / d95dffe-fp8 (8104), GPU sampling [M]
 
-1. Fresh bundles with GPU sampling (both files; T = 0 / 0.5 / 1 table) and the first-draft catch-up time at a 30k
-   prompt: in progress (see Stage 4 update when present).
-2. 4-bit extra verify rows: int8 tensor-core partial sums in `k_vr_gu` / `k_vr_dn` (exact, decode's float epilogue
-   unchanged); bytes floor of an extra row ~0.22 of a step [I].
+`/data/orinfer-orns-out/bundles/d95dffe-{q4,fp8}` supersede 27ba464-* on the same ports (old bundles kept). Through
+the server (bench_client.py, the 8 task prompts x 256 tokens, exclusive; harmonic total over tasks), plain -> speculative:
+
+| file | T = 0 | T = 0.5 | T = 1 |
+|---|---|---|---|
+| Q4_K_M | 70.8 -> 84.3 (1.19x) | 70.2 -> 84.3 (1.20x) | 70.2 -> 83.1 (1.18x) |
+| FP8 | 38.6 -> 57.5 (1.49x) | 38.4 -> 56.2 (1.46x) | 38.4 -> 55.0 (1.43x) |
+
+Before (27ba464, host sampler): Q4 T = 1 67.5 -> 76.7, FP8 T = 1 37.6 -> 51.9; sampled speculation now gains as much as
+greedy. Mismatches 0 (greedy off == auto, same-seed auto runs identical). Check mode of the GPU sampler on each file
+(30 seeds x 24 tokens, penalties, top_p 0.95, off / k3): 1,500 lists each, 0 differ (the final selection kernel).
+First-draft catch-up at a 30,000-token prompt (`tools/catchup.py`, prompt reused from its checkpoint, 16 greedy tokens):
+Q4 1.18 s with speculation against 0.31 s without -> ~0.87 s; FP8 ~0.93 s. Speculation then runs normally (the second
+request at the same prompt: 0.30 s).
+
+## Next (2026-11-27 ~22:30)
+
+1. 4-bit extra verify rows (bar missed, see above): int8 tensor-core partial sums in `k_vr_gu` / `k_vr_dn` (exact,
+   decode's float epilogue unchanged); bytes floor of an extra row ~0.22 of a step [I].
+2. Statistical check on the FP8 file at full model level (done on Q4_K_M only; the rule is file-independent and the
+   verify rows are byte-identical to decode on both files).

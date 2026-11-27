@@ -78,7 +78,8 @@ only on the row's inputs, never on the chunk boundaries or the other rows of a t
 
 - Stage 1 (contexts up to 2,048 positions, every earlier position attended): **correct** (numbers below).
 - Stage 2 (real selection beyond 2,048 positions): **correct** on S5 (3,000 tokens; numbers below).
-- Speed: in progress.
+- Speed: see "Speed" (depth 0 beats llama.cpp at every length; deep chunks are bound by the selection scan and
+  the per-query attention gather).
 
 ## Correctness, stage 1 [M]
 
@@ -164,3 +165,70 @@ How to read the decode-path comparison:
   path, because the decode path's projections are q8_1 dp4a matvecs and the chunk path's are f16 tensor-core GEMMs;
   making them equal would need int8 tensor-core GEMMs that replay mv.cuh's per-lane float epilogue and butterfly
   order exactly (possible in principle, not attempted).
+
+## Speed [M]
+
+Exclusive `gpu-run bench` (`tools/g4/pf_bench.sh`), jetson_clocks, eager launches (no CUDA graphs), one chunk of
+N tokens after D positions (D filled untimed), median of 2–3 runs. Text = `text.i32` (15,120 tokens of
+`orinfer-giga-ref/text.txt`, repeated for the depth fills); random = uniform ids 1000..120000.
+
+| | pp39 | pp256 | pp1024 | pp2048 |
+|---|---|---|---|---|
+| llama.cpp (coordinator's numbers) | — | 628 | 731 | 711 |
+| 51b24c4 (stage 1), random | 243 | 704 | 1036 | 1095 |
+| 51b24c4, text | 251 | 684 | 1018 | 1085 |
+| b37ca51 / f2d8f16, text | 258 | 753 | 1182 | 1279 |
+| + expert tail jobs (uncommitted until regressed), text | | 757 | 1203 | 1288 |
+
+At depth (b37ca51; the split fix does not change speed):
+
+| | pp256 | pp2048 |
+|---|---|---|
+| depth 8,192, random / text | 597 / 562 | 908 / 907 |
+| depth 32,768, random / text | 487 / 470 | 679 / 680 |
+| depth fill 0 → 32,768 in chunks of 2,048 | | 836 tok/s average |
+
+Tile policy sweep at pp256 / pp2048, text (b37ca51): experts 32-token tiles everywhere 752 / 1127; 16 everywhere
+656 / 859; no fragment-direct GEMM 753 / 1280 (no change); dense 32-token tiles 686 / 1101. The defaults (dense 16
+below 64 tokens else 64; experts 16 / 32 / 64 by length) stay. Expert tail jobs (an expert's remainder of ≤ 32 pairs
+in a 32-token launch instead of a mostly empty 64-token job): +0.6 % at 2048, +1.8 % at 1024.
+
+### Budget (nsys, `tools/g4/pf_prof.sh`, kernels assigned to NVTX ranges; ms per chunk, text)
+
+| class | pp256 d0 | pp2048 d0 | pp2048 d8192 |
+|---|---|---|---|
+| wall | 342 | 1611 | 2276 |
+| GEMM experts gate|up (SwiGLU epilogue) | 141 | 366 | 364 |
+| GEMM experts down | 78 | 229 | 227 |
+| GEMM projections (GDN qkv|z|b|a, MLA q_a|kv_a|gate|ik|iw) | 34 | 266 | 270 |
+| GEMM output projections | 12 | 93 | 93 |
+| GEMM shared expert, layer-0 FFN | 10 | 72 | 73 |
+| GEMM MLA q_b|iq_b, k_b (absorption), v_b | 10 | 79 | 79 |
+| GDN (records 40, scan 110, output 16 at 2048) | 22 | 168 | 168 |
+| GatedNorms (incl. the MoE combine) | 18 | 121 | 121 |
+| router + top-8 + grouping | 7 | 63 | 62 |
+| MLA glue (glue1, query ropes) | 4 | 35 | 35 |
+| MLA attention | 3 | 116 | 384 |
+| MLA selection (indexer scan 291 + top-k) | — | — | 390 |
+| head (1 row) | 1.5 | 1.5 | 1.5 |
+
+What limits it now:
+- Depth 0, long chunks: the GEMMs are 65 % (1.06 s of 1.61 s at 2048), at 4.4–6.8 T MAC/s (9–14 TFLOP/s), the
+  same range as the Inkling chunk GEMMs they are copied from (bound by the f16 tile dequant and the L1/shared
+  pipe). The GDN scan is gdn_core-bound (≈ 2.2 µs per row per layer; bit-identity to the decode block fixes its
+  arithmetic); 16-row record tiles changed nothing (1601 vs 1603 ms).
+- The MoE combine in the norm kernel reads 8 f32 expert rows per token (168 MB per layer at 2048): about 3 ms of the
+  ~4 ms per MoE norm kernel is that DRAM traffic.
+- Short chunks (pp39–256): the expert GEMMs (64 % at 256) stream nearly every expert of every layer; floor ≈ 22.7 GB
+  / 160 GB/s ≈ 142 ms at 256 tokens, measured 342 ms.
+- Depth: per chunk of 2048 at depth 8192, selection (+390 ms: the decode block's indexer scan over groups of 64
+  rows, ≈ 8 TFLOP/s) and the per-query attention over 2,048 gathered keys (+268 ms: one query per block, 157 KB of
+  shared memory → 1 block per SM, every row gathers its own 2,048 latent rows) are the whole difference to depth 0.
+
+Next steps, in order of expected gain:
+1. Deep attention with two queries per block over the union of their list tiles (per-row key maps into one shared
+   tile, so each row's arithmetic stays exactly k_pf_attn's and chunk-split identity holds); halves the gather.
+2. A dedicated indexer-score GEMM for chunks ([T·64 heads × 128] × [128 × n], ReLU·iw and head sum in the
+   epilogue) instead of the decode scan's per-row A-fragment reloads.
+3. f16 expert-down rows (halves the combine traffic; costs ~3e-4 relative per expert output).
+4. CUDA graphs per chunk length (launch overhead is small: < 1 % at ≥ 256 tokens).

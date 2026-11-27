@@ -393,7 +393,18 @@ static int cmd_bench(const Args& a) {
     CK(cudaEventRecord(e1, e.st));
     CK(cudaEventSynchronize(e1));
     float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
-    printf("tg%d @ depth %d: %.3f ms/token, %.2f tok/s\n", N, depth, ms / N, 1000.f * N / ms);
+    printf("tg%d @ depth %d (att v%d): %.3f ms/token, %.2f tok/s\n", N, depth, attn_version(), ms / N, 1000.f * N / ms);
+    if (a.has("both-att")) {   // the other attention kernel on the same state (graph recaptured; depth grows by N)
+        attn_version() = attn_version() == 1 ? 2 : 1;
+        CK(cudaGraphExecDestroy(e.graph));
+        e.capture(1);
+        CK(cudaEventRecord(e0, e.st));
+        for (int i = 0; i < N; ++i) CK(cudaGraphLaunch(e.graph, e.st));
+        CK(cudaEventRecord(e1, e.st));
+        CK(cudaEventSynchronize(e1));
+        CK(cudaEventElapsedTime(&ms, e0, e1));
+        printf("tg%d @ depth %d (att v%d): %.3f ms/token, %.2f tok/s\n", N, depth + N, attn_version(), ms / N, 1000.f * N / ms);
+    }
     return 0;
 }
 

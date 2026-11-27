@@ -1,0 +1,18 @@
+{
+  "_doc": "Ornith-1.5 through the orinfer HTTP server (branch gigachat4-serve, unchanged) with the orn engine (branch ornith-decode). Start: python3 /data/orinfer-orn/tools/orn/serve/run_server.py --config /data/orinfer-orn/tools/orn/serve/ornserve.json",
+  "engine": "/data/orinfer-orn/build/orn/orn",
+  "weights": "ornith",
+  "models": {
+    "ornith": {"profile": "ornith", "path": "/data/models/ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf",
+               "engine": "/data/orinfer-orn/build/orn/orn", "engine_args": ["--ctx", "32768"], "speculation": "off"}
+  },
+  "speculation": "off",
+  "host": "0.0.0.0",
+  "port": 8092,
+  "api_key": null,
+  "log": "/data/orinfer-orn-out/serve/server.log",
+  "engine_log": "/data/orinfer-orn-out/serve/engine.log",
+  "max_queue": 16,
+  "ready_timeout_s": 600,
+  "restart_on_crash": true
+}

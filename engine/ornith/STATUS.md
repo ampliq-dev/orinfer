@@ -75,3 +75,27 @@ query head h reads KV head h / 8, split-K over positions with a deterministic me
 position is a separate device scalar (`rpos`, = cache index for text). Two kernel variants (`--att 1|2`): v1 (16
 splits per KV head, one warp per query head, ticket merge) and v2 (64 splits, a warp computes all 8 query heads of
 its KV head per position, separate merge kernel) for depth; both give identical errors in the unit test.
+
+### Where the work stopped (session ended by the usage limit)
+
+Verified [M]: stage 1 except the hash check (loader works on all 40 trunk layers in the unit tests; bytes per token
+above), stage 2 (all 40 layers + head, table above), the HTTP profile's prompt rendering (8/8 recorded text cases of
+`/data/orinfer-ornith-ref/chat` render identically, `tools/orn/serve/check_render.py`).
+
+NOT run yet (no full-model slot was admitted in ~2 h of queueing; the job was cancelled, nothing of this branch runs
+on the box):
+- stage 1 hash check: `orn deqcheck` vs `/data/orinfer-orn-out/deq_gguf.txt` (gguf-py side DONE, 753 tensors);
+- stage 3: `GPU_RUN_GB=24 /data/locks/gpu-run model bash tools/orn/job_s1.sh`, then
+  `bash tools/orn/analyze_s1.sh > /data/orinfer-orn-out/s1/analyze.txt` (deqcheck, s1 forced to FP64 / to
+  llama.cpp steps, free, determinism, --out-f32); then `tools/orn/job_400.sh` + `analyze_400.sh` (FP64 reference on
+  400 tokens is DONE: `/data/orinfer-orn-out/ref400`, rope f64, topk + l_out + logits);
+- stage 4/5: `tools/orn/job_gen.sh` (gen en/ru, reasoning on/off, serve_smoke.py), then `tools/orn/http_test.sh`
+  (server via `tools/orn/serve/run_server.py --config tools/orn/serve/ornserve.json`, port 8092);
+- stage 6: `tools/orn/bench_var.sh 128 "" "" "" "--out-f32" "--att 2"` under `gpu-run bench`, `prof_dec.sh`;
+  llama.cpp baseline already measured by the ornith branch: tg128 46.35 tok/s (`orinfer-ornith-ref/bench/d0_f16.md`).
+
+`orn` binary has never run end to end: `run`/`gen`/`serve` are written (adapted from g4.cu / g4_serve.cuh) and
+compile, but are unverified. `gen` takes `--think` for reasoning on (default off, as `g4 gen`); `serve` reports
+`add_bos false` and the tokenizer's EOG ids. The HTTP server needs no change of its own: `run_server.py` registers the
+`ornith` profile (`tools/orn/serve/ornith.py`: publisher's template, `enable_thinking` switch, Qwen3-XML tool calls,
+stop id 248046) before running server.py; a permanent integration would add `import ornith` to `profiles.get()`.

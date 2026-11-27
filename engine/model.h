@@ -48,7 +48,8 @@ struct Q50M { uint8_t* qs; uint32_t* qh; half* d; };              // Q5_0 planes
 
 // device weight formats (planes: see mv.cuh). The GGUF type of each tensor picks one; blocks are moved, never
 // re-quantized. BF16 also holds F32 tensors whose values are exactly bf16 (checked at load).
-enum Fmt { F_NONE = -1, F_Q8_0 = 0, F_Q4_K, F_Q5_0, F_NVFP4, F_Q5_K, F_Q6_K, F_IQ4_XS, F_IQ4_NL, F_BF16 };
+// F_F8: E4M3 code bytes [rows][K] + one F32 scale per row (w = e4m3(code) * scale[row]; Ornith's native FP8 file)
+enum Fmt { F_NONE = -1, F_Q8_0 = 0, F_Q4_K, F_Q5_0, F_NVFP4, F_Q5_K, F_Q6_K, F_IQ4_XS, F_IQ4_NL, F_BF16, F_F8 };
 const char* fmt_name(int f);
 // a matrix (or a row range of one) in some format: up to 4 plane pointers, already offset to its first row
 struct WQ {
@@ -70,6 +71,7 @@ inline void plane_bytes(int fmt, size_t R, size_t K, size_t (&b)[4]) {
         case F_IQ4_XS: b[0] = R * K / 2; b[1] = R * K / 256 * 8; break;
         case F_IQ4_NL: b[0] = R * K / 2; b[1] = R * K / 32 * 2; break;
         case F_BF16: b[0] = R * K * 2; break;
+        case F_F8: b[0] = R * K; b[1] = R * 4; break;
         default: fprintf(stderr, "plane_bytes: bad format %d\n", fmt); exit(1);
     }
 }

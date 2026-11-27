@@ -16,7 +16,7 @@ struct Layer {
     const float* attn_norm = nullptr;   // [E] pre-mixer RMSNorm (1 + w stored)
     const float* ffn_norm = nullptr;    // [E] pre-FFN RMSNorm (GGUF post_attention_norm)
     Seg proj[MAX_SEG]; int nproj = 0; int proj_rows = 0;  // GDN: qkv|z|beta|alpha (12352); attention: q+gate|k|v (9216); K = E
-    WQ out;                             // ssm_out / attn_output: E x 4096 (Q4_K)
+    WQ out;                             // ssm_out / attn_output: E x 4096 (Q4_K; BF16 / F8 / Q8_0 in the FP8-derived files)
     GdnW gdn;
     AttW att;
     // MoE: gate/up NEXP*FF x E (expert e = rows [e*FF, e*FF+FF)), down NEXP*E x FF; shared gate/up FF x E, down E x FF
@@ -32,7 +32,8 @@ struct TensorRec {
     int type;          // GGUF type
     int K;             // ne0
     long rows;         // product of ne1.. (1 for vectors)
-    int store;         // 0: planes (w), 1: f32 copy (f32), 2: bf16 bits (bf)
+    int store;         // 0: planes (w), 1: f32 copy (f32; also the per-row scale of an F8_E4M3 weight), 2: bf16 bits of an
+                       // F32 matrix (bf), 4: f32 widened from a BF16 vector (f32)
     WQ w;
     const float* f32 = nullptr;
     const uint16_t* bf = nullptr;

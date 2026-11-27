@@ -3,7 +3,7 @@
 cd /data/orinfer-orn
 P="/data/venv/bin/python -I"
 C=tools/orn/cmp_dump.py
-O=/data/orinfer-orn-out/s1
+O=${1:-/data/orinfer-orn-out/s1}   # optional: output directory of a flagged job
 R=/data/orinfer-ornith-ref/ref64/s1
 L=/data/orinfer-ornith-ref/dumps/s1step
 LF=/data/orinfer-ornith-ref/cmp/s1_forced_step

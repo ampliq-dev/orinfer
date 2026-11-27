@@ -11,7 +11,7 @@
 
 namespace gguf {
 
-enum Type : uint32_t { F32 = 0, F16 = 1, Q5_0 = 6, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ4_NL = 20, IQ4_XS = 23, BF16 = 30, NVFP4 = 40 };
+enum Type : uint32_t { F32 = 0, F16 = 1, Q5_0 = 6, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ4_NL = 20, IQ4_XS = 23, BF16 = 30, NVFP4 = 40, F8_E4M3 = 43 };
 
 struct Tensor {
     std::string name;
@@ -34,6 +34,7 @@ inline uint64_t type_bytes(uint32_t t, uint64_t n) {
         case IQ4_XS: return n / 256 * 136;
         case BF16: return n * 2;
         case NVFP4: return n / 64 * 36;
+        case F8_E4M3: return n;   // OCP E4M3FN code bytes, no scale inside the type
     }
     throw std::runtime_error("unsupported ggml type " + std::to_string(t));
 }

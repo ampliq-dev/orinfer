@@ -5,6 +5,8 @@ values exactly), in the format `orn deqcheck` prints, for a bit-exact comparison
   H = sum_n (bits(v_n) ^ 0xA5A5A5A5) * ((n * 0x9E3779B97F4A7C15 + 0x632BE59BD9B4E019) | 1)  mod 2^64,
   n = row * ne0 + k (GGUF element order), v_n = float32 value.
 
+F8_E4M3 tensors of the native FP8 file: v = e4m3(code) * weight_scale_blk[row] (float32 product, one rounding).
+
 usage: deq_hash.py <model.gguf> <out.txt> [--procs N] [--skip-mtp]   (resumable: results go to <out.txt>.part)
 Memory: < 1 GB per process (row chunks of 4M values).
 """
@@ -24,11 +26,18 @@ M2 = np.uint64(0x632BE59BD9B4E019)
 X = np.uint64(0xA5A5A5A5)
 PATH = None
 READER = None
+BYNAME = None
+E4M3 = np.zeros(256, np.float32)
+for _i in range(256):
+    _s = -1.0 if _i & 0x80 else 1.0
+    _e, _m = (_i >> 3) & 0xF, _i & 7
+    E4M3[_i] = np.nan if (_i & 0x7F) == 0x7F else _s * (_m / 512.0 if _e == 0 else (1 + _m / 8.0) * 2.0 ** (_e - 7))
 
 
 def init(path):
-    global READER
+    global READER, BYNAME
     READER = GGUFReader(path)
+    BYNAME = {t.name: t for t in READER.tensors}
 
 
 def tensor_hash(idx):
@@ -39,6 +48,11 @@ def tensor_hash(idx):
         flat = np.asarray(data, dtype=np.float32).reshape(-1)
         rows_total = flat.size // K
         get = lambda a, b: flat[a * K:b * K]
+    elif t.tensor_type.name == "F8_E4M3":
+        d2 = np.asarray(data).reshape(-1, K)
+        sc = np.asarray(BYNAME[t.name[:-len(".weight")] + ".weight_scale_blk"].data, np.float32).reshape(-1)
+        rows_total = d2.shape[0]
+        get = lambda a, b: (E4M3[d2[a:b]] * sc[a:b, None]).reshape(-1)
     else:
         d2 = data.reshape(-1, data.shape[-1]) if data.ndim > 2 else data
         rows_total = d2.shape[0]

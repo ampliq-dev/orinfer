@@ -303,7 +303,9 @@ __global__ void __launch_bounds__(ATT_D) k_att_merge(const Scratch2* s2, const f
 
 }  // namespace att
 
-inline int& attn_version() { static int v = 1; return v; }   // 1: k_att (ticket merge), 2: k_att2 + k_att_merge
+// default 2 (k_att2 + k_att_merge): same results as v1 to rounding (layer 3 of 400 tokens, same inputs: rel. 2.2e-7 per
+// token), much faster at depth (STATUS §6). 1: k_att (ticket merge), --att 1.
+inline int& attn_version() { static int v = 2; return v; }
 inline size_t attn_scratch_bytes() { return sizeof(att::Scratch) + sizeof(att::Scratch2); }
 
 inline void attn_enqueue(const AttW& w, AttState& st, const AttIO& io, cudaStream_t s) {

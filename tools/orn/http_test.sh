@@ -1,14 +1,18 @@
 #!/bin/bash
 # Start the orinfer HTTP server (branch gigachat4-serve, unchanged) with the ornith profile and the orn engine, run
 # a few OpenAI-style requests (en / ru, reasoning on and off, streaming, multi-turn, a tool call), stop it.
-# Run under: GPU_RUN_GB=25 /data/locks/gpu-run model bash tools/orn/http_test.sh
+# Run under: GPU_RUN_GB=25 /data/locks/gpu-run model bash tools/orn/http_test.sh [CONFIG.json]
+# CONFIG: the development config (port 8094) by default, or a bundle's ornserve.json (its run_server.py is used).
+# Never on a port another run is using (8092 is the comparison run's).
 set -u
-CFG=/data/orinfer-orn/tools/orn/serve/ornserve.json
-PORT=8092
+CFG=${1:-/data/orinfer-orn/tools/orn/serve/ornserve.json}
+PORT=$(/data/venv/bin/python -I -c "import json,sys; print(json.load(open(sys.argv[1]))['port'])" $CFG)
+RS=$(dirname $CFG)/run_server.py; [ -f $RS ] || RS=$(dirname $CFG)/serve/run_server.py
+curl -s -m 2 http://127.0.0.1:$PORT/status.json > /dev/null && { echo "port $PORT is in use: refusing"; exit 1; }
 mkdir -p /data/orinfer-orn-out/serve
 avail() { awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo; }
 A0=$(avail)
-/data/venv/bin/python /data/orinfer-orn/tools/orn/serve/run_server.py --config $CFG > /data/orinfer-orn-out/serve/stdout.log 2>&1 &
+/data/venv/bin/python $RS --config $CFG > /data/orinfer-orn-out/serve/stdout.log 2>&1 &
 SP=$!
 for i in $(seq 1 300); do
   curl -s -m 2 http://127.0.0.1:$PORT/status.json 2>/dev/null | grep -q '"ready"' && break
@@ -39,5 +43,6 @@ echo "== status"; curl -s -m 10 http://127.0.0.1:$PORT/status.json | head -c 150
 A2=$(avail)
 echo "MemAvailable drop at the end: $((A0 - A2)) MiB"
 kill $SP; sleep 3; kill -9 $SP 2>/dev/null; [ -n "$EP" ] && kill $EP 2>/dev/null
-sleep 1; pgrep -f "build/orn/orn .*serve" && echo "WARNING: engine still running"
-tail -20 /data/orinfer-orn-out/serve/engine.log
+sleep 1; [ -n "$EP" ] && kill -0 $EP 2>/dev/null && echo "WARNING: engine still running"
+EL=$(/data/venv/bin/python -I -c "import json,sys; print(json.load(open(sys.argv[1]))['engine_log'])" $CFG)
+tail -20 $EL

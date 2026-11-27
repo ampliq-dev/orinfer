@@ -8,6 +8,14 @@
 // re-quantized; F32 matrices whose values are all exactly bf16 (the router) are stored as BF16 (every value is
 // checked; a non-exact value stops the load). Projections that share an input and a format are placed in one
 // allocation, one after the other (concatenated rows), so a single matvec covers them.
+//
+// The format is chosen per tensor from its GGUF type, so one binary loads the 4-bit file (Q4_K / Q6_K / Q5_0, F32
+// router), llama.cpp's FP8-derived file (Q8_0 where the publisher has FP8, BF16 elsewhere) and the native FP8 file:
+//   F8_E4M3 (type 43) weight + F32 companion `<base>.weight_scale_blk` [ne0 = 1, rows] (file KV
+//   orinfer.fp8.block_rows = 1, block_cols = 0: one scale per output row) -> F_F8 planes: codes [rows][K] as in the
+//   file, scale F32 [rows]; w = e4m3(code) * scale (one f32 rounding, the publisher's dequantization). NaN codes
+//   (0x7F / 0xFF) stop the load.
+//   BF16 matrices are copied as they are; F32 vectors stored as BF16 in a file are widened to F32 (exact).
 #include "../gguf.h"
 #include "orn_model.h"
 
@@ -42,6 +50,7 @@ __global__ void k_relayout(const uint8_t* __restrict__ src, RelP P) {
         case F_Q4_K: bvals = 256; bbytes = 144; break;
         case F_Q5_0: bvals = 32; bbytes = 22; break;
         case F_Q6_K: bvals = 256; bbytes = 210; break;
+        case F_Q8_0: bvals = 32; bbytes = 34; break;
         default: bvals = 32; bbytes = 128; break;  // BF16 from F32
     }
     // BF16 <- F32 is row-major in both: done over the flat values (K = 16 rows of GatedNorm gate_down are
@@ -58,6 +67,11 @@ __global__ void k_relayout(const uint8_t* __restrict__ src, RelP P) {
                 for (int j = 0; j < 16; ++j) m[j] = s[j];
                 uint8_t* q = P.p[0] + (dr * nb + b) * 128;
                 for (int j = 0; j < 128; ++j) q[j] = s[16 + j];
+            } break;
+            case F_Q8_0: {  // half d | int8 qs[32] -> codes [row][K], scales half [row][K/32]
+                const long o = dr * nb + b;
+                reinterpret_cast<uint16_t*>(P.p[1])[o] = rd16(s);
+                for (int j = 0; j < 32; ++j) P.p[0][o * 32 + j] = s[2 + j];
             } break;
             case F_Q5_0: {
                 const long o = dr * nb + b;
@@ -97,6 +111,31 @@ __global__ void k_relayout(const uint8_t* __restrict__ src, RelP P) {
             } break;
         }
     }
+}
+
+// identity copy of n bytes (BF16 matrices, E4M3 codes, F32 scale rows); e4m3: count NaN codes (0x7F / 0xFF)
+__global__ void k_ident(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, long n, int e4m3, int* bad) {
+    int nbad = 0;
+    const long n16 = n / 16;
+    for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < n16; i += (long) gridDim.x * blockDim.x) {
+        const uint4 v = reinterpret_cast<const uint4*>(src)[i];
+        reinterpret_cast<uint4*>(dst)[i] = v;
+        if (e4m3) {
+            const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+            for (int k = 0; k < 4; ++k)
+                for (int j = 0; j < 4; ++j) nbad += ((w[k] >> (8 * j)) & 0x7F) == 0x7F;
+        }
+    }
+    for (long i = n16 * 16 + blockIdx.x * (long) blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) {
+        dst[i] = src[i];
+        if (e4m3) nbad += (src[i] & 0x7F) == 0x7F;
+    }
+    if (nbad) atomicAdd(bad, nbad);
+}
+// BF16 vector -> F32 (exact)
+__global__ void k_bf16_f32(const uint16_t* __restrict__ src, float* __restrict__ dst, long n) {
+    for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x)
+        dst[i] = __uint_as_float((uint32_t) src[i] << 16);
 }
 
 // ---------------------------------------------------------------- staging reader (copied from engine/model.cu)
@@ -161,6 +200,25 @@ struct Planner {
         return w;
     }
     const gguf::Tensor& T(const std::string& n) { return g.get(n); }
+    // F8_E4M3 weight `<base>.weight` -> its per-row scale `<base>.weight_scale_blk` (F32, ne0 = 1, one per row),
+    // loaded as an F32 vector into the scale plane of the weight's rows
+    static std::string scale_name(const std::string& n) {
+        const size_t k = n.rfind(".weight");
+        if (k == std::string::npos || k + 7 != n.size()) { fprintf(stderr, "%s: FP8 tensor without a .weight suffix\n", n.c_str()); exit(1); }
+        return n.substr(0, k) + ".weight_scale_blk";
+    }
+    void scale_rec(const std::string& n, long rows, const float* dst) {
+        const std::string sn = scale_name(n);
+        if (!g.tensors.count(sn)) { fprintf(stderr, "%s: no scale tensor %s\n", n.c_str(), sn.c_str()); exit(1); }
+        const auto& t = T(sn);
+        if (t.type != gguf::F32 || t.ne[0] != 1 || rows_of(t) != rows) {
+            fprintf(stderr, "%s: type %u ne0 %ld rows %ld; expected F32, ne0 1 (one scale per row), %ld rows\n", sn.c_str(), t.type,
+                    (long) t.ne[0], rows_of(t), rows);
+            exit(1);
+        }
+        TensorRec r; r.name = sn; r.type = (int) t.type; r.K = 1; r.rows = rows; r.store = 1; r.f32 = dst; r.file_bytes = t.bytes;
+        recs.push_back(r);
+    }
     void rec(const std::string& n, int store, const WQ& w, const float* f, const uint16_t* bf) {
         const auto& t = T(n);
         TensorRec r; r.name = n; r.type = (int) t.type; r.K = (int) t.ne[0]; r.rows = rows_of(t); r.store = store;
@@ -186,6 +244,7 @@ struct Planner {
         for (size_t i = 0; i < names.size(); ++i) {
             WQ v = wq_rows(all, K_expect, r0); v.rows = (int) rows_expect[i];
             rec(names[i], f == F_BF16 && T(names[i]).type == gguf::F32 ? 2 : 0, v, nullptr, (const uint16_t*) v.p[0]);
+            if (f == F_F8) scale_rec(names[i], rows_expect[i], (const float*) v.p[1]);
             out.push_back(v);
             r0 += rows_expect[i];
         }
@@ -209,16 +268,18 @@ struct Planner {
         }
         return ns;
     }
+    // F32 vector (store 1), or a BF16 one widened to F32 (store 4)
     const float* vec(const std::string& n, long count) {
         const auto& t = T(n);
-        if (t.type != gguf::F32 || (long) (t.bytes / 4) != count) { fprintf(stderr, "bad f32 tensor %s\n", n.c_str()); exit(1); }
+        long cnt = 1; for (auto d : t.ne) cnt *= (long) d;
+        if ((t.type != gguf::F32 && t.type != gguf::BF16) || cnt != count) { fprintf(stderr, "bad f32/bf16 vector %s\n", n.c_str()); exit(1); }
         float* p = A.take<float>(count * 4);
-        rec(n, 1, WQ{}, p, nullptr);
+        rec(n, t.type == gguf::F32 ? 1 : 4, WQ{}, p, nullptr);
         return p;
     }
     const uint16_t* bf(const std::string& n, int K, long rows) {
         const auto& t = T(n);
-        if (t.type != gguf::F32) { fprintf(stderr, "%s: expected F32\n", n.c_str()); exit(1); }
+        if (t.type != gguf::F32 && t.type != gguf::BF16) { fprintf(stderr, "%s: expected F32 or BF16\n", n.c_str()); exit(1); }
         return (const uint16_t*) group({n}, K, {rows})[0].p[0];
     }
 };
@@ -226,15 +287,18 @@ struct Planner {
 }  // namespace
 
 const char* fmt_name(int f) {
-    static const char* n[] = {"Q8_0", "Q4_K", "Q5_0", "NVFP4", "Q5_K", "Q6_K", "IQ4_XS", "IQ4_NL", "BF16"};
-    return f >= 0 && f <= F_BF16 ? n[f] : "none";
+    static const char* n[] = {"Q8_0", "Q4_K", "Q5_0", "NVFP4", "Q5_K", "Q6_K", "IQ4_XS", "IQ4_NL", "BF16", "F8_E4M3"};
+    return f >= 0 && f <= F_F8 ? n[f] : "none";
 }
 int fmt_of_type(int t) {
     switch (t) {
         case gguf::Q4_K: return F_Q4_K;
         case gguf::Q5_0: return F_Q5_0;
         case gguf::Q6_K: return F_Q6_K;
-        case gguf::F32: return F_BF16;   // matrices only (vectors go through vec())
+        case gguf::Q8_0: return F_Q8_0;
+        case gguf::BF16: return F_BF16;
+        case gguf::F8_E4M3: return F_F8;
+        case gguf::F32: return F_BF16;   // matrices only (vectors go through vec()); exactness checked at load
     }
     fprintf(stderr, "unsupported GGUF type %d\n", t);
     exit(1);
@@ -295,6 +359,18 @@ void load_model(const char* path, Model& m, uint64_t mask, bool globals, int ver
     if (!g.str.count("general.architecture") || g.str["general.architecture"] != "qwen35moe") {
         fprintf(stderr, "not a qwen35moe GGUF\n"); exit(1);
     }
+    {   // native FP8 file: the scale layout must be one scale per output row
+        bool f8 = false;
+        for (auto& kv : g.tensors) f8 |= kv.second.type == gguf::F8_E4M3;
+        if (f8) {
+            auto kv = [&](const char* k) { return g.num.count(k) ? (long) g.num[k] : -1L; };
+            if (kv("orinfer.fp8.block_rows") != 1 || kv("orinfer.fp8.block_cols") != 0) {
+                fprintf(stderr, "F8_E4M3 tensors with orinfer.fp8.block_rows %ld / block_cols %ld; this loader takes 1 / 0 (per-row scales)\n",
+                        kv("orinfer.fp8.block_rows"), kv("orinfer.fp8.block_cols"));
+                exit(1);
+            }
+        }
+    }
     Arena A;
     std::vector<TensorRec> recs;
     Planner P{g, A, recs};
@@ -346,10 +422,19 @@ void load_model(const char* path, Model& m, uint64_t mask, bool globals, int ver
             ++fmt_count["F32"];
             continue;
         }
+        if (r.store == 4) {
+            const long n = (long) (t.bytes / 2);
+            k_bf16_f32<<<64, 256>>>((const uint16_t*) ld.fetch(t), (float*) r.f32, n);
+            CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
+            ++fmt_count["F32(bf16)"];
+            continue;
+        }
         CK(cudaMemset(d_bad, 0, 4));
         const size_t rowb = gguf::type_bytes(t.type, r.K);
         const long slice = (long) std::max<size_t>(32, ld.cap / rowb / 32 * 32);
-        if ((r.w.fmt == F_BF16 ? (r.rows * r.K) % 32 : r.K % (r.w.fmt == F_Q5_0 ? 32 : 256)) != 0) {
+        const bool ident = r.w.fmt == F_F8 || (r.w.fmt == F_BF16 && t.type == gguf::BF16);
+        const int blk = r.w.fmt == F_Q5_0 || r.w.fmt == F_Q8_0 ? 32 : r.w.fmt == F_F8 ? 16 : 256;
+        if (ident ? false : r.w.fmt == F_BF16 ? (r.rows * r.K) % 32 != 0 : r.K % blk != 0) {
             fprintf(stderr, "%s: K %d does not fit the block size of %s\n", r.name.c_str(), r.K, fmt_name(r.w.fmt)); exit(1);
         }
         RelP R{};
@@ -360,11 +445,13 @@ void load_model(const char* path, Model& m, uint64_t mask, bool globals, int ver
             const uint8_t* src = ld.fetch(t, (uint64_t) r0 * rowb, (uint64_t) n * rowb);
             for (int i = 0; i < 4; ++i) R.p[i] = r.w.p[i] ? (uint8_t*) r.w.p[i] + r0 * pb[i] : nullptr;
             R.nrows = n;
-            k_relayout<<<1024, 256>>>(src, R);
+            if (ident) k_ident<<<1024, 256>>>(src, R.p[0], (long) (n * rowb), r.w.fmt == F_F8, d_bad);
+            else k_relayout<<<1024, 256>>>(src, R);
             CK(cudaGetLastError());
         }
         CK(cudaDeviceSynchronize());
         int bad = 0; CK(cudaMemcpy(&bad, d_bad, 4, cudaMemcpyDeviceToHost));
+        if (bad && r.w.fmt == F_F8) { fprintf(stderr, "%s: %d E4M3 NaN codes (0x7F / 0xFF)\n", r.name.c_str(), bad); exit(1); }
         if (bad) { fprintf(stderr, "%s: %d F32 values are not exactly bf16; refusing to round\n", r.name.c_str(), bad); exit(1); }
         ++fmt_count[std::string(fmt_name(r.w.fmt)) + (r.store == 2 ? "(f32)" : "")];
     }
@@ -385,6 +472,13 @@ void load_model(const char* path, Model& m, uint64_t mask, bool globals, int ver
 // product rounded to f32, no fused multiply-add), so equal hashes mean bit-identical dequantization.
 __device__ __forceinline__ unsigned long long hterm(float v, unsigned long long n) {
     return (unsigned long long) (__float_as_uint(v) ^ 0xA5A5A5A5u) * ((n * 0x9E3779B97F4A7C15ull + 0x632BE59BD9B4E019ull) | 1ull);
+}
+
+// OCP E4M3FN code -> f32 (exact): bias 7, exponent 0 = subnormal m * 2^-9 (NaN codes are refused at load)
+__device__ __forceinline__ float e4m3_f32(uint8_t c) {
+    const uint32_t s = (uint32_t) (c >> 7) << 31, e = (c >> 3) & 15, m = c & 7;
+    if (e == 0) return __uint_as_float(s | __float_as_uint((float) m * 0.001953125f));
+    return __uint_as_float(s | ((e + 120) << 23) | (m << 20));
 }
 
 __device__ void deq_chunk(const WQ& w, int K, long row, int kc, float (&v)[32]) {
@@ -427,6 +521,17 @@ __device__ void deq_chunk(const WQ& w, int K, long row, int kc, float (&v)[32]) 
                 const int lo = l < 16 ? (qs[l] & 0xF) : (qs[l - 16] >> 4);
                 v[l] = __fmul_rn(d, (float) ((lo | (int) (((qh >> l) & 1u) << 4)) - 16));  // int: an unsigned qh term would wrap
             }
+        } break;
+        case F_Q8_0: {
+            const long o = row * (K / 32) + kc;
+            const int8_t* q = (const int8_t*) w.p[0] + o * 32;
+            const float d = __half2float(((const half*) w.p[1])[o]);
+            for (int l = 0; l < 32; ++l) v[l] = __fmul_rn(d, (float) q[l]);
+        } break;
+        case F_F8: {
+            const uint8_t* q = (const uint8_t*) w.p[0] + row * K + kc * 32;
+            const float sc = ((const float*) w.p[1])[row];
+            for (int l = 0; l < 32; ++l) v[l] = __fmul_rn(e4m3_f32(q[l]), sc);
         } break;
         default: {  // BF16
             const uint16_t* p = (const uint16_t*) w.p[0] + row * K + kc * 32;
@@ -477,7 +582,7 @@ uint64_t deq_hash(const TensorRec& r) {
     static unsigned long long* d = nullptr;
     if (!d) CK(cudaMalloc(&d, 8));
     CK(cudaMemset(d, 0, 8));
-    if (r.store == 1) k_f32_hash<<<64, 256>>>(r.f32, (long) r.K * r.rows, d);
+    if (r.store == 1 || r.store == 4) k_f32_hash<<<64, 256>>>(r.f32, (long) r.K * r.rows, d);
     else if (r.w.fmt == F_BF16) k_bf16_hash<<<64, 256>>>((const uint16_t*) r.w.p[0], (long) r.K * r.rows, d);
     else k_deq_hash<<<512, 256>>>(r.w, r.K, r.rows, d);
     CK(cudaGetLastError());

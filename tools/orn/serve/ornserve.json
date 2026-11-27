@@ -8,7 +8,7 @@
   },
   "speculation": "off",
   "host": "0.0.0.0",
-  "port": 8092,
+  "port": 8094,
   "api_key": null,
   "log": "/data/orinfer-orn-out/serve/server.log",
   "engine_log": "/data/orinfer-orn-out/serve/engine.log",

@@ -3,7 +3,7 @@
 cd /data/orinfer-orn
 P="/data/venv/bin/python -I"
 C=tools/orn/cmp_dump.py
-O=/data/orinfer-orn-out/t400
+O=${1:-/data/orinfer-orn-out/t400}   # optional: output directory of a flagged job
 R=/data/orinfer-orn-out/ref400
 L=/data/orinfer-ornith-ref/dumps/s2
 TK=/data/orinfer-orn-out/text400.i32
@@ -23,3 +23,7 @@ $P $C logits $L $O/free.logits --T 400 --tokens $TK --label "engine free vs llam
 echo; echo "== f32 output projections"
 $P $C logits $R/logits.f32 $O/fp_forced_f32.logits --tokens $TK --label "engine --out-f32, forced, vs FP64"
 $P $C logits $R/logits.f32 $O/free_f32.logits --tokens $TK --label "engine --out-f32, free, vs FP64"
+echo; echo "== determinism"
+[ -f $O/g1.logits ] && cmp $O/g1.logits $O/g2.logits && echo "graph run 1 == graph run 2 (bit-identical logits)"
+[ -f $O/g1.logits ] && cmp $O/g1.logits $O/e.logits && echo "graph == eager (bit-identical logits)"
+[ -f $O/e.logits ] && cmp $O/e.logits $O/free.logits && echo "eager == eager with dumps (bit-identical logits)"

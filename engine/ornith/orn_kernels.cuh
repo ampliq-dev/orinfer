@@ -62,6 +62,7 @@ struct Scr {
     int* ids; float* wts;     // [TOPK], [NSLOT] (slot 8 = sigmoid of the shared-expert gate)
     int* ticket;              // [4] last-block counters (self-resetting)
     int8_t* actD;             // [NSLOT][ACT_D] q8_1 down inputs
+    float* actDf;             // [NSLOT][FF] f32 down inputs (FP8 path)
     float* hout;              // [E] output-normed state (MTP input)
     float* logits;            // [VOCAB]
     float* bmax; int* bidx;   // argmax partials
@@ -147,6 +148,7 @@ __global__ void __launch_bounds__(SEG_NW * 32) k_mv_seg(SegP P) {
     const int lb = blockIdx.x - P.blk0[s];
     float* y = P.y + P.row0[s];
     if (w.fmt == F_Q4_K) seg_rows(mv::FQ4K<E>::mk(w.p[0], w.p[1], 0, 0), lb, w.rows, P.a, y);
+    else if (w.fmt == F_Q8_0) seg_rows(mv::FQ8<E>::mk(w.p[0], w.p[1], 0, 0), lb, w.rows, P.a, y);
     else if (w.fmt == F_Q6_K) seg_rows(mv::FQ6K<E>::mk(w.p[0], w.p[1], w.p[2], w.p[3]), lb, w.rows, P.a, y);
 }
 inline int seg_blocks(const WQ& w) { const int rpw = mv::rpw_for(E / 32); return (w.rows + SEG_NW * rpw - 1) / (SEG_NW * rpw); }

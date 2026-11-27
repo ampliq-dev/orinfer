@@ -13,6 +13,7 @@
 // --force DIR: expert ids per layer (topk-<il>.i32 of the FP64 reference or llama.cpp's ffn_moe_topk-<il>.c<k>.i32,
 //              [T][8]) replacing the router's choice by position.
 #include "orn_kernels.cuh"
+#include "orn_f8k.cuh"
 #include "gdn.cuh"
 #include "attn.cuh"
 #include "../gguf.h"
@@ -36,6 +37,7 @@ static const char* DEF_MODEL = "/data/models/ornith-1.5-35b-a3b/Ornith-1.5-35B-Q
 template <int K, class Fn>
 void with_fmt(const WQ& w, Fn&& fn) {
     if (w.fmt == F_Q4_K) fn(mv::FQ4K<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
+    else if (w.fmt == F_Q8_0) fn(mv::FQ8<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
     else if (w.fmt == F_Q6_K) fn(mv::FQ6K<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
     else { fprintf(stderr, "with_fmt: format %s not compiled for this matrix\n", fmt_name(w.fmt)); exit(1); }
 }
@@ -113,7 +115,7 @@ struct Engine {
         s.m = dalloc<float>(E);
         s.logit_r = dalloc<float>(NEXP + 1);
         s.ids = dalloc<int>(TOPK); s.wts = dalloc<float>(NSLOT); s.ticket = dalloc<int>(4);
-        s.actD = dalloc<int8_t>(NSLOT * ACT_D);
+        s.actD = dalloc<int8_t>(NSLOT * ACT_D); s.actDf = dalloc<float>(NSLOT * FF);
         s.hout = dalloc<float>(E); s.logits = dalloc<float>(VOCAB);
         s.bmax = dalloc<float>(AM_BLOCKS); s.bidx = dalloc<int>(AM_BLOCKS);
         size_t state = 0;
@@ -132,15 +134,31 @@ struct Engine {
         printf("state: %.1f MB (max_ctx %d)\n", state / 1e6, max_ctx);
         check_formats();
     }
+    // Accepted format sets (one binary, format per tensor class from the file):
+    //   4-bit file: embedding Q4_K, head Q6_K, output projections Q4_K, experts gate/up Q4_K, down Q4_K / Q6_K
+    //   llama.cpp's FP8-derived file: embedding / head / GDN BF16; attention and experts Q8_0 (q8_1 activations)
+    //   native FP8 file: embedding / head / GDN BF16; attention and experts F8_E4M3 + per-row scale (f32 activations)
     void check_formats() {
-        auto need = [](bool ok, const char* what) { if (!ok) { fprintf(stderr, "unexpected format: %s\n", what); exit(1); } };
-        need(m.head.fmt == F_Q6_K, "head Q6_K");
-        need(m.tok_embd.fmt == F_Q4_K, "token_embd Q4_K");
+        auto need = [](bool ok, const char* what, int f) { if (!ok) { fprintf(stderr, "unexpected format %s: %s\n", fmt_name(f), what); exit(1); } };
+        need(m.head.fmt == F_Q6_K || m.head.fmt == F_BF16, "head (Q6_K or BF16)", m.head.fmt);
+        need(m.tok_embd.fmt == F_Q4_K || m.tok_embd.fmt == F_BF16, "token_embd (Q4_K or BF16)", m.tok_embd.fmt);
         for (int il = 0; il < NL; ++il) {
             const Layer& L = m.L[il];
-            need(L.out.fmt == F_Q4_K, "ssm_out / attn_output Q4_K");
-            need(L.gate.fmt == F_Q4_K && L.up.fmt == F_Q4_K, "gate/up Q4_K");
-            need(L.sh_gate.fmt == F_Q4_K && L.sh_up.fmt == F_Q4_K && L.sh_down.fmt == L.down.fmt, "shared expert formats");
+            const int f = L.gate.fmt;
+            need(f == F_Q4_K || f == F_Q8_0 || f == F_F8, "experts gate", f);
+            need(L.up.fmt == f && L.sh_gate.fmt == f && L.sh_up.fmt == f, "experts up / shared gate, up (= gate)", L.up.fmt);
+            need(L.sh_down.fmt == L.down.fmt, "shared down (= routed down)", L.sh_down.fmt);
+            if (f == F_Q4_K) need(L.down.fmt == F_Q4_K || L.down.fmt == F_Q6_K, "experts down", L.down.fmt);
+            else need(L.down.fmt == f, "experts down (= gate)", L.down.fmt);
+            need(L.out.fmt == F_Q4_K || L.out.fmt == F_Q8_0 || L.out.fmt == F_BF16 || L.out.fmt == F_F8, "output projection", L.out.fmt);
+            if (f == F_Q8_0) need(L.out.fmt == F_Q8_0 || L.out.fmt == F_BF16, "output projection with Q8_0 experts", L.out.fmt);
+            for (int k = 0; k < L.nproj; ++k) {
+                const int pf = L.proj[k].w.fmt;
+                const bool f32act = pf == F_BF16 || pf == F_F8;
+                need(f32act == (L.proj[0].w.fmt == F_BF16 || L.proj[0].w.fmt == F_F8), "projection segments mix q8_1 and f32 activations", pf);
+                if (f32act) need(L.proj[k].w.rows % 16 == 0, "projection rows % 16", pf);
+                if (pf == F_F8) need(L.nproj == 1, "FP8 projection in one segment", pf);
+            }
         }
     }
     void reset() {
@@ -162,20 +180,26 @@ struct Engine {
 
     // one token: s.tok at s.pos -> s.logits, s.pred; pos += 1 (feed: tok = pred)
     void enqueue_token(int feed, bool head = true) {
-        k_embed<<<N_B, NT_N, 0, st>>>(s, m.tok_embd);
+        if (m.tok_embd.fmt == F_BF16) k_embed_bf16<<<N_B, NT_N, 0, st>>>(s, (const uint16_t*) m.tok_embd.p[0]);
+        else k_embed<<<N_B, NT_N, 0, st>>>(s, m.tok_embd);
         CK(cudaGetLastError());
         dump("embd", -1, s.x, E);
         const float* parts = s.partA; int nparts = N_B;
         for (int il = 0; il < NL; ++il) {
             const Layer& L = m.L[il];
-            norm(parts, nparts, L.attn_norm, D ? s.xnf : nullptr);
+            const bool pf32 = L.proj[0].w.fmt == F_BF16 || L.proj[0].w.fmt == F_F8;   // f32-activation projection
+            norm(parts, nparts, L.attn_norm, D || pf32 ? s.xnf : nullptr);
             dump("attn_norm", il, s.xnf, E);
             // concatenated projection
-            SegP P{}; P.nseg = L.nproj; P.a = s.actE; P.y = s.proj;
-            int nb = 0;
-            for (int k = 0; k < L.nproj; ++k) { P.blk0[k] = nb; P.row0[k] = L.proj[k].row0; P.w[k] = L.proj[k].w; nb += seg_blocks(L.proj[k].w); }
-            P.blk0[L.nproj] = nb;
-            k_mv_seg<<<nb, SEG_NW * 32, 0, st>>>(P);
+            if (pf32) {
+                for (int k = 0; k < L.nproj; ++k) mv_e(L.proj[k].w, s.xnf, s.proj + L.proj[k].row0, st);
+            } else {
+                SegP P{}; P.nseg = L.nproj; P.a = s.actE; P.y = s.proj;
+                int nb = 0;
+                for (int k = 0; k < L.nproj; ++k) { P.blk0[k] = nb; P.row0[k] = L.proj[k].row0; P.w[k] = L.proj[k].w; nb += seg_blocks(L.proj[k].w); }
+                P.blk0[L.nproj] = nb;
+                k_mv_seg<<<nb, SEG_NW * 32, 0, st>>>(P);
+            }
             CK(cudaGetLastError());
             dump("proj", il, s.proj, L.proj_rows);
             // mixer
@@ -189,7 +213,13 @@ struct Engine {
             CK(cudaGetLastError());
             dump(L.attn ? "att_gated" : "lin_gated", il, s.vf, GDN_VD);
             // output projection + residual + partials (q8_1 / dp4a by default, --out-f32: f32 activation)
-            if (out_q8) {
+            int nout = out_q8 ? E / 8 : OF_BLOCKS;
+            if (L.out.fmt == F_BF16) { k_out_w<GDN_VD, NW_OUT, false><<<OUTW_BLOCKS, NW_OUT * 32, 0, st>>>(L.out, s.vf, s.m, s.x, s.partB); nout = OUTW_BLOCKS; }
+            else if (L.out.fmt == F_F8) { k_out_w<GDN_VD, NW_OUT, true><<<OUTW_BLOCKS, NW_OUT * 32, 0, st>>>(L.out, s.vf, s.m, s.x, s.partB); nout = OUTW_BLOCKS; }
+            else if (L.out.fmt == F_Q8_0) {
+                auto f = mv::FQ8<GDN_VD>::mk(L.out.p[0], L.out.p[1], 0, 0);
+                k_mv_res<mv::FQ8<GDN_VD>, GDN_VD, 8><<<E / 8, 256, 0, st>>>(f, s.actV, s.m, s.x, s.partB); nout = E / 8;
+            } else if (out_q8) {
                 auto f = mv::FQ4K<GDN_VD>::mk(L.out.p[0], L.out.p[1], 0, 0);
                 k_mv_res<mv::FQ4K<GDN_VD>, GDN_VD, 8><<<E / 8, 256, 0, st>>>(f, s.actV, s.m, s.x, s.partB);
             } else {
@@ -198,15 +228,30 @@ struct Engine {
             CK(cudaGetLastError());
             dump("attn_out", il, s.m, E);
             dump("attn_residual", il, s.x, E);
-            norm(s.partB, out_q8 ? E / 8 : OF_BLOCKS, L.ffn_norm, s.xnf);
+            norm(s.partB, nout, L.ffn_norm, s.xnf);
             dump("ffn_norm", il, s.xnf, E);
             k_router<<<RT_BLOCKS, RT_NW * 32, 0, st>>>(s, L.router, L.sh_gate_inp, il);
             CK(cudaGetLastError());
             if (D) { dump("router_logits", il, s.logit_r, NEXP); D->puti("topk", il, s.ids, TOPK, st); dump("topk_w", il, s.wts, TOPK);
                      dump("moe_shared_gate", il, s.wts + TOPK, 1); }
-            auto g = mv::FQ4K<E>::mk(L.gate.p[0], L.gate.p[1], 0, 0), u = mv::FQ4K<E>::mk(L.up.p[0], L.up.p[1], 0, 0);
-            auto gs = mv::FQ4K<E>::mk(L.sh_gate.p[0], L.sh_gate.p[1], 0, 0), us = mv::FQ4K<E>::mk(L.sh_up.p[0], L.sh_up.p[1], 0, 0);
-            k_ffn_gu<mv::FQ4K<E>, FF><<<dim3(FF / 32, NSLOT), GU_NW * 32, 0, st>>>(g, u, gs, us, s.actE, s.ids, s.actD);
+            if (L.gate.fmt == F_F8) {
+                k_ffn_gu_f8<NW_GU><<<dim3(FF / 16, NSLOT), NW_GU * 32, 0, st>>>(L.gate, L.up, L.sh_gate, L.sh_up, s.xnf, s.ids, s.actDf);
+                CK(cudaGetLastError());
+                k_ffn_dn_f8<NW_DN><<<E / 16, NW_DN * 32, 0, st>>>(L.down, L.sh_down, s.actDf, s.ids, s.wts, s.m, s.x, s.partA);
+                CK(cudaGetLastError());
+                nparts = E / 16;
+                parts = s.partA;
+                dump("ffn_out", il, s.m, E);
+                dump("l_out", il, s.x, E);
+                continue;
+            }
+            with_fmt<E>(L.gate, [&](auto g) {
+                using F = decltype(g);
+                const F u = F::mk(L.up.p[0], L.up.p[1], L.up.p[2], L.up.p[3]);
+                const F gs = F::mk(L.sh_gate.p[0], L.sh_gate.p[1], L.sh_gate.p[2], L.sh_gate.p[3]);
+                const F us = F::mk(L.sh_up.p[0], L.sh_up.p[1], L.sh_up.p[2], L.sh_up.p[3]);
+                k_ffn_gu<F, FF><<<dim3(FF / 32, NSLOT), GU_NW * 32, 0, st>>>(g, u, gs, us, s.actE, s.ids, s.actD);
+            });
             CK(cudaGetLastError());
             const WQ& ds = L.sh_down;
             with_fmt<FF>(L.down, [&](auto d) {
@@ -224,7 +269,10 @@ struct Engine {
         if (!head) { k_advance<<<1, 1, 0, st>>>(s.pos, s.rpos); CK(cudaGetLastError()); return; }
         norm(parts, nparts, m.out_norm, s.hout);
         dump("result_norm", -1, s.hout, E);
-        {
+        if (m.head.fmt == F_BF16) {
+            wf8::k_mv_bf16<E, NW_HEAD, 1, 1, BF_SPLIT><<<VOCAB / 16, NW_HEAD * 32, 0, st>>>(bfw(m.head), s.hout, E, s.logits, 0);
+            CK(cudaGetLastError());
+        } else {
             auto f = mv::FQ6K<E>::mk(m.head.p[0], m.head.p[1], m.head.p[2], m.head.p[3]);
             const int rows_per_block = HEAD_NW * mv::rpw_for(E / 32);
             k_head<mv::FQ6K<E>><<<(VOCAB + rows_per_block - 1) / rows_per_block, HEAD_NW * 32, 0, st>>>(f, s.actE, s.logits);
@@ -288,7 +336,7 @@ struct Args {
 static bool g_out_q8 = true;
 static void apply_flags(const Args& a) {
     g_out_q8 = !a.has("out-f32");                       // --out-f32: output projections from the f32 mixer output
-    attn_version() = (int) a.num("att", attn_version());  // --att 1|2: attention kernel (attn.cuh)
+    attn_version() = (int) a.num("att", attn_version());  // --att 1|2: attention kernel (attn.cuh; default 2)
 }
 
 // an i32 dump: <name>.i32 (FP64 reference) or <name>.c<call>.i32 of every call concatenated (llama.cpp orndump)
@@ -374,9 +422,14 @@ static int cmd_bench(const Args& a) {
     apply_flags(a);
     const int N = (int) a.num("tg", 128);
     const int depth = (int) a.num("depth", 0);
+    // --both-att times a second N tokens on the same state: the cache must hold depth + 2N positions (it held only
+    // depth + N + 16, and the second measurement wrote K/V rows past the end of the cache: the illegal-address crash)
+    const int need = depth + N * (a.has("both-att") ? 2 : 1) + 16;
+    const int ctx = (int) a.num("max-ctx", std::max(4096, need));
+    if (ctx < need) { fprintf(stderr, "bench: --max-ctx %d < %d positions needed\n", ctx, need); return 1; }
     Engine e;
     e.out_q8 = g_out_q8;
-    e.init(a.str("model", DEF_MODEL).c_str(), (int) a.num("max-ctx", std::max(4096, depth + N + 16)));
+    e.init(a.str("model", DEF_MODEL).c_str(), ctx);
     e.reset();
     e.capture(1);
     int tok = (int) a.num("tok", 198);
@@ -385,7 +438,15 @@ static int cmd_bench(const Args& a) {
     CK(cudaStreamSynchronize(e.st));
     e.reset();
     CK(cudaMemcpy(e.s.tok, &tok, 4, cudaMemcpyHostToDevice));
-    for (int i = 0; i < depth; ++i) CK(cudaGraphLaunch(e.graph, e.st));
+    if (a.has("fast-depth")) {
+        // timing only: the position jumps to depth without running the tokens (KV rows zero / stale). Every kernel
+        // does the same work as after a real prompt of that length (attention reads all depth + 1 rows; the GDN state
+        // has a fixed size), so the time per token is the same; the numbers it decodes are meaningless.
+        CK(cudaMemcpy(e.s.pos, &depth, 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(e.s.rpos, &depth, 4, cudaMemcpyHostToDevice));
+    } else {
+        for (int i = 0; i < depth; ++i) CK(cudaGraphLaunch(e.graph, e.st));
+    }
     CK(cudaStreamSynchronize(e.st));
     cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
     CK(cudaEventRecord(e0, e.st));
@@ -393,7 +454,8 @@ static int cmd_bench(const Args& a) {
     CK(cudaEventRecord(e1, e.st));
     CK(cudaEventSynchronize(e1));
     float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
-    printf("tg%d @ depth %d (att v%d): %.3f ms/token, %.2f tok/s\n", N, depth, attn_version(), ms / N, 1000.f * N / ms);
+    const char* fd = a.has("fast-depth") ? ", fast depth" : "";
+    printf("tg%d @ depth %d (att v%d%s): %.3f ms/token, %.2f tok/s\n", N, depth, attn_version(), fd, ms / N, 1000.f * N / ms);
     if (a.has("both-att")) {   // the other attention kernel on the same state (graph recaptured; depth grows by N)
         attn_version() = attn_version() == 1 ? 2 : 1;
         CK(cudaGraphExecDestroy(e.graph));
@@ -403,7 +465,7 @@ static int cmd_bench(const Args& a) {
         CK(cudaEventRecord(e1, e.st));
         CK(cudaEventSynchronize(e1));
         CK(cudaEventElapsedTime(&ms, e0, e1));
-        printf("tg%d @ depth %d (att v%d): %.3f ms/token, %.2f tok/s\n", N, depth + N, attn_version(), ms / N, 1000.f * N / ms);
+        printf("tg%d @ depth %d (att v%d%s): %.3f ms/token, %.2f tok/s\n", N, depth + N, attn_version(), fd, ms / N, 1000.f * N / ms);
     }
     return 0;
 }
@@ -434,7 +496,7 @@ static int cmd_bytes(const Args& a) {
         long rows = 1; for (size_t d = 1; d < t.ne.size(); ++d) rows *= (long) t.ne[d];
         double b = (double) t.bytes, bf = b;
         auto has = [&](const char* s) { return n.find(s) != std::string::npos; };
-        if (has("ffn_gate_inp.weight")) b /= 2;  // router stored as BF16
+        if (has("ffn_gate_inp.weight") && t.type == gguf::F32) b /= 2;  // router stored as BF16
         std::string c;
         if (has("_exps.")) { b = b * TOPK / NEXP; bf = bf * TOPK / NEXP; c = has("down") ? "experts down" : "experts gate+up"; }
         else if (has("shexp")) c = "shared expert (+ gate vector)";

@@ -115,10 +115,11 @@ struct Engine {
     bool out_q8 = true;                  // output projections from the q8_1 mixer output (fast default)
     cudaGraphExec_t graph = nullptr;     // full token (logits + argmax), feed = 0
     cudaGraphExec_t graph_pf = nullptr;  // prompt position without the head (pos += 1 only)
+    uint64_t load_mask = TRUNK_LAYERS;   // ALL_LAYERS: also the MTP block (orn_mtp.cuh)
 
     void init(const char* path, int max_ctx_) {
         max_ctx = max_ctx_;
-        load_model(path, m, TRUNK_LAYERS, true);
+        load_model(path, m, load_mask, true);
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         s.pos = dalloc<int>(1); s.rpos = dalloc<int>(1); s.tok = dalloc<int>(1); s.pred = dalloc<int>(1);
         s.x = dalloc<float>(E);
@@ -720,6 +721,7 @@ static int cmd_bytes(const Args& a) {
 
 #include "orn_serve.cuh"
 #include "orn_check.cuh"
+#include "orn_mtp.cuh"
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -732,6 +734,7 @@ int main(int argc, char** argv) {
         return orn::cmd_serve(c, a);  // engine command line of the HTTP server: orn MODEL serve [args]
     }
     orn::Args a(argc, argv, 2);
+    { int rc = 0; if (orn::spec_cmd(c, a, &rc)) return rc; }
     if (c == "gen") return orn::cmd_gen(a);
     if (c == "tok") return orn::cmd_tok(a);
     if (c == "serve") return orn::cmd_serve(a.str("model", orn::DEF_MODEL), a);

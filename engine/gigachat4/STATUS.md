@@ -40,6 +40,19 @@ Tags: **[M]** measured on this box, **[I]** inferred.
   3. Decode budget: routers (31 × 12.5 µs), GatedNorm finishes (129 × 6 µs), the head (1.5 ms).
   4. A GPU sampler for temperature > 0 (greedy already runs on the device).
 
+## Merged chunk path c22018d (split fix 43e350c + expert tail jobs, 16-row scan tiles) [M]
+
+`tools/g4/job_split.sh`, log `/data/orinfer-g4a-out/js.log`, alignment 1:
+
+| Check | Result |
+|---|---|
+| S2 (1,100) and S5 (3,000): chunk boundaries every 1 / 35 / 301 / 733 / 1,001 / 2,047 vs every 2,048 | 0 values differ in S, conv, kv, ik, end logits (12 cases) |
+| restored vs cold at odd restore points (S2: 733, 514; S5: 2,401, 1,026), five cases each | 0 values differ, greedy 24 identical in all 10 |
+| device greedy vs host greedy (S2, S5) | identical tokens |
+
+Not run by me on c22018d: FP64 comparison and depth beyond 3,000 with the chunk path, greedy on S3 (the prefill
+author's open items).
+
 ## Depth beyond 2,048 positions [M]
 
 S5 = 3,000 tokens of text.txt; the llama.cpp reference dumps it in 2 × 1,500 calls (`/data/orinfer-giga-ref/s5`).

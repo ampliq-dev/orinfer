@@ -113,6 +113,168 @@ __global__ void __launch_bounds__(NW * 32) k_mv_bf16_nt(wf8::BFW w, const float*
 
 }  // namespace vr8
 
+
+// ========================================================================================== verify pass, native FP8 file
+// Decode on this file (orn_f8k.cuh): F8 / BF16 tensor-core matvecs with F32 activations; one row's arithmetic is that of
+// wf8::mv_block_f8 / mv_block_bf16 at NT = 1 (8 chains for K = 2048 / 4096, 4 for the expert down K = 512), whether run
+// by the block kernels or the warp-streaming ones (bit-identical by their construction). Here every weight tile is
+// multiplied for all R rows at once (NT = R columns of the same mma; F8 split 2: R <= 4; BF16 split 3: vr8 two column
+// groups), so a row's result is that of NT = 1. Experts: for each distinct expert of the union, all R rows are computed
+// (free columns) and only the (row, slot) pairs that picked it are kept; the down projection stages each entry's
+// activation rows in shared memory (zero rows for rows that did not pick it) and sums each row's 9 slots in slot order
+// with __fmaf_rn as k_ffn_dn_ws does.
+namespace vr8 {
+// F8 / BF16 matvec for NT tokens, plain output (projections, head)
+template <int K, int NW, int NT>
+__global__ void __launch_bounds__(NW * 32) k_mv_f8_nt(wf8::F8W w, const float* __restrict__ X, long ldx, float* __restrict__ Y, long ldy) {
+    __shared__ __align__(16) float red[wf8::red_floats<NW, 1>()];
+    __shared__ float out[16 * NT];
+    const long row0 = (long) blockIdx.x * 16;
+    wf8::mv_block_f8<K, NW, 1, NT, F8_SPLIT, wf8::SC_ROWF>(w, row0, X, ldx, red, out);
+    for (int o = threadIdx.x; o < 16 * NT; o += NW * 32) Y[(long) (o % NT) * ldy + row0 + o / NT] = out[o];
+}
+// output projection (E rows, K = 4096) for NT rows + residual + partials per row (k_out_w / k_out_ws arithmetic)
+template <int NW, bool BF, int NT>
+__global__ void __launch_bounds__(NW * 32) k_out_nt(WQ w, const float* __restrict__ X, long ldx, float* m0, float* x0, long xs, float* parts0, long ps) {
+    constexpr int K = GDN_VD;
+    __shared__ __align__(16) float red[BF ? red_floats_nc<NW, 1, NT, BF_SPLIT>() : wf8::red_floats<NW, 1>()];
+    __shared__ float out[16 * NT];
+    const long row0 = (long) blockIdx.x * 16;
+    if constexpr (BF) { const wf8::BFW wt[1] = {bfw(w)}; const long r0[1] = {row0}; mv_block_bf16_nc<K, NW, 1, NT, BF_SPLIT>(wt, r0, X, ldx, red, out); }
+    else wf8::mv_block_f8<K, NW, 1, NT, F8_SPLIT, wf8::SC_ROWF>(f8w(w), row0, X, ldx, red, out);
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float p = 0.f;
+        if (threadIdx.x < 16) {
+            const long r = row0 + threadIdx.x;
+            const float v = out[threadIdx.x * NT + t];
+            m0[t * xs + r] = v;
+            const float xn = x0[t * xs + r] + v;
+            x0[t * xs + r] = xn; p = xn * xn;
+        }
+        p = block_sum<NW>(p);
+        if (threadIdx.x == 0) parts0[t * ps + blockIdx.x] = p;
+        __syncthreads();
+    }
+}
+// expert gate/up: block (16-row tile of FF, union entry u): gate and up tiles of the entry's expert for all NT rows;
+// pairs (row, slot) of u get SiLU(g) * u into actDf[row][slot]
+template <int NW, int NT>
+__global__ void __launch_bounds__(NW * 32) k_gu_nt(WQ g, WQ u, WQ gs, WQ us, const float* __restrict__ X, long ldx, const vr::Union* U, float* actDf0, long ads) {
+    const int ue = blockIdx.y;
+    if (ue >= U->n) return;
+    __shared__ __align__(16) float red[wf8::red_floats<NW, 2>()];
+    __shared__ float out[32 * NT];
+    const int ex = U->e[ue], np = U->cnt[ue];
+    const bool sh = ex < 0;
+    const long r0 = (sh ? 0 : (long) ex * FF) + blockIdx.x * 16;
+    const wf8::F8W wt[2] = {f8w(sh ? gs : g), f8w(sh ? us : u)};
+    const long rr[2] = {r0, r0};
+    wf8::mv_block_f8<E, NW, 2, NT, F8_SPLIT, wf8::SC_ROWF>(wt, rr, X, ldx, red, out);
+    for (int o = threadIdx.x; o < 16 * np; o += NW * 32) {
+        const int p = o / 16, i = o % 16, pr = U->pair[ue][p], t = pr / NSLOT, slot = pr % NSLOT;
+        actDf0[t * ads + slot * FF + blockIdx.x * 16 + i] = silu(out[i * NT + t]) * out[(16 + i) * NT + t];
+    }
+}
+// expert down: block = 16-row tile of E; loop over the union: stage the entry's activation rows (zeros for rows not
+// using it), one mv_block_f8 for all NT rows, keep each pair's 16 values; then per row the 9 slots in slot order
+// (__fmaf_rn(w, v, acc), as k_ffn_dn_ws), residual, partials
+template <int NW, int NT>
+__global__ void __launch_bounds__(NW * 32) k_dn_nt(WQ d, WQ ds, const float* __restrict__ actDf0, long ads, const vr::Union* U, const float* wts0,
+                                                  long ws_, float* m0, float* x0, long xs, float* parts0, long ps) {
+    __shared__ __align__(16) float red[wf8::red_floats<NW, 1>()];
+    __shared__ float out[16 * NT];
+    __shared__ __align__(16) float xa[NT][FF];
+    __shared__ float dn[NT][NSLOT][16];
+    const long row0 = (long) blockIdx.x * 16;
+    const int n = U->n;
+    for (int ue = 0; ue < n; ++ue) {
+        const int ex = U->e[ue], np = U->cnt[ue];
+        const bool sh = ex < 0;
+        for (int i = threadIdx.x; i < NT * FF; i += NW * 32) (&xa[0][0])[i] = 0.f;
+        __syncthreads();
+        for (int p = 0; p < np; ++p) {
+            const int pr = U->pair[ue][p], t = pr / NSLOT, slot = pr % NSLOT;
+            for (int i = threadIdx.x; i < FF; i += NW * 32) xa[t][i] = actDf0[t * ads + slot * FF + i];
+        }
+        __syncthreads();
+        wf8::mv_block_f8<FF, NW, 1, NT, F8_SPLIT, wf8::SC_ROWF>(f8w(sh ? ds : d), (sh ? 0 : (long) ex * E) + row0, &xa[0][0], FF, red, out);
+        for (int o = threadIdx.x; o < 16 * np; o += NW * 32) {
+            const int p = o / 16, i = o % 16, pr = U->pair[ue][p], t = pr / NSLOT, slot = pr % NSLOT;
+            dn[t][slot][i] = out[i * NT + t];
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float p = 0.f;
+        if (threadIdx.x < 16) {
+            const float* w = wts0 + t * ws_;
+            float acc = 0.f;
+            for (int sl = 0; sl < NSLOT; ++sl) acc = __fmaf_rn(w[sl], dn[t][sl][threadIdx.x], acc);
+            const long r = row0 + threadIdx.x;
+            m0[t * xs + r] = acc;
+            const float xn = x0[t * xs + r] + acc;
+            x0[t * xs + r] = xn; p = xn * xn;
+        }
+        p = block_sum<NW>(p);
+        if (threadIdx.x == 0) parts0[t * ps + blockIdx.x] = p;
+        __syncthreads();
+    }
+}
+
+template <int NT>
+inline void enqueue_rows(Engine& e, VScr& v) {
+    cudaStream_t st = e.st;
+    const Scr& b = v.row[0];
+    for (int r = 0; r < NT; ++r) k_embed_bf16<<<N_B, NT_N, 0, st>>>(v.row[r], (const uint16_t*) e.m.tok_embd.p[0]);
+    const float* parts = b.partA; int nparts = N_B;
+    for (int il = 0; il < NL; ++il) {
+        const Layer& L = e.m.L[il];
+        for (int r = 0; r < NT; ++r) k_norm<<<N_B, NT_N, 0, st>>>(v.row[r].x, parts + r * VScr::SP, nparts, L.attn_norm, v.row[r].actE, v.row[r].xnf);
+        for (int k = 0; k < L.nproj; ++k) {
+            const WQ& w = L.proj[k].w;
+            if (w.fmt == F_F8) k_mv_f8_nt<E, NW_PROJ, NT><<<w.rows / 16, NW_PROJ * 32, 0, st>>>(f8w(w), b.xnf, VScr::SX, b.proj + L.proj[k].row0, VScr::SPJ);
+            else k_mv_bf16_nt<E, NW_PROJ, 1, NT><<<w.rows / 16, NW_PROJ * 32, 0, st>>>(bfw(w), b.xnf, VScr::SX, b.proj + L.proj[k].row0, VScr::SPJ);
+        }
+        CK(cudaGetLastError());
+        if (!L.attn) gdn_enqueue_spec(L.gdn, e.gst[il], vr::RMAX, b.proj, (int) VScr::SPJ, NT, v.pos, b.actV, b.vf, st);
+        else for (int r = 0; r < NT; ++r) {
+            AttIO io; io.pos = v.pos + r; io.rpos = v.rpos + r; io.proj = v.row[r].proj; io.out_q8 = v.row[r].actV; io.out_f32 = v.row[r].vf;
+            io.scratch = e.att_scr; io.layer = il;
+            attn_enqueue(L.att, e.ast[il], io, st);
+        }
+        CK(cudaGetLastError());
+        if (L.out.fmt == F_BF16) k_out_nt<NW_OUT, true, NT><<<OUTW_BLOCKS, NW_OUT * 32, 0, st>>>(L.out, b.vf, VScr::SVF, b.m, b.x, VScr::SX, b.partB, VScr::SP);
+        else k_out_nt<NW_OUT, false, NT><<<OUTW_BLOCKS, NW_OUT * 32, 0, st>>>(L.out, b.vf, VScr::SVF, b.m, b.x, VScr::SX, b.partB, VScr::SP);
+        CK(cudaGetLastError());
+        for (int r = 0; r < NT; ++r) {
+            k_norm<<<N_B, NT_N, 0, st>>>(v.row[r].x, v.row[r].partB, OUTW_BLOCKS, L.ffn_norm, v.row[r].actE, v.row[r].xnf);
+            k_router<<<RT_BLOCKS, RT_NW * 32, 0, st>>>(v.row[r], L.router, L.sh_gate_inp, il);
+        }
+        vr::k_vr_union<<<1, 32, 0, st>>>(b.ids, TOPK, NT, v.U);
+        k_gu_nt<NW_GU, NT><<<dim3(FF / 16, NT * TOPK + 1), NW_GU * 32, 0, st>>>(L.gate, L.up, L.sh_gate, L.sh_up, b.xnf, VScr::SX, v.U, b.actDf, NSLOT * FF);
+        k_dn_nt<NW_DN, NT><<<E / 16, NW_DN * 32, 0, st>>>(L.down, L.sh_down, b.actDf, NSLOT * FF, v.U, b.wts, NSLOT, b.m, b.x, VScr::SX, b.partA, VScr::SP);
+        CK(cudaGetLastError());
+        parts = b.partA; nparts = E / 16;
+    }
+    for (int r = 0; r < NT; ++r) k_norm<<<N_B, NT_N, 0, st>>>(v.row[r].x, parts + r * VScr::SP, nparts, e.m.out_norm, v.row[r].actE, v.row[r].hout);
+    k_mv_bf16_nt<E, NW_HEAD, 1, NT><<<VOCAB / 16, NW_HEAD * 32, 0, st>>>(bfw(e.m.head), b.hout, VScr::SX, b.logits, VOCAB);
+    for (int r = 0; r < NT; ++r) k_argmax<<<AM_BLOCKS, 256, 0, st>>>(v.row[r], 0, 0);
+    CK(cudaGetLastError());
+}
+}  // namespace vr8
+
+inline void vr_enqueue_f8(Engine& e, VScr& v, int R) {
+    vr::k_vr_setpos<<<1, 32, 0, e.st>>>(e.s.pos, e.s.rpos, v.pos, v.rpos, R);
+    switch (R) {
+        case 1: vr8::enqueue_rows<1>(e, v); break;
+        case 2: vr8::enqueue_rows<2>(e, v); break;
+        case 3: vr8::enqueue_rows<3>(e, v); break;
+        default: vr8::enqueue_rows<4>(e, v); break;
+    }
+}
+
 // ------------------------------------------------------------------------------------------ orn bf16test
 // Unit test: the BF16 head (or any BF16 matrix of the file: --tensor head|embd) times NT = 1..4 random f32 rows with
 // k_mv_bf16_nt vs wf8::k_mv_bf16<.., NT 1, SPLIT 3> per row (the decode kernel at its setting): memcmp per row; and

@@ -129,19 +129,28 @@ struct Union {
 };
 // ids: row r's ids at ids0 + r * ids_stride (ints)
 __global__ void k_vr_union(const int* ids0, long ids_stride, int R, Union* U) {
-    if (threadIdx.x) return;
-    int n = 0;
-    for (int r = 0; r < R; ++r)
-        for (int k = 0; k < TOPK; ++k) {
-            const int ex = ids0[r * ids_stride + k];
+    __shared__ int sid[RMAX * TOPK];
+    __shared__ Union su;
+    const int t = threadIdx.x;
+    if (t < R * TOPK) sid[t] = ids0[(t / TOPK) * ids_stride + t % TOPK];
+    __syncthreads();
+    if (t == 0) {
+        int n = 0;
+        for (int i = 0; i < R * TOPK; ++i) {
+            const int ex = sid[i];
             int u = 0;
-            while (u < n && U->e[u] != ex) ++u;
-            if (u == n) { U->e[n] = ex; U->cnt[n] = 0; ++n; }
-            U->pair[u][U->cnt[u]++] = r * NSLOT + k;
+            while (u < n && su.e[u] != ex) ++u;
+            if (u == n) { su.e[n] = ex; su.cnt[n] = 0; ++n; }
+            su.pair[u][su.cnt[u]++] = (i / TOPK) * NSLOT + i % TOPK;
         }
-    U->e[n] = -1; U->cnt[n] = R;
-    for (int r = 0; r < R; ++r) U->pair[n][r] = r * NSLOT + TOPK;
-    U->n = n + 1;
+        su.e[n] = -1; su.cnt[n] = R;
+        for (int r = 0; r < R; ++r) su.pair[n][r] = r * NSLOT + TOPK;
+        su.n = n + 1;
+    }
+    __syncthreads();
+    const int* src = reinterpret_cast<const int*>(&su);
+    int* dst = reinterpret_cast<int*>(U);
+    for (int i = t; i < (int) (sizeof(Union) / 4); i += blockDim.x) dst[i] = src[i];
 }
 
 // gate/up: block (32-row group of FF, union entry u); 16 warps x 2 rows; tiles loaded once, dotted for every pair of
@@ -243,11 +252,12 @@ struct VrExpIO {
     float* parts; long parts_s;
     vr::Union* U;
 };
+inline int& vr_part() { static int v = 0; return v; }   // timing tests only: 1 = gate/up only, 2 = down only
 template <int R>
 inline int vr_experts_q(const Layer& L, const VrExpIO& io, cudaStream_t st) {
     vr::k_vr_union<<<1, 32, 0, st>>>(io.ids, io.ids_s, R, io.U);
     CK(cudaGetLastError());
-    with_fmt<E>(L.gate, [&](auto g) {
+    if (vr_part() != 2) with_fmt<E>(L.gate, [&](auto g) {
         using F = decltype(g);
         const F u = F::mk(L.up.p[0], L.up.p[1], L.up.p[2], L.up.p[3]);
         const F gs = F::mk(L.sh_gate.p[0], L.sh_gate.p[1], L.sh_gate.p[2], L.sh_gate.p[3]);
@@ -257,7 +267,7 @@ inline int vr_experts_q(const Layer& L, const VrExpIO& io, cudaStream_t st) {
     CK(cudaGetLastError());
     int nparts = 0;
     const WQ& ds = L.sh_down;
-    with_fmt<FF>(L.down, [&](auto d) {
+    if (vr_part() != 1) with_fmt<FF>(L.down, [&](auto d) {
         using F = decltype(d);
         constexpr int RPW = mv::rpw_for(F::CPR);
         nparts = E / (8 * RPW);
@@ -567,6 +577,76 @@ static int cmd_vtest(const Args& a) {
     return fails ? 1 : 0;
 }
 
+
+// ------------------------------------------------------------------------------------------ orn vbench
+// time of a plain step vs a verify pass of R rows (+ commit of 0 rows, so every call starts from the same state; the
+// commit of n rows is timed separately), tokens from --tokens (real text: realistic routing), at --depth D (fast depth:
+// position set, attention reads D cached rows).
+static int cmd_vbench(const Args& a) {
+    apply_flags(a);
+    Engine e; e.out_q8 = g_out_q8;
+    const int depth = (int) a.num("depth", 256), reps = (int) a.num("reps", 20);
+    e.init(a.str("model", DEF_MODEL).c_str(), std::max(4096, depth + 512));
+    e.capture(0);
+    vr_alloc_spec(e);
+    VScr v; v.init();
+    auto tv = read_file(a.str("tokens"));
+    std::vector<int> toks(tv.size() / 4); memcpy(toks.data(), tv.data(), tv.size());
+    int* d_n = zalloc<int>(1);
+    e.reset();
+    const int real = std::min<int>(depth, (int) a.num("fill", 256));   // real tokens first (state), then fast depth
+    for (int t = 0; t < real; ++t) { CK(cudaMemcpyAsync(e.s.tok, &toks[t % toks.size()], 4, cudaMemcpyHostToDevice, e.st)); e.step(0); }
+    CK(cudaStreamSynchronize(e.st));
+    CK(cudaMemcpy(e.s.pos, &depth, 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(e.s.rpos, &depth, 4, cudaMemcpyHostToDevice));
+    std::vector<int> gl; for (int il = 0; il < NL; ++il) if (!e.m.L[il].attn) gl.push_back(il);
+    uint8_t* ck = zalloc<uint8_t>(gl.size() * GDN_CKPT_BYTES);
+    for (size_t j = 0; j < gl.size(); ++j) gdn_save(e.gst[gl[j]], ck + j * GDN_CKPT_BYTES, e.st);
+    cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    auto timed = [&](cudaGraphExec_t g, int n) {
+        CK(cudaGraphLaunch(g, e.st));
+        CK(cudaEventRecord(e0, e.st));
+        for (int i = 0; i < n; ++i) CK(cudaGraphLaunch(g, e.st));
+        CK(cudaEventRecord(e1, e.st)); CK(cudaEventSynchronize(e1));
+        float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); return ms / n;
+    };
+    auto capture = [&](const std::function<void()>& f) {
+        cudaGraph_t g; cudaGraphExec_t ge;
+        CK(cudaStreamBeginCapture(e.st, cudaStreamCaptureModeThreadLocal)); f(); CK(cudaStreamEndCapture(e.st, &g));
+        CK(cudaGraphInstantiate(&ge, g, 0)); CK(cudaGraphDestroy(g)); return ge;
+    };
+    // plain step: the decode graph with the position reset after each step (k_set2 on pos / rpos)
+    const int tok0 = toks[real % toks.size()];
+    CK(cudaMemcpy(e.s.tok, &tok0, 4, cudaMemcpyHostToDevice));
+    auto plain1 = [&]() { CK(cudaGraphLaunch(e.graph, e.st)); k_set2<<<1, 1, 0, e.st>>>(e.s.pos, depth, e.s.rpos, depth); };
+    plain1();
+    CK(cudaEventRecord(e0, e.st));
+    for (int i = 0; i < reps; ++i) plain1();
+    CK(cudaEventRecord(e1, e.st)); CK(cudaEventSynchronize(e1));
+    float tp; CK(cudaEventElapsedTime(&tp, e0, e1)); tp /= reps;
+    for (size_t j = 0; j < gl.size(); ++j) gdn_restore(e.gst[gl[j]], ck + j * GDN_CKPT_BYTES, e.st);
+    printf("depth %d: plain step %.3f ms\n", depth, tp);
+    int zero = 0; CK(cudaMemcpy(d_n, &zero, 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(v.tok, toks.data() + real % toks.size(), vr::RMAX * 4, cudaMemcpyHostToDevice));
+    for (int R = 1; R <= vr::RMAX; ++R) {
+        cudaGraphExec_t gv = capture([&]() { vr_enqueue(e, v, R); vr_commit(e, d_n); });
+        const float tv_ = timed(gv, reps);
+        // commit of R rows (state changes: restored afterwards)
+        int nR = R; CK(cudaMemcpy(d_n, &nR, 4, cudaMemcpyHostToDevice));
+        static std::vector<GdnState*> L; if (L.empty()) for (int il : gl) L.push_back(&e.gst[il]);
+        cudaGraphExec_t gc = capture([&]() { gdn_commit(L.data(), (int) L.size(), vr::RMAX, d_n, e.st); });
+        const float tc = timed(gc, 5);
+        CK(cudaMemcpy(d_n, &zero, 4, cudaMemcpyHostToDevice));
+        for (size_t j = 0; j < gl.size(); ++j) gdn_restore(e.gst[gl[j]], ck + j * GDN_CKPT_BYTES, e.st);
+        CK(cudaStreamSynchronize(e.st));
+        printf("depth %d: verify R=%d %.3f ms (%.3f x plain step) + commit of %d rows %.3f ms -> %.3f ms = %.3f x plain\n", depth, R, tv_, tv_ / tp, R, tc,
+               tv_ + tc, (tv_ + tc) / tp);
+        fflush(stdout);
+        CK(cudaGraphExecDestroy(gv)); CK(cudaGraphExecDestroy(gc));
+    }
+    print_mem("vbench");
+    return 0;
+}
+
 // ------------------------------------------------------------------------------------------ orn routes
 // the trunk's expert ids [T][NL][TOPK] on a token file (eager decode steps through enqueue_layer, the trunk's kernels)
 static int cmd_routes(const Args& a) {
@@ -593,6 +673,7 @@ static int cmd_routes(const Args& a) {
             k_advance<<<1, 1, 0, e.st>>>(e.s.pos, e.s.rpos);
         }
         std::vector<int> h((size_t) T * NL * TOPK);
+        CK(cudaStreamSynchronize(e.st));
         CK(cudaMemcpy(h.data(), d, h.size() * 4, cudaMemcpyDeviceToHost));
         const std::string out = f.substr(0, f.size() - 4) + ".routes.i32";
         FILE* o = fopen(out.c_str(), "wb"); fwrite(h.data(), 4, h.size(), o); fclose(o);
@@ -625,6 +706,7 @@ static int cmd_xbench(const Args& a) {
     std::vector<std::string> files;
     { std::string v = a.str("routes"); size_t q = 0; while (q < v.size()) { size_t z = v.find(',', q); if (z == std::string::npos) z = v.size(); files.push_back(v.substr(q, z - q)); q = z + 1; } }
     const int stride = (int) a.num("stride", 4), maxw = (int) a.num("windows", 64);
+    const std::string part = a.str("part", "all");   // timing of gate/up only (gu), down only (dn), or both
     // per-row buffers (RMAX rows), single-row path writes into a second set
     const long xs = E, ps = MAX_PARTS, ds_ = NSLOT * ACT_D;
     int8_t* act = zalloc<int8_t>((size_t) vr::RMAX * ACT_E);
@@ -645,7 +727,7 @@ static int cmd_xbench(const Args& a) {
         CK(cudaMemcpy(dids, rt, rv.size(), cudaMemcpyHostToDevice));
         for (int R = 1; R <= vr::RMAX; ++R) {
             std::vector<int> starts;
-            for (int t = 0; t + R <= T && (int) starts.size() < maxw; t += stride) starts.push_back(t);
+            for (int t = 0; t + R <= T - 4 && (int) starts.size() < maxw; t += stride) starts.push_back(t);
             double bytes1 = 0, bytesR = 0, uni = 0;
             long mism = 0, checked = 0;
             float ms1 = 0, msR = 0;
@@ -654,14 +736,14 @@ static int cmd_xbench(const Args& a) {
                 if (path == 0) {
                     for (int r = 0; r < R; ++r) {
                         const int* ids = dids + ((size_t) (t0 + r) * NL + il) * TOPK;
-                        with_fmt<E>(L.gate, [&](auto gg) {
+                        if (vr_part() != 2) with_fmt<E>(L.gate, [&](auto gg) {
                             using F = decltype(gg);
                             const F u = F::mk(L.up.p[0], L.up.p[1], L.up.p[2], L.up.p[3]);
                             const F gs = F::mk(L.sh_gate.p[0], L.sh_gate.p[1], L.sh_gate.p[2], L.sh_gate.p[3]);
                             const F us = F::mk(L.sh_up.p[0], L.sh_up.p[1], L.sh_up.p[2], L.sh_up.p[3]);
                             k_ffn_gu<F, FF><<<dim3(FF / 32, NSLOT), GU_NW * 32, 0, st>>>(gg, u, gs, us, act + (size_t) r * ACT_E, ids, d1 + r * ds_);
                         });
-                        with_fmt<FF>(L.down, [&](auto dd) {
+                        if (vr_part() != 1) with_fmt<FF>(L.down, [&](auto dd) {
                             using F = decltype(dd);
                             constexpr int RPW = mv::rpw_for(F::CPR);
                             const F dsh = F::mk(L.sh_down.p[0], L.sh_down.p[1], L.sh_down.p[2], L.sh_down.p[3]);
@@ -693,6 +775,7 @@ static int cmd_xbench(const Args& a) {
                     }
                 }
             // timing: each path over all (window, layer) captured as one graph
+            vr_part() = part == "gu" ? 1 : part == "dn" ? 2 : 0;
             for (int path = 0; path < 2; ++path) {
                 cudaGraph_t g; cudaGraphExec_t ge;
                 CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
@@ -708,6 +791,7 @@ static int cmd_xbench(const Args& a) {
                 (path ? msR : ms1) = ms / 3;
                 CK(cudaGraphExecDestroy(ge)); CK(cudaGraphDestroy(g));
             }
+            vr_part() = 0;
             // bytes: expert tiles touched per (window, layer)
             for (int t0 : starts)
                 for (int il = l0; il <= l1; ++il) {

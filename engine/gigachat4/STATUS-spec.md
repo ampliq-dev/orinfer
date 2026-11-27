@@ -347,11 +347,28 @@ sums only cut instructions, which cannot take the expert part below the union-by
 need fewer bytes per extra row (a different expert format or routing), which changes decode arithmetic: owner's call.
 Not done: the template-R rewrite of `k_ffn_gu_u` / `k_ffn_dn_u` (expected [I]: R = 2 from 1.49 to ~1.40x).
 
-## Next (2026-11-27 ~21:45)
+## Stage 4 update: bundles bf5d282-q4 (8101) / bf5d282-fp8 (8102), GPU sampling [M]
 
-1. Fresh bundles with GPU sampling (both files, T = 0 / 0.5 / 1 table) and the first-draft catch-up at a 30k prompt:
-   see the Stage 4 update when present.
+`/data/orinfer-g4s-out/bundles/bf5d282-{q4,fp8}` supersede 006cc9f-* on the same ports (old bundles kept). Through the
+server (bench_client.py, 5 tasks x 256 tokens, exclusive; harmonic total over tasks), plain -> speculative:
+
+| file | T = 0 | T = 0.5 | T = 1 |
+|---|---|---|---|
+| Q4_K_M | 61.7 -> 64.4 (1.04x) | 61.2 -> 64.0 (1.04x) | 61.2 -> 63.7 (1.04x) |
+| FP8 | 38.5 -> 47.8 (1.24x) | 38.4 -> 48.4 (1.26x) | 38.4 -> 48.1 (1.25x) |
+
+Before (006cc9f, host sampler): Q4 T = 0.5 / 1 60.3 -> 61.9 / 60.9, FP8 T = 1 38.0 -> 47.4. Mismatches 0. Check mode of the
+GPU sampler (30 seeds x 24 tokens, penalties, top_p 0.95, off / k3): Q4 2,000 lists, FP8 1,500 lists, 0 differ.
+First-draft catch-up at a 30,000-token prompt (`tools/catchup.py`, 16 greedy tokens, prompt reused from its checkpoint):
+Q4 ~8.7 s, FP8 ~17.4 s (16 tokens in 17.8 s against 0.4 s) — the MTP cache is filled position by position on the first
+speculative round. This is the largest open cost for long prompts (Ornith, which catches up through the chunk path:
+~0.9 s).
+
+## Next (2026-11-27 ~22:50)
+
+1. MTP prompt catch-up through the chunk path (as Ornith: passes of up to 2,048 positions), or lazily; until then a
+   long-prompt request pays 8.7 s (Q4) / 17.4 s (FP8) on its first speculative round.
 2. 4-bit extra rows: template-R rewrite of `k_ffn_gu_u` / `k_ffn_dn_u` (expected R = 2 from 1.49 to ~1.40x [I]); the
    0.25-0.3 bar needs fewer bytes per extra row (owner's decision, see the bound above).
-3. Chunked MTP prompt catch-up (lazy, 8 pairs per pass) if the 30k catch-up time is large; block drafter later.
-4. Port to g4-decode: the head-mode graph cache in g4.cu and the serve wiring (`head_k_for`) live only on g4-spec.
+3. Port to g4-decode: the head-mode graph cache in g4.cu and the serve wiring (`head_k_for`) live only on g4-spec.
+4. Full-model distribution check on the FP8 file (done on Q4_K_M; the rule is file-independent).

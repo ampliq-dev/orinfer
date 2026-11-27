@@ -25,14 +25,37 @@ constexpr int ACT_E = q8_bytes(E), ACT_V = q8_bytes(GDN_VD), ACT_D = q8_bytes(FF
 
 // Decode scheduling options (bit mask). Every option leaves each value bit-identical to the plain sequence (checked
 // with g4pf dreg, which runs several masks in one process); they only change what runs concurrently or which kernel
-// boundary is removed. Default: all on. Env G4_OPT=<mask> or g4pf dreg --opts selects others (0 = the plain sequence).
+// boundary is removed. Measured (tg128, exclusive, 2026-11-27): none pays. FP8 27.56 ms plain; SIDE +0.29, FIN2 +0.01,
+// DNSUM +0.23, SIDE+FIN2+DNSUM +0.40, all + PF (0.5 / 1 / 2 MB) +1.2 to +2.4; Q4_K_M 16.13 plain, SIDE+FIN2 +0.69, all +
+// PF +1.0. Default: 0 (the plain sequence). Env G4_OPT=<mask> or g4pf dreg --opts selects others. Candidates for removal.
 enum : int {
     OPT_SIDE = 1,     // MoE layers: shared expert (gate/up + down) on a second captured stream beside router + routed experts
     OPT_FIN2 = 2,     // post finish + next pre finish in one kernel (20-block barrier) instead of two launches
     OPT_DNSUM = 4,    // FP8 / Q8_0 MoE down: the last of the nine slot blocks of a row tile does the slot sum + partials
-    OPT_ALL = 7
+    OPT_PF = 8,       // during compute-bound kernels, a third stream loads the leading bytes of the next weight kernel into L2
+    OPT_ALL = 15
 };
-inline int& g4opt() { static int v = getenv("G4_OPT") ? atoi(getenv("G4_OPT")) : OPT_ALL; return v; }
+inline int& g4opt() { static int v = getenv("G4_OPT") ? atoi(getenv("G4_OPT")) : 0; return v; }
+// OPT_PF: bytes loaded per gap (KiB) and the L2 policy of those loads (1 = evict_last, 0 = normal)
+inline int& g4pf_kb() { static int v = getenv("G4_PF_KB") ? atoi(getenv("G4_PF_KB")) : 1024; return v; }
+inline int& g4pf_pol() { static int v = getenv("G4_PF_POL") ? atoi(getenv("G4_PF_POL")) : 1; return v; }
+
+// L2 warm-up of [p, p + n): one 16-byte load per 256 bytes with the 256-byte L2 prefetch size; the values are unused
+template <int POL>
+__global__ void __launch_bounds__(256) k_l2_pf(const char* __restrict__ p, long n) {
+    const long step = (long) gridDim.x * 256 * 256;
+    for (long o = ((long) blockIdx.x * 256 + threadIdx.x) * 256; o < n; o += step) {
+        int4 v;
+        if constexpr (POL == 1) {
+            uint64_t pol;
+            asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
+            asm volatile("ld.global.L1::no_allocate.L2::cache_hint.L2::256B.v4.s32 {%0,%1,%2,%3}, [%4], %5;"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p + o), "l"(pol));
+        } else {
+            asm volatile("ld.global.L1::no_allocate.L2::256B.v4.s32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p + o));
+        }
+    }
+}
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -170,7 +193,7 @@ struct GnFin {
     float* x; GNW next; float* parts_out; float* yout;  // POST (yout: f32 of GN(src), dumps; may be null)
 };
 template <bool POST>
-__global__ void __launch_bounds__(GN_T) k_gn_fin(GnFin a) {
+__device__ __forceinline__ void gn_fin_body(const GnFin& a) {
     __shared__ float u[16];
     float rs;
     gn_reduce(a.parts, a.nparts, E, rs, u);
@@ -190,6 +213,35 @@ __global__ void __launch_bounds__(GN_T) k_gn_fin(GnFin a) {
             block_parts(p, a.parts_out + blockIdx.x * NP);
         }
     }
+}
+template <bool POST>
+__global__ void __launch_bounds__(GN_T) k_gn_fin(GnFin a) { gn_fin_body<POST>(a); }
+
+// barrier over the nb blocks of a small grid (all resident: nb <= 20 blocks of 128 threads); bar[0] arrivals (reset by
+// the last block), bar[1] generation. One use per kernel launch.
+__device__ __forceinline__ void grid_bar(int* bar, int nb) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        volatile int* gen = bar + 1;
+        const int g0 = *gen;
+        __threadfence();
+        if (atomicAdd(bar, 1) == nb - 1) {
+            atomicExch(bar, 0);
+            __threadfence();
+            atomicAdd(bar + 1, 1);
+        } else {
+            while (*gen == g0) __nanosleep(32);
+        }
+        __threadfence();
+    }
+    __syncthreads();
+}
+// OPT_FIN2: post finish a, then (after every block has written its partials of a.next) the pre finish b of the same
+// norm, in one launch. Each half is the code of k_gn_fin<true> / k_gn_fin<false>: values identical to two launches.
+__global__ void __launch_bounds__(GN_T) k_gn_fin2(GnFin a, GnFin b, int* bar) {
+    gn_fin_body<true>(a);
+    grid_bar(bar, gridDim.x);
+    gn_fin_body<false>(b);
 }
 
 // ------------------------------------------------------------------------------------------ projections
@@ -502,12 +554,12 @@ __global__ void __launch_bounds__(RT_NW * 32) k_router(Scr s, const uint16_t* __
 // the dense FFN), clipped SwiGLU, q8_1 of the down input. Block: 16 warps x 2 activations = one q8_1 group.
 constexpr int GU_NW = 16;
 template <class F, int FW>
-__global__ void __launch_bounds__(GU_NW * 32, 2) k_ffn_gu(F g, F u, F gs, F us, const int8_t* a, const int* ids, int8_t* actD) {
+__global__ void __launch_bounds__(GU_NW * 32, 2) k_ffn_gu(F g, F u, F gs, F us, const int8_t* a, const int* ids, int8_t* actD, int y0 = 0) {
     constexpr int RPW = 2;
     static_assert(mv::rpw_for(F::CPR) == RPW, "gate/up: 2 rows per warp");
     constexpr int ACT = q8_bytes(FW);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int slot = blockIdx.y;
+    const int slot = blockIdx.y + y0;   // OPT_SIDE: shared slot alone (y0 = TOPK) and the routed slots (y = TOPK)
     const bool sh = slot == TOPK;
     const long row0 = (sh || ids == nullptr ? 0 : (long) ids[slot] * FW) + blockIdx.x * 32 + warp * RPW;
     const F fg = sh ? gs : g;
@@ -530,18 +582,31 @@ __global__ void __launch_bounds__(GU_NW * 32, 2) k_ffn_gu(F g, F u, F gs, F us, 
 
 // down of NS slots summed in slot order (routed slots weighted by wts, the shared / dense slot weight 1) into
 // m[E]; partials of GatedNorm g over the block's rows
-template <class F, int FW, int NS, int NW>
+// SPLIT (OPT_SIDE, MoE): 1 = only the shared slot (slot TOPK), its dot into shv[E] (no sum, no partials; side stream);
+// 2 = the routed slots 0..TOPK-1, then the shared slot's value from shv in its place at the end of the chain. The
+// chain is the same sequence of fmaf as SPLIT 0 (the shared term has weight 1: fmaf(1, v, acc) either way).
+template <class F, int FW, int NS, int NW, int SPLIT = 0>
 __global__ void __launch_bounds__(NW * 32) k_ffn_dn(F d, F ds, const int8_t* actD, const int* ids, const float* wts, float* __restrict__ m,
-                                                    GNW g, float* parts) {
+                                                    GNW g, float* parts, float* shv = nullptr) {
     constexpr int RPW = mv::rpw_for(F::CPR);
     constexpr int ACT = q8_bytes(FW);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * NW + warp) * RPW;
+    if constexpr (SPLIT == 1) {
+        mv::Tile<F, RPW> t;
+        mv::tile_load<F, FW, RPW>(ds, row0, t);
+        float out[RPW];
+        mv::tile_dot<F, FW, RPW>(ds, t, mv::Act<FW>{actD + TOPK * ACT}, out);
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) if (lane == i) shv[row0 + i] = out[i];
+        return;
+    }
     float acc[RPW];
 #pragma unroll
     for (int i = 0; i < RPW; ++i) acc[i] = 0.f;
     constexpr int G = 1;  // slots whose loads are in flight together (3 measured slower: 86 vs 65 us for Q4_K)
-    for (int s0 = 0; s0 < NS; s0 += G) {
+    constexpr int NSL = SPLIT == 2 ? TOPK : NS;
+    for (int s0 = 0; s0 < NSL; s0 += G) {
         mv::Tile<F, RPW> t[G];
 #pragma unroll
         for (int k = 0; k < G; ++k) {
@@ -559,6 +624,10 @@ __global__ void __launch_bounds__(NW * 32) k_ffn_dn(F d, F ds, const int8_t* act
 #pragma unroll
             for (int i = 0; i < RPW; ++i) acc[i] += wt * out[i];
         }
+    }
+    if constexpr (SPLIT == 2) {
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) acc[i] = __fmaf_rn(1.f, shv[row0 + i], acc[i]);
     }
 #pragma unroll
     for (int i = 0; i < RPW; ++i) if (lane == i) m[row0 + i] = acc[i];

@@ -514,6 +514,7 @@ static int cmd_run(const Args& a) {
 }
 
 static int gen_with(Engine& e, const Args& a, FILE* txt);   // orn_serve.cuh
+static int ckcheck_with(Engine& e, const Args& a);         // orn_check.cuh
 // dequantization hash of every tensor the engine loaded (trunk + globals), sorted by name
 static void deq_hashes(const Model& m, const std::string& out) {
     FILE* o = fopen(out.c_str(), "w");
@@ -552,6 +553,13 @@ static int cmd_runs(const Args& a) {
         Args la((int) av.size(), av.data(), 2);
         printf("== run %s\n", line.c_str()); fflush(stdout);
         if (la.has("deqcheck")) { deq_hashes(e.m, la.str("deqcheck")); continue; }
+        if (la.has("ckcheck")) {
+            if (e.graph) { CK(cudaGraphExecDestroy(e.graph)); e.graph = nullptr; }
+            e.reset();
+            if (!e.graph_pf) e.capture_all(); else e.capture(0);
+            bad += ckcheck_with(e, la) != 0;
+            continue;
+        }
         if (la.has("p") || la.has("prompt") || la.has("prompt-file")) {
             static bool tok_ok = false;
             if (!tok_ok && !(tok_ok = ornfe::init(a.str("model", DEF_MODEL).c_str()))) { fprintf(stderr, "tokenizer\n"); return 1; }

@@ -71,17 +71,25 @@ static std::vector<int> ses_greedy(Session& ses, int G) {
 }
 static std::vector<int> file_i32(const std::string& p) { auto v = read_file(p); std::vector<int> r(v.size() / 4); memcpy(r.data(), v.data(), r.size() * 4); return r; }
 
+static int ckcheck_with(Engine& e, const Args& a);
 static int cmd_ckcheck(const Args& a) {
     apply_flags(a);
+    auto B = file_i32(a.str("tokens"));
+    if (a.has("n")) B.resize(std::min<size_t>(B.size(), (size_t) a.num("n", 0)));
+    Engine e;
+    e.out_q8 = g_out_q8;
+    e.init(a.str("model", DEF_MODEL).c_str(), (int) a.num("ctx", std::max<long>(4096, (long) B.size() + 128 + a.num("gen", 16))));
+    e.capture_all();
+    return ckcheck_with(e, a);
+}
+// on a loaded engine (also a line of `orn runs`: --ckcheck --tokens F ...); the graphs must be captured
+static int ckcheck_with(Engine& e, const Args& a) {
     auto B = file_i32(a.str("tokens"));
     if (a.has("n")) B.resize(std::min<size_t>(B.size(), (size_t) a.num("n", 0)));
     const int nB = (int) B.size(), nA = (int) a.num("a", nB * 2 / 3), nD = (int) a.num("d", nB / 2), G = (int) a.num("gen", 16);
     std::vector<int> A(B.begin(), B.begin() + nA), D(B.begin(), B.begin() + nD);
     for (int i = 0; i < 40; ++i) D.push_back(B[(nD + 97 * i) % nB] == B[nD] ? 1000 + i : B[(nD + 97 * i) % nB]);   // a different tail
-    Engine e;
-    e.out_q8 = g_out_q8;
-    e.init(a.str("model", DEF_MODEL).c_str(), (int) a.num("ctx", std::max(4096, nB + 128 + G)));
-    e.capture_all();
+    if (nB + 128 + G > e.max_ctx) { fprintf(stderr, "ckcheck: %d tokens need max_ctx >= %d\n", nB, nB + 128 + G); return 1; }
     Session ses(e, g_ckpts, g_ckpts, g_ckpt_every);
     printf("prompt path %s, checkpoints every %d; |A| = %d, |B| = %d, |D| = %d (first %d of B + 40 others)\n", ses.chunk_mode() ? "chunk" : "token",
            ses.ckpt_every, nA, nB, (int) D.size(), nD);

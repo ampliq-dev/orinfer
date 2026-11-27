@@ -2,20 +2,21 @@
 // file. Measured with `g4 vbench --depths 60,2048,8192,30000 --rmax 5` (one load per file, exclusive, MAXN + clocks;
 // logs /data/orinfer-g4s-out/s1/vd_q4.log, vd_f8.log; the 30,000 column stands for 32,768). FP8: screened head
 // (K = 1), the serving default. Widths 6-8: the depth-60 measurement (vb_q4.log, vbh1.log) plus the depth growth of
-// width 5. The gate only compares these numbers with each other: they never come from the wall clock of a request.
+// width 5. Draft: the per-draft cost inside the loop (sgen: MTP catch-up rows included), verify widths >= 2 include
+// the host time per round (0.6 ms 4-bit, 0.7 ms FP8: wall time of a request minus its device time). The gate only compares these numbers with each other: they never come from the wall clock of a request.
 #pragma once
 static const CostModel kCost4 = {
     "GigaChat4-37B-A4B-Q4_K_M",
     {16.08, 16.35, 16.49, 16.83},  // plain step
-    {1.65, 1.67, 1.70, 1.75},      // draft step (MTP with head)
-    {{0}, {17.08, 17.33, 17.49, 17.81}, {24.13, 24.97, 24.92, 25.81}, {31.72, 32.45, 32.80, 33.49}, {38.04, 39.04, 39.79, 40.71},
-     {46.83, 48.04, 49.35, 50.28}, {54.38, 55.6, 56.9, 57.8}, {63.01, 64.2, 65.5, 66.5}, {69.90, 71.1, 72.4, 73.4}},
+    {1.92, 1.94, 1.97, 2.02},      // draft (MTP with head + catch-up rows), in the loop
+    {{0}, {17.68, 17.93, 18.09, 18.41}, {24.73, 25.57, 25.52, 26.41}, {32.32, 33.05, 33.40, 34.09}, {38.64, 39.64, 40.39, 41.31},
+     {47.43, 48.64, 49.95, 50.88}, {54.98, 56.20, 57.50, 58.40}, {63.61, 64.80, 66.10, 67.10}, {70.50, 71.70, 73.00, 74.00}},
 };
 static const CostModel kCost8 = {
     "GigaChat4-37B-A4B-FP8-native",
     {25.84, 26.14, 26.29, 26.61},
-    {3.33, 3.35, 3.38, 3.43},
-    {{0}, {25.77, 26.05, 26.20, 26.52}, {31.58, 32.50, 32.36, 33.35}, {40.17, 40.43, 41.49, 41.62}, {45.52, 46.30, 48.04, 48.08},
-     {68.21, 69.27, 71.13, 71.42}, {75.58, 76.6, 78.5, 78.8}, {84.47, 85.5, 87.4, 87.7}, {88.85, 89.9, 91.8, 92.1}},
+    {3.75, 3.77, 3.80, 3.85},
+    {{0}, {26.47, 26.75, 26.90, 27.22}, {32.28, 33.20, 33.06, 34.05}, {40.87, 41.13, 42.19, 42.32}, {46.22, 47.00, 48.74, 48.78},
+     {68.91, 69.97, 71.83, 72.12}, {76.28, 77.30, 79.20, 79.50}, {85.17, 86.20, 88.10, 88.40}, {89.55, 90.60, 92.50, 92.80}},
 };
 inline const CostModel* cost_model_for(bool fx) { return fx ? &kCost8 : &kCost4; }

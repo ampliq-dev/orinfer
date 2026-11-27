@@ -14,7 +14,7 @@
 #include <vector>
 
 #include "base/gguf.h"
-#include "base/mv.cuh"
+#include "../core/mv.cuh"
 #include "q8f.cuh"
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); exit(1); } } while (0)

@@ -5,7 +5,7 @@
 // engine/gigachat4/g4_serve.cuh (branch g4-decode 941c8c2): Ornith has no BOS, ends a turn with <|im_end|>
 // (248046, EOG) and uses the native tokenizer (engine/tok).
 #pragma once
-#include "base/serve_json.h"
+#include "../core/serve_json.h"
 #include "../gpu_sample.cuh"
 #include "orn_front.h"
 

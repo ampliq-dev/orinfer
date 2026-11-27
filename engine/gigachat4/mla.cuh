@@ -34,7 +34,7 @@
 #include <cstdlib>
 
 #include "iface.h"
-#include "base/mv.cuh"
+#include "../core/mv.cuh"
 #include "fp8.cuh"
 #include "q8f.cuh"
 

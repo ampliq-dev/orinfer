@@ -4,7 +4,7 @@ NVCC = /usr/local/cuda/bin/nvcc
 NVFLAGS = -O3 -arch=sm_87 -std=c++17 -lineinfo -Xcudafe --diag_suppress=177
 B = build/g4
 D = engine/gigachat4
-HDR = $(D)/*.h $(D)/*.cuh $(D)/base/mv.cuh $(D)/base/model.h $(D)/base/gguf.h engine/spec_sample.h engine/gpu_sample.cuh
+HDR = $(D)/*.h $(D)/*.cuh engine/core/mv.cuh $(D)/base/model.h $(D)/base/gguf.h engine/spec_sample.h engine/gpu_sample.cuh
 # GDN=real / MLA=real compile in gdn.cuh / mla.cuh; default: stubs that inject dumped block outputs
 GDN ?= stub
 MLA ?= stub
@@ -58,7 +58,7 @@ $(B)/fp8test: $(D)/fp8test.cu $(D)/fp8.cuh | $(B)
 
 # Q8_0 decode matvec candidates on tensors of llama.cpp's Q8_0 file (no model slot)
 q8test: $(B)/q8test
-$(B)/q8test: $(D)/q8test.cu $(D)/q8f.cuh $(D)/fp8.cuh $(D)/base/mv.cuh | $(B)
+$(B)/q8test: $(D)/q8test.cu $(D)/q8f.cuh $(D)/fp8.cuh engine/core/mv.cuh | $(B)
 	$(NVCC) $(NVFLAGS) $< -o $@
 
 # FFN decode kernels of the FP8 / Q8_0 pipeline on synthetic banks: timing + bitwise check of the variants (no model)

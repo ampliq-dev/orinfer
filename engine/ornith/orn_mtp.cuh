@@ -146,7 +146,11 @@ inline void enqueue_layer(const LayerCtx& c, const float*& parts, int& nparts, c
         if (L.gate.fmt == F_F8) {
             k_ffn_gu_f8<NW_GU><<<dim3(FF / 16, NSLOT), NW_GU * 32, 0, st>>>(L.gate, L.up, L.sh_gate, L.sh_up, s.xnf, s.ids, s.actDf);
             CK(cudaGetLastError());
-            k_ffn_dn_f8<NW_DN><<<E / 16, NW_DN * 32, 0, st>>>(L.down, L.sh_down, s.actDf, s.ids, s.wts, s.m, s.x, s.partA);
+            if (ffn_serial()) k_ffn_dn_f8<NW_DN><<<E / 16, NW_DN * 32, 0, st>>>(L.down, L.sh_down, s.actDf, s.ids, s.wts, s.m, s.x, s.partA);
+            else {
+                k_ffn_dn_f8_slots<NW_DN><<<dim3(E / 16, NSLOT), NW_DN * 32, 0, st>>>(L.down, L.sh_down, s.actDf, s.ids, s.dnS);
+                k_ffn_dn_sum<<<E / 16, 32, 0, st>>>(s.dnS, s.wts, s.m, s.x, s.partA);
+            }
         } else {
             k_ffn_gu_bf<NW_GU><<<dim3(FF / 16, NSLOT), NW_GU * 32, 0, st>>>(L.gate, L.up, L.sh_gate, L.sh_up, s.xnf, s.ids, s.actDf);
             CK(cudaGetLastError());
@@ -191,7 +195,7 @@ inline void alloc_scr(Scr& s) {
     s.m = zalloc<float>(E);
     s.logit_r = zalloc<float>(NEXP + 1);
     s.ids = zalloc<int>(TOPK); s.wts = zalloc<float>(NSLOT); s.ticket = zalloc<int>(4);
-    s.actD = zalloc<int8_t>(NSLOT * ACT_D); s.actDf = zalloc<float>(NSLOT * FF);
+    s.actD = zalloc<int8_t>(NSLOT * ACT_D); s.actDf = zalloc<float>(NSLOT * FF); s.dnS = zalloc<float>(NSLOT * E);
     s.hout = zalloc<float>(E); s.logits = zalloc<float>(VOCAB);
     s.bmax = zalloc<float>(AM_BLOCKS); s.bidx = zalloc<int>(AM_BLOCKS);
     s.forced = nullptr;

@@ -267,7 +267,7 @@ struct Server {
             if (!pending.empty()) { r = pending.front(); pending.pop_front(); }
             else {
                 std::string line;
-                if (!lq.pop(line, true)) break;  // EOF
+                if (!lq.pop(line, true)) { fflush(nullptr); _exit(0); }  // EOF
                 std::string err;
                 if (!sj::parse(line, r, err)) { error("rid", "", "bad_json", err); continue; }
             }
@@ -275,7 +275,7 @@ struct Server {
             const std::string op = r.str("op");
             if (op == "generate") generate(r);
             else if (op == "reset") { ses.reset(); }
-            else if (op == "quit") { emit("{\"ev\":\"bye\"}"); break; }
+            else if (op == "quit") { emit("{\"ev\":\"bye\"}"); fflush(nullptr); _exit(0); }  // exit() could hang (detached stdin reader, CUDA teardown)
             else error("rid", r.str("rid"), "bad_request", "unknown op " + op);
         }
     }

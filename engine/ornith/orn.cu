@@ -23,6 +23,7 @@ namespace orn { using namespace dec; }   // after the mixer headers (see orn_ker
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <cstring>
 #include <map>
 #include <string>
@@ -270,7 +271,11 @@ struct Args {
             const bool lng = a.rfind("--", 0) == 0, shrt = !lng && a.size() == 2 && a[0] == '-';
             if (lng || shrt) {
                 const std::string k = a.substr(lng ? 2 : 1);
-                if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) kv[k] = argv[++i];
+                // the next word is this option's value unless it is itself an option ("--x" or "-x" with a letter;
+                // "-0.5" is a value). GigaChat4's parser took "-n" as the value of a preceding flag.
+                const std::string nx = i + 1 < argc ? argv[i + 1] : std::string();
+                const bool nx_opt = nx.rfind("--", 0) == 0 || (nx.size() >= 2 && nx[0] == '-' && isalpha((unsigned char) nx[1]));
+                if (i + 1 < argc && !nx_opt) kv[k] = argv[++i];
                 else kv[k] = "1";
             }
         }

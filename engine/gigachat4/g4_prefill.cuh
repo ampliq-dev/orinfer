@@ -483,6 +483,7 @@ namespace pf4 { inline bool& allow_deep() { static bool a = getenv("G4PF_NODEEP"
 // what g4_prefill accepts: 1 <= T <= 2048, pos0 + T <= max_ctx, and (unless allow_deep) pos0 + T <= 2048.
 // Callers check this first and use the token path otherwise; g4_prefill exits with a message on anything else.
 inline bool g4_prefill_handles(const Engine& e, int pos0, int T) {
+    if (e.fx) return false;   // FP8 / BF16 weights: chunk GEMM tile formats not wired yet (token path)
     return T >= 1 && T <= pf4::PF_TMAX && pos0 >= 0 && pos0 + T <= e.max_ctx && (pf4::allow_deep() || pos0 + T <= IDX_TOPK);
 }
 inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cudaStream_t s) {

@@ -105,6 +105,43 @@ Head: BF16 is 0.66 GB per token, 3.66 ms at 179 GB/s (inferred: about 14 % of an
 smaller encoding changes the logits. An exact alternative exists only for greedy decoding (screen with an FP8 copy plus
 an error bound, recompute the candidate rows in BF16); not done.
 
+### Step 2: native FP8 file in the decode path (in progress)
+
+File: `/data/models/gigachat4-fp8-gguf/GigaChat4-37B-A4B-FP8-native.gguf` (40.10 GB; layout in
+`/data/orinfer-fp8/FORMATS.md` section 5). Same tensor names as the 4-bit file.
+
+Done (code):
+- `engine/gguf.h`: type `F8_E4M3 = 43` (one byte per value).
+- Loader (`g4_model.cu`): format per tensor from the file. `F_F8` (iface.h) = codes plane + F32 block-scale plane;
+  `<base>.weight_scale_blk` goes into the scale plane of its tensor's view; FP8 tensors may share an allocation only
+  at row offsets that are multiples of 128 (checked). BF16 and F8 sources are copied as they are; F32 gate tensors still
+  become BF16 (exactness checked); Q8_0 is relayouted into codes + scales planes (for llama.cpp's file, not wired into
+  the pipeline yet). `deq_chunk` knows F8 (code value; the scale tensor is hashed as F32) and Q8_0.
+- Pipeline (`g4_fx.cuh`, selected when the head is BF16): BF16 embedding row; concatenated projection with FP8 and
+  BF16 segments and f32 input (`s.xnf`); FP8 output projection from the f32 block output (`s.vf`) with partials; gate/up
+  of the 8 routed FP8 experts and the BF16 shared expert (or the BF16 dense FFN), clipped SwiGLU, f32 down inputs;
+  down in slot order with partials; BF16 head with softcap. Router, norms, GDN unchanged.
+- MLA (`mla.cuh`): f32 copy of the q latent (`qa_f`, written in glue1 for every format); FP8 kernels for q_b | iq_b,
+  the k_b absorption (64 rows per block) and merge + v_b + gate; glue2 then does only q_rope. The 4-bit kernels are
+  unchanged.
+- Chunk path: refuses FP8 / BF16 weights for now (`g4_prefill_handles` returns false), so prompts go through the
+  token path.
+- `tools/g4/ref_fp8.py`: the FP64 reference (unchanged, imported) with an F8_E4M3 reader (exact FP64 products).
+- `tools/g4/reg4.sh`: 4-bit regression (forced FP64 logits S1 140, free decode logits S1 140, greedy en / ru);
+  baseline from 1f0aa90's code in `/data/orinfer-g4a-out/reg4/base/sums.txt`.
+
+Next, in order:
+1. Smoke `gen` on the native file (`/data/orinfer-g4a-out/fp8/smoke.sh`, GPU_RUN_GB=44), memory.
+2. Check of every loaded tensor: arena bytes vs file bytes (codes, scales, BF16), plus every GGUF tensor rebuilt
+   from the safetensors with the converter's transforms (qkvz split, kv_b split / transpose, expert stacking).
+3. FP64 on FP8 weights: S1 140 is running (`/data/orinfer-g4a-out/ref8/s1`), then s2 512. Engine vs it with
+   routing + selection forced (per layer, logits KLD) and free; determinism.
+4. Chunk path: FP8 / BF16 tile formats in `g4_pf_gemm.cuh` (`f8x32_to_h` / `bf16x32_to_h`, shift per tensor, epilogue
+   * 2^-shift) and the FP8 k_b / v_b in `g4_pf_mla.cuh`; pfcheck / ckcheck.
+5. llama.cpp's Q8_0 file: Q8_0 decode path (mv.cuh FQ8 with q8_1, or a tensor-core Q8_0 kernel), KLD vs native.
+6. Speed / memory / bundles (8096 native, 8098 Q8_0).
+
+
 ## Speculative decoding (MTP drafter): parked for FP8 support, 2026-11-27
 
 Stage 1 (the MTP head as a drafter) was started and is **not verified**. The work is in the stash named

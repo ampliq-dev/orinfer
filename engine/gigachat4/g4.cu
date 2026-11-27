@@ -14,6 +14,7 @@
 // --force DIR: expert ids per layer (topk-<il>.i32 or ffn_moe_topk-<il>.c0.i32, [T][8]) and, for the real MLA
 //              block, selections (sel-<il>.i32, [T][K], absolute positions, -1 padded).
 #include "g4_kernels.cuh"
+#include "g4_fx.cuh"
 #include "stub_attn.cuh"
 #ifdef G4_GDN_REAL
 #include "gdn.cuh"
@@ -133,6 +134,7 @@ struct Engine {
         s.probs = dalloc<float>(NEXP); s.logit_r = dalloc<float>(NEXP);
         s.ids = dalloc<int>(TOPK); s.wts = dalloc<float>(TOPK); s.ticket = dalloc<int>(4);
         s.actD = dalloc<int8_t>(std::max(NSLOT * ACT_D, ACT_D0));
+        s.actDf = dalloc<float>(std::max(NSLOT * FF, FF0));
         s.hout = dalloc<float>(E); s.logits = dalloc<float>(VOCAB);
         s.bmax = dalloc<float>(AM_BLOCKS); s.bidx = dalloc<int>(AM_BLOCKS);
         ypost = dalloc<float>(E);
@@ -157,8 +159,24 @@ struct Engine {
         printf("state: %.1f MB (max_ctx %d)\n", state / 1e6, max_ctx);
         check_formats();
     }
+    // native FP8 file: FP8 (128 x 128 blocks) + BF16 weights, F32 activations between kernels (g4_fx.cuh)
+    bool fx = false;
     void check_formats() {
         auto need = [](bool ok, const char* what) { if (!ok) { fprintf(stderr, "unexpected format: %s\n", what); exit(1); } };
+        fx = m.head.fmt == F_BF16;
+        if (fx) {
+            need(m.tok_embd.fmt == F_BF16, "token_embd BF16");
+            for (int il = 0; il < NL; ++il) {
+                const Layer& L = m.L[il];
+                need(L.out.fmt == F_F8, "ssm_out / attn_output F8_E4M3");
+                for (int k = 0; k < L.nproj; ++k) need(L.proj[k].w.fmt == F_F8 || L.proj[k].w.fmt == F_BF16, "projection F8 / BF16");
+                if (L.dense) need(L.gate.fmt == F_BF16 && L.up.fmt == F_BF16 && L.down.fmt == F_BF16, "dense FFN BF16");
+                else need(L.gate.fmt == F_F8 && L.up.fmt == F_F8 && L.down.fmt == F_F8 && L.sh_gate.fmt == F_BF16 && L.sh_up.fmt == F_BF16 &&
+                          L.sh_down.fmt == F_BF16, "experts F8, shared expert BF16");
+            }
+            printf("weights: FP8 E4M3 (128 x 128 blocks) + BF16, f32 activations\n");
+            return;
+        }
         need(m.head.fmt == F_Q6_K, "head Q6_K");
         need(m.tok_embd.fmt == F_Q4_K, "token_embd Q4_K");
         for (int il = 0; il < NL; ++il) {
@@ -193,7 +211,8 @@ struct Engine {
 
     // one token: s.tok at s.pos -> s.logits, s.pred; pos += 1 (feed: tok = pred)
     void enqueue_token(int feed, bool head = true) {
-        k_embed<<<GN_B, GN_T, 0, st>>>(s, m.tok_embd, m.L[0].attn_norm);
+        if (fx) k_embed_bf<<<GN_B, GN_T, 0, st>>>(s, (const uint16_t*) m.tok_embd.p[0], m.L[0].attn_norm);
+        else k_embed<<<GN_B, GN_T, 0, st>>>(s, m.tok_embd, m.L[0].attn_norm);
         CK(cudaGetLastError());
         dump("embd", -1, s.x, E);
         for (int il = 0; il < NL; ++il) {
@@ -201,11 +220,19 @@ struct Engine {
             pre(L.attn_norm, s.xnf);
             dump("attn_norm", il, s.xnf, E);
             // concatenated projection
-            SegP P{}; P.nseg = L.nproj; P.a = s.actE; P.y = s.proj;
-            int nb = 0;
-            for (int k = 0; k < L.nproj; ++k) { P.blk0[k] = nb; P.row0[k] = L.proj[k].row0; P.w[k] = L.proj[k].w; nb += seg_blocks(L.proj[k].w); }
-            P.blk0[L.nproj] = nb;
-            k_mv_seg<<<nb, SEG_NW * 32, 0, st>>>(P);
+            if (fx) {
+                SegX P{}; P.nseg = L.nproj; P.x = s.xnf; P.y = s.proj;
+                int nb = 0;
+                for (int k = 0; k < L.nproj; ++k) { P.blk0[k] = nb; P.row0[k] = L.proj[k].row0; P.w[k] = L.proj[k].w; nb += seg_blocks_fx(L.proj[k].w); }
+                P.blk0[L.nproj] = nb;
+                k_proj_fx<<<nb, PJ_NW * 32, 0, st>>>(P);
+            } else {
+                SegP P{}; P.nseg = L.nproj; P.a = s.actE; P.y = s.proj;
+                int nb = 0;
+                for (int k = 0; k < L.nproj; ++k) { P.blk0[k] = nb; P.row0[k] = L.proj[k].row0; P.w[k] = L.proj[k].w; nb += seg_blocks(L.proj[k].w); }
+                P.blk0[L.nproj] = nb;
+                k_mv_seg<<<nb, SEG_NW * 32, 0, st>>>(P);
+            }
             CK(cudaGetLastError());
             dump("proj", il, s.proj, L.proj_rows);
             // attention block
@@ -232,7 +259,10 @@ struct Engine {
 #endif
             // output projection + partials of post_attention_norm; q8_1 / dp4a by default, --out-f32: f32 activation
             int out_parts = E / 8;
-            if (out_q8) {
+            if (fx) {
+                out_parts = E / 16;
+                k_out_f8<<<out_parts, OUT_NW_F * 32, 0, st>>>(L.out, s.vf, s.m, L.post_attn_norm, s.partB);
+            } else if (out_q8) {
                 auto f = mv::FQ4K<GDN_VD>::mk(L.out.p[0], L.out.p[1], 0, 0);
                 k_mv_part<mv::FQ4K<GDN_VD>, GDN_VD, 8><<<E / 8, 256, 0, st>>>(f, s.actV, s.m, L.post_attn_norm, s.partB);
             } else if (out_rows == 8) {   // first f32 kernel (x staged in shared memory per 8 rows)
@@ -258,7 +288,20 @@ struct Engine {
             pre(L.ffn_norm, s.xnf);
             dump("ffn_norm", il, s.xnf, E);
             int nparts = 0;
-            if (L.dense) {
+            if (fx && L.dense) {
+                k_ffn_gu_fx<FF0><<<dim3(FF0 / 16, 1), GU_NW_F * 32, 0, st>>>(L.gate, L.up, L.gate, L.up, s.xnf, nullptr, s.actDf);
+                CK(cudaGetLastError());
+                nparts = E / 16;
+                k_ffn_dn_fx<FF0, DD_NW_F, 1><<<nparts, DD_NW_F * 32, 0, st>>>(L.down, L.down, s.actDf, nullptr, nullptr, s.m, L.post_ffw_norm, s.partB);
+            } else if (fx) {
+                k_router<<<RT_BLOCKS, RT_NW * 32, 0, st>>>(s, L.router, L.exp_b, il);
+                CK(cudaGetLastError());
+                if (D) { dump("router_logits", il, s.logit_r, NEXP); D->puti("topk", il, s.ids, TOPK, st); dump("topk_w", il, s.wts, TOPK); }
+                k_ffn_gu_fx<FF><<<dim3(FF / 16, NSLOT), GU_NW_F * 32, 0, st>>>(L.gate, L.up, L.sh_gate, L.sh_up, s.xnf, s.ids, s.actDf);
+                CK(cudaGetLastError());
+                nparts = E / 16;
+                k_ffn_dn_fx<FF, DN_NW_F, NSLOT><<<nparts, DN_NW_F * 32, 0, st>>>(L.down, L.sh_down, s.actDf, s.ids, s.wts, s.m, L.post_ffw_norm, s.partB);
+            } else if (L.dense) {
                 auto g = mv::FQ4K<E>::mk(L.gate.p[0], L.gate.p[1], 0, 0), u = mv::FQ4K<E>::mk(L.up.p[0], L.up.p[1], 0, 0);
                 k_ffn_gu<mv::FQ4K<E>, FF0><<<dim3(FF0 / 32, 1), GU_NW * 32, 0, st>>>(g, u, g, u, s.actE, nullptr, s.actD);
                 CK(cudaGetLastError());
@@ -294,7 +337,10 @@ struct Engine {
         if (!head) { k_advance<<<1, 1, 0, st>>>(s.pos); CK(cudaGetLastError()); return; }
         pre(m.out_norm, s.hout);
         dump("result_norm", -1, s.hout, E);
-        {
+        if (fx) {
+            k_head_bf<<<VOCAB / 16, HD_NW_F * 32, 0, st>>>((const uint16_t*) m.head.p[0], s.hout, s.logits);
+            CK(cudaGetLastError());
+        } else {
             auto f = mv::FQ6K<E>::mk(m.head.p[0], m.head.p[1], m.head.p[2], m.head.p[3]);
             const int rows_per_block = HEAD_NW * mv::rpw_for(E / 32);
             k_head<mv::FQ6K<E>><<<(VOCAB + rows_per_block - 1) / rows_per_block, HEAD_NW * 32, 0, st>>>(f, s.actE, s.logits);

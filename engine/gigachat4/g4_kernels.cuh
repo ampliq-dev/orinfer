@@ -69,6 +69,7 @@ struct Scr {
     float* bmax; int* bidx;   // argmax partials
     const int* forced;        // [T][NL][TOPK] forced expert ids by position, or nullptr
     int* ring;                // [max_ctx] argmax by position (host-mapped, device greedy decoding), or nullptr
+    float* actDf;             // [NSLOT][FF] (or [FF0]) f32 down inputs (FP8 / BF16 weights, g4_fx.cuh)
 };
 
 // ------------------------------------------------------------------------------------------ partials

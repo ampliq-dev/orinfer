@@ -39,6 +39,7 @@ __global__ void k_relayout(const uint8_t* __restrict__ src, RelP P) {
         case F_Q4_K: bvals = 256; bbytes = 144; break;
         case F_Q5_0: bvals = 32; bbytes = 22; break;
         case F_Q6_K: bvals = 256; bbytes = 210; break;
+        case F_Q8_0: bvals = 32; bbytes = 34; break;
         default: bvals = 32; bbytes = 128; break;  // BF16 from F32
     }
     // BF16 <- F32 is row-major in both: done over the flat values (K = 16 rows of GatedNorm gate_down are
@@ -61,6 +62,11 @@ __global__ void k_relayout(const uint8_t* __restrict__ src, RelP P) {
                 reinterpret_cast<uint16_t*>(P.p[2])[o] = rd16(s);
                 reinterpret_cast<uint32_t*>(P.p[1])[o] = (uint32_t) s[2] | ((uint32_t) s[3] << 8) | ((uint32_t) s[4] << 16) | ((uint32_t) s[5] << 24);
                 for (int j = 0; j < 16; ++j) P.p[0][o * 16 + j] = s[6 + j];
+            } break;
+            case F_Q8_0: {  // half d | int8 qs[32] -> codes plane, scales plane
+                const long o = dr * nb + b;
+                reinterpret_cast<uint16_t*>(P.p[1])[o] = rd16(s);
+                for (int j = 0; j < 32; ++j) P.p[0][o * 32 + j] = s[2 + j];
             } break;
             case F_Q6_K: {  // ql[128] | qh[64] | sc[16] | d
                 const uint8_t *ql = s, *qh = s + 128, *sc = s + 192;
@@ -153,7 +159,7 @@ struct Planner {
     const gguf::File& g; Arena& A; std::vector<TensorRec>& recs;
     WQ take_wq(int f, size_t R, size_t K) {
         WQ w; w.fmt = f; w.rows = (int) R;
-        size_t b[4]; plane_bytes(f, R, K, b);
+        size_t b[4]; fplanes(f, R, K, b);
         for (int i = 0; i < 4; ++i) w.p[i] = b[i] ? A.take<uint8_t>(b[i]) : nullptr;
         return w;
     }
@@ -181,8 +187,18 @@ struct Planner {
         std::vector<WQ> out;
         long r0 = 0;
         for (size_t i = 0; i < names.size(); ++i) {
-            WQ v = wq_rows(all, K_expect, r0); v.rows = (int) rows_expect[i];
+            if (f == F_F8 && (r0 % 128) != 0) {
+                fprintf(stderr, "%s: FP8 tensor at row %ld of its allocation (not a multiple of 128)\n", names[i].c_str(), r0); exit(1);
+            }
+            WQ v = frows(all, K_expect, r0); v.rows = (int) rows_expect[i];
             rec(names[i], f == F_BF16 && T(names[i]).type == gguf::F32 ? 2 : 0, v, nullptr, (const uint16_t*) v.p[0]);
+            if (f == F_F8) {   // block scales: <base>.weight_scale_blk into the scale plane of this view
+                const std::string sn = names[i].substr(0, names[i].size() - 7) + ".weight_scale_blk";
+                const auto& st = T(sn);
+                const long nsc = (rows_expect[i] + 127) / 128 * (K_expect / 128);
+                if (st.type != gguf::F32 || (long) (st.bytes / 4) != nsc) { fprintf(stderr, "bad block-scale tensor %s\n", sn.c_str()); exit(1); }
+                rec(sn, 1, WQ{}, (const float*) v.p[1], nullptr);
+            }
             out.push_back(v);
             r0 += rows_expect[i];
         }
@@ -215,7 +231,7 @@ struct Planner {
     }
     const uint16_t* bf(const std::string& n, int K, long rows) {
         const auto& t = T(n);
-        if (t.type != gguf::F32) { fprintf(stderr, "%s: expected F32\n", n.c_str()); exit(1); }
+        if (t.type != gguf::F32 && t.type != gguf::BF16) { fprintf(stderr, "%s: expected F32 or BF16\n", n.c_str()); exit(1); }
         return (const uint16_t*) group({n}, K, {rows})[0].p[0];
     }
     GNW gn(const std::string& p, int d) {
@@ -231,10 +247,26 @@ struct Planner {
 
 const char* fmt_name(int f) {
     static const char* n[] = {"Q8_0", "Q4_K", "Q5_0", "NVFP4", "Q5_K", "Q6_K", "IQ4_XS", "IQ4_NL", "BF16"};
+    if (f == F_F8) return "F8_E4M3";
     return f >= 0 && f <= F_BF16 ? n[f] : "none";
+}
+void fplanes(int fmt, size_t R, size_t K, size_t (&b)[4]) {
+    if (fmt == F_F8) { b[0] = R * K; b[1] = (R + 127) / 128 * (K / 128) * 4; b[2] = b[3] = 0; return; }
+    plane_bytes(fmt, R, K, b);
+}
+WQ frows(const WQ& w, size_t K, long r0) {
+    if (w.fmt != F_F8) return wq_rows(w, K, r0);
+    WQ o = w;
+    o.p[0] = (const uint8_t*) w.p[0] + r0 * K;
+    o.p[1] = (const uint8_t*) w.p[1] + (r0 / 128) * (K / 128) * 4;
+    o.rows = w.rows - (int) r0;
+    return o;
 }
 int fmt_of_type(int t) {
     switch (t) {
+        case gguf::F8_E4M3: return F_F8;
+        case gguf::BF16: return F_BF16;
+        case gguf::Q8_0: return F_Q8_0;
         case gguf::Q4_K: return F_Q4_K;
         case gguf::Q5_0: return F_Q5_0;
         case gguf::Q6_K: return F_Q6_K;
@@ -318,6 +350,9 @@ void load_model(const char* path, Model& m, uint64_t mask, bool globals, int ver
     if (!g.str.count("general.architecture") || g.str["general.architecture"] != "gigachat4") {
         fprintf(stderr, "not a gigachat4 GGUF\n"); exit(1);
     }
+    if (g.num.count("orinfer.fp8.block_rows") && (g.num["orinfer.fp8.block_rows"] != 128 || g.num["orinfer.fp8.block_cols"] != 128)) {
+        fprintf(stderr, "FP8 block %g x %g: only 128 x 128 is supported\n", g.num["orinfer.fp8.block_rows"], g.num["orinfer.fp8.block_cols"]); exit(1);
+    }
     Arena A;
     std::vector<TensorRec> recs;
     Planner P{g, A, recs};
@@ -381,12 +416,24 @@ void load_model(const char* path, Model& m, uint64_t mask, bool globals, int ver
         CK(cudaMemset(d_bad, 0, 4));
         const size_t rowb = gguf::type_bytes(t.type, r.K);
         const long slice = (long) std::max<size_t>(32, ld.cap / rowb / 32 * 32);
-        if ((r.w.fmt == F_BF16 ? (r.rows * r.K) % 32 : r.K % (r.w.fmt == F_Q5_0 ? 32 : 256)) != 0) {
+        if (t.type == gguf::F8_E4M3 || t.type == gguf::BF16) {   // stored as in the file: row-major copy
+            if (r.w.fmt != (t.type == gguf::BF16 ? F_BF16 : F_F8) || (t.type == gguf::F8_E4M3 && r.K % 128)) {
+                fprintf(stderr, "%s: bad format / K\n", r.name.c_str()); exit(1);
+            }
+            for (long r0 = 0; r0 < r.rows; r0 += slice) {
+                const long n = std::min(slice, r.rows - r0);
+                const uint8_t* src = ld.fetch(t, (uint64_t) r0 * rowb, (uint64_t) n * rowb);
+                CK(cudaMemcpy((uint8_t*) r.w.p[0] + r0 * rowb, src, n * rowb, cudaMemcpyDeviceToDevice));
+            }
+            ++fmt_count[fmt_name(r.w.fmt)];
+            continue;
+        }
+        if ((r.w.fmt == F_BF16 ? (r.rows * r.K) % 32 : r.K % (r.w.fmt == F_Q5_0 || r.w.fmt == F_Q8_0 ? 32 : 256)) != 0) {
             fprintf(stderr, "%s: K %d does not fit the block size of %s\n", r.name.c_str(), r.K, fmt_name(r.w.fmt)); exit(1);
         }
         RelP R{};
         R.fmt = r.w.fmt; R.src_type = (int) t.type; R.K = r.K; R.bad = d_bad;
-        size_t pb[4]; plane_bytes(r.w.fmt, 1, r.K, pb);
+        size_t pb[4]; fplanes(r.w.fmt, 1, r.K, pb);
         for (long r0 = 0; r0 < r.rows; r0 += slice) {
             const long n = std::min(slice, r.rows - r0);
             const uint8_t* src = ld.fetch(t, (uint64_t) r0 * rowb, (uint64_t) n * rowb);
@@ -459,6 +506,19 @@ __device__ void deq_chunk(const WQ& w, int K, long row, int kc, float (&v)[32]) 
                 const int lo = l < 16 ? (qs[l] & 0xF) : (qs[l - 16] >> 4);
                 v[l] = __fmul_rn(d, (float) ((lo | (int) (((qh >> l) & 1u) << 4)) - 16));  // int: an unsigned qh term would wrap
             }
+        } break;
+        case F_F8: {   // the code's value (gguf-py dequantizes F8_E4M3 without the scale; the scale tensor is hashed as F32)
+            const uint8_t* p = (const uint8_t*) w.p[0] + row * K + kc * 32;
+            for (int l = 0; l < 32; ++l) {
+                const int cb = p[l], e = (cb >> 3) & 15, mm = cb & 7;
+                const float a = e == 0 ? ldexpf((float) mm, -9) : ldexpf(1.f + mm / 8.f, e - 7);
+                v[l] = (cb & 0x80) ? -a : a;
+            }
+        } break;
+        case F_Q8_0: {
+            const long o = row * (K / 32) + kc;
+            const float d = __half2float(((const half*) w.p[1])[o]);
+            for (int l = 0; l < 32; ++l) v[l] = __fmul_rn(d, (float) ((const int8_t*) w.p[0])[o * 32 + l]);
         } break;
         default: {  // BF16
             const uint16_t* p = (const uint16_t*) w.p[0] + row * K + kc * 32;

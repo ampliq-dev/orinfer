@@ -97,6 +97,36 @@ struct Session {
             CK(cudaStreamSynchronize(e.st));
         }
     }
+    // greedy decoding on the device: argmax and feed inside the graph, one step in flight ahead of the host (the
+    // host's own argmax picks the same token: lowest id among equal maxima). `first` is the token the caller sampled
+    // from `logits`; it is fed here. on_tok(t) gets each further token; returning false ends generation (t is then
+    // already fed: the step that consumes it was launched before t was read). At most `maxn` tokens reach on_tok; the
+    // last of those is not fed, as with feed(). Returns the number of tokens passed to on_tok.
+    template <class F> int greedy_device(int first, int maxn, F&& on_tok) {
+        if (maxn <= 0 || (int) fed.size() >= ctx()) return 0;
+        if (!evs[0]) for (auto& v : evs) CK(cudaEventCreateWithFlags(&v, cudaEventDisableTiming));
+        int q = (int) fed.size();   // position of the step in flight; it writes ring[q]
+        CK(cudaMemcpyAsync(e.s.tok, &first, 4, cudaMemcpyHostToDevice, e.st));
+        e.launch_fd(); push_fed(first);
+        CK(cudaEventRecord(evs[0], e.st));
+        int n = 0, k = 0;
+        for (;;) {
+            const bool more = n + 1 < maxn && (int) fed.size() < ctx();
+            if (more) { e.launch_fd(); CK(cudaEventRecord(evs[(k + 1) & 1], e.st)); }
+            CK(cudaEventSynchronize(evs[k & 1]));
+            const int t = ((volatile int*) e.ring_h)[q];
+            if (more) push_fed(t);   // the step just launched consumed t
+            ++n;
+            const bool cont = on_tok(t);
+            if (!cont || !more) break;
+            ++q; ++k;
+        }
+        CK(cudaStreamSynchronize(e.st));
+        logits_ok = false;
+        return n;
+    }
+    cudaEvent_t evs[2] = {};
+    void push_fed(int t) { if (canon == (int) fed.size() && token_canonical(canon)) ++canon; fed.push_back(t); }
     // ---- checkpoints
     static bool prefix_eq(const std::vector<int>& a, const std::vector<int>& b, int n) {
         return (int) a.size() >= n && (int) b.size() >= n && std::equal(a.begin(), a.begin() + n, b.begin());
@@ -253,7 +283,23 @@ static int cmd_gen(const Args& a) {
     auto t1 = std::chrono::steady_clock::now();
     g4fe::Utf8Stream u8;
     int ng = 0; std::string reason = "length";
-    for (; ng < maxn; ++ng) {
+    const bool fast = sc.temp <= 0.f && !g_host_sampler;
+    if (fast && maxn > 0) {   // greedy on the device (Session::greedy_device)
+        const int t0 = smp.sample(ses.logits);
+        bool stop = t0 == 128001 || g4fe::is_eog(t0);
+        if (!stop) {
+            fputs(u8.push(g4fe::piece(t0)).c_str(), txt); fflush(txt);
+            ng = 1;
+            ses.greedy_device(t0, maxn - 1, [&](int t) {
+                if (t == 128001 || g4fe::is_eog(t)) { stop = true; return false; }
+                fputs(u8.push(g4fe::piece(t)).c_str(), txt); fflush(txt);
+                ++ng;
+                return true;
+            });
+        }
+        reason = stop ? "stop" : ng < maxn ? "context" : "length";
+    }
+    for (; !fast && ng < maxn; ++ng) {
         const int t = smp.sample(ses.logits);
         smp.accept(t);
         if (t == 128001 || g4fe::is_eog(t)) { reason = "stop"; break; }
@@ -264,6 +310,11 @@ static int cmd_gen(const Args& a) {
     fputs(u8.flush().c_str(), txt); fputc('\n', txt); fflush(txt);
     auto t2 = std::chrono::steady_clock::now();
     const double pf = std::chrono::duration<double>(t1 - t0).count(), dc = std::chrono::duration<double>(t2 - t1).count();
+    {   // peak memory of the process (VmHWM)
+        FILE* f = fopen("/proc/self/status", "r"); char line[256];
+        while (f && fgets(line, sizeof line, f)) if (!strncmp(line, "VmHWM", 5)) fprintf(stderr, "%s", line);
+        if (f) fclose(f);
+    }
     fprintf(stderr, "\n[%s] prompt %zu tokens in %.2f s (%.1f tok/s; %d by chunks, %d token by token), %d tokens in %.2f s (%.2f tok/s)\n",
             reason.c_str(), ids.size(), pf, ids.size() / pf, ses.last_chunk_pos, ses.last_token_pos, ng, dc, ng / std::max(dc, 1e-9));
     return 0;
@@ -405,7 +456,39 @@ struct Server {
         g4fe::Utf8Stream u8;
         std::string reason = "length";
         int fed_dec = 0;
-        for (int g = 0; g < maxn; ++g) {
+        auto handle = [&](int t) -> bool {   // count and emit t; false: t ends the turn
+            smp.accept(t);
+            ++cur_gen;
+            const bool is_stop = std::find(stop.begin(), stop.end(), t) != stop.end() || (!ignore_eos && g4fe::is_eog(t));
+            if (is_stop) {
+                emit(sj::Obj().str("ev", "tok").str("id", id).integer("t", t).str("s", u8.flush()).boolean("sp", true).boolean("final", true).done());
+                reason = "stop";
+                return false;
+            }
+            emit(sj::Obj().str("ev", "tok").str("id", id).integer("t", t).str("s", u8.push(g4fe::piece(t))).boolean("sp", g4fe::is_control(t)).done());
+            return true;
+        };
+        // greedy without penalties / bias: argmax and feed on the device (Session::greedy_device), same tokens
+        const bool fast = sc.temp <= 0.f && sc.presence == 0.f && sc.frequency == 0.f && sc.bias.empty() && !g_host_sampler;
+        if (fast) {
+            poll();
+            const int t0 = cancel_cur ? -1 : smp.sample(ses.logits);
+            if (cancel_cur) reason = "cancel";
+            else if (handle(t0) && maxn > 1) {
+                if ((int) ses.fed.size() >= ses.ctx()) reason = "context";
+                else {
+                    bool ended = false;
+                    fed_dec = ses.greedy_device(t0, maxn - 1, [&](int t) {
+                        poll();
+                        if (cancel_cur) { reason = "cancel"; ended = true; return false; }
+                        if (!handle(t)) { ended = true; return false; }
+                        return true;
+                    });
+                    if (!ended && cur_gen < maxn) reason = "context";
+                }
+            }
+        }
+        for (int g = 0; !fast && g < maxn; ++g) {
             poll();
             if (cancel_cur) { reason = "cancel"; break; }
             const int t = smp.sample(ses.logits);

@@ -30,6 +30,8 @@ namespace g4 { using namespace dec; }   // after the attention headers (see g4_k
 #include <algorithm>
 #include <chrono>
 #include <map>
+#include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -60,16 +62,20 @@ static bool exists(const std::string& p) { struct stat st; return stat(p.c_str()
 // eager-mode dumps: per name a [T][n] host buffer, written at the end as <name>.f32 / .i32
 struct Dumper {
     std::string dir; int T = 0, t = 0;
+    std::set<std::string> only;   // --dump-names: dump only these names (empty = all)
+    bool skip(const char* name) const { return !only.empty() && !only.count(name); }
     std::map<std::string, std::pair<int, std::vector<float>>> f;
     std::map<std::string, std::pair<int, std::vector<int>>> i;
     static std::string key(const char* name, int il) { return il < 0 ? std::string(name) : std::string(name) + "-" + std::to_string(il); }
     void put(const char* name, int il, const float* d, int n, cudaStream_t s) {
+        if (skip(name)) return;
         auto& e = f[key(name, il)];
         if (e.second.empty()) { e.first = n; e.second.assign((size_t) T * n, 0.f); }
         CK(cudaStreamSynchronize(s));
         CK(cudaMemcpy(e.second.data() + (size_t) t * n, d, n * 4, cudaMemcpyDeviceToHost));
     }
     void puti(const char* name, int il, const int* d, int n, cudaStream_t s) {
+        if (skip(name)) return;
         auto& e = i[key(name, il)];
         if (e.second.empty()) { e.first = n; e.second.assign((size_t) T * n, 0); }
         CK(cudaStreamSynchronize(s));
@@ -106,9 +112,9 @@ struct Engine {
     int sel_T = 0;
     int max_ctx = 4096;
     Dumper* D = nullptr;
-    bool out_q8 = true;                  // attention output projections from the q8_1 block output
-    int out_rows = 32;                   // f32 output projection: rows per block (16 / 32 / 64; 8 = the first kernel)
-    bool out_x16 = false;                // f32 output projection with x rounded to int16 per 16 values (dp2a)
+    bool out_q8 = false;                 // attention output projections from the q8_1 block output (--out q8)
+    int out_rows = 64;                   // f32-input output projection: rows per block (16 / 32 / 64; 8 = the first kernel)
+    bool out_x16 = true;                 // f32 block output rounded to int16 per 16 values, dp2a (default; --out f32 / q8)
     cudaGraphExec_t graph = nullptr;     // full token (logits + argmax), feed = 0
     cudaGraphExec_t graph_pf = nullptr;  // prompt position without the head (pos += 1 only)
 
@@ -318,8 +324,17 @@ struct Engine {
         return ex;
     }
     void capture(int feed) { graph = capture_one(feed, true); }
-    void capture_all() { graph = capture_one(0, true); graph_pf = capture_one(0, false); }
+    cudaGraphExec_t graph_fd = nullptr;  // full token with feed = 1 (device greedy: tok = argmax)
+    int* ring_h = nullptr;               // host view of s.ring
+    void capture_all() {
+        if (!ring_h) {
+            CK(cudaHostAlloc((void**) &ring_h, (size_t) max_ctx * sizeof(int), cudaHostAllocMapped));
+            CK(cudaHostGetDevicePointer((void**) &s.ring, ring_h, 0));
+        }
+        graph = capture_one(0, true); graph_pf = capture_one(0, false); graph_fd = capture_one(1, true);
+    }
     void launch(bool head) { CK(cudaGraphLaunch(head ? graph : graph_pf, st)); }
+    void launch_fd() { CK(cudaGraphLaunch(graph_fd, st)); }
     void step(int feed) {
         if (graph && !D) CK(cudaGraphLaunch(graph, st));
         else enqueue_token(feed);
@@ -346,23 +361,30 @@ struct Args {
 };
 
 // --rope hf32 (default, the publisher's convention) | f64 (the FP64 reference's default) | ggml32 (llama.cpp CUDA)
-static bool g_out_q8 = true;
-static int g_out_rows = 32;
-static bool g_out_x16 = false;
+static bool g_out_q8 = false;
+static int g_out_rows = 64;
+static bool g_out_x16 = true;
 // prompt path (Session): 0 = token by token through the decode graph, 1 = chunks wherever g4_prefill_handles()
 // accepts (any depth; --pf shallow: only spans ending within 2,048 positions, deeper ones token by token)
 static int g_pf_mode = 1;
 static bool g_pf_shallow = false;
+static bool g_host_sampler = false;   // --host-sampler: greedy through the host sampler too (A/B of device greedy)
 static int g_ckpts = 4, g_ckpt_every = 1024;
 static void apply_rope_flag(const Args& a) {
-    g_out_q8 = !a.has("out-f32") && !a.has("out-x16");  // --out-f32: attention output projections from the f32 block output
-    g_out_rows = (int) a.num("out-rows", 32);
-    g_out_x16 = a.has("out-x16");   // --out-x16: the output projection's f32 input rounded to int16 per 16 values
+    {   // attention output projections: --out x16 (default: the block's f32 output rounded to int16 per 16 values,
+        // dp2a), f32 (f32 products), q8 (q8_1 input, the earlier default), f32old (first f32 kernel); --out-rows N
+        const std::string om = a.str("out", a.has("out-f32") ? "f32" : a.has("out-q8") ? "q8" : "x16");
+        if (om != "x16" && om != "f32" && om != "q8" && om != "f32old") { fprintf(stderr, "--out: x16 | f32 | q8 | f32old\n"); exit(1); }
+        g_out_q8 = om == "q8";
+        g_out_x16 = om == "x16";
+        g_out_rows = (int) a.num("out-rows", om == "x16" ? 64 : om == "f32old" ? 8 : 16);
+    }
     {
         const std::string p = a.str("pf", "chunk");
         if (p != "token" && p != "chunk" && p != "shallow") { fprintf(stderr, "--pf: token | chunk | shallow\n"); exit(1); }
         g_pf_mode = p == "token" ? 0 : 1;
         g_pf_shallow = p == "shallow";
+        g_host_sampler = a.has("host-sampler");
 #if !defined(G4_GDN_REAL) || !defined(G4_MLA_REAL)
         g_pf_mode = 0;
 #endif
@@ -467,7 +489,11 @@ static int cmd_run(const Args& a) {
     if (a.has("ref")) load_stub_refs(a.str("ref"), T);
     if (a.has("force")) load_forced(e, a.str("force"), T);
     Dumper dmp;
-    if (a.has("dump")) { dmp.dir = a.str("dump"); dmp.T = T + G; e.D = &dmp; }
+    if (a.has("dump")) {
+        dmp.dir = a.str("dump"); dmp.T = T + G; e.D = &dmp;
+        std::stringstream ss(a.str("dump-names")); std::string x;
+        while (std::getline(ss, x, ',')) if (!x.empty()) dmp.only.insert(x);
+    }
     const bool eager = a.has("eager") || e.D;
     e.reset();
     if (!eager) e.capture(0);

@@ -206,22 +206,38 @@ With f32-activation output projections (all 32 layers):
 | S2 free vs llama.cpp: KLD / top-1 / NLL | 2.82e-2 / 96.55 % / −0.12 % | 2.75e-2 / 96.91 % / −0.15 % |
 | decode speed | 62.8 tok/s | 57.1 tok/s (first kernel), 56.0 tok/s (second); about 1.6–1.9 ms per token |
 
-Streaming kernels (`k_mv_part_q4kf2`, x read once per block into registers, split-K over 8 warps), tg128 under
-an exclusive hold, one run each [M]:
+**Default since this step: `--out x16`.** The attention block's f32 output is rounded to int16 per 16 values (own
+absmax scale per group, inside the kernel), and the Q4_K nibbles are multiplied with dp2a. Kernel:
+`k_mv_part_q4kf2<4096, 64, 1>`, streaming, x read once per block into registers, split-K over 8 warps.
+Other choices: `--out f32` (the same kernel with f32 products, PRMT nibbles, 16 rows per block), `--out q8` (the
+earlier default), `--out f32old` (the first f32 kernel). **The default change alters greedy text against q8 builds.**
+
+Speed, tg128 under an exclusive hold, one run each [M]:
 
 | Output projection | tok/s | ms/token | cost vs q8_1 |
 |---|---|---|---|
-| q8_1 (default) | 62.83 | 15.917 | – |
-| f32, first kernel (`--out-f32 --out-rows 8`) | 56.03 | 17.85 | +1.93 ms |
-| f32, streaming, PRMT nibbles (`--out-f32 --out-rows 16`) | 61.16 | 16.350 | +0.43 ms |
-| x rounded to int16 per 16 values, dp2a (`--out-x16 --out-rows 64`) | 62.05 | 16.117 | +0.20 ms |
+| q8_1 (`--out q8`) | 62.83 | 15.917 | – |
+| f32, first kernel (`--out f32old`) | 56.03 | 17.85 | +1.93 ms |
+| f32, streaming (`--out f32`) | 61.16 | 16.350 | +0.43 ms (misses the 0.3 ms bar) |
+| **int16 x, dp2a (`--out x16`, default)** | 62.05 | 16.117 | **+0.20 ms** |
 
-The accuracy of the int16 variant against FP64 has not been measured yet (job prepared:
-`/data/orinfer-g4a-out/job_out3.sh`, analysis `ana_out3.sh`). The default stays q8_1 until then.
-Earlier: the default stayed q8_1 (62.8 tok/s), with `--out-f32` to switch. The f32 kernel (`k_mv_part_q4kf`) stages the
-whole 16 KB input in shared memory in each of its 320 blocks; that staging, not the weight stream, costs the time.
-A version that reads x through L1 with more rows per block should bring it near the q8_1 speed. Open decision
-(coordinator): f32 output projections by default once they are fast; they are needed to meet the S1-vs-FP64 KLD bar.
+Accuracy, layer unit test with the exact FP64 block output fed in (g4test, attn_out rel. RMS on layers 3 / 11 / 14 / 15) [M]:
+- q8_1: 6.0e-3 / 1.42e-2 / 9.8e-3 / 1.56e-2;
+- f32: 2.9e-7 / 6.4e-7 / 3.9e-7 / 7.6e-7;
+- x16: 5.5e-5 / 1.27e-4 / 5.9e-5 / 9.3e-5.
+
+Full model against FP64 (rope f64; `tools/g4/job_depth.sh` first version, analysis `tools/g4/ana_depth.sh`) [M].
+Bars are from DESIGN §8.
+
+| Run | q8_1 | f32 streaming | x16 (default) | Bar |
+|---|---|---|---|---|
+| S1 forced: KLD (max) / top-1 / NLL | 1.48e-3 (2.1e-2) / 24/24 / −0.20 % | 2.92e-4 (3.0e-3) / 24/24 / 0.00 % | 4.91e-4 (7.4e-3) / 24/24 / −0.34 % | KLD ≤ 1e-3: q8 **miss**, f32 and x16 **met** |
+| 512 forced: KLD / top-1 / NLL | 4.33e-4 / 98.83 % / +0.13 % | 3.81e-4 / 99.41 % / −0.01 % | 3.20e-4 / 99.22 % / +0.07 % | ≤ 3e-3, ≥ 98.5 %, ±0.5 %: all **met** |
+| 512 free: KLD / top-1 / NLL | 1.67e-2 / 97.85 % / +2.29 % | 1.37e-2 / 98.44 % / +1.24 % | 1.26e-2 / 97.85 % / +1.56 % | all three **missed** by every variant (routing flips; llama.cpp misses them too: 1.23e-2 / 97.85 % / +1.91 %) |
+
+x16 is within the noise of f32 on these sets (forced KLD 3.2e-4 vs 3.8e-4; S1 4.9e-4 vs 2.9e-4, both under the bar)
+and costs 0.20 ms instead of 0.43 ms, so it is the default. The first f32 kernel staged the whole 16 KB input in
+shared memory in each of 320 blocks; that staging was its cost.
 
 HTTP end to end [M] (`tools/g4/http_test.sh`):
 - The server came up with `g4_full` at ctx 32768. Engine VmRSS was 23.0 GB, VmHWM 23.2 GB; the load took 14 s.

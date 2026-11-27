@@ -68,6 +68,7 @@ struct Scr {
     float* logits;            // [VOCAB]
     float* bmax; int* bidx;   // argmax partials
     const int* forced;        // [T][NL][TOPK] forced expert ids by position, or nullptr
+    int* ring;                // [max_ctx] argmax by position (host-mapped, device greedy decoding), or nullptr
 };
 
 // ------------------------------------------------------------------------------------------ partials
@@ -612,6 +613,7 @@ __global__ void __launch_bounds__(256) k_argmax(Scr s, int feed, int advance) {
         if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
     }
     *s.pred = id;
+    if (s.ring) { s.ring[*s.pos] = id; __threadfence_system(); }
     if (feed) *s.tok = id;
     if (advance) *s.pos += 1;
     s.ticket[1] = 0;

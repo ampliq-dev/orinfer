@@ -224,6 +224,18 @@ static int cmd_ckcheck(const Args& a) {
         const char* src = ses.last_src; SesSnap s = ses_snap(ses); auto g = ses_greedy(ses, G, nullptr);
         report("turn 2 = A + its answer + new tail (vs cold)", f2, g2f, s, g, r, src);
     }
+    // 6. greedy on the device (Session::greedy_device) vs the host loop, from a fresh B: same tokens, same state
+    {
+        std::vector<int> gh;
+        fresh(B, gh);   // host greedy loop: G tokens
+        ses.reset(); ses.drop_ckpts();
+        ses.prefill(B, false, false);
+        std::vector<int> gd{amax(ses.logits)};
+        ses.greedy_device(gd[0], G - 1, [&](int t) { gd.push_back(t); return true; });
+        const bool same = gh == gd;
+        printf("device greedy vs host greedy, %d tokens: %s; fed %zu positions\n", (int) gd.size(), same ? "identical" : "DIFFERENT", ses.fed.size());
+        bad += !same;
+    }
     printf("checkpoints: %s\n", ses.ckpt_json().c_str());
     printf("summary: %s\n", bad ? "MISMATCH" : "all restored runs bit-identical to fresh runs");
     return bad ? 2 : 0;

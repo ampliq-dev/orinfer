@@ -32,7 +32,10 @@ Tags: **[M]** measured on this box, **[I]** inferred.
   - Depth checks at 3,000 positions (S5) and a 30k-token prompt; see "Depth" below.
 - Bundles:
   - cab354b: in use by the comparison run.
-  - The next one is frozen after the split checks pass (see the end of this file for its commit).
+  - 6ea5494 (`/data/orinfer-g4a-out/bundles/6ea5494/`, README there). Smoke test through its own server on port
+    8093: three-turn chat with checkpoint reuse, regenerate identical, en / ru answers, a 2,878-token prompt,
+    VmHWM 24.07 GB. Its speeds (decode 29–49 tok/s, prompt 493 tok/s) were taken while the comparison run shared
+    the GPU, so they are not comparable with the exclusive numbers above.
 - Next:
   1. S6 (≥ 6,000 tokens) needs a llama.cpp dump; there is none yet. Run its g4dump tool read-only into
      `/data/orinfer-g4a-out`.

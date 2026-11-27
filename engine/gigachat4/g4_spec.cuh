@@ -1197,6 +1197,15 @@ struct Spec {
 };
 
 // ------------------------------------------------------------------------------------------ g4 vcheck / vbench
+// screened head for the command's decode steps (FP8 file): --head-mode 1 [--head-k K]
+static void apply_head_mode(Engine& e, const Args& a, int k_default) {
+    if (!e.fx || a.num("head-mode", 0) == 0) return;
+    const int k = (int) a.num("head-k", k_default);
+    if (k <= 0) return;
+    e.set_head_mode(1);
+    e.set_head_k(k);
+    printf("head: screened, K = %d\n", k);
+}
 // prompt ids: --tokens F.i32 [--n0 N] (raw ids, first N) or --prompt-file F (chat template) or -p TEXT
 static std::vector<int> spec_prompt(const Args& a) {
     if (a.has("tokens")) {
@@ -1366,6 +1375,7 @@ static int cmd_vbench(const Args& a) {
     }
     e.init(model.c_str(), (int) a.num("ctx", need));
     e.capture_all();
+    apply_head_mode(e, a, 1);
     Session ses(e);
     ses.prefill(ids, false, false);
     Verify V(e);
@@ -1448,6 +1458,7 @@ static int cmd_sgen(const Args& a) {
     Engine e;
     e.init(model.c_str(), (int) a.num("ctx", 8192));
     e.capture_all();
+    apply_head_mode(e, a, head_k_for(sc));
     Session ses(e);
     Spec sp(ses);
     int kmax = 4; for (int k : ks) kmax = std::max(kmax, k + 1);

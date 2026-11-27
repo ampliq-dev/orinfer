@@ -16,6 +16,15 @@
 
 namespace g4 {
 
+// K of the screened head (head_screen.cuh) for a request: the host sampler reads only the top_k (or 1024) largest
+// logits, greedy only the largest; 0 = the full head is needed (bias / penalties change the ranking)
+inline int head_k_for(const g4fe::SamplerCfg& sc) {
+    if (!sc.bias.empty() || sc.presence != 0.f || sc.frequency != 0.f) return 0;
+    if (sc.temp <= 0.f) return 1;
+    return sc.top_k > 0 && sc.top_k < 1024 ? sc.top_k : 1024;
+}
+inline bool g_head_screen = true;   // --head-screen 0: always the full head
+
 // Prompt checkpoint: the recurrent state (GDN S + conv ring of every GDN layer, 53.5 MB) at position pos, the tokens
 // [0, pos) and, for checkpoints taken at the end of a prompt, the logits at pos. The MLA caches are positional
 // (row p = position p, never written by another position), so a checkpoint is valid while the live token sequence
@@ -463,6 +472,7 @@ struct Server {
         const int maxn = (int) r.num("max_tokens", 512);
         g4fe::Sampler smp; smp.reset(sc, VOCAB);
         cur_id = id; cur_gen = 0; cancel_cur = false;
+        ses.e.set_head_mode(0);   // prompt logits (and the checkpoints that store them) from the full head
         auto t0 = std::chrono::steady_clock::now();
         const int reused = ses.prefill(ids, r.boolean("cache", true), r.boolean("checkpoint", true), [&] { poll(); return cancel_cur; });
         auto t1 = std::chrono::steady_clock::now();
@@ -474,6 +484,8 @@ struct Server {
         g4fe::Utf8Stream u8;
         std::string reason = "length";
         int fed_dec = 0;
+        const int head_k = g_head_screen ? head_k_for(sc) : 0;
+        if (head_k > 0) { ses.e.set_head_mode(1); ses.e.set_head_k(head_k); }
         auto handle = [&](int t) -> bool {   // count and emit t; false: t ends the turn
             smp.accept(t);
             ++cur_gen;
@@ -590,6 +602,7 @@ static int cmd_serve(const std::string& model, const Args& a) {
     apply_rope_flag(a);
     if (!g4fe::init(model.c_str())) { fprintf(stderr, "tokenizer: cannot load %s\n", model.c_str()); return 1; }
     g_spec_mode = a.str("spec", "none");
+    g_head_screen = a.num("head-screen", 1) != 0;
     if (g_spec_mode != "none" && g_spec_mode != "off" && g_spec_mode != "auto") { fprintf(stderr, "--spec: none | off | auto\n"); return 1; }
     if (g_spec_mode != "none") g_mtp = true;
     Engine e;

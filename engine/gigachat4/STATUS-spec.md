@@ -100,11 +100,42 @@ nsys of the R = 2 pass (`prof/p3.txt`): per-call kernel time against decode (dec
 So the expert kernels carry about 5.3 ms of the extra 7.9 ms. They are bound by the integer work per
 (row, expert) pair, as on Ornith.
 
-### FP8 file
+### FP8 file [M]
 
-Code is written (`k_proj_fx_r`, `k_out_f8_r`, `k_ffn_gu_fx_r` / `k_ffn_dn_fx_r`, which compute every distinct expert
-for all rows and drop the unused pairs, `k_ffn_dn0_fx_r`, `k_head_bf_r` with NT <= 2) and builds. **It has never
-run.**
+Identity, `g4 vbench --check` (one 42 GB hold, logs `/data/orinfer-g4s-out/s1/vb_f8c.log`): prompt 60 and prompt 2040
+(crosses 2,048), 64 kept rows each, widths 1..8 at random with junk tokens in rejected rows: **0 rows differ, state
+after the replay equal, tail steps equal: BIT-IDENTICAL** (bar met).
+
+Cost (depth 60, exclusive, MAXN + clocks; plain step 27.55 ms):
+
+| R | first version (6b8c432) | now (g4_vfx.cuh) |
+|---|---|---|
+| 1 | 1.490 | **0.997** |
+| 2 | 1.850 | **1.206** |
+| 3 | 2.508 | **1.532** |
+| 4 | 2.894 | **1.745** |
+| 5 | 4.348 | 2.630 |
+| 6 | 4.730 | 2.892 |
+| 7 | 5.454 | 3.252 |
+| 8 | 5.756 | 3.408 |
+
+What changed (nsys of the first version: expert gate/up 378 us and down 388 us per call against 230 / 121 us in decode,
+projections 302 against 188, head 4.7 ms against 3.7): the block functions were dispatched on the token count and the
+format at run time inside the kernels (135-168 registers, one block per SM). `g4_vfx.cuh` has the token count as a
+template parameter (widths above 4 are launches of <= 4 tokens), the routed format fixed (FP8 banks, BF16 shared expert
+first), the experts of each chunk of <= 4 rows as their own union, gate/up writing [row][entry][FF] so the down needs no
+gather, the slot sum walking each row's slots through `ent[row][slot]`, and a BF16 block for 3-4 tokens with one weight
+load (two mma groups per weight fragment, `mv_block_bf16_x2`: shared expert, BF16 projection segments, dense FFN, head).
+`build/g4/vfxbench` (synthetic banks, no model) checks every kernel bit for bit against R decode calls (0 differ,
+R = 1..8) and times them: MoE 1.02 / 1.52 / 2.10 / 2.55x one decode call for R = 1..4 (union 9 / 14 / 19 / 23 entries
+with 3 experts shared between neighbours), output projection 1.00 / 1.03 / 1.05 / 1.10, head 1.00 / 1.00 / 1.25 / 1.20.
+
+MTP head FP8 copy (built at load, 328 MB; `mtpeval --both-heads`, 8 prompts x 256 greedy tokens, log `s1/me_f8.log`):
+draft step **3.33 ms (FP8 copy) against 5.17 ms (BF16 head)**; tokens per round for 1 / 2 / 3 drafts 1.819 / 2.405 /
+2.806 with the copy, 1.820 / 2.405 / 2.806 with the BF16 head (acceptance unchanged).
+
+Expected gain from these numbers [I]: (verify(k+1) + k draft) / tokens per round = 0.729 / 0.736 / 0.750 of a plain
+step per token for k = 1 / 2 / 3, i.e. about 1.37x.
 
 ## Stage 3/4 code present, not yet measured
 

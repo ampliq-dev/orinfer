@@ -6,16 +6,16 @@ CXXFLAGS = -O2 -std=c++17
 B = build/orn
 D = engine/ornith
 T = engine/tok
-HDR = $(D)/*.h $(D)/*.cuh engine/mv.cuh engine/model.h engine/gguf.h engine/serve_json.h
+HDR = $(D)/*.h $(D)/*.cuh engine/mv.cuh engine/model.h engine/gguf.h engine/serve_json.h engine/spec_sample.h engine/gpu_sample.cuh
 TOKO = $(B)/tok.o $(B)/pretok.o $(B)/unicode.o
 
-all: $(B)/orn $(B)/orntest $(B)/orn_tok $(B)/ornpf
+all: $(B)/orn $(B)/orntest $(B)/orn_tok $(B)/ornpf $(B)/spectest $(B)/gstest
 
 $(B)/orn.o: $(D)/orn.cu $(HDR) | $(B)
 	$(NVCC) $(NVFLAGS) -c $< -o $@
 $(B)/orn_model.o: $(D)/orn_model.cu $(D)/orn_model.h $(D)/orn_cfg.h engine/model.h engine/gguf.h | $(B)
 	$(NVCC) $(NVFLAGS) -c $< -o $@
-$(B)/orn_front.o: $(D)/orn_front.cpp $(D)/orn_front.h $(T)/tok.h | $(B)
+$(B)/orn_front.o: $(D)/orn_front.cpp $(D)/orn_front.h engine/spec_sample.h $(T)/tok.h | $(B)
 	g++ $(CXXFLAGS) -c $< -o $@
 $(B)/tok.o: $(T)/tok.cpp $(T)/*.h | $(B)
 	g++ $(CXXFLAGS) -c $< -o $@
@@ -42,3 +42,9 @@ $(B)/orn_tok: $(D)/orn_tok.cpp $(B)/orn_front.o $(TOKO)
 
 $(B):
 	mkdir -p $(B)
+
+$(B)/spectest: engine/spectest.cpp engine/spec_sample.h | $(B)
+	g++ $(CXXFLAGS) $< -o $@
+
+$(B)/gstest: engine/gstest.cu engine/gpu_sample.cuh engine/spec_sample.h | $(B)
+	$(NVCC) $(NVFLAGS) $< -o $@

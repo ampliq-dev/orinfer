@@ -90,6 +90,9 @@ struct CostModel {
     const char* name;
     double plain[CM_ND], draft[CM_ND];
     double ver[vr::RMAX + 1][CM_ND];
+    // sampling at T > 0 (GPU candidate step + host draw, gpu_sample.cuh): one row (a plain step or a draft), and the
+    // verify rows of a round (one launch for all rows, then the host distributions of the rows consulted)
+    double samp1 = 0, sampv = 0;
     static double at(const double* y, int pos) {
         if (pos <= CM_DEPTH[0]) return y[0];
         for (int i = 1; i < CM_ND; ++i)
@@ -110,7 +113,9 @@ struct Gate {
     double w = 16;               // prior weight (pseudo-observations)
     int backoff = 8, plain_left = 0;
     bool probe_next = false;
+    bool sampled = false;
     void reset(const ornfe::SamplerCfg& sc) {
+        sampled = sc.temp > 0.f;
         for (int i = 0; i < vr::RMAX; ++i) n[i] = acc[i] = 0;
         prior = kAccPrior[sc.temp <= 0.f ? 0 : sc.temp <= 0.75f ? 1 : 2];
         backoff = 8; plain_left = 0; probe_next = false;
@@ -126,12 +131,13 @@ struct Gate {
     int pick(int pos, int kmax) {
         if (plain_left > 0) { if (--plain_left == 0) probe_next = true; return 0; }
         if (probe_next) { probe_next = false; return 1; }
-        double best = 1.0 / CostModel::at(cm->plain, pos);
+        const double s1 = sampled ? cm->samp1 : 0.0, sv = sampled ? cm->sampv : 0.0;
+        double best = 1.0 / (CostModel::at(cm->plain, pos) + s1);
         int bk = 0;
         double ek = 1, pr = 1;
         for (int k = 1; k <= kmax && k + 1 <= vr::RMAX; ++k) {
             pr *= a(k - 1); ek += pr;
-            const double cost = k * CostModel::at(cm->draft, pos) + CostModel::at(cm->ver[k + 1], pos);
+            const double cost = k * (CostModel::at(cm->draft, pos) + s1) + CostModel::at(cm->ver[k + 1], pos) + sv;
             if (ek / cost > best) { best = ek / cost; bk = k; }
         }
         if (bk == 0) { plain_left = backoff; backoff = std::min(256, backoff * 2); }
@@ -145,37 +151,12 @@ struct Gate {
 
 // the target distribution of the plain sampler (ornfe::Sampler::sample) as a sparse list: logits after bias and
 // penalties, top_k or the 1024 largest, softmax at T, min_p, top_p
-struct SDist { std::vector<int> id; std::vector<double> p; };
+#include "../spec_sample.h"
+#include "../gpu_sample.cuh"
+using specs::SDist; using specs::dist_at;
 static void sampler_dist(const ornfe::SamplerCfg& c, const std::vector<int>& counts, const float* lg0, SDist& D) {
-    const int n = VOCAB;
-    static thread_local std::vector<float> lg;
-    lg.assign(lg0, lg0 + n);
-    for (auto& b : c.bias) if (b.first >= 0 && b.first < n) lg[b.first] += b.second;
-    if (c.presence != 0.f || c.frequency != 0.f)
-        for (int i = 0; i < n; ++i) if (counts[i]) lg[i] -= c.presence + c.frequency * (float) counts[i];
-    const int k = (c.top_k > 0 && c.top_k < n) ? c.top_k : std::min(n, 1024);
-    static thread_local std::vector<int> idx;
-    idx.resize(n);
-    std::iota(idx.begin(), idx.end(), 0);
-    auto cmp = [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); };
-    if (k < n) std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), cmp); else std::sort(idx.begin(), idx.end(), cmp);
-    std::vector<double> p(k);
-    const double m = lg[idx[0]];
-    for (int i = 0; i < k; ++i) p[i] = std::exp((lg[idx[i]] - m) / c.temp);
-    int keep = k;
-    if (c.min_p > 0.f) { for (int i = 0; i < k; ++i) if (p[i] < c.min_p * p[0]) { keep = std::max(1, i); break; } }
-    if (c.top_p < 1.f) {
-        double s2 = 0; for (int i = 0; i < keep; ++i) s2 += p[i];
-        double cum = 0;
-        for (int i = 0; i < keep; ++i) { cum += p[i] / s2; if (cum >= c.top_p) { keep = i + 1; break; } }
-    }
-    double s = 0;
-    for (int i = 0; i < keep; ++i) s += p[i];
-    D.id.assign(idx.begin(), idx.begin() + keep);
-    D.p.resize(keep);
-    for (int i = 0; i < keep; ++i) D.p[i] = p[i] / s;
+    specs::sampler_dist(c, counts, lg0, VOCAB, D);
 }
-static double dist_at(const SDist& D, int t) { for (size_t i = 0; i < D.id.size(); ++i) if (D.id[i] == t) return D.p[i]; return 0.0; }
 
 struct Spec {
     Engine& e;
@@ -192,6 +173,7 @@ struct Spec {
     std::vector<int> stoks;      // tokens the hiddens / MTP rows were computed from
     cudaGraphExec_t gv[2][vr::RMAX + 1] = {}, gc = nullptr;   // [screened head][R]
     std::mt19937_64 rng;
+    gsamp::GSampler G;         // GPU candidate step of the sampler (gpu_sample.cuh)
     Gate gate;
     const CostModel* cm = nullptr;
 
@@ -307,10 +289,10 @@ struct Spec {
         gate.reset(c.sc);
         gate.cm = cm;
         sync_valid();
-        std::uniform_real_distribution<double> uni(0.0, 1.0);
         std::vector<float> lg(VOCAB), ml(VOCAB);
+        if (!G.n) G.init(VOCAB, vr::RMAX);
+        const bool gs = gsamp::usable(c.sc, VOCAB);   // sampling on the GPU (same stream as the host sampler)
         std::vector<SDist> qd(vr::RMAX);
-        SDist pd;
         int n_emit = 0;
         while (n_emit < maxn) {
             const int P = (int) ses.fed.size();
@@ -323,6 +305,7 @@ struct Spec {
                 const auto t0 = clk::now();
                 int nx;
                 if (greedy && !host_greedy) nx = ses.feed_greedy(y);
+                else if (gs) { ses.feed(y, true, false); nx = gsamp::draw(smp, G, e.s.logits, e.st); }
                 else { ses.feed(y, true); lg = ses.logits; nx = smp.sample(lg); }
                 ++S.plain;
                 S.ms_plain += ms_since(t0);
@@ -349,11 +332,13 @@ struct Spec {
                 CK(cudaStreamSynchronize(e.st));
             } else {
                 for (int i = 0; i < k; ++i) {
-                    CK(cudaMemcpyAsync(ml.data(), M.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
-                    CK(cudaStreamSynchronize(e.st));
-                    sampler_dist(c.sc, smp.counts, ml.data(), qd[i]);
-                    std::discrete_distribution<int> dd(qd[i].p.begin(), qd[i].p.end());
-                    d[i] = qd[i].id[dd(rng)];
+                    if (gs) gsamp::dist(c.sc, smp.counts, G, M.s.logits, e.st, qd[i]);
+                    else {
+                        CK(cudaMemcpyAsync(ml.data(), M.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+                        CK(cudaStreamSynchronize(e.st));
+                        sampler_dist(c.sc, smp.counts, ml.data(), qd[i]);
+                    }
+                    d[i] = specs::draw(qd[i], rng);
                     if (i + 1 < k) { M.set_tok(d[i]); CK(cudaGraphLaunch(M.g_chain, e.st)); }
                 }
             }
@@ -374,25 +359,13 @@ struct Spec {
                 while (a < k && pr[a] == d[a]) ++a;
                 nx = pr[a];
             } else {
-                for (; a <= k; ++a) {
-                    CK(cudaMemcpyAsync(lg.data(), V.row[a].logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+                const int K = gs ? gsamp::rows(c.sc, smp.counts, d.data(), G, V.row[0].logits, VOCAB, R, e.st) : 0;
+                a = specs::accept_round(k, d.data(), qd.data(), [&](int r, SDist& pd) {
+                    if (gs) { specs::dist_from_cands(c.sc, G.h_id + (size_t) r * K, G.h_v + (size_t) r * K, K, pd); return; }
+                    CK(cudaMemcpyAsync(lg.data(), V.row[r].logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
                     CK(cudaStreamSynchronize(e.st));
                     sampler_dist(c.sc, smp.counts, lg.data(), pd);
-                    if (a == k) {   // bonus: all drafts accepted
-                        std::discrete_distribution<int> dd(pd.p.begin(), pd.p.end());
-                        nx = pd.id[dd(rng)];
-                        break;
-                    }
-                    const double p = dist_at(pd, d[a]), q = dist_at(qd[a], d[a]);
-                    if (uni(rng) * q < p) { smp.accept(d[a]); continue; }
-                    std::vector<double> w(pd.id.size());   // rejected: residual max(0, p - q)
-                    double ws = 0;
-                    for (size_t i = 0; i < pd.id.size(); ++i) { w[i] = std::max(0.0, pd.p[i] - dist_at(qd[a], pd.id[i])); ws += w[i]; }
-                    if (ws <= 0) { std::discrete_distribution<int> dd(pd.p.begin(), pd.p.end()); nx = pd.id[dd(rng)]; }
-                    else { std::discrete_distribution<int> dd(w.begin(), w.end()); nx = pd.id[dd(rng)]; }
-                    break;
-                }
-                for (int i = 0; i < a; ++i) smp.counts[d[i]]--;   // re-accepted below in emit order
+                }, smp.counts, rng, nx);
             }
             S.ms_verify += ms_since(t1);
             ++S.rounds; S.drafted += k; S.accepted += a; ++S.width[R];
@@ -496,7 +469,7 @@ struct SpecServe : SpecIface {
     Spec sp;
     SpecServe(Session& s, const Args& a) : sp(s, a) {}
     int generate(int y, int maxn, const ornfe::SamplerCfg& sc, ornfe::Sampler& smp, const std::function<bool(int)>& emit, std::string& stats) override {
-        SpecCfg c; c.sc = sc;
+        SpecCfg c; c.sc = sc; c.k = sc.spec_k;
         SpecStats S;
         const int n = sp.generate(y, maxn, c, smp, emit, S);
         stats = "{\"mode\":\"auto\",\"drafter\":\"mtp\"," + S.json().substr(1);

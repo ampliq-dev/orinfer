@@ -288,7 +288,7 @@ Same run: greedy text off == auto on all 8 tasks, same-seed auto runs identical 
 Ornith: ornith-decode e7e8458, STATUS section 11 (Q4_K_M - FP8 = +0.0039 +- 0.0041 nats per token overall, PPL 6.422 /
 6.397; en_prose +0.028 +- 0.006). GigaChat4: g4-decode 9aec4bf (+0.0192 +- 0.0038 overall, PPL 5.901 / 5.789).
 
-## Next (exact; 2026-11-27 ~20:30)
+## Next (old, state 2026-11-27 ~20:30)
 
 State: items 1-3 done (bundles 27ba464-q4 / -fp8, Stage 4). New bundle: commit, `bash tools/orn/make_spec_bundle.sh PORT
 MODEL TAG GB`, `/data/orinfer-orns-out/bundles/run_bench.sh B PORT` under gpu-run model, `write_readme.sh B PORT GB DESC`.
@@ -336,3 +336,97 @@ Half-done, in order:
 Stage 2: verify rows (multi-row q8_1 matvecs with one weight read, tile_dot_rows as in the Inkling verify path; GDN
 `gdn_enqueue_spec` / `gdn_commit` (they survived the copy unchanged); attention per row with the decode kernels; expert
 union kernels; multi-row FP8 / BF16 tensor-core matvecs), `memcmp` against decode steps.
+
+## Sampled speculation keeps the plain distribution (2026-11-27) [M] — bar met
+
+The rule now lives in `engine/spec_sample.h` (shared with the other model's tree): `sampler_dist` (the plain sampler's
+target distribution), `draw`, `accept_round` (accept draft a with probability min(1, p/q); on the first rejection draw
+from max(0, p - q); bonus token from the last row; counts of accepted drafts visible to the following rows' penalties).
+`Spec::generate` calls it; the request field `"speculation": "k1".."k4"` fixes the drafts per round (tests).
+
+Unit level (`build/<m>/spectest 1000000`, CPU, log `/data/orinfer-orns-out/spectest.log`): a synthetic target
+p(x | last two tokens) and a different draft q over 6 tokens, the loop of `Spec::generate` (k drawn per round from
+0..3, drafts from q with the round-start counts, `accept_round`), 3 emitted tokens, 10^6 runs per setting, against the
+exact plain-sampler probabilities of all 216 sequences. Settings: T = 1; T = 0.5; T = 1 top_p 0.8 min_p 0.05; T = 0.5
+top_k 3; T = 1 presence 0.6 frequency 0.4 + bias; T = 0.7 top_p 0.9 presence 0.8; each with a far draft (acceptance
+~0.42) and a near one (~0.92). Pass: chi-square p > 1e-3. All 24 rule / plain runs pass (p 0.015-0.92, total variation
+0.0007-0.0034, equal to plain sampling's own noise); the two broken rules fail every time (verify against a q other than
+the drafted one: p < 1e-100; penalty counts frozen at the round start: p < 1e-100), so the test has power.
+
+Full model (`tools/sdist.py`, the engine's serve protocol, Q4_K_M, 3,000 seeds per arm, first 4 generated tokens,
+"speculation" "off" against "k3", disjoint seeds; two-sample chi-square on the joint 4-token sequences, cells with
+fewer than 10 pooled, plus each position's marginal; pass: every p > 1e-3; log `/data/orinfer-g4s-out/sdist/`):
+
+| prompt | T | sequences | chi2 | df | p (joint) | min p (positions) | acceptance |
+|---|---|---|---|---|---|---|---|
+| story | 0.5 | 161 | 19.2 | 23 | 0.691 | 0.220 | 0.409 (8,346 drafts) |
+| story | 1.0 | 2,211 | 77.9 | 74 | 0.355 | 0.073 | 0.496 (7,357) |
+| capital | 0.5 | 53 | 21.5 | 16 | 0.158 | 0.269 | 0.187 (7,926) |
+| capital | 1.0 | 1,353 | 61.2 | 41 | 0.022 | 0.061 | 0.297 (7,795) |
+| fruit | 0.5 | 498 | 71.0 | 68 | 0.378 | 0.516 | 0.611 (6,556) |
+| fruit | 1.0 | 3,742 | 60.1 | 50 | 0.155 | 0.559 | 0.482 (6,976) |
+
+All pass; acceptance 0.19-0.61, so rejected and accepted drafts are both exercised. Power at this size [I]: 3,000
+seeds per arm detect a shift of roughly 0.03-0.05 in the probability of a frequent sequence; the unit test above is the
+fine-grained check.
+
+## Sampling on the GPU (2026-11-27) [M]
+
+`engine/gpu_sample.cuh` (shared with the other model's tree): the plain sampler's candidate step on the device — bias
+and penalty edits, then the K largest logits (K = top_k or 1024; greedy with bias / penalties: K = 1) sorted by value
+descending, ties to the lower id, i.e. exactly `specs::host_cands`. A histogram of the top 12 key bits (16 blocks per
+row), then one block per row collects the elements above the boundary bin and the boundary-bin candidates, sorts them
+on 64-bit keys and sorts the K survivors (exact 4-pass radix select when the boundary bin holds more than 4,096, e.g.
+a screened head with K above its finite count). Only the K (id, value) pairs are copied; the host finishes with
+`specs::finish_probs` and the same `std::discrete_distribution` draw, so a seed gives the same token stream as the host
+sampler. Used for: plain sampled steps in the server and in the speculation loop, every draft's distribution, and all
+verify rows of a round in one launch (each row's penalty counts include the drafts before it). `--sampler host` keeps
+the old path; `ORINFER_GSAMPLE_CHECK=1` compares every GPU candidate list with `host_cands` on the same logits.
+
+Equivalence:
+- `build/<m>/gstest` (synthetic rows: normal, many ties, mostly -inf, +0 / -0; vocabularies 128,256 and 248,320;
+  K = 1 / 20 / 1024 / 4096; with and without bias + presence + frequency edits and per-row extra tokens): 768 of 768
+  candidate lists byte-identical (ids and value bits) to `host_cands`.
+- Model logits, check mode, Q4_K_M, both models, 2 prompts x T = 1 / 0.5 x 40 seeds x 24 tokens x off / k3 with
+  presence 0.4, frequency 0.2, top_p 0.95 (logs `/data/orinfer-g4s-out/sdist/{g4,orn}_check.json.engine.log`):
+  GigaChat4 11,500 lists, Ornith 9,500 lists, 0 differ (first kernel version; the faster selection kernel is checked by
+  gstest above and by the check-mode runs of the new bundles).
+- What differs from the old host path: the penalty is now `presence + (frequency x count)` with the product rounded on
+  its own (`specs::pen_of`, no fused multiply-add) on both host and GPU, so penalised logits can differ from the previous
+  build in the last bit; streams of requests with penalties may therefore differ from the old bundles. Without
+  penalties nothing changed.
+
+Cost (`gstest`, exclusive, edits + launch + copy + sync + host distributions, `/data/orinfer-orns-out/gstest_bench.log`):
+
+| vocabulary | 1 row | 4 rows | 1 row, penalties over 500 tokens | 4 rows, penalties |
+|---|---|---|---|---|
+| 128,256 (GigaChat4) | 0.13 ms | 0.20 ms | 0.34 ms | 0.46 ms |
+| 248,320 (Ornith) | 0.18 ms | 0.28 ms | 0.48 ms | 0.82 ms |
+
+against the host path's 1 MB / 0.5 MB logits copy + partial sort per row (~0.85 ms per token GigaChat4 4-bit, ~0.6 ms
+per draft and per verify row Ornith). Gate: `CostModel::samp1` (one row: a plain step or a draft) and `sampv` (the verify
+rows of a round) are added to the plain / draft / verify costs when T > 0: GigaChat4 0.13 / 0.20 ms, Ornith 0.18 /
+0.28 ms (the no-penalty values). Server tok/s at T = 0.5 / 1: the new bundles (Stage 4 update below).
+
+## 4-bit extra verify rows: lens and bound (2026-11-27) — not reached, kernels unchanged
+
+Bar: an extra verify row on the 4-bit file at <= 0.25-0.3 of a plain step, exactly. Now 1.17 / 1.47 / 1.87 / 2.33x for
+R = 1..4: extra rows cost +0.30 / +0.40 / +0.46 of a step (the first one is at the bar's upper edge, the next ones not).
+
+Lens [M] (`cuobjdump --dump-resource-usage build/orn/orn.o`): the union kernels already have the row count as a template
+parameter; `k_vr_gu<FQ4K / FQ6K, R>` 64 registers, no stack; `k_vr_dn<FQ4K, 8, R>` 40-48 registers with a 32-byte
+stack frame (`<FQ6K>` 40 / 64 bytes). No spill or occupancy problem of the kind the FP8 path had.
+
+Bound [I] (bytes from the stage-1 table: Q4_K_M experts 610 MB of 1,934 per step; expert union of neighbouring rows
+1.61-1.66x for R = 2): at the bytes floor an extra row costs 0.63 x 610 / 1,934 = 0.20 of a step plus ~0.3 ms of per-row
+small kernels, about 0.22. The measured union kernels run at ~R x one decode call (instruction-bound, `xbench`), so the
+remaining route is exact int8 tensor-core partial sums (mma.m16n8k32.s8, s32 accumulators) with decode's float
+epilogue unchanged. Not started in this pass (GigaChat4 first, and its bound below the bar was not reachable either);
+it is the next item for this file.
+
+## Next (2026-11-27 ~21:10)
+
+1. Fresh bundles with GPU sampling (both files; T = 0 / 0.5 / 1 table) and the first-draft catch-up time at a 30k
+   prompt: in progress (see Stage 4 update when present).
+2. 4-bit extra verify rows: int8 tensor-core partial sums in `k_vr_gu` / `k_vr_dn` (exact, decode's float epilogue
+   unchanged); bytes floor of an extra row ~0.22 of a step [I].

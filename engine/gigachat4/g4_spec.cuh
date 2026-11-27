@@ -780,7 +780,7 @@ __global__ void __launch_bounds__(NW * 32) k_mv_r(F f, const int8_t* a, int lda,
 // R rows of an FP8 / BF16 matvec (f32 activations), 16 rows per block
 template <int K, int NW>
 __global__ void __launch_bounds__(NW * 32) k_mv_fx_r(WQ w, const float* __restrict__ x, int ldx, int R, float* __restrict__ y, int ldy) {
-    __shared__ __align__(16) float red[wf8::red_floats<NW, 1>()];
+    __shared__ __align__(16) float red[vk::red_nt<NW, 1, 4>()];
     __shared__ float out[16 * 4];
     const long row = (long) blockIdx.x * 16;
     for (int t0 = 0; t0 < R; t0 += 4) {
@@ -1355,7 +1355,16 @@ static int cmd_vbench(const Args& a) {
     const std::vector<int> ids = spec_prompt(a);
     const int RMAX = (int) a.num("rmax", 8), N = (int) a.num("iters", 20);
     Engine e;
-    e.init(model.c_str(), (int) a.num("ctx", (long) ids.size() + 64));
+    long need = (long) ids.size() + 64;   // with --check: every replayed case (prompt + n + tail + rmax) must fit
+    if (a.has("check")) {
+        long mx = (long) ids.size();
+        if (a.has("check-tokens")) {
+            std::stringstream ss(a.str("check-n0", "2040")); std::string x;
+            while (std::getline(ss, x, ',')) if (!x.empty()) mx = std::max(mx, atol(x.c_str()));
+        }
+        need = std::max(need, mx + a.num("n", 96) + a.num("tail", 8) + RMAX + 64);
+    }
+    e.init(model.c_str(), (int) a.num("ctx", need));
     e.capture_all();
     Session ses(e);
     ses.prefill(ids, false, false);

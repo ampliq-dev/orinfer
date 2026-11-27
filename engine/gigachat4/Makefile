@@ -66,5 +66,10 @@ fxbench: $(B)/fxbench
 $(B)/fxbench: $(D)/fxbench.cu $(HDR) | $(B)
 	$(NVCC) $(NVFLAGS) -DG4_GDN_REAL -DG4_MLA_REAL $< -o $@
 
+# FP8 verify-row kernels (g4_vfx.cuh) on synthetic banks: bitwise check against decode + time per width (no model)
+vfxbench: $(B)/vfxbench
+$(B)/vfxbench: $(D)/vfxbench.cu $(HDR) | $(B)
+	$(NVCC) $(NVFLAGS) -DG4_GDN_REAL -DG4_MLA_REAL $< -o $@
+
 $(B):
 	mkdir -p $(B)

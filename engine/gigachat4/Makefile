@@ -56,5 +56,10 @@ fp8test: $(B)/fp8test
 $(B)/fp8test: $(D)/fp8test.cu $(D)/fp8.cuh | $(B)
 	$(NVCC) $(NVFLAGS) $< -o $@
 
+# Q8_0 decode matvec candidates on tensors of llama.cpp's Q8_0 file (no model slot)
+q8test: $(B)/q8test
+$(B)/q8test: $(D)/q8test.cu $(D)/q8f.cuh $(D)/fp8.cuh engine/mv.cuh | $(B)
+	$(NVCC) $(NVFLAGS) $< -o $@
+
 $(B):
 	mkdir -p $(B)

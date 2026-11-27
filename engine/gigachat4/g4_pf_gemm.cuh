@@ -16,12 +16,19 @@
 //     (r & 8) == 0 or the up row (r & 8) != 0 of output row (m0 / 2) + (r >> 4) * 8 + (r & 7), so the thread that holds
 //     a gate value in acc[..][0..1] holds the matching up value in acc[..][2..3];
 //   - epilogues: EPI_F32 (f32 rows), EPI_SWIGLU (clamped SwiGLU of the dual pair -> f16 rows), EPI_SOFTCAP (head).
+//   - native FP8 file: F_F8 (E4M3 codes, 128 x 128 F32 block scales) and F_BF16 weight tiles, dequantized by fp8.cuh
+//     (f8x32_to_h / bf16x32_to_h) to f16(w * 2^shift) (FP8: f16(code * scale * 2^shift), one rounding); the
+//     accumulators are multiplied by 2^-shift before the epilogue. shift per tensor (wshift(): the largest with
+//     max |w| * 2^shift <= 16384; dual GEMMs use the smaller shift of gate and up).
 #pragma once
+#include <map>
+#include <utility>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include "g4_model.h"
 #include "../mv.cuh"
+#include "fp8.cuh"
 
 namespace g4 {
 namespace pfg {
@@ -52,6 +59,7 @@ struct GemmP {
     half* Yh; float scale; int ogrp, ostride;     // EPI_F32H / EPI_H16 / EPI_GATE
     const float* gate; int ldg;                  // EPI_GATE
     int xgrp, xcol;            // per-head activations: rows [g xgrp, (g+1) xgrp) read X columns from g xcol (0: off)
+    int shift;                 // F_F8 / F_BF16 tiles: weights enter as f16(w * 2^shift); results x 2^-shift (0: none)
 };
 
 __device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const half* p) {
@@ -95,8 +103,14 @@ __device__ __forceinline__ void u8x4_h(unsigned u, half2 off, half2 d, unsigned&
     o1 = h2u(__hmul2(__hsub2(u2h(__byte_perm(u, 0x64646464u, 0x4342)), off), d));
 }
 
+struct WF8 { int4 a, b; float s; };   // 32 E4M3 codes + the block scale
+struct WBF { int4 a[4]; };            // 32 BF16 values
+struct WQ8 { int4 a, b; half d; };    // 32 Q8_0 codes + the block scale (loader relayout: codes plane, scales plane)
 template <int FMT, int K> struct GW { using R = WRaw; static constexpr bool generic = false; };
 template <int K> struct GW<F_Q6_K, K> { using F = mv::FQ6K<K>; using R = typename F::R; static constexpr bool generic = true; };
+template <int K> struct GW<F_F8, K> { using R = WF8; static constexpr bool generic = false; };
+template <int K> struct GW<F_BF16, K> { using R = WBF; static constexpr bool generic = false; };
+template <int K> struct GW<F_Q8_0, K> { using R = WQ8; static constexpr bool generic = false; };
 
 template <int FMT, int K>
 __device__ __forceinline__ void w_load2(const Planes& w, long row, int kt, int part, typename GW<FMT, K>::R& r) {
@@ -107,8 +121,21 @@ __device__ __forceinline__ void w_load2(const Planes& w, long row, int kt, int p
         r.a = __ldg(reinterpret_cast<const int4*>((const uint8_t*) w.p0 + b * 16));
         r.h = __ldg((const unsigned*) w.p1 + b);
         r.d = __ldg((const half*) w.p2 + b);
+    } else if constexpr (FMT == F_F8) {   // codes [row][K], scales [row / 128][K / 128]
+        static_assert(K % 128 == 0, "FP8 GEMM: K % 128");
+        const int4* q = reinterpret_cast<const int4*>((const uint8_t*) w.p0 + row * K + kt * 64 + part * 32);
+        r.a = __ldg(q); r.b = __ldg(q + 1);
+        r.s = __ldg((const float*) w.p1 + (row >> 7) * (K / 128) + (kt >> 1));
+    } else if constexpr (FMT == F_Q8_0) {
+        const int4* q = reinterpret_cast<const int4*>((const int8_t*) w.p0 + row * K + kt * 64 + part * 32);
+        r.a = __ldg(q); r.b = __ldg(q + 1);
+        r.d = __ldg((const half*) w.p1 + row * (K / 32) + kt * 2 + part);
+    } else if constexpr (FMT == F_BF16) {
+        const int4* q = reinterpret_cast<const int4*>((const uint16_t*) w.p0 + row * K + kt * 64 + part * 32);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) r.a[i] = __ldg(q + i);
     } else {
-        static_assert(FMT == F_Q4_K, "GEMM formats: Q4_K, Q6_K, Q5_0");
+        static_assert(FMT == F_Q4_K, "GEMM formats: Q4_K, Q6_K, Q5_0, F8, BF16");
         const int sb = kt >> 2, g = kt & 3;
         const int4* q = reinterpret_cast<const int4*>((const uint8_t*) w.p0 + row * (K / 2) + sb * 128 + g * 32);
         r.a = __ldg(q); r.b = __ldg(q + 1);
@@ -116,8 +143,25 @@ __device__ __forceinline__ void w_load2(const Planes& w, long row, int kt, int p
     }
 }
 template <int FMT, int K>
-__device__ __forceinline__ void w_store2(const typename GW<FMT, K>::R& r, int kt, int part, half* dst) {
-    if constexpr (GW<FMT, K>::generic) {
+__device__ __forceinline__ void w_store2(const typename GW<FMT, K>::R& r, int kt, int part, half* dst, float wm) {
+    if constexpr (FMT == F_F8) {
+        wf8::f8x32_to_h(r.a, r.b, __fmul_rn(r.s, wm), dst);
+    } else if constexpr (FMT == F_BF16) {
+        wf8::bf16x32_to_h(r.a, wm, dst);
+    } else if constexpr (FMT == F_Q8_0) {   // f16(q * d * 2^shift), one rounding
+        const float m = __fmul_rn(__half2float(r.d), wm);
+        const int w[8] = {r.a.x, r.a.y, r.a.z, r.a.w, r.b.x, r.b.y, r.b.z, r.b.w};
+        unsigned o[16];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int v = w[i];
+            o[2 * i] = pack2(__fmul_rn((float) (int8_t) (v & 0xFF), m), __fmul_rn((float) (int8_t) ((v >> 8) & 0xFF), m));
+            o[2 * i + 1] = pack2(__fmul_rn((float) (int8_t) ((v >> 16) & 0xFF), m), __fmul_rn((float) (int8_t) ((v >> 24) & 0xFF), m));
+        }
+        int4* d4 = reinterpret_cast<int4*>(dst);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) d4[i] = make_int4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]);
+    } else if constexpr (GW<FMT, K>::generic) {
         float w[32];
         GW<FMT, K>::F::deq32(r, kt * 2 + part, w);
         int4* d4 = reinterpret_cast<int4*>(dst);
@@ -226,6 +270,7 @@ __device__ __forceinline__ void gemm_body(const GemmP& p) {
     bool wup;
     const long wrow = wrow0 + tile_row(p, m0, wr, wup);
     const Planes wpl = wup ? p.u : p.w;
+    const float wmul = ldexpf(1.f, p.shift);
     // activation staging: row tid / ATH, APT int4 at (tid % ATH) * APT * 8 halves
     const int ar = tid / ATH, aq = tid % ATH;
     const bool astage = ar < BN_;
@@ -247,7 +292,7 @@ __device__ __forceinline__ void gemm_body(const GemmP& p) {
         }
     };
     auto store = [&](int kt, int buf, int sidx) {
-        w_store2<FMT, K>(w[sidx], kt, wpart, As + (buf * BM + wr) * LDS + wpart * 32);
+        w_store2<FMT, K>(w[sidx], kt, wpart, As + (buf * BM + wr) * LDS + wpart * 32, wmul);
         if (astage) {
             int4* d = reinterpret_cast<int4*>(Bs + (buf * BN_ + ar) * LDS + aq * APT * 8);
 #pragma unroll
@@ -297,6 +342,15 @@ __device__ __forceinline__ void gemm_body(const GemmP& p) {
         __syncthreads();
     }
     const int gid = lane >> 2, tig = lane & 3;
+    if (p.shift) {   // undo the tile scaling (a power of two)
+        const float inv = ldexpf(1.f, -p.shift);
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) acc[mt][nt][c] = __fmul_rn(acc[mt][nt][c], inv);
+    }
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
@@ -491,6 +545,9 @@ void gemm_fmt(int fmt, const GemmP& g, int gx, int bn, cudaStream_t s) {
     if (fmt == F_Q4_K) gemm_launch<F_Q4_K, K>(g, gx, bn, s);
     else if (fmt == F_Q6_K) gemm_launch<F_Q6_K, K>(g, gx, bn, s);
     else if (fmt == F_Q5_0) gemm_launch<F_Q5_0, K>(g, gx, bn, s);
+    else if (fmt == F_F8) { if constexpr (K % 128 == 0) gemm_launch<F_F8, K>(g, gx, bn, s); }
+    else if (fmt == F_BF16) gemm_launch<F_BF16, K>(g, gx, bn, s);
+    else if (fmt == F_Q8_0) gemm_launch<F_Q8_0, K>(g, gx, bn, s);
     else { fprintf(stderr, "g4 prefill GEMM: format %d not supported\n", fmt); exit(1); }
 }
 // runtime K -> compiled K
@@ -508,10 +565,58 @@ inline void gemm_any(int K, int fmt, const GemmP& g, int gx, int bn, cudaStream_
 }
 inline Planes planes(const WQ& w) { return Planes{w.p[0], w.p[1], w.p[2], w.p[3]}; }
 
+// range of |w| over an F_F8 / F_BF16 tensor of w.rows x K (max, smallest nonzero), as f32 bits
+__global__ void k_wrange(const uint8_t* q, const float* sc, const uint16_t* bf, const int8_t* q8, const half* d8, long n, int K, unsigned* out) {
+    unsigned mx = 0u, mn = 0x7f800000u;
+    for (long i = (long) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) {
+        float v;
+        if (q8) {
+            v = (float) q8[i] * __half2float(d8[i / 32]);   // codes [rows][K], scales [rows][K / 32]: flat index / 32
+        } else if (q) {
+            const long r = i / K; const int c = (int) (i % K);
+            const int cb = q[i], e = (cb >> 3) & 15, mm = cb & 7;
+            v = (e == 0 ? ldexpf((float) mm, -9) : ldexpf(1.f + mm / 8.f, e - 7)) * sc[(r >> 7) * (K / 128) + c / 128];
+        } else {
+            v = __uint_as_float((unsigned) bf[i] << 16);
+        }
+        const unsigned u = __float_as_uint(fabsf(v));
+        mx = max(mx, u);
+        if (u) mn = min(mn, u);
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) { mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, o)); mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, o)); }
+    if ((threadIdx.x & 31) == 0) { atomicMax(out, mx); atomicMin(out + 1, mn); }
+}
+// GEMM tile shift of a weight tensor (0 for the 4-bit formats); computed once per tensor view (synchronizes)
+inline int wshift(const WQ& w, int K) {
+    if (w.fmt != F_F8 && w.fmt != F_BF16 && w.fmt != F_Q8_0) return 0;
+    static std::map<std::pair<const void*, int>, int> cache;
+    const auto key = std::make_pair(w.p[0], w.rows);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    unsigned* d; CK(cudaMalloc(&d, 8));
+    const unsigned init[2] = {0u, 0x7f800000u};
+    CK(cudaMemcpy(d, init, 8, cudaMemcpyHostToDevice));
+    const long n = (long) w.rows * K;
+    k_wrange<<<1024, 256>>>(w.fmt == F_F8 ? (const uint8_t*) w.p[0] : nullptr, (const float*) w.p[1],
+                            w.fmt == F_BF16 ? (const uint16_t*) w.p[0] : nullptr, w.fmt == F_Q8_0 ? (const int8_t*) w.p[0] : nullptr,
+                            (const half*) w.p[1], n, K, d);
+    CK(cudaGetLastError());
+    unsigned h[2]; CK(cudaMemcpy(h, d, 8, cudaMemcpyDeviceToHost)); CK(cudaFree(d));
+    float mx, mn; memcpy(&mx, &h[0], 4); memcpy(&mn, &h[1], 4);
+    int sh = 0;
+    const bool normal = wf8::gemm_shift(mx, mn, sh);
+    if (getenv("G4PF_SHIFTLOG") || !normal)
+        fprintf(stderr, "g4 prefill: %s tensor %d x %d: |w| in [%.3g, %.3g], shift %d%s\n", w.fmt == F_F8 ? "F8" : w.fmt == F_Q8_0 ? "Q8_0" : "BF16", w.rows, K, mn, mx, sh,
+                normal ? "" : " (smallest weights fall below the f16 normal range)");
+    cache[key] = sh;
+    return sh;
+}
+
 // Y[t][ycol + m] = W[m] . X[t] for m < w.rows (dense)
 inline void dense(const WQ& w, int K, const half* X, int ldx, int T, float* Y, int ldy, cudaStream_t s, int epi = EPI_F32) {
     GemmP g{};
-    g.w = planes(w); g.M = w.rows; g.X = X; g.ldx = ldx; g.T = T; g.Y = Y; g.ldy = ldy; g.epi = epi;
+    g.w = planes(w); g.M = w.rows; g.X = X; g.ldx = ldx; g.T = T; g.Y = Y; g.ldy = ldy; g.epi = epi; g.shift = wshift(w, K);
     const int bn = bn_dense(T);
     gemm_any(K, w.fmt, g, (T + bn - 1) / bn, bn, s);
 }
@@ -520,6 +625,7 @@ inline void dense_swiglu(const WQ& gate, const WQ& up, int FW, const half* X, in
     if (gate.fmt != up.fmt) { fprintf(stderr, "g4 prefill: gate/up formats differ\n"); exit(1); }
     GemmP g{};
     g.w = planes(gate); g.u = planes(up); g.dual = 1; g.M = 2 * FW; g.X = X; g.ldx = E; g.T = T; g.act = act; g.ldact = FW; g.epi = EPI_SWIGLU;
+    g.shift = std::min(wshift(gate, E), wshift(up, E));
     const int bn = bn_dense(T);
     gemm_any(E, gate.fmt, g, (T + bn - 1) / bn, bn, s);
 }

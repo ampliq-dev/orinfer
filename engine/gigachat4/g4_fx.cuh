@@ -8,6 +8,7 @@
 #pragma once
 #include "g4_kernels.cuh"
 #include "fp8.cuh"
+#include "q8f.cuh"
 
 namespace g4 {
 namespace dec {
@@ -18,6 +19,15 @@ inline wf8::F8W f8w(const WQ& w, int K) {
 inline wf8::BFW bfw(const WQ& w) { return wf8::BFW{(const uint16_t*) w.p[0]}; }
 __device__ __forceinline__ wf8::F8W f8w_d(const WQ& w, int K) {
     wf8::F8W f; f.q = (const uint8_t*) w.p[0]; f.s = w.p[1]; f.lds = K / 128; f.br = 128; return f;
+}
+// Q8_0 (llama.cpp's requantized file): codes int8 [rows][K] + half scales [rows][K / 32] (loader relayout)
+__host__ __device__ __forceinline__ wq8::Q8W q8w(const WQ& w) { return wq8::Q8W{(const int8_t*) w.p[0], (const half*) w.p[1]}; }
+// one 16-row tile (RT = 1) of an FP8 / Q8_0 / BF16 matrix with f32 activation x (one token)
+template <int K, int NW>
+__device__ __forceinline__ void mv_tile_any(const WQ& w, long row, const float* x, float* red, float* out) {
+    if (w.fmt == F_F8) wf8::mv_block_f8<K, NW, 1, 1, 2, wf8::SC_BLK>(f8w_d(w, K), row, x, 0, red, out);
+    else if (w.fmt == F_Q8_0) wq8::mv_block_q8<K, NW, 1, 1, 2>(q8w(w), row, x, 0, red, out);
+    else wf8::mv_block_bf16<K, NW, 1, 1, 3>(wf8::BFW{(const uint16_t*) w.p[0]}, row, x, 0, red, out);
 }
 
 // warps per block (measured with fp8test bench): K = 2560 projections and gate/up 10, K = 768 down 6 (BF16 12 would
@@ -60,8 +70,7 @@ __global__ void __launch_bounds__(PJ_NW * 32) k_proj_fx(SegX P) {
     while (s + 1 < P.nseg && (int) blockIdx.x >= P.blk0[s + 1]) ++s;
     const WQ& w = P.w[s];
     const long row = (long) (blockIdx.x - P.blk0[s]) * 16;
-    if (w.fmt == F_F8) wf8::mv_block_f8<E, PJ_NW, 1, 1, 2, wf8::SC_BLK>(f8w_d(w, E), row, P.x, 0, red, out);
-    else wf8::mv_block_bf16<E, PJ_NW, 1, 1, 3>(wf8::BFW{(const uint16_t*) w.p[0]}, row, P.x, 0, red, out);
+    mv_tile_any<E, PJ_NW>(w, row, P.x, red, out);
     if (threadIdx.x < 16) P.y[P.row0[s] + row + threadIdx.x] = out[threadIdx.x];
 }
 inline int seg_blocks_fx(const WQ& w) { return w.rows / 16; }
@@ -72,7 +81,7 @@ __global__ void __launch_bounds__(OUT_NW_F * 32) k_out_f8(WQ w, const float* __r
     __shared__ __align__(16) float red[wf8::red_floats<OUT_NW_F, 1>()];
     __shared__ float out[16];
     const int row0 = blockIdx.x * 16;
-    wf8::mv_block_f8<GDN_VD, OUT_NW_F, 1, 1, 2, wf8::SC_BLK>(f8w_d(w, GDN_VD), row0, x, 0, red, out);
+    mv_tile_any<GDN_VD, OUT_NW_F>(w, row0, x, red, out);
     if (threadIdx.x < 16) y[row0 + threadIdx.x] = out[threadIdx.x];
     rows_parts(out, row0, 16, g, parts + blockIdx.x * NP);
 }
@@ -93,6 +102,9 @@ __global__ void __launch_bounds__(GU_NW_F * 32) k_ffn_gu_fx(WQ g, WQ u, WQ gs, W
     if (wg.fmt == F_F8) {
         const wf8::F8W wt[2] = {f8w_d(wg, E), f8w_d(wu, E)};
         wf8::mv_block_f8<E, GU_NW_F, 2, 1, 2, wf8::SC_BLK>(wt, r0, x, 0, red, out);
+    } else if (wg.fmt == F_Q8_0) {
+        const wq8::Q8W wt[2] = {q8w(wg), q8w(wu)};
+        wq8::mv_block_q8<E, GU_NW_F, 2, 1, 2>(wt, r0, x, 0, red, out);
     } else {
         const wf8::BFW wt[2] = {wf8::BFW{(const uint16_t*) wg.p[0]}, wf8::BFW{(const uint16_t*) wu.p[0]}};
         wf8::mv_block_bf16<E, GU_NW_F, 2, 1, 3>(wt, r0, x, 0, red, out);
@@ -118,8 +130,7 @@ __global__ void __launch_bounds__(NW * 32) k_ffn_dn_fx(WQ d, WQ ds, const float*
         const bool sh = NS == 1 || sl == TOPK;
         const WQ& w = sh ? ds : d;
         const float* xs = actD + (long) sl * K;
-        if (w.fmt == F_F8) wf8::mv_block_f8<K, NW, 1, 1, 2, wf8::SC_BLK>(f8w_d(w, K), (long) ids[sl] * E + row0, xs, 0, red, out);
-        else wf8::mv_block_bf16<K, NW, 1, 1, 3>(wf8::BFW{(const uint16_t*) w.p[0]}, row0, xs, 0, red, out);
+        mv_tile_any<K, NW>(w, sh ? (long) row0 : (long) ids[sl] * E + row0, xs, red, out);
         if (threadIdx.x < 16) acc = __fmaf_rn(sh ? 1.f : wts[sl], out[threadIdx.x], acc);
     }
     if (threadIdx.x < 16) { m[row0 + threadIdx.x] = acc; acc_s[threadIdx.x] = acc; }

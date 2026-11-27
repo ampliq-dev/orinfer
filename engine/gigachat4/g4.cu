@@ -161,19 +161,25 @@ struct Engine {
     }
     // native FP8 file: FP8 (128 x 128 blocks) + BF16 weights, F32 activations between kernels (g4_fx.cuh)
     bool fx = false;
+    bool fxq8 = false;   // fx with Q8_0 in place of FP8 (llama.cpp's FP8-source Q8_0 file)
     void check_formats() {
         auto need = [](bool ok, const char* what) { if (!ok) { fprintf(stderr, "unexpected format: %s\n", what); exit(1); } };
         fx = m.head.fmt == F_BF16;
         if (fx) {
             need(m.tok_embd.fmt == F_BF16, "token_embd BF16");
+            const int qf = m.L[0].out.fmt;   // F_F8 (native file) or F_Q8_0 (llama.cpp's requantized file)
+            need(qf == F_F8 || qf == F_Q8_0, "ssm_out F8_E4M3 or Q8_0");
+            fxq8 = qf == F_Q8_0;
             for (int il = 0; il < NL; ++il) {
                 const Layer& L = m.L[il];
-                need(L.out.fmt == F_F8, "ssm_out / attn_output F8_E4M3");
-                for (int k = 0; k < L.nproj; ++k) need(L.proj[k].w.fmt == F_F8 || L.proj[k].w.fmt == F_BF16, "projection F8 / BF16");
+                need(L.out.fmt == qf, "ssm_out / attn_output: one quantized format");
+                for (int k = 0; k < L.nproj; ++k) need(L.proj[k].w.fmt == qf || L.proj[k].w.fmt == F_BF16, "projection F8 / Q8_0 / BF16");
                 if (L.dense) need(L.gate.fmt == F_BF16 && L.up.fmt == F_BF16 && L.down.fmt == F_BF16, "dense FFN BF16");
-                else need(L.gate.fmt == F_F8 && L.up.fmt == F_F8 && L.down.fmt == F_F8 && L.sh_gate.fmt == F_BF16 && L.sh_up.fmt == F_BF16 &&
-                          L.sh_down.fmt == F_BF16, "experts F8, shared expert BF16");
+                else need(L.gate.fmt == qf && L.up.fmt == qf && L.down.fmt == qf && L.sh_gate.fmt == F_BF16 && L.sh_up.fmt == F_BF16 &&
+                          L.sh_down.fmt == F_BF16, "experts F8 / Q8_0, shared expert BF16");
+                if (L.mla) need(L.mla_w.qb_cat.fmt == qf && L.mla_w.k_b.fmt == qf && L.mla_w.v_b.fmt == qf, "MLA q_b / k_b / v_b");
             }
+            if (fxq8) { printf("weights: Q8_0 + BF16, f32 activations\n"); return; }
             printf("weights: FP8 E4M3 (128 x 128 blocks) + BF16, f32 activations\n");
             return;
         }

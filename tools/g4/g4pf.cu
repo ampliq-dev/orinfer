@@ -460,6 +460,54 @@ static int cmd_unit(const Args& a) {
             report("k_pf_attn2 vs k_pf_attn", s, nd_, (long) (h.size() - (size_t) s * MLA_H * MLA_KVR));
         }
     }
+    {   // FP8 / BF16 GEMM tiles (native FP8 file): token tiles 16 / 32 / 64 and token offsets give identical rows;
+        // accuracy against FP64 products of the exact weights and the f16 activations
+        const int R = 256, TT = 64;
+        std::vector<uint8_t> q((size_t) R * E);
+        for (auto& c : q) { c = (uint8_t) (rng() & 0xFF); if ((c & 0x7F) == 0x7F) c ^= 1; }
+        std::vector<float> sc((size_t) (R / 128) * (E / 128));
+        for (auto& v : sc) v = std::ldexp(1.f + 0.5f * std::fabs(nd(rng)), -9 - (int) (rng() % 4));
+        auto bw = bfv((size_t) R * E, 0.03f);
+        std::vector<half> xh((size_t) TT * E);
+        for (auto& v : xh) v = __float2half(nd(rng));
+        uint8_t* d_q = dput(q); float* d_sc = dput(sc); uint16_t* d_bw = dput(bw); half* d_xh = dput(xh);
+        float* d_y = nullptr; CK(cudaMalloc(&d_y, (size_t) TT * R * 4));
+        for (int f = 0; f < 2; ++f) {
+            WQ w{}; w.fmt = f == 0 ? F_F8 : F_BF16; w.rows = R;
+            if (f == 0) { w.p[0] = d_q; w.p[1] = (const uint8_t*) d_sc; } else w.p[0] = (const uint8_t*) d_bw;
+            const int sh = pfg::wshift(w, E);
+            std::vector<float> ref;
+            for (int bn : {64, 32, 16}) for (int s0 : {0, 1, 7}) {
+                pfg::GemmP g{};
+                g.w = pfg::planes(w); g.M = R; g.X = d_xh + (size_t) s0 * E; g.ldx = E; g.T = TT - s0; g.Y = d_y + (size_t) s0 * R; g.ldy = R;
+                g.epi = pfg::EPI_F32; g.shift = sh;
+                CK(cudaMemset(d_y, 0, (size_t) TT * R * 4));
+                if (f == 0) pfg::gemm_launch<F_F8, E>(g, (TT - s0 + bn - 1) / bn, bn, 0);
+                else pfg::gemm_launch<F_BF16, E>(g, (TT - s0 + bn - 1) / bn, bn, 0);
+                CK(cudaDeviceSynchronize());
+                auto h = dget(d_y, (size_t) TT * R);
+                if (ref.empty()) {
+                    ref = h;
+                    double se = 0, sr = 0;   // vs FP64 of exact weights x the f16 activations
+                    for (int t = 0; t < TT; ++t) for (int r = 0; r < R; ++r) {
+                        double acc = 0;
+                        for (int c = 0; c < E; ++c) {
+                            const double wv = f == 0 ? wf8::e4m3_ref(q[(size_t) r * E + c]) * sc[(r / 128) * (E / 128) + c / 128]
+                                                     : [&] { const uint32_t u = (uint32_t) bw[(size_t) r * E + c] << 16; float fv; memcpy(&fv, &u, 4); return (double) fv; }();
+                            acc += wv * (double) __half2float(xh[(size_t) t * E + c]);
+                        }
+                        const double d = h[(size_t) t * R + r] - acc; se += d * d; sr += acc * acc;
+                    }
+                    printf("  %s GEMM tile vs FP64 (f16 activations): shift %d, rel RMS %.3e\n", f == 0 ? "F8" : "BF16", sh, std::sqrt(se / sr));
+                    continue;
+                }
+                long nd_ = 0;
+                for (size_t i = (size_t) s0 * R; i < h.size(); ++i) nd_ += memcmp(&h[i], &ref[i], 4) != 0;
+                char what[64]; snprintf(what, sizeof what, "%s GEMM bn %d vs bn 64", f == 0 ? "F8" : "BF16", bn);
+                report(what, s0, nd_, (long) (h.size() - (size_t) s0 * R));
+            }
+        }
+    }
     printf("unit: %s\n", fails ? "FAIL" : "all row-invariant");
     return fails ? 1 : 0;
 }

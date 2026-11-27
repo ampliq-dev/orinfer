@@ -203,6 +203,19 @@ __global__ void __launch_bounds__(GNT) k_embed_gn(const int* toks, WQ emb, GNW g
     store8h(ah + (size_t) t * E + i0, y[0]);
 }
 
+// BF16 embedding rows (native FP8 file)
+__global__ void __launch_bounds__(GNT) k_embed_gn_bf(const int* toks, const uint16_t* __restrict__ emb, GNW g, float* x, half* ah) {
+    __shared__ GnSh<1> sh;
+    const int t = blockIdx.x, i0 = threadIdx.x * 8;
+    const uint16_t* r = emb + (long) toks[t] * E + i0;
+    float v[1][8], y[1][8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) v[0][k] = __uint_as_float((unsigned) r[k] << 16);
+    store8f(x + (size_t) t * E + i0, v[0]);
+    gn_apply(g, v, y, sh);
+    store8h(ah + (size_t) t * E + i0, y[0]);
+}
+
 // x += GN_post(m'); then GN_next(x) -> ah (f16) and af (f32, optional). m' = m, or for MoE layers the slot-order
 // combine of the decode path: ((0 + w0 o0) + ... + w7 o7) + 1 * shared, o_k = dout[pidx[t][k]], shared = m.
 template <bool MOE, int NT>
@@ -483,7 +496,7 @@ namespace pf4 { inline bool& allow_deep() { static bool a = getenv("G4PF_NODEEP"
 // what g4_prefill accepts: 1 <= T <= 2048, pos0 + T <= max_ctx, and (unless allow_deep) pos0 + T <= 2048.
 // Callers check this first and use the token path otherwise; g4_prefill exits with a message on anything else.
 inline bool g4_prefill_handles(const Engine& e, int pos0, int T) {
-    if (e.fx) return false;   // FP8 / BF16 weights: chunk GEMM tile formats not wired yet (token path)
+    if (e.fx && getenv("G4PF_FX_TOKEN")) return false;   // FP8 / BF16 weights: force the token path (tests)
     return T >= 1 && T <= pf4::PF_TMAX && pos0 >= 0 && pos0 + T <= e.max_ctx && (pf4::allow_deep() || pos0 + T <= IDX_TOPK);
 }
 inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cudaStream_t s) {
@@ -506,7 +519,8 @@ inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cu
     {
     Rg r_("glue");
     k_posv<<<(T + 255) / 256, 256, 0, s>>>(e.s.pos, T, B.posv);
-    k_embed_gn<<<T, GNT, 0, s>>>(d_toks, M.tok_embd, M.L[0].attn_norm, B.x, B.ah);
+    if (e.fx) k_embed_gn_bf<<<T, GNT, 0, s>>>(d_toks, (const uint16_t*) M.tok_embd.p[0], M.L[0].attn_norm, B.x, B.ah);
+    else k_embed_gn<<<T, GNT, 0, s>>>(d_toks, M.tok_embd, M.L[0].attn_norm, B.x, B.ah);
     }
     CK(cudaGetLastError());
     dump("embd", -1, B.x, E);
@@ -538,7 +552,7 @@ inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cu
                 Rg r2_("gemm.qb");
                 pfg::GemmP g{};
                 g.w = pfg::planes(W.qb_cat); g.M = MLA_QBROWS; g.X = B.qa; g.ldx = MLA_QR; g.T = T; g.Y = B.qb; g.Yh = B.qbh; g.ldy = MLA_QBROWS;
-                g.epi = pfg::EPI_F32H;
+                g.epi = pfg::EPI_F32H; g.shift = pfg::wshift(W.qb_cat, MLA_QR);
                 pfg::gemm_any(MLA_QR, W.qb_cat.fmt, g, gx, bn, s);
             }
             {   // q_abs_h = k_b[h] q_nope_h (rows h*512 + c, K = 128; head h reads q_nope at column 192 h), x scale -> Q
@@ -546,6 +560,7 @@ inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cu
                 pfg::GemmP g{};
                 g.w = pfg::planes(W.k_b); g.M = MLA_H * MLA_KVR; g.X = B.qbh; g.ldx = MLA_QBROWS; g.T = T; g.xgrp = MLA_KVR; g.xcol = MLA_QHD;
                 g.Yh = B.Q; g.ldy = MLA_H * MLA_KV; g.scale = (float) MLA_SCALE; g.ogrp = MLA_KVR; g.ostride = MLA_KV; g.epi = pfg::EPI_H16;
+                g.shift = pfg::wshift(W.k_b, MLA_DN);
                 pfg::gemm_any(MLA_DN, W.k_b.fmt, g, gx, bn, s);
             }
             pfm::k_pf_qrope<<<T, 256, 0, s>>>(B.qb, B.rope, B.Q, B.iq);
@@ -589,6 +604,7 @@ inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cu
                 pfg::GemmP g{};
                 g.w = pfg::planes(W.v_b); g.M = MLA_H * MLA_DV; g.X = lat; g.ldx = MLA_H * MLA_KVR; g.T = T; g.xgrp = MLA_DV; g.xcol = MLA_KVR;
                 g.Yh = B.vh; g.Y = D.dump ? B.vf : nullptr; g.ldy = GDN_VD; g.gate = B.proj + MLA_P_GATE; g.ldg = ldp; g.epi = pfg::EPI_GATE;
+                g.shift = pfg::wshift(W.v_b, MLA_KVR);
                 pfg::gemm_any(MLA_KVR, W.v_b.fmt, g, gx, bn, s);
             }
         }
@@ -617,6 +633,7 @@ inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cu
                 pfg::GemmP g{};
                 g.w = pfg::planes(L.gate); g.u = pfg::planes(L.up); g.dual = 1; g.M = 2 * FF; g.X = B.ah; g.ldx = E; g.gather = B.perm;
                 g.jobs = B.jobs; g.njobs = B.njobs; g.rows_per_exp = FF; g.act = B.act; g.ldact = FF; g.epi = pfg::EPI_SWIGLU;
+                g.shift = std::min(pfg::wshift(L.gate, E), pfg::wshift(L.up, E));
                 pfg::gemm_any(E, L.gate.fmt, g, gx, jb, s);
                 if (jt) { g.jobs = B.tjobs; g.njobs = B.njobs + 1; pfg::gemm_any(E, L.gate.fmt, g, NEXP, jt, s); }
             }
@@ -626,6 +643,7 @@ inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cu
                 pfg::GemmP g{};
                 g.w = pfg::planes(L.down); g.M = E; g.X = B.act; g.ldx = FF;
                 g.jobs = B.jobs; g.njobs = B.njobs; g.rows_per_exp = E; g.Y = B.dout; g.ldy = E; g.epi = pfg::EPI_F32;
+                g.shift = pfg::wshift(L.down, FF);
                 pfg::gemm_any(FF, L.down.fmt, g, gx, jb, s);
                 if (jt) { g.jobs = B.tjobs; g.njobs = B.njobs + 1; pfg::gemm_any(FF, L.down.fmt, g, NEXP, jt, s); }
             }
@@ -640,6 +658,7 @@ inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cu
         Rg r_("head.all");
         pfg::GemmP g{};
         g.w = pfg::planes(M.head); g.M = VOCAB; g.X = B.ah; g.ldx = E; g.T = T; g.Y = D.logits_all; g.ldy = VOCAB; g.epi = pfg::EPI_SOFTCAP;
+        g.shift = pfg::wshift(M.head, E);
         const int bn = pfg::bn_dense(T);
         pfg::gemm_any(E, M.head.fmt, g, (T + bn - 1) / bn, bn, s);
     }
@@ -647,9 +666,13 @@ inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cu
         k_last_parts<<<dec::GN_B, dec::GN_T, 0, s>>>(B.x + (size_t) (T - 1) * E, M.out_norm, e.s.x, e.s.partA);
         dec::GnFin a{}; a.src = e.s.x; a.parts = e.s.partA; a.nparts = dec::GN_B; a.g = M.out_norm; a.act = e.s.actE; a.yf = e.s.hout;
         dec::k_gn_fin<false><<<dec::GN_B, dec::GN_T, 0, s>>>(a);
-        auto f = mv::FQ6K<E>::mk(M.head.p[0], M.head.p[1], M.head.p[2], M.head.p[3]);
-        const int rows_per_block = dec::HEAD_NW * mv::rpw_for(E / 32);
-        dec::k_head<mv::FQ6K<E>><<<(VOCAB + rows_per_block - 1) / rows_per_block, dec::HEAD_NW * 32, 0, s>>>(f, e.s.actE, e.s.logits);
+        if (e.fx) {
+            dec::k_head_bf<<<VOCAB / 16, dec::HD_NW_F * 32, 0, s>>>((const uint16_t*) M.head.p[0], e.s.hout, e.s.logits);
+        } else {
+            auto f = mv::FQ6K<E>::mk(M.head.p[0], M.head.p[1], M.head.p[2], M.head.p[3]);
+            const int rows_per_block = dec::HEAD_NW * mv::rpw_for(E / 32);
+            dec::k_head<mv::FQ6K<E>><<<(VOCAB + rows_per_block - 1) / rows_per_block, dec::HEAD_NW * 32, 0, s>>>(f, e.s.actE, e.s.logits);
+        }
         CK(cudaGetLastError());
     }
     k_pos_add<<<1, 1, 0, s>>>(e.s.pos, T);

@@ -157,6 +157,32 @@ Native file in the decode path, binary of 12e2d08 (`fp8/v1.sh`, log `/data/orinf
   head 656.7, MLA projections 404.0, shared expert 365.7, dense FFN 125.8, MLA indexer 108.5, router 30.5,
   GatedNorm 23.6). At 170 GB/s that is a floor of 24.7 ms = 40.5 tok/s [I].
 
+Tensor checks done [M]: `st_check.py` 1,012 tensors bit-identical + 24 `ssm_a` within 1 f32 ulp of numpy's exp (the
+converter's torch exp; transform identical), 0 differences, 228 scale tensors, all 36,700 source tensors used
+(`fp8/st_check.log`); arena vs gguf-py dequantization: 0 of 1,264 hashes differ (`fp8/deq_ref_hash.txt`).
+
+Bundle 20e043a-fp8 (port 8096, token-by-token prompts): HTTP smoke passed, VmHWM 39.47 GB at ctx 32768 (README there).
+
+### Step 4: chunk path on FP8 / BF16 weights [M] (`fp8/cv1.sh`, log `fp8/cv1.log`)
+
+`g4_pf_gemm.cuh`: F_F8 / F_BF16 (and F_Q8_0) tile formats: f16(w * 2^shift) tiles (`f8x32_to_h` / `bf16x32_to_h`),
+accumulators x 2^-shift before the epilogue; shift per tensor from its |w| range (`pfg::wshift`, computed once per
+tensor at the first chunk). BF16 embedding rows (`k_embed_gn_bf`), BF16 head for the last row. `G4PF_FX_TOKEN=1` forces
+the token path.
+
+| Check | Result |
+|---|---|
+| `g4pf unit` (new: F8 / BF16 GEMM tiles at token tiles 16 / 32 / 64 and offsets 0 / 1 / 7) | 0 values differ; tile vs FP64 of exact weights x f16 activations: F8 2.2e-4 (f16 rounding of code x scale), BF16 4.0e-6 |
+| S1 140, routing forced, chunk path vs FP64 | per layer worst attn_out 1.25e-3 (L15), l_out <= 8.4e-4 (bar 2.5e-2: met); logits KLD 8.6e-7, top-1 100 %, rel 5.0e-4 (bar <= 1e-3 rel: met) |
+| one chunk of 140 vs 37 + chunks of 35 | logits byte-identical |
+| S2 1,100: chunks 35 / 301 / 733 / 1 / 37+301s / 4 / 13+97s vs 1,100 | 0 values differ in S, conv, kv, ik, last logits (7 cases) |
+| S5 3,000: 35 / 301 / 733 / 1001+1000s / 2047+301s / 37+2048s vs 2,048+952 | 0 values differ (6 cases) |
+| pfcheck, 7 prompts (S2, S5, 3 chat, 2,506 / 2,878-token chats): chunk vs token path | greedy identical 7/7 (32-48 tokens); end logits KLD 1.6e-8 - 6.2e-3; chunks every 700 vs 2,048: 0 differ |
+| ckcheck S2 (A 733) and S5 (A 2,401, odd restore point): 10 restored-vs-fresh cases | 0 values differ, greedy 24 identical in all 10; device = host greedy |
+
+Prompt speed through `Session` (shared GPU, first chunk includes the shift scan): S5 3,000 tokens 1,157 tok/s, 2,878-token
+chat 1,134 tok/s, S2 1,100 392 tok/s (first prompt of the process); token path 35 tok/s.
+
 Next, in order:
 1. 4-bit regression of the new binary (`reg4/fx1`, queued) -> merge into g4-decode.
 2. FP64 512-token reference (`ref8/s2_512`, queued) -> forced / free comparison on it; tensor checks.

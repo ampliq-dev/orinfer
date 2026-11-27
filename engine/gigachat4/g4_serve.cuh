@@ -76,6 +76,9 @@ struct Session {
     }
     size_t ckpt_bytes() const { return gdn_layers.size() * (GDN_S_BYTES + GDN_CONV_BYTES); }
     void reset() { e.reset(); fed.clear(); logits_ok = false; canon = 0; }
+    // speculative decoding (g4_spec.cuh): called after positions [a, a + T) were fed, chunk = by the chunk path (rows
+    // in the chunk buffer) or one token by the decode graph (final residual and out_norm partials in e.s)
+    std::function<void(int a, int T, bool chunk)> on_fed;
     // would a cold run process position p token by token (decode arithmetic)?
     bool token_canonical(int p) const {
 #ifdef G4_HAVE_PREFILL
@@ -89,6 +92,7 @@ struct Session {
     void feed(int tok, bool head) {
         CK(cudaMemcpyAsync(e.s.tok, &tok, 4, cudaMemcpyHostToDevice, e.st));
         e.launch(head);
+        if (on_fed) on_fed((int) fed.size(), 1, false);
         if (canon == (int) fed.size() && token_canonical(canon)) ++canon;
         fed.push_back(tok);
         logits_ok = head;
@@ -188,6 +192,7 @@ struct Session {
         const int T = (int) (end - a);
         CK(cudaMemcpyAsync(d_toks, ids.data() + a, (size_t) T * 4, cudaMemcpyHostToDevice, e.st));
         g4_prefill(e, d_toks, T, want_logits, e.st);
+        if (on_fed) on_fed((int) a, T, true);
         if (canon == (int) a) canon = (int) end;
         fed.insert(fed.end(), ids.begin() + a, ids.begin() + end);
         logits_ok = want_logits;

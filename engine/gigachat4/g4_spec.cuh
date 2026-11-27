@@ -245,6 +245,12 @@ struct Mtp {
         layer();
         k_copyE<<<1, 256, 0, st>>>(ms.x, xpre);
         if (!head) return;
+        head_part();
+    }
+    // shared-head norm of ms.x (partials in ms.partA), head, argmax -> ms.hout / ms.logits / ms.pred
+    void head_part() {
+        const Model& m = e.m;
+        cudaStream_t st = e.st;
         gn_pre(ms, m.mtp_shead_norm, ms.hout, st);
         tap("hout", ms.hout, E);
         if (fx) {
@@ -626,6 +632,409 @@ static int cmd_mtpeval(const Args& a) {
 }
 
 
+
+// ------------------------------------------------------------------------------------------ MTP rows / speculation
+namespace spk {
+// GatedNorm of whole rows (one block per row; drafting only, so the reduction order is free): x rows -> y rows
+__global__ void __launch_bounds__(256) k_gn_rows(const float* __restrict__ x, long ldx, GNW g, float* __restrict__ y, long ldy) {
+    const float* xr = x + (size_t) blockIdx.x * ldx;
+    float p[NP];
+#pragma unroll
+    for (int j = 0; j < NP; ++j) p[j] = 0.f;
+    for (int i = threadIdx.x; i < E; i += 256) {
+        const float v = xr[i], wv = g.w[i] * v;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) p[r] += bf2f(g.up[r * E + i]) * wv;
+        p[16] += v * v;
+    }
+    __shared__ float sh[8][NP];
+    __shared__ float tot[NP];
+    __shared__ float u[16];
+#pragma unroll
+    for (int j = 0; j < NP; ++j) p[j] = warp_sum(p[j]);
+    if ((threadIdx.x & 31) == 0)
+        for (int j = 0; j < NP; ++j) sh[threadIdx.x >> 5][j] = p[j];
+    __syncthreads();
+    if (threadIdx.x < NP) { float a = 0.f; for (int w = 0; w < 8; ++w) a += sh[w][threadIdx.x]; tot[threadIdx.x] = a; }
+    __syncthreads();
+    const float rs = rsqrtf(tot[16] / (float) E + EPS);
+    if (threadIdx.x < 16) u[threadIdx.x] = silu(rs * tot[threadIdx.x]);
+    __syncthreads();
+    float* yr = y + (size_t) blockIdx.x * ldy;
+    for (int i = threadIdx.x; i < E; i += 256) yr[i] = 2.f * (xr[i] * rs * g.w[i]) * gn_gate(g, i, u);
+}
+// R rows of a 4-bit matvec (q8_1 activations, any K): y row r = W x_r
+template <class F, int K, int NW>
+__global__ void __launch_bounds__(NW * 32) k_mv_r(F f, const int8_t* a, int lda, int R, float* __restrict__ y, int ldy, int rows) {
+    constexpr int RPW = mv::rpw_for(F::CPR);
+    const int row0 = (blockIdx.x * NW + (threadIdx.x >> 5)) * RPW;
+    if (row0 >= rows) return;
+    mv::Tile<F, RPW> t;
+    mv::tile_load<F, K, RPW>(f, row0, t);
+    const int lane = threadIdx.x & 31;
+    for (int r = 0; r < R; ++r) {
+        float out[RPW];
+        mv::tile_dot<F, K, RPW>(f, t, mv::Act<K>{a + (size_t) r * lda}, out);
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) if (lane == i) y[(size_t) r * ldy + row0 + i] = out[i];
+    }
+}
+// R rows of an FP8 / BF16 matvec (f32 activations), 16 rows per block
+template <int K, int NW>
+__global__ void __launch_bounds__(NW * 32) k_mv_fx_r(WQ w, const float* __restrict__ x, int ldx, int R, float* __restrict__ y, int ldy) {
+    __shared__ __align__(16) float red[wf8::red_floats<NW, 1>()];
+    __shared__ float out[16 * 4];
+    const long row = (long) blockIdx.x * 16;
+    for (int t0 = 0; t0 < R; t0 += 4) {
+        const int n = min(4, R - t0);
+        vk::with_nt(n, [&](auto c) {
+            constexpr int NT = decltype(c)::value;
+            vk::blk_nt<K, NW, 1, NT>(&w, &row, x + (size_t) t0 * ldx, ldx, red, out);
+            for (int o = threadIdx.x; o < 16 * NT; o += NW * 32) y[(size_t) (t0 + o % NT) * ldy + row + o / NT] = out[o];
+            __syncthreads();
+        });
+    }
+}
+__global__ void k_inc(int* p) { *p += 1; }
+__global__ void k_copy_n(const float* __restrict__ src, float* __restrict__ dst, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) dst[i] = src[i];
+}
+// greedy draft chain on the device: drafts[i] = pred; tok = pred; pos += 1; h = chained hidden
+__global__ void k_mtp_adv(const int* pred, int* drafts, int i, int* tok, int* pos, const float* hsrc, float* h) {
+    for (int j = threadIdx.x; j < E; j += blockDim.x) h[j] = hsrc[j];
+    if (threadIdx.x == 0) { drafts[i] = *pred; *tok = *pred; *pos += 1; }
+}
+}  // namespace spk
+
+// The MTP block for R <= 8 rows in one pass (the verify pipeline's layer code on its own buffers): catch-up pairs
+// (h_{q-1}, x_q) at positions q - 1, and optionally the draft step on the last row (head, argmax into Mtp::ms).
+struct MtpRows {
+    Engine& e;
+    Mtp& M;
+    Verify VM;
+    float *hin, *ebuf, *cat, *partE, *partH;
+    int8_t* act5;
+    int *toks, *pos;
+    cudaGraphExec_t g[2][VR_MAX + 1] = {};
+    MtpRows(Engine& en, Mtp& m) : e(en), M(m), VM(en) {
+        auto da = [](size_t n) { void* p; CK(cudaMalloc(&p, n)); CK(cudaMemset(p, 0, n)); return p; };
+        hin = (float*) da((size_t) VR_MAX * E * 4); ebuf = (float*) da((size_t) VR_MAX * E * 4); cat = (float*) da((size_t) VR_MAX * 2 * E * 4);
+        partE = (float*) da((size_t) VR_MAX * GN_B * NP * 4); partH = (float*) da((size_t) VR_MAX * GN_B * NP * 4);
+        act5 = (int8_t*) da((size_t) VR_MAX * q8_bytes(2 * E));
+        toks = (int*) da(VR_MAX * 4); pos = (int*) da(4);
+        CK(cudaDeviceSynchronize());
+    }
+    void enqueue(int R, bool head) {
+        using namespace spk;
+        const Model& m = e.m;
+        cudaStream_t st = e.st;
+        const Layer& L = m.L[MTP_LAYER];
+        for (int r = 0; r < R; ++r) {
+            float* eb = ebuf + (size_t) r * E; float* pe = partE + (size_t) r * GN_B * NP; float* ph = partH + (size_t) r * GN_B * NP;
+            float* hr = hin + (size_t) r * E; float* cr = cat + (size_t) r * 2 * E;
+            if (e.fx) k_mtp_in<true><<<GN_B, GN_T, 0, st>>>(toks + r, m.mtp_embd, m.mtp_enorm, m.mtp_hnorm, hr, eb, pe, ph);
+            else k_mtp_in<false><<<GN_B, GN_T, 0, st>>>(toks + r, m.mtp_embd, m.mtp_enorm, m.mtp_hnorm, hr, eb, pe, ph);
+            GnFin a{}; a.src = eb; a.parts = pe; a.nparts = GN_B; a.g = m.mtp_enorm; a.act = VM.actE; a.yf = cr;
+            k_gn_fin<false><<<GN_B, GN_T, 0, st>>>(a);
+            GnFin b{}; b.src = hr; b.parts = ph; b.nparts = GN_B; b.g = m.mtp_hnorm; b.act = VM.actE; b.yf = cr + E;
+            k_gn_fin<false><<<GN_B, GN_T, 0, st>>>(b);
+            if (!e.fx) k_q8_n<<<2 * E / 256, 256, 0, st>>>(cr, 2 * E, act5 + (size_t) r * q8_bytes(2 * E));
+        }
+        if (e.fx) {
+            k_mv_fx_r<2 * E, 10><<<E / 16, 10 * 32, 0, st>>>(m.mtp_eh, cat, 2 * E, R, VM.X, E);
+        } else {
+            auto f = mv::FQ4K<2 * E>::mk(m.mtp_eh.p[0], m.mtp_eh.p[1], 0, 0);
+            k_mv_r<mv::FQ4K<2 * E>, 2 * E, 8><<<E / 8, 256, 0, st>>>(f, act5, q8_bytes(2 * E), R, VM.X, E, E);
+        }
+        for (int r = 0; r < R; ++r) k_vec_parts<<<GN_B, GN_T, 0, st>>>(VM.X + (size_t) r * E, L.attn_norm, VM.partA + (size_t) r * Verify::PSTR);
+        vk::k_vpos<<<1, 32, 0, st>>>(pos, VM.vpos);
+        VM.layer(MTP_LAYER, R, pos);
+        CK(cudaGetLastError());
+        if (!head) return;
+        // the last row -> the single-row drafter's state, then its head
+        k_copy_n<<<8, 256, 0, st>>>(VM.X + (size_t) (R - 1) * E, M.ms.x, E);
+        k_copy_n<<<8, 256, 0, st>>>(VM.X + (size_t) (R - 1) * E, M.xpre, E);
+        k_copy_n<<<4, 256, 0, st>>>(VM.partA + (size_t) (R - 1) * Verify::PSTR, M.ms.partA, GN_B * NP);
+        {   // its token and position (for chained steps that follow)
+            k_copy_n<<<1, 32, 0, st>>>((const float*) (toks + R - 1), (float*) M.ms.tok, 1);
+        }
+        M.head_part();
+    }
+    void capture(int R, bool head) {
+        if (g[head][R]) return;
+        cudaGraph_t gr;
+        CK(cudaStreamBeginCapture(e.st, cudaStreamCaptureModeThreadLocal));
+        enqueue(R, head);
+        CK(cudaStreamEndCapture(e.st, &gr));
+        CK(cudaGraphInstantiate(&g[head][R], gr, 0));
+        CK(cudaGraphDestroy(gr));
+    }
+    void run(int R, bool head) { capture(R, head); CK(cudaGraphLaunch(g[head][R], e.st)); }
+};
+
+struct SpecStats {
+    int rounds = 0, plain = 0, drafted = 0, accepted = 0, emitted = 0, mtp_rows = 0;
+    int width[VR_MAX + 1] = {};
+    double ms_draft = 0, ms_verify = 0, ms_plain = 0, ms_total = 0;
+    std::string json() const {
+        char b[512];
+        snprintf(b, sizeof b,
+                 "{\"rounds\":%d,\"plain_steps\":%d,\"drafted\":%d,\"accepted\":%d,\"accept_rate\":%.4f,\"tokens_per_round\":%.3f,\"draft_ms\":%.1f,"
+                 "\"verify_ms\":%.1f,\"plain_ms\":%.1f}",
+                 rounds, plain, drafted, accepted, drafted ? (double) accepted / drafted : 0.0, rounds ? (double) (accepted + rounds) / rounds : 0.0,
+                 ms_draft, ms_verify, ms_plain);
+        return b;
+    }
+};
+struct SpecCfg {
+    int k = 1;                   // drafts per round (0 = plain steps only)
+    g4fe::SamplerCfg sc;         // the request's sampler
+    bool verbose = false;
+};
+
+// the target distribution of the plain sampler (g4fe::Sampler::sample), as a sparse list: logits after bias and
+// penalties, top_k or the 1024 largest, softmax at T, min_p, top_p
+struct SDist { std::vector<int> id; std::vector<double> p; };
+static void sampler_dist(const g4fe::SamplerCfg& c, const std::vector<int>& counts, const float* lg0, SDist& D) {
+    const int n = VOCAB;
+    static thread_local std::vector<float> lg;
+    lg.assign(lg0, lg0 + n);
+    for (auto& b : c.bias) if (b.first >= 0 && b.first < n) lg[b.first] += b.second;
+    if (c.presence != 0.f || c.frequency != 0.f)
+        for (int i = 0; i < n; ++i) if (counts[i]) lg[i] -= c.presence + c.frequency * (float) counts[i];
+    const int k = (c.top_k > 0 && c.top_k < n) ? c.top_k : std::min(n, 1024);
+    static thread_local std::vector<int> idx;
+    idx.resize(n);
+    std::iota(idx.begin(), idx.end(), 0);
+    auto cmp = [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); };
+    if (k < n) std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), cmp); else std::sort(idx.begin(), idx.end(), cmp);
+    std::vector<double> p(k);
+    const double m = lg[idx[0]];
+    double sum = 0;
+    for (int i = 0; i < k; ++i) { p[i] = std::exp((lg[idx[i]] - m) / c.temp); sum += p[i]; }
+    int keep = k;
+    if (c.min_p > 0.f) { for (int i = 0; i < k; ++i) if (p[i] < c.min_p * p[0]) { keep = std::max(1, i); break; } }
+    if (c.top_p < 1.f) {
+        double s2 = 0; for (int i = 0; i < keep; ++i) s2 += p[i];
+        double cum = 0;
+        for (int i = 0; i < keep; ++i) { cum += p[i] / s2; if (cum >= c.top_p) { keep = i + 1; break; } }
+    }
+    double s = 0;
+    for (int i = 0; i < keep; ++i) s += p[i];
+    D.id.assign(idx.begin(), idx.begin() + keep);
+    D.p.resize(keep);
+    for (int i = 0; i < keep; ++i) D.p[i] = p[i] / s;
+}
+static double dist_at(const SDist& D, int t) { for (size_t i = 0; i < D.id.size(); ++i) if (D.id[i] == t) return D.p[i]; return 0.0; }
+
+struct Spec {
+    Engine& e;
+    Session& ses;
+    Mtp M;
+    MtpRows MR;
+    Verify V;
+    float* hall = nullptr;     // [ctx][E] trunk hidden (output-normed state) by position, valid for [0, hall_n)
+    int hall_n = 0;
+    int mtp_n = 1;             // MTP cache holds the pairs q = 1 .. mtp_n - 1 (rows 0 .. mtp_n - 2)
+    int* d_drafts = nullptr;
+    std::mt19937_64 rng;
+    explicit Spec(Session& s) : e(s.e), ses(s), M(s.e), MR(s.e, M), V(s.e) {
+        CK(cudaMalloc(&hall, (size_t) e.max_ctx * E * 4));
+        CK(cudaMalloc(&d_drafts, VR_MAX * 4));
+        M.reset_cache();
+        CK(cudaDeviceSynchronize());
+        ses.on_fed = [this](int a, int T, bool chunk) { fed_hook(a, T, chunk); };
+    }
+    void capture_all(int rmax) {
+        M.capture();
+        V.capture_all(rmax);
+        for (int R = 1; R <= VR_MAX; ++R) { MR.capture(R, false); MR.capture(R, true); }
+    }
+    // positions [a, a + T) were (re)fed: their trunk hiddens into hall; MTP pairs from q = a on are stale
+    void fed_hook(int a, int T, bool chunk) {
+        hall_n = std::min(hall_n, a);
+        mtp_n = std::min(mtp_n, std::max(1, a));
+        if (hall_n < a) return;   // a gap without hiddens: leave it (drafts only get worse, output is unchanged)
+        if (chunk) {
+#ifdef G4_HAVE_PREFILL
+            spk::k_gn_rows<<<T, 256, 0, e.st>>>(pf4::buf_for(e.max_ctx).x, E, e.m.out_norm, hall + (size_t) a * E, E);
+#endif
+        } else {
+            GnFin g{}; g.src = e.s.x; g.parts = e.s.partA; g.nparts = GN_B; g.g = e.m.out_norm; g.act = V.actE; g.yf = hall + (size_t) a * E;
+            k_gn_fin<false><<<GN_B, GN_T, 0, e.st>>>(g);
+        }
+        CK(cudaGetLastError());
+        hall_n = a + T;
+    }
+    // MTP catch-up of the pairs q = mtp_n .. P - 1 (P = positions fed); with y >= 0 also the draft pair (h_{P-1}, y)
+    // on the last row of the last call (head -> M.ms)
+    void sync_mtp(int y) {
+        const int P = (int) ses.fed.size();
+        const int qend = std::min(P, hall_n + 1);            // pairs need h_{q-1}
+        if (mtp_n < 1) mtp_n = 1;
+        while (true) {
+            const int pend = std::max(0, qend - mtp_n);
+            const bool draft = y >= 0 && qend == P && hall_n >= P;
+            if (pend == 0 && !draft) break;
+            const int R = std::min(VR_MAX, pend + (draft ? 1 : 0));
+            const bool last = draft && pend + 1 <= VR_MAX;
+            const int nc = last ? R - 1 : R;                 // catch-up rows in this call
+            std::vector<int> t(R);
+            for (int j = 0; j < nc; ++j) t[j] = ses.fed[mtp_n + j];
+            if (last) t[R - 1] = y;
+            CK(cudaMemcpyAsync(MR.toks, t.data(), R * 4, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(MR.hin, hall + (size_t) (mtp_n - 1) * E, (size_t) R * E * 4, cudaMemcpyDeviceToDevice, e.st));
+            const int p0 = mtp_n - 1;
+            CK(cudaMemcpyAsync(MR.pos, &p0, 4, cudaMemcpyHostToDevice, e.st));
+            MR.run(R, last);
+            if (last) {   // the drafter's chain state: token y at position P - 1
+                const int pp = P - 1;
+                CK(cudaMemcpyAsync(M.ms.pos, &pp, 4, cudaMemcpyHostToDevice, e.st));
+                mtp_n = P + 1;
+            } else {
+                mtp_n += nc;
+            }
+            CK(cudaStreamSynchronize(e.st));
+            if (last) break;
+        }
+    }
+    // one plain step for token y at position P (logits to host if lg)
+    void plain_step(int y, std::vector<float>* lg) {
+        const int P = (int) ses.fed.size();
+        CK(cudaMemcpyAsync(e.s.tok, &y, 4, cudaMemcpyHostToDevice, e.st));
+        e.launch(true);
+        CK(cudaMemcpyAsync(hall + (size_t) P * E, e.s.hout, E * 4, cudaMemcpyDeviceToDevice, e.st));
+        if (lg) CK(cudaMemcpyAsync(lg->data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaStreamSynchronize(e.st));
+        if (hall_n == P) hall_n = P + 1;
+        ses.push_fed(y);
+    }
+
+    // Generation from token y (already sampled from ses.logits and emitted by the caller; not fed). emit(t) for each
+    // further token; false ends the turn (t is then not fed). Returns the number of tokens passed to emit.
+    int generate(int y, int maxn, const SpecCfg& c, g4fe::Sampler& smp, const std::function<bool(int)>& emit, SpecStats& S) {
+        using clk = std::chrono::steady_clock;
+        auto ms_since = [](clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); };
+        const auto t_start = clk::now();
+        const bool greedy = c.sc.temp <= 0.f;
+        rng.seed(c.sc.seed ^ 0x9E3779B97F4A7C15ull);
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        std::vector<float> lg(VOCAB), ml(VOCAB);
+        std::vector<SDist> qd(VR_MAX);
+        SDist pd;
+        int n_emit = 0;
+        while (n_emit < maxn) {
+            const int P = (int) ses.fed.size();
+            const int room = ses.ctx() - P;                  // positions left
+            if (room <= 0) break;
+            int k = std::min({c.k, VR_MAX - 1, room - 1, maxn - n_emit - 1});
+            if (k <= 0 || hall_n < P) {
+                // plain step
+                const auto t0 = clk::now();
+                plain_step(y, &lg);
+                ++S.plain;
+                S.ms_plain += ms_since(t0);
+                const int nx = smp.sample(lg);
+                smp.accept(nx);
+                ++n_emit;
+                if (!emit(nx)) break;
+                y = nx;
+                continue;
+            }
+            // ---- draft
+            const auto t0 = clk::now();
+            sync_mtp(y);
+            std::vector<int> d(k);
+            if (greedy) {
+                for (int i = 0; i < k; ++i) {
+                    spk::k_mtp_adv<<<1, 256, 0, e.st>>>(M.ms.pred, d_drafts, i, M.ms.tok, M.ms.pos, M.chain_prenorm ? M.xpre : M.ms.hout, M.h);
+                    if (i + 1 < k) M.step(true);
+                }
+                CK(cudaMemcpyAsync(d.data(), d_drafts, k * 4, cudaMemcpyDeviceToHost, e.st));
+                CK(cudaStreamSynchronize(e.st));
+            } else {
+                for (int i = 0; i < k; ++i) {
+                    CK(cudaMemcpyAsync(ml.data(), M.ms.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+                    CK(cudaStreamSynchronize(e.st));
+                    sampler_dist(c.sc, smp.counts, ml.data(), qd[i]);
+                    std::discrete_distribution<int> dd(qd[i].p.begin(), qd[i].p.end());
+                    d[i] = qd[i].id[dd(rng)];
+                    if (i + 1 < k) {
+                        M.chain();
+                        const int tt = d[i];
+                        CK(cudaMemcpyAsync(M.ms.tok, &tt, 4, cudaMemcpyHostToDevice, e.st));
+                        spk::k_inc<<<1, 1, 0, e.st>>>(M.ms.pos);
+                        M.step(true);
+                    }
+                }
+            }
+            S.ms_draft += ms_since(t0);
+            // ---- verify
+            const auto t1 = clk::now();
+            const int R = k + 1;
+            std::vector<int> vt(R);
+            vt[0] = y;
+            for (int i = 0; i < k; ++i) vt[i + 1] = d[i];
+            V.set_tokens(vt.data(), R);
+            V.run(R);
+            int a = 0, nx = -1;
+            if (greedy) {
+                std::vector<int> pr(R);
+                CK(cudaMemcpyAsync(pr.data(), V.vpred, R * 4, cudaMemcpyDeviceToHost, e.st));
+                CK(cudaStreamSynchronize(e.st));
+                while (a < k && pr[a] == d[a]) ++a;
+                nx = pr[a];
+            } else {
+                for (; a <= k; ++a) {
+                    CK(cudaMemcpyAsync(lg.data(), V.row_logits(a), VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+                    CK(cudaStreamSynchronize(e.st));
+                    sampler_dist(c.sc, smp.counts, lg.data(), pd);
+                    if (a == k) {   // bonus: all drafts accepted
+                        std::discrete_distribution<int> dd(pd.p.begin(), pd.p.end());
+                        nx = pd.id[dd(rng)];
+                        break;
+                    }
+                    const double p = dist_at(pd, d[a]), q = dist_at(qd[a], d[a]);
+                    if (uni(rng) * q < p) { smp.accept(d[a]); continue; }
+                    // rejected: residual max(0, p - q)
+                    std::vector<double> w(pd.id.size());
+                    double ws = 0;
+                    for (size_t i = 0; i < pd.id.size(); ++i) { w[i] = std::max(0.0, pd.p[i] - dist_at(qd[a], pd.id[i])); ws += w[i]; }
+                    if (ws <= 0) { std::discrete_distribution<int> dd(pd.p.begin(), pd.p.end()); nx = pd.id[dd(rng)]; }
+                    else { std::discrete_distribution<int> dd(w.begin(), w.end()); nx = pd.id[dd(rng)]; }
+                    break;
+                }
+                for (int i = 0; i < a; ++i) smp.counts[d[i]]--;   // re-accepted below in emit order
+            }
+            S.ms_verify += ms_since(t1);
+            ++S.rounds; S.drafted += k; S.accepted += a; ++S.width[R];
+            // emit d_1..d_a, then nx; a stop at d_i commits rows 0..i-1 only
+            int n_commit = a + 1;
+            bool stop = false;
+            for (int i = 0; i <= a; ++i) {
+                const int t = i < a ? d[i] : nx;
+                smp.accept(t);
+                ++n_emit;
+                const bool cont = emit(t) && n_emit < maxn;
+                if (!cont) { n_commit = i + 1; stop = true; break; }
+            }
+            V.commit(n_commit);
+            CK(cudaMemcpyAsync(hall + (size_t) P * E, V.hout, (size_t) n_commit * E * 4, cudaMemcpyDeviceToDevice, e.st));
+            if (hall_n == P) hall_n = P + n_commit;
+            ses.push_fed(y);
+            for (int i = 0; i + 1 < n_commit; ++i) ses.push_fed(d[i]);
+            if (mtp_n > P + 1) mtp_n = P + 1;   // rows from the chained drafts are speculative
+            CK(cudaStreamSynchronize(e.st));
+            if (stop) break;
+            y = nx;
+        }
+        ses.logits_ok = false;
+        S.emitted += n_emit;
+        S.ms_total += ms_since(t_start);
+        return n_emit;
+    }
+};
+
 // ------------------------------------------------------------------------------------------ g4 vcheck / vbench
 // prompt ids: --tokens F.i32 [--n0 N] (raw ids, first N) or --prompt-file F (chat template) or -p TEXT
 static std::vector<int> spec_prompt(const Args& a) {
@@ -670,20 +1079,11 @@ static int first_diff(const float* a, const float* b, int n, double& maxd) {
 // kept), then the same trajectory replayed through verify calls of random width R (1..--rmax) keeping a random number
 // n <= R of rows (junk tokens in the rejected rows); every kept row's logits memcmp'd against the plain step; after
 // the replay the GDN state and the MLA cache rows are compared, then --tail plain steps continue from both.
-static int cmd_vcheck(const Args& a) {
-    apply_rope_flag(a);
-    const std::string model = a.str("model", DEF_MODEL);
-    if (!g4fe::init(model.c_str())) return 1;
-    const std::vector<int> ids = spec_prompt(a);
+static int vcheck_one(Engine& e, Session& ses, Verify& V, const std::vector<int>& ids, const Args& a, bool& captured) {
     const int G = (int) a.num("n", 96), TAIL = (int) a.num("tail", 8), RMAX = (int) a.num("rmax", 4);
     const int reps = (int) a.num("reps", 2);
-    Engine e;
-    e.init(model.c_str(), (int) a.num("ctx", 4096));
-    e.capture_all();
-    Session ses(e);
     const int n0 = (int) ids.size();
     printf("vcheck: prompt %d tokens, %d steps (+%d tail), widths 1..%d, %d replays\n", n0, G, TAIL, RMAX, reps);
-    // reference: plain steps
     ses.prefill(ids, false, false);
     std::vector<int> x(G + TAIL + 1);
     x[0] = argmax_h(ses.logits.data(), VOCAB);
@@ -697,15 +1097,13 @@ static int cmd_vcheck(const Args& a) {
         CK(cudaMemcpyAsync(&x[g + 1], e.s.pred, 4, cudaMemcpyDeviceToHost, e.st));
         CK(cudaStreamSynchronize(e.st));
     }
-    Verify V(e);
-    if (a.has("serial")) V.fork_rows = false;
-    std::mt19937_64 rng((uint64_t) a.num("seed", 7));
+    std::mt19937_64 rng((uint64_t) a.num("seed", 7) + n0);
     std::vector<float> lg(VOCAB);
     int bad_rows = 0, rows_checked = 0, bad_state = 0, bad_tail = 0;
     for (int rep = 0; rep < reps; ++rep) {
         ses.reset();
         ses.prefill(ids, false, false);
-        if (rep == 0) V.capture_all(RMAX);
+        if (!captured) { V.capture_all(RMAX); captured = true; }
         int g = 0, calls = 0;
         std::vector<int> wh;
         while (g < G) {
@@ -748,9 +1146,34 @@ static int cmd_vcheck(const Args& a) {
         for (size_t i = 0; i < std::min<size_t>(wh.size(), 24); ++i) printf(" %d/%d", wh[i] / 10, wh[i] % 10);
         printf("%s)\n", wh.size() > 24 ? " ..." : "");
     }
-    printf("RESULT: rows %d checked, %d differ; state after replay: %d parts differ; tail steps differ: %d -> %s\n", rows_checked, bad_rows, bad_state,
-           bad_tail, bad_rows == 0 && bad_state == 0 && bad_tail == 0 ? "BIT-IDENTICAL" : "MISMATCH");
+    printf("RESULT (prompt %d): rows %d checked, %d differ; state after replay: %d parts differ; tail steps differ: %d -> %s\n", n0, rows_checked, bad_rows,
+           bad_state, bad_tail, bad_rows == 0 && bad_state == 0 && bad_tail == 0 ? "BIT-IDENTICAL" : "MISMATCH");
+    fflush(stdout);
     return bad_rows || bad_state || bad_tail;
+}
+// cases: --tokens F --n0 A,B,... (raw ids) and/or --prompt-file / -p (chat)
+static int cmd_vcheck(const Args& a) {
+    apply_rope_flag(a);
+    const std::string model = a.str("model", DEF_MODEL);
+    if (!g4fe::init(model.c_str())) return 1;
+    std::vector<std::vector<int>> cases;
+    if (a.has("tokens")) {
+        auto t = read_i32(a.str("tokens"));
+        std::stringstream ss(a.str("n0", std::to_string(t.size()))); std::string x;
+        while (std::getline(ss, x, ',')) if (!x.empty()) cases.emplace_back(t.begin(), t.begin() + std::min<size_t>(t.size(), atol(x.c_str())));
+    }
+    if (a.has("prompt-file") || a.has("p")) { Args b = a; b.kv.erase("tokens"); cases.push_back(spec_prompt(b)); }
+    Engine e;
+    e.init(model.c_str(), (int) a.num("ctx", 4096));
+    e.capture_all();
+    Session ses(e);
+    Verify V(e);
+    if (a.has("serial")) V.fork_rows = false;
+    bool captured = false;
+    int fails = 0;
+    for (auto& ids : cases) fails += vcheck_one(e, ses, V, ids, a, captured);
+    printf("vcheck: %d of %zu cases failed\n", fails, cases.size());
+    return fails;
 }
 
 static void ensure_clocks() {
@@ -805,12 +1228,110 @@ static int cmd_vbench(const Args& a) {
     return 0;
 }
 
+
+// ------------------------------------------------------------------------------------------ g4 sgen
+// Speculative vs plain generation on prompt files: --prompts a.txt,b.txt (".raw" = no chat template, ".think" =
+// reasoning on) --n N --k K[,K2..] [--temp T --top-p P --top-k K --seed S] [--ctx C] [--no-plain]
+// Greedy: the token sequences must be identical. Reports tok/s of both and the speculation statistics.
+static int cmd_sgen(const Args& a) {
+    g_mtp = true;
+    apply_rope_flag(a);
+    const std::string model = a.str("model", DEF_MODEL);
+    if (!g4fe::init(model.c_str())) return 1;
+    std::vector<std::string> files;
+    { std::stringstream ss(a.str("prompts")); std::string x; while (std::getline(ss, x, ',')) if (!x.empty()) files.push_back(x); }
+    std::vector<int> ks;
+    { std::stringstream ss(a.str("k", "1")); std::string x; while (std::getline(ss, x, ',')) if (!x.empty()) ks.push_back(atoi(x.c_str())); }
+    const int maxn = (int) a.num("n", 256);
+    g4fe::SamplerCfg sc;
+    sc.temp = (float) atof(a.str("temp", "0").c_str()); sc.top_k = (int) a.num("top-k", 0);
+    sc.top_p = (float) atof(a.str("top-p", "1").c_str()); sc.seed = (uint64_t) a.num("seed", 1);
+    Engine e;
+    e.init(model.c_str(), (int) a.num("ctx", 8192));
+    e.capture_all();
+    Session ses(e);
+    Spec sp(ses);
+    int kmax = 1; for (int k : ks) kmax = std::max(kmax, k + 1);
+    sp.capture_all(kmax);
+    if (a.has("prenorm")) sp.M.chain_prenorm = 1;
+    using clk = std::chrono::steady_clock;
+    int fails = 0;
+    double tot_plain_t = 0, tot_plain_n = 0;
+    std::vector<double> tot_t(ks.size()), tot_n(ks.size());
+    std::vector<SpecStats> tot_s(ks.size());
+    for (const auto& fn : files) {
+        auto v = read_file(fn);
+        std::string text(v.begin(), v.end());
+        const bool raw = fn.find(".raw") != std::string::npos, think = fn.find(".think") != std::string::npos;
+        const std::vector<int> ids = g4fe::tokenize(raw ? text : g4fe::chat_prompt(text, "", think), true);
+        auto is_stop = [](int t) { return t == 128001 || g4fe::is_eog(t); };
+        // plain
+        std::vector<int> A;
+        double tp = 0;
+        if (!a.has("no-plain")) {
+            ses.prefill(ids, false, false);
+            g4fe::Sampler smp; smp.reset(sc, VOCAB);
+            const int t0 = smp.sample(ses.logits); smp.accept(t0);
+            A.push_back(t0);
+            const auto c0 = clk::now();
+            if (!is_stop(t0)) {
+                if (sc.temp <= 0.f) {
+                    ses.greedy_device(t0, maxn - 1, [&](int t) { A.push_back(t); return !is_stop(t); });
+                } else {
+                    int y = t0;
+                    while ((int) A.size() < maxn) {
+                        ses.feed(y, true);
+                        y = smp.sample(ses.logits); smp.accept(y);
+                        A.push_back(y);
+                        if (is_stop(y)) break;
+                    }
+                }
+            }
+            tp = std::chrono::duration<double>(clk::now() - c0).count();
+            tot_plain_t += tp; tot_plain_n += A.size() - 1;
+        }
+        printf("\n=== %s: prompt %zu, plain %zu tokens %.2f tok/s\n", fn.c_str(), ids.size(), A.size(), (A.size() - 1) / std::max(tp, 1e-9));
+        for (size_t ki = 0; ki < ks.size(); ++ki) {
+            ses.prefill(ids, false, false);
+            g4fe::Sampler smp; smp.reset(sc, VOCAB);
+            const int t0 = smp.sample(ses.logits); smp.accept(t0);
+            std::vector<int> B{t0};
+            SpecCfg cfg; cfg.k = ks[ki]; cfg.sc = sc;
+            SpecStats S;
+            const auto c0 = clk::now();
+            if (!is_stop(t0)) sp.generate(t0, maxn - 1, cfg, smp, [&](int t) { B.push_back(t); return !is_stop(t); }, S);
+            const double ts = std::chrono::duration<double>(clk::now() - c0).count();
+            tot_t[ki] += ts; tot_n[ki] += B.size() - 1;
+            SpecStats& T = tot_s[ki];
+            T.rounds += S.rounds; T.plain += S.plain; T.drafted += S.drafted; T.accepted += S.accepted; T.ms_draft += S.ms_draft; T.ms_verify += S.ms_verify; T.ms_plain += S.ms_plain;
+            bool same = A.empty() || A == B;
+            size_t fd = 0; while (fd < std::min(A.size(), B.size()) && A[fd] == B[fd]) ++fd;
+            printf("  k=%d: %zu tokens %.2f tok/s (x%.3f), accept %.3f, %.2f tokens/round, draft %.1f ms verify %.1f ms; %s\n", ks[ki], B.size(),
+                   (B.size() - 1) / std::max(ts, 1e-9), A.empty() ? 0.0 : ((B.size() - 1) / ts) / ((A.size() - 1) / std::max(tp, 1e-9)),
+                   S.drafted ? (double) S.accepted / S.drafted : 0.0, S.rounds ? (double) (S.accepted + S.rounds) / S.rounds : 0.0, S.ms_draft, S.ms_verify,
+                   A.empty() ? "" : sc.temp > 0 ? "(sampled)" : same ? "IDENTICAL" : ("DIFFERS at " + std::to_string(fd)).c_str());
+            if (sc.temp <= 0 && !A.empty() && !same) ++fails;
+            if (a.has("show")) { std::string o; for (int t : B) o += g4fe::piece(t); printf("%s\n", o.substr(0, 300).c_str()); }
+        }
+        fflush(stdout);
+    }
+    printf("\n=== total: plain %.2f tok/s\n", tot_plain_n / std::max(tot_plain_t, 1e-9));
+    for (size_t ki = 0; ki < ks.size(); ++ki) {
+        const SpecStats& T = tot_s[ki];
+        printf("  k=%d: %.2f tok/s, accept %.3f, %.3f tokens/round, plain steps %d\n", ks[ki], tot_n[ki] / std::max(tot_t[ki], 1e-9),
+               T.drafted ? (double) T.accepted / T.drafted : 0.0, T.rounds ? (double) (T.accepted + T.rounds) / T.rounds : 0.0, T.plain);
+    }
+    if (sc.temp <= 0) printf("greedy identity: %s (%d differ)\n", fails ? "FAILED" : "all identical", fails);
+    return fails;
+}
+
 // ------------------------------------------------------------------------------------------ dispatch
 static int spec_main(const std::string& c, const Args& a) {
     if (c == "mtpcheck") return cmd_mtpcheck(a);
     if (c == "mtpeval") return cmd_mtpeval(a);
     if (c == "vcheck") return cmd_vcheck(a);
     if (c == "vbench") return cmd_vbench(a);
+    if (c == "sgen") return cmd_sgen(a);
     return -1;
 }
 

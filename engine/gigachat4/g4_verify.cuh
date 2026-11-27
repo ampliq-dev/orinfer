@@ -16,6 +16,7 @@
 //     applied to the rows that chose it; each row's down outputs are summed in its own slot order.
 // The whole-pipeline check is `g4 vcheck` (memcmp of logits against plain steps, state after commit).
 #pragma once
+#include <type_traits>
 
 namespace g4 {
 constexpr int VR_MAX = 8;                         // rows per verify call (MLA_RMAX; GDN stash R_max)
@@ -328,6 +329,194 @@ __global__ void __launch_bounds__(HEAD_NW * 32) k_head_r(F f, const int8_t* a, i
             if (lane == i && row0 + i < VOCAB) yr[row0 + i] = SOFTCAP * tanhf(out[i] / SOFTCAP);
     }
 }
+
+// ------------------------------------------------------------------------------------------ FP8 file
+// The block functions take NT tokens per weight load with every token's result bit-identical to NT = 1 (fp8.cuh):
+// FP8 NT <= 4 (SPLIT 2), BF16 NT <= 2 (SPLIT 3). nt rows of X (stride ldx) -> out[r * nt + t] for 16 RT rows.
+template <int K, int NW, int RT, int NT>
+__device__ __forceinline__ void blk_nt(const WQ* w, const long* r0, const float* X, long ldx, float* red, float* out) {
+    if (w[0].fmt == F_F8) {
+        wf8::F8W wt[RT];
+#pragma unroll
+        for (int i = 0; i < RT; ++i) wt[i] = f8w_d(w[i], K);
+        wf8::mv_block_f8<K, NW, RT, NT, 2, wf8::SC_BLK>(wt, r0, X, ldx, red, out);
+    } else {
+        wf8::BFW wt[RT];
+#pragma unroll
+        for (int i = 0; i < RT; ++i) wt[i] = wf8::BFW{(const uint16_t*) w[i].p[0]};
+        if constexpr (NT <= 2) {
+            wf8::mv_block_bf16<K, NW, RT, NT, 3>(wt, r0, X, ldx, red, out);
+        } else {   // pairs of tokens (BF16 SPLIT 3 holds two per mma), gathered into out
+            __shared__ float tmp[RT * 16 * 2];
+#pragma unroll
+            for (int t0 = 0; t0 < NT; t0 += 2) {
+                const int n = NT - t0 >= 2 ? 2 : 1;
+                if (n == 2) wf8::mv_block_bf16<K, NW, RT, 2, 3>(wt, r0, X + t0 * ldx, ldx, red, tmp);
+                else wf8::mv_block_bf16<K, NW, RT, 1, 3>(wt, r0, X + t0 * ldx, ldx, red, tmp);
+                for (int o = threadIdx.x; o < RT * 16 * n; o += NW * 32) out[(o / n) * NT + t0 + o % n] = tmp[o];
+                __syncthreads();
+            }
+        }
+    }
+}
+// run fn.template operator()<NT>() for the compile-time NT equal to n (1..4)
+template <class Fn> __device__ __forceinline__ void with_nt(int n, Fn&& fn) {
+    if (n == 1) fn(std::integral_constant<int, 1>());
+    else if (n == 2) fn(std::integral_constant<int, 2>());
+    else if (n == 3) fn(std::integral_constant<int, 3>());
+    else fn(std::integral_constant<int, 4>());
+}
+
+// concatenated projection (k_proj_fx) for R rows
+struct SegXR {
+    int nseg; int blk0[MAX_SEG + 1]; int row0[MAX_SEG]; WQ w[MAX_SEG];
+    const float* x; float* y; int ldy; int R;
+};
+__global__ void __launch_bounds__(PJ_NW * 32) k_proj_fx_r(SegXR P) {
+    __shared__ __align__(16) float red[wf8::red_floats<PJ_NW, 1>()];
+    __shared__ float out[16 * 4];
+    int s = 0;
+    while (s + 1 < P.nseg && (int) blockIdx.x >= P.blk0[s + 1]) ++s;
+    const WQ& w = P.w[s];
+    const long row = (long) (blockIdx.x - P.blk0[s]) * 16;
+    for (int t0 = 0; t0 < P.R; t0 += 4) {
+        const int n = min(4, P.R - t0);
+        with_nt(n, [&](auto c) {
+            constexpr int NT = decltype(c)::value;
+            blk_nt<E, PJ_NW, 1, NT>(&w, &row, P.x + (size_t) t0 * E, E, red, out);
+            for (int o = threadIdx.x; o < 16 * NT; o += PJ_NW * 32)
+                P.y[(size_t) (t0 + o % NT) * P.ldy + P.row0[s] + row + o / NT] = out[o];
+            __syncthreads();
+        });
+    }
+}
+
+// output projection (k_out_f8) for R rows, partials per row
+__global__ void __launch_bounds__(OUT_NW_F * 32) k_out_f8_r(WQ w, const float* __restrict__ x, float* __restrict__ y, GNW g, float* parts, int R) {
+    __shared__ __align__(16) float red[wf8::red_floats<OUT_NW_F, 1>()];
+    __shared__ float out[16 * 4];
+    __shared__ float o1[16];
+    const int row0 = blockIdx.x * 16;
+    const long r0 = row0;
+    for (int t0 = 0; t0 < R; t0 += 4) {
+        const int n = min(4, R - t0);
+        with_nt(n, [&](auto c) {
+            constexpr int NT = decltype(c)::value;
+            blk_nt<GDN_VD, OUT_NW_F, 1, NT>(&w, &r0, x + (size_t) t0 * GDN_VD, GDN_VD, red, out);
+            for (int t = 0; t < NT; ++t) {
+                if (threadIdx.x < 16) { o1[threadIdx.x] = out[threadIdx.x * NT + t]; y[(size_t) (t0 + t) * E + row0 + threadIdx.x] = o1[threadIdx.x]; }
+                __syncthreads();
+                rows_parts(o1, row0, 16, g, parts + (size_t) (t0 + t) * MAX_PARTS * NP + blockIdx.x * NP);
+                __syncthreads();
+            }
+        });
+    }
+}
+
+// routed + shared gate/up over the union entries (k_ffn_gu_moe), dense (k_ffn_gu_fx<FF0>) with dense = 1:
+// block (16 rows of the FF dim, entry u); outputs of row t at actD + t * ldd + slot * FW
+template <int FW>
+__global__ void __launch_bounds__(GU_NW_F * 32) k_ffn_gu_fx_r(WQ g, WQ u, WQ gs, WQ us, const float* __restrict__ x, const Uni* U, int R, float* actD,
+                                                             int ldd, int dense) {
+    __shared__ __align__(16) float red[wf8::red_floats<GU_NW_F, 2>()];
+    __shared__ float out[32 * 4];
+    const int ue = blockIdx.y;
+    if (ue >= (dense ? 1 : U->nu)) return;
+    const bool sh = ue == 0 && !dense;
+    const long r = (ue == 0 ? 0 : (long) U->exp[ue] * FW) + blockIdx.x * 16;
+    const long r0[2] = {r, r};
+    const WQ w2[2] = {sh ? gs : g, sh ? us : u};
+    for (int t0 = 0; t0 < R; t0 += 4) {
+        const int n = min(4, R - t0);
+        with_nt(n, [&](auto c) {
+            constexpr int NT = decltype(c)::value;
+            blk_nt<E, GU_NW_F, 2, NT>(w2, r0, x + (size_t) t0 * E, E, red, out);
+            if (threadIdx.x < 16 * NT) {
+                const int t = threadIdx.x / 16, j = threadIdx.x % 16;
+                const int slot = dense ? 0 : U->slot[ue][t0 + t];
+                if (slot >= 0) {
+                    const float gg = fminf(out[j * NT + t], SWIGLU_LIM);
+                    const float uu = fminf(fmaxf(out[(16 + j) * NT + t], -SWIGLU_LIM), SWIGLU_LIM);
+                    actD[(size_t) (t0 + t) * ldd + (long) slot * FW + blockIdx.x * 16 + j] = silu(gg) * uu;
+                }
+            }
+            __syncthreads();
+        });
+    }
+}
+
+// routed + shared down over the union entries (k_ffn_dn_slots): block (16 rows of E, entry u); the inputs of the
+// rows that chose u are gathered into shared memory; outputs row t slot s at outS + t * NSLOT * E + s * E
+__global__ void __launch_bounds__(DN_NW_F * 32) k_ffn_dn_fx_r(WQ d, WQ ds, const float* __restrict__ actD, int ldd, const Uni* U, int R, float* __restrict__ outS) {
+    __shared__ __align__(16) float red[wf8::red_floats<DN_NW_F, 1>()];
+    __shared__ float out[16 * 4];
+    __shared__ __align__(16) float xs[4][FF];
+    const int ue = blockIdx.y;
+    if (ue >= U->nu) return;
+    const bool sh = ue == 0;
+    const int row0 = blockIdx.x * 16;
+    const long r0 = sh ? (long) row0 : (long) U->exp[ue] * E + row0;
+    const WQ w = sh ? ds : d;
+    for (int t0 = 0; t0 < R; t0 += 4) {
+        const int n = min(4, R - t0);
+        for (int i = threadIdx.x; i < n * FF; i += DN_NW_F * 32) {
+            const int t = i / FF, k = i % FF;
+            const int sl = U->slot[ue][t0 + t];
+            xs[t][k] = sl >= 0 ? actD[(size_t) (t0 + t) * ldd + (long) sl * FF + k] : 0.f;
+        }
+        __syncthreads();
+        with_nt(n, [&](auto c) {
+            constexpr int NT = decltype(c)::value;
+            blk_nt<FF, DN_NW_F, 1, NT>(&w, &r0, &xs[0][0], FF, red, out);
+            if (threadIdx.x < 16 * NT) {
+                const int t = threadIdx.x / 16, j = threadIdx.x % 16;
+                const int sl = U->slot[ue][t0 + t];
+                if (sl >= 0) outS[(size_t) (t0 + t) * NSLOT * E + (long) sl * E + row0 + j] = out[j * NT + t];
+            }
+            __syncthreads();
+        });
+    }
+}
+
+// dense down (k_ffn_dn_fx<FF0, DD_NW_F, 1>) for R rows with partials
+__global__ void __launch_bounds__(DD_NW_F * 32) k_ffn_dn0_fx_r(WQ d, const float* __restrict__ actD, int ldd, float* __restrict__ m, GNW g, float* parts, int R) {
+    __shared__ __align__(16) float red[wf8::red_floats<DD_NW_F, 1>()];
+    __shared__ float out[16 * 4];
+    __shared__ float acc_s[16];
+    const int row0 = blockIdx.x * 16;
+    const long r0 = row0;
+    for (int t0 = 0; t0 < R; t0 += 4) {
+        const int n = min(4, R - t0);
+        with_nt(n, [&](auto c) {
+            constexpr int NT = decltype(c)::value;
+            blk_nt<FF0, DD_NW_F, 1, NT>(&d, &r0, actD + (size_t) t0 * ldd, ldd, red, out);
+            for (int t = 0; t < NT; ++t) {
+                float acc = 0.f;
+                if (threadIdx.x < 16) { acc = __fmaf_rn(1.f, out[threadIdx.x * NT + t], acc); m[(size_t) (t0 + t) * E + row0 + threadIdx.x] = acc; acc_s[threadIdx.x] = acc; }
+                __syncthreads();
+                rows_parts(acc_s, row0, 16, g, parts + (size_t) (t0 + t) * MAX_PARTS * NP + blockIdx.x * NP);
+                __syncthreads();
+            }
+        });
+    }
+}
+
+// BF16 head (k_head_bf) for R rows, pairs of tokens per weight load
+__global__ void __launch_bounds__(HD_NW_F * 32) k_head_bf_r(const uint16_t* __restrict__ W, const float* __restrict__ x, int R, float* __restrict__ y) {
+    __shared__ __align__(16) float red[wf8::red_floats<HD_NW_F, 1>()];
+    __shared__ float out[16 * 2];
+    const long row0 = (long) blockIdx.x * 16;
+    for (int t0 = 0; t0 < R; t0 += 2) {
+        const int n = min(2, R - t0);
+        if (n == 2) wf8::mv_block_bf16<E, HD_NW_F, 1, 2, 3>(wf8::BFW{W}, row0, x + (size_t) t0 * E, E, red, out);
+        else wf8::mv_block_bf16<E, HD_NW_F, 1, 1, 3>(wf8::BFW{W}, row0, x + (size_t) t0 * E, E, red, out);
+        if (threadIdx.x < 16 * n) {
+            const int t = threadIdx.x / 16, j = threadIdx.x % 16;
+            y[(size_t) (t0 + t) * VOCAB + row0 + j] = SOFTCAP * tanhf(out[j * n + t] / SOFTCAP);
+        }
+        __syncthreads();
+    }
+}
 }  // namespace vk
 
 // ------------------------------------------------------------------------------------------ Verify
@@ -432,12 +621,28 @@ struct Verify {
             if (e.fx) k_embed_bf<<<GN_B, GN_T, 0, s>>>(S, (const uint16_t*) m.tok_embd.p[0], m.L[0].attn_norm);
             else k_embed<<<GN_B, GN_T, 0, s>>>(S, m.tok_embd, m.L[0].attn_norm);
         });
-        for (int il = 0; il < NL; ++il) {
+        for (int il = 0; il < NL; ++il) layer(il, R, e.s.pos);
+        tail(R);
+    }
+    // decoder layer il for R rows at positions *pos .. (x / partA rows hold the attn_norm input); il = MTP_LAYER: the
+    // MTP block (its own MLA caches; next norm = shared-head norm)
+    void layer(int il, int R, const int* pos) {
+        using namespace vk;
+        const Model& m = e.m;
+        cudaStream_t st = e.st;
+        {
             const Layer& L = m.L[il];
             const int ldp = L.proj_rows;
             pre_rows(R, L.attn_norm);
-            if (e.fx) { fprintf(stderr, "verify: FP8 path not built yet\n"); exit(1); }
-            {
+            if (e.fx) {
+                if (e.fxq8) { fprintf(stderr, "verify: the Q8_0 file is not supported\n"); exit(1); }
+                SegXR P{}; P.nseg = L.nproj; P.x = xnf; P.y = proj; P.ldy = ldp; P.R = R;
+                int nb = 0;
+                for (int k = 0; k < L.nproj; ++k) { P.blk0[k] = nb; P.row0[k] = L.proj[k].row0; P.w[k] = L.proj[k].w; nb += seg_blocks_fx(L.proj[k].w); }
+                P.blk0[L.nproj] = nb;
+                k_proj_fx_r<<<nb, PJ_NW * 32, 0, st>>>(P);
+                CK(cudaGetLastError());
+            } else {
                 SegPR P{}; P.nseg = L.nproj; P.a = actE; P.lda = ACT_E; P.y = proj; P.ldy = ldp; P.R = R;
                 int nb = 0;
                 for (int k = 0; k < L.nproj; ++k) { P.blk0[k] = nb; P.row0[k] = L.proj[k].row0; P.w[k] = L.proj[k].w; nb += seg_blocks(L.proj[k].w); }
@@ -446,14 +651,18 @@ struct Verify {
                 CK(cudaGetLastError());
             }
             if (!L.mla) {
-                gdn_enqueue_spec(L.gdn, e.gst[il], VR_MAX, proj, ldp, R, e.s.pos, actV, vf, st);
+                gdn_enqueue_spec(L.gdn, e.gst[il], VR_MAX, proj, ldp, R, pos, actV, vf, st);
             } else {
-                MlaIO io; io.pos = e.s.pos; io.proj = proj; io.out_q8 = actV; io.out_f32 = vf;
+                MlaIO io; io.pos = pos; io.proj = proj; io.out_q8 = actV; io.out_f32 = vf;
                 io.force_sel = nullptr; io.sel_out = nullptr; io.scratch = e.mla_scr; io.layer = il;
                 mla_enqueue_rows(L.mla_w, e.mst[il], io, R, st);
             }
             CK(cudaGetLastError());
             int out_parts = E / 8;
+            if (e.fx) {
+                out_parts = E / 16;
+                k_out_f8_r<<<out_parts, OUT_NW_F * 32, 0, st>>>(L.out, vf, M, L.post_attn_norm, partB, R);
+            } else {
             if (!e.out_x16 || e.out_q8 || e.out_rows != 64) { fprintf(stderr, "verify: only --out x16 (64 rows) is built\n"); exit(1); }
             out_parts = E / 64;
             for (int r0 = 0; r0 < R; r0 += 4) {
@@ -464,12 +673,31 @@ struct Verify {
                 else if (nt == 3) k_out_q4_r<GDN_VD, 64, 1, 3><<<out_parts, 256, 0, st>>>(L.out, xr, yr, L.post_attn_norm, pr);
                 else k_out_q4_r<GDN_VD, 64, 1, 4><<<out_parts, 256, 0, st>>>(L.out, xr, yr, L.post_attn_norm, pr);
             }
+            }
             CK(cudaGetLastError());
             post_rows(R, out_parts, L.post_attn_norm, L.ffn_norm);
             pre_rows(R, L.ffn_norm);
             int nparts = 0;
             FfnR P{}; P.a = actE; P.lda = ACT_E; P.actD = actD; P.ldd = ACTD_STR; P.U = uni; P.R = R;
-            if (L.dense) {
+            if (e.fx && L.dense) {
+                k_ffn_gu_fx_r<FF0><<<dim3(FF0 / 16, 1), GU_NW_F * 32, 0, st>>>(L.gate, L.up, L.gate, L.up, xnf, uni, R, actDf, ACTDF_STR, 1);
+                CK(cudaGetLastError());
+                nparts = E / 16;
+                k_ffn_dn0_fx_r<<<nparts, DD_NW_F * 32, 0, st>>>(L.down, actDf, ACTDF_STR, M, L.post_ffw_norm, partB, R);
+            } else if (e.fx) {
+                if (!ffn_moe_split(L)) { fprintf(stderr, "verify: FP8 MoE needs the split kernels (unset G4_FFN_GENERIC)\n"); exit(1); }
+                rows(R, [&](int r, cudaStream_t s) { k_router<<<RT_BLOCKS, RT_NW * 32, 0, s>>>(row(r), L.router, L.exp_b, il); });
+                k_union<<<1, 32, 0, st>>>(ids, TOPK, R, uni);
+                k_ffn_gu_fx_r<FF><<<dim3(FF / 16, TOPK * R + 1), GU_NW_F * 32, 0, st>>>(L.gate, L.up, L.sh_gate, L.sh_up, xnf, uni, R, actDf, ACTDF_STR, 0);
+                CK(cudaGetLastError());
+                k_ffn_dn_fx_r<<<dim3(E / 16, TOPK * R + 1), DN_NW_F * 32, 0, st>>>(L.down, L.sh_down, actDf, ACTDF_STR, uni, R, dnS);
+                CK(cudaGetLastError());
+                nparts = E / 16;
+                rows(R, [&](int r, cudaStream_t s) {
+                    Scr S = row(r);
+                    k_ffn_dn_sum<<<nparts, 32, 0, s>>>(S.dnS, S.wts, S.m, L.post_ffw_norm, S.partB);
+                });
+            } else if (L.dense) {
                 auto gq = mv::FQ4K<E>::mk(L.gate.p[0], L.gate.p[1], 0, 0), uq = mv::FQ4K<E>::mk(L.up.p[0], L.up.p[1], 0, 0);
                 k_ffn_gu_u<mv::FQ4K<E>, FF0><<<dim3(FF0 / 32, 1), GU_NW * 32, 0, st>>>(gq, uq, gq, uq, P, 1);
                 CK(cudaGetLastError());
@@ -496,10 +724,19 @@ struct Verify {
                 });
             }
             CK(cudaGetLastError());
-            post_rows(R, nparts, L.post_ffw_norm, il + 1 < NL ? m.L[il + 1].attn_norm : m.out_norm);
+            post_rows(R, nparts, L.post_ffw_norm, il == MTP_LAYER ? m.mtp_shead_norm : il + 1 < NL ? m.L[il + 1].attn_norm : m.out_norm);
         }
+    }
+    // output norm, head, argmax of R rows
+    void tail(int R) {
+        using namespace vk;
+        const Model& m = e.m;
+        cudaStream_t st = e.st;
         pre_rows_to(R, m.out_norm, hout);
-        {
+        if (e.fx) {
+            k_head_bf_r<<<VOCAB / 16, HD_NW_F * 32, 0, st>>>((const uint16_t*) m.head.p[0], hout, R, logits);
+            CK(cudaGetLastError());
+        } else {
             auto f = mv::FQ6K<E>::mk(m.head.p[0], m.head.p[1], m.head.p[2], m.head.p[3]);
             const int rows_per_block = HEAD_NW * mv::rpw_for(E / 32);
             k_head_r<mv::FQ6K<E>><<<(VOCAB + rows_per_block - 1) / rows_per_block, HEAD_NW * 32, 0, st>>>(f, actE, ACT_E, R, logits);

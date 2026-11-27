@@ -97,7 +97,68 @@ Conclusions [I]: (1) the trunk head read dominates the draft (~87 % on Q4_K_M, ~
 worth 1.2-1.5x by itself at D=2-3. (2) D=1-2 for prose, D=2-3 for code / JSON / reasoning: the gate needs per-request
 acceptance tracking. (3) Expert-kernel efficiency at R rows decides between the optimistic and pessimistic columns.
 
+## Stage 2: verify rows (in progress)
+
+Files: `orn_vr.cuh` (verify pass, union experts, `routes`, `xbench`, `vtest`, `vbench`), `orn_vr8.cuh` (4-token BF16 matvec,
+`bf16test`). Stage-1 checks re-run on the merged binary (stream-ordering fix of ornith-decode 900cd88, plus a device
+sync in this module's allocator): `mtpcheck2.log` digit-identical to stage 1 (nothing moved) [M].
+
+### Verify pass, 4-bit file [M]
+R <= 4 rows in one pass: per-row embedding, norms, routers and attention (decode kernels, row-strided scratch; attention
+rows in order, each writing its K/V row before reading the cache); projections, output projections and the head as
+multi-row kernels (`tile_dot_rows`: weight tile loaded once, each row's float expression = the format's own `dot`);
+GDN layers through `gdn_enqueue_spec` (row records + raw conv rows stashed, S and ring untouched) and `gdn_commit(n)`
+(replay of the n accepted records) — the copied GigaChat4 functions work unchanged; experts over the union of the rows'
+experts (one tile load per expert, decode's slot-order sum per row).
+
+**Bit-identity (`vtest`, `vtest1.log`): 56 / 56 PASS** — depths 0, 40, 700, 5,000, widths 1-4, every accept count
+n = 0..R: logits of every row byte-identical to the plain decode step; after `vr_commit(n)` the GDN state (S + conv
+ring, 30 layers), the KV rows of the n positions and pos equal n plain steps byte for byte; the next plain step after
+the commit gives byte-identical logits (rejection leaves no trace).
+
+**Cost (`vbench`, exclusive, real-text tokens; logs `vbench256.log`, `vbench8k.log`)**, verify + commit vs plain step:
+
+| | plain | R=1 | R=2 | R=3 | R=4 |
+|---|---|---|---|---|---|
+| depth 256 | 14.11 ms | 16.49 (1.17x) | 20.69 (1.47x) | 26.40 (1.87x) | 32.80 (2.33x) |
+| depth 8,192 | 15.96 ms | 18.36 (1.15x) | 24.65 (1.55x) | 32.39 (2.03x) | 40.48 (2.54x) |
+
+Commit (GDN replay of R rows, 30 layers) 0.77-0.80 ms of that.
+
+### Multi-row experts at unit level (`xbench`, routing of generated text; logs `xbench_*.log`, `xbench3.log`) [M]
+Expert union of R consecutive generated tokens (40 layers, `routes`): code 1.61 / 2.13 / 2.59 x 8 experts for R = 2 / 3
+/ 4, JSON 1.65 / 2.22 / 2.72, prose 1.52 / 1.96 / 2.35 (prompt text s2: 1.66 / 2.24 / 2.77).
+Union kernels vs R decode calls (k_ffn_gu + k_ffn_dn) on the same routing, layers 32-39: **byte-identical on every
+window** (the only mismatches came from garbage ids in the last rows of two routing files, a missing stream sync in
+`routes`, fixed); but **time ~ R x one decode call**: R = 2 / 3 / 4 = 1.90-2.21x / 2.59-3.32x / 3.30-4.29x (bytes
+0.47-0.82 of R calls), gate/up and down alike; R = 1 costs 1.41x a decode call (union build + kernel structure). That
+is the pessimistic case of stage 1: the expert kernels are bound by per-(row, expert) instruction work, not by bytes.
+
+### Implication [I]
+Round cost with these kernels, greedy, all prompts: D=1 20.7 + 2.69 + 0.3 = 23.7 ms -> 75 tok/s (1.05x); with a 0.9 ms
+draft head 81 tok/s (1.14x); D=2 ~1.0-1.12x. The expert path must get cheaper per extra row before speculation pays
+well on the 4-bit file.
+
+### 4-token BF16 matvec (FP8 file) [M] (`bf16test.log`)
+`k_mv_bf16_nt` (two mma column groups sharing one weight read): every token byte-identical to the decode kernel
+(`wf8::k_mv_bf16<.., NT 1, SPLIT 3>`) for NT = 1-4; BF16 head (1,017 MB): 1 / 2 tokens 5.67 / 5.69 ms, 3 / 4 tokens
+8.03 / 8.18 ms (single-token call 5.70 ms; so 4 rows cost 1.44x one).
+
+### Draft head (in progress)
+`DraftHead` (orn_mtp.cuh): vocabulary subset (ranked ids) x format (Q6_K rows / Q8_0 / Q5_0 / IQ4_NL built at load), argmax
+mapped back to ids, optional scatter for sampled drafts. Frequency ranking from ~18k model-generated tokens + 0.8 M
+tokens of local docs / code (`vocab_rank.sh`): held-out coverage of the eval generations 0.872 / 0.900 / 0.914 at
+32k / 64k / 98k rows (id order 0.767 / 0.820 / 0.844) — the corpus is too small; soft counts (summed softmax per
+generation step, `vocabstat`) running. Not yet measured: draft cost and acceptance per candidate.
+
 ## Next
+1. Expert path per extra row (dominant): instruction work per (row, expert) pair; ideas: activation sums of the Q4_K
+   min term once per row (exact integers, bit-identity kept), integer partial sums on int8 tensor cores with the decode
+   float epilogue unchanged, fewer per-row launches (norms, routers, attention), the union build.
+2. Draft head candidates measured (cost, acceptance per position vs full head, both files).
+3. FP8 verify pass (multi-token FP8 kernels + `k_mv_bf16_nt`), its vtest and vbench.
+
+## Next (old)
 Stage 2: verify rows (multi-row q8_1 matvecs with one weight read, tile_dot_rows as in the Inkling verify path; GDN
 `gdn_enqueue_spec` / `gdn_commit` (they survived the copy unchanged); attention per row with the decode kernels; expert
 union kernels; multi-row FP8 / BF16 tensor-core matvecs), `memcmp` against decode steps.

@@ -3,7 +3,7 @@
 # (corpus_gen.txt from `orn runs --script tools/orn/corpus_gen.txt`) + local English docs and source code, tokenized with
 # this model's tokenizer (orn tok, no weights). Output: vocab_rank.i32 (ids, most frequent first, then the rest by id)
 # and coverage of the eval generations (mtpeval/t0both.jsonl, held out) by the top N.
-set -e
+set -u
 cd /data/orinfer-orns
 O=/data/orinfer-orns-out/vocab; mkdir -p $O
 grep -v "^== run\|^graph:\|^state:\|^mtp" /data/orinfer-orns-out/corpus_gen.txt > $O/gen.txt
@@ -11,7 +11,7 @@ find /data/llama.cpp/docs /data/llama.cpp/tools -name "*.md" | sort | xargs cat 
 find /data/llama.cpp/src /data/llama.cpp/common -name "*.cpp" | sort | xargs cat | head -c 1000000 > $O/cpp.txt
 find /data/llama.cpp/gguf-py /data/llama.cpp/tools /usr/lib/python3.12/json /usr/lib/python3.12/asyncio -name "*.py" | sort | xargs cat | head -c 800000 > $O/py.txt
 find /data/llama.cpp/tools/server/webui/src -name "*.ts" -o -name "*.svelte" 2>/dev/null | sort | xargs cat 2>/dev/null | head -c 400000 > $O/ts.txt || true
-for f in gen docs cpp py ts; do [ -s $O/$f.txt ] && build/orn/orn tok --file $O/$f.txt --out $O/$f.i32 > /dev/null; ls -la $O/$f.txt $O/$f.i32; done
+for f in gen docs cpp py ts; do [ -s $O/$f.txt ] || continue; build/orn/orn tok --file $O/$f.txt --out $O/$f.i32 > /dev/null; ls -la $O/$f.txt $O/$f.i32; done
 python3 - <<'PY'
 import numpy as np, json
 O="/data/orinfer-orns-out/vocab"; V=248320

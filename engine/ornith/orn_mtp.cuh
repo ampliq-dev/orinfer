@@ -198,7 +198,8 @@ template <class T> static T* zalloc(size_t n) { T* p; CK(cudaMalloc(&p, n * size
 //   q5   Q5_0 (ggml quantize_row_q5_0_ref), same source
 // Logits of the subset -> argmax mapped back to the vocabulary id; for sampled drafts the subset logits are scattered
 // into a full-vocabulary row with -inf elsewhere (q = 0 outside the subset; the lossless rule needs nothing else).
-enum { DH_FULL = 0, DH_Q6K = 1, DH_Q8 = 2, DH_Q5 = 3 };
+enum { DH_FULL = 0, DH_Q6K = 1, DH_Q8 = 2, DH_Q5 = 3, DH_Q4 = 4 };   // DH_Q4: IQ4_NL (4.5 bits)
+__constant__ float c_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 __device__ __forceinline__ void head_row32(const WQ& h, long row, int kc, float (&w)[32]) {
     if (h.fmt == F_BF16) {
         const uint16_t* p = (const uint16_t*) h.p[0] + row * E + kc * 32;
@@ -233,6 +234,35 @@ __global__ void k_dh_build(WQ h, const int* ids, int fmt, void* p0, void* p1, vo
         int8_t* q = (int8_t*) p0 + (size_t) j * E + kc * 32;
         for (int i = 0; i < 32; ++i) q[i] = (int8_t) roundf(w[i] * id);
         ((half*) p1)[(size_t) j * (E / 32) + kc] = __float2half_rn(dd);
+    } else if (fmt == DH_Q4) {   // IQ4_NL: best of 15 scales around amax / 127 by squared error; byte i = value i | value i+16 << 4
+        float best = INFINITY, bd = 0.f;
+        for (int k = -7; k <= 7; ++k) {
+            const float dd = amax ? vmax / (-127.f + 2.f * k) : 0.f;
+            if (dd == 0.f) { if (best == INFINITY) { best = 0.f; bd = 0.f; } continue; }
+            float err = 0.f;
+            for (int i = 0; i < 32; ++i) {
+                const float x = w[i] / dd;
+                int bi = 0; float be = fabsf(x - c_iq4nl[0]);
+                for (int q = 1; q < 16; ++q) { const float e2 = fabsf(x - c_iq4nl[q]); if (e2 < be) { be = e2; bi = q; } }
+                const float r = w[i] - dd * c_iq4nl[bi];
+                err += r * r;
+            }
+            if (err < best) { best = err; bd = dd; }
+        }
+        uint8_t* qs = (uint8_t*) p0 + (size_t) j * (E / 2) + kc * 16;
+        for (int i = 0; i < 16; ++i) {
+            int b0 = 0, b1 = 0;
+            if (bd != 0.f) {
+                float e0 = INFINITY, e1 = INFINITY;
+                for (int q = 0; q < 16; ++q) {
+                    const float a0 = fabsf(w[i] / bd - c_iq4nl[q]), a1 = fabsf(w[i + 16] / bd - c_iq4nl[q]);
+                    if (a0 < e0) { e0 = a0; b0 = q; }
+                    if (a1 < e1) { e1 = a1; b1 = q; }
+                }
+            } else { b0 = b1 = 8; }
+            qs[i] = (uint8_t) (b0 | (b1 << 4));
+        }
+        ((half*) p1)[(size_t) j * (E / 32) + kc] = __float2half_rn(bd);
     } else {   // Q5_0
         const float dd = vmax / -16.f, id = dd ? 1.f / dd : 0.f;
         uint32_t qhb = 0;
@@ -309,7 +339,7 @@ struct DraftHead {
         std::sort(v.begin(), v.end());
         ids = zalloc<int>(N); CK(cudaMemcpy(ids, v.data(), (size_t) N * 4, cudaMemcpyHostToDevice));
         size_t b[4];
-        ink::plane_bytes(fmt == DH_Q6K ? F_Q6_K : fmt == DH_Q8 ? F_Q8_0 : F_Q5_0, N, E, b);
+        ink::plane_bytes(fmt == DH_Q6K ? F_Q6_K : fmt == DH_Q8 ? F_Q8_0 : fmt == DH_Q4 ? F_IQ4_NL : F_Q5_0, N, E, b);
         bytes = 0;
         for (int i = 0; i < 4; ++i) if (b[i]) { p[i] = zalloc<uint8_t>(b[i]); bytes += b[i]; }
         y = zalloc<float>(N);
@@ -317,7 +347,7 @@ struct DraftHead {
         if (fmt == DH_Q6K) k_dh_build_q6d<<<(N * (E / 256) + 255) / 256, 256, 0, st>>>(head, ids, N, (half*) p[3]);
         CK(cudaGetLastError());
         CK(cudaStreamSynchronize(st));
-        fprintf(stderr, "draft head: %s, %d rows, %.1f MB\n", fmt == DH_Q6K ? "Q6_K rows" : fmt == DH_Q8 ? "Q8_0" : "Q5_0", N, bytes / 1e6);
+        fprintf(stderr, "draft head: %s, %d rows, %.1f MB\n", fmt == DH_Q6K ? "Q6_K rows" : fmt == DH_Q8 ? "Q8_0" : fmt == DH_Q4 ? "IQ4_NL" : "Q5_0", N, bytes / 1e6);
     }
     // s.actE = q8_1 of M: subset logits -> pred / tok / pos as k_argmax does
     void enqueue(Scr& s, int feed, cudaStream_t st) {
@@ -325,6 +355,7 @@ struct DraftHead {
         const int nb = (N + rpb - 1) / rpb;
         if (fmt == DH_Q6K) k_dh_head<<<nb, HEAD_NW * 32, 0, st>>>(mv::FQ6K<E>::mk(p[0], p[1], p[2], p[3]), s.actE, y, N);
         else if (fmt == DH_Q8) k_dh_head<<<nb, HEAD_NW * 32, 0, st>>>(mv::FQ8<E>::mk(p[0], p[1], 0, 0), s.actE, y, N);
+        else if (fmt == DH_Q4) k_dh_head<<<nb, HEAD_NW * 32, 0, st>>>(mv::FIQ4NL<E>::mk(p[0], p[1], 0, 0), s.actE, y, N);
         else k_dh_head<<<nb, HEAD_NW * 32, 0, st>>>(mv::FQ50<E>::mk(p[0], p[1], p[2], 0), s.actE, y, N);
         CK(cudaGetLastError());
         if (scatter) {
@@ -339,7 +370,7 @@ static std::vector<int> read_i32(const std::string& p) { auto v = read_file(p); 
 // --dh q6k|q8|q5|full --dh-n N --dh-rank FILE (ids in rank order; default: id order)
 inline void dh_from_args(DraftHead& dh, const Model& m, const Args& a, cudaStream_t st) {
     const std::string f = a.str("dh", "full");
-    const int fmt = f == "q6k" ? DH_Q6K : f == "q8" ? DH_Q8 : f == "q5" ? DH_Q5 : DH_FULL;
+    const int fmt = f == "q6k" ? DH_Q6K : f == "q8" ? DH_Q8 : f == "q5" ? DH_Q5 : f == "q4" ? DH_Q4 : DH_FULL;
     std::vector<int> rank;
     if (a.has("dh-rank")) rank = read_i32(a.str("dh-rank"));
     dh.build(m.head, fmt, (int) a.num("dh-n", VOCAB), rank, st);
@@ -744,7 +775,7 @@ static int cmd_mtpeval(const Args& a) {
             const std::string f = it.substr(0, c), n = c == std::string::npos ? "all" : it.substr(c + 1);
             auto d = std::make_unique<DraftHead>();
             d->scatter = true;
-            d->build(e.m.head, f == "q6k" ? DH_Q6K : f == "q8" ? DH_Q8 : f == "q5" ? DH_Q5 : DH_FULL, n == "all" ? VOCAB : atoi(n.c_str()), rank, e.st);
+            d->build(e.m.head, f == "q6k" ? DH_Q6K : f == "q8" ? DH_Q8 : f == "q5" ? DH_Q5 : f == "q4" ? DH_Q4 : DH_FULL, n == "all" ? VOCAB : atoi(n.c_str()), rank, e.st);
             dhs.push_back(std::move(d)); dh_names.push_back(it);
         }
     }
@@ -900,6 +931,63 @@ static int cmd_mtpeval(const Args& a) {
     return 0;
 }
 
+
+// ------------------------------------------------------------------------------------------ orn vocabstat
+// soft token counts for the draft-head vocabulary ranking: the trunk generates from each prompt (--prompts, mtpeval
+// format; sampled at --temp, default 1) and every step adds softmax(logits) to acc[VOCAB] (and 1 to the sampled token).
+__global__ void __launch_bounds__(1024) k_softacc(const float* __restrict__ lg, float* acc) {
+    const int t = threadIdx.x;
+    __shared__ float r[32]; __shared__ float bc;
+    float m = -INFINITY;
+    for (int i = t; i < VOCAB; i += 1024) m = fmaxf(m, lg[i]);
+    m = warp_max(m); if ((t & 31) == 0) r[t >> 5] = m; __syncthreads();
+    if (t == 0) { float x = r[0]; for (int i = 1; i < 32; ++i) x = fmaxf(x, r[i]); bc = x; } __syncthreads();
+    const float M = bc; __syncthreads();
+    float z = 0.f;
+    for (int i = t; i < VOCAB; i += 1024) z += __expf(lg[i] - M);
+    z = warp_sum(z); if ((t & 31) == 0) r[t >> 5] = z; __syncthreads();
+    if (t == 0) { float x = 0.f; for (int i = 0; i < 32; ++i) x += r[i]; bc = x; } __syncthreads();
+    const float iz = 1.f / bc;
+    for (int i = t; i < VOCAB; i += 1024) acc[i] += __expf(lg[i] - M) * iz;
+}
+static int cmd_vocabstat(const Args& a) {
+    apply_flags(a);
+    const std::string model = a.str("model", DEF_MODEL);
+    if (!ornfe::init(model.c_str())) return 1;
+    const auto prompts = read_prompts(a.str("prompts"));
+    const int NG = (int) a.num("n", 600);
+    Engine e; e.out_q8 = g_out_q8;
+    e.init(model.c_str(), 4096);
+    e.capture(0);
+    float* acc = zalloc<float>(VOCAB);
+    std::vector<float> hl(VOCAB), cnt(VOCAB, 0.f);
+    long steps = 0;
+    for (const auto& pr : prompts) {
+        std::vector<int> x = ornfe::tokenize(ornfe::chat_prompt(pr.text, "", pr.think), true);
+        const int T0 = (int) x.size();
+        e.reset();
+        ornfe::SamplerCfg sc; sc.temp = (float) atof(a.str("temp", "1").c_str()); sc.seed = 7 + steps;
+        ornfe::Sampler smp; smp.reset(sc, VOCAB);
+        for (int t = 0; t < (int) x.size() && t < 4000; ++t) {
+            CK(cudaMemcpyAsync(e.s.tok, &x[t], 4, cudaMemcpyHostToDevice, e.st));
+            e.step(0);
+            if (t < T0 - 1) continue;
+            k_softacc<<<1, 1024, 0, e.st>>>(e.s.logits, acc);
+            CK(cudaMemcpyAsync(hl.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaStreamSynchronize(e.st));
+            const int nx = smp.sample(hl); smp.accept(nx); cnt[nx] += 1.f; ++steps;
+            if ((int) x.size() - T0 >= NG || ornfe::is_eog(nx)) break;
+            x.push_back(nx);
+        }
+        printf("%s: %zu tokens generated\n", pr.name.c_str(), x.size() - T0); fflush(stdout);
+    }
+    std::vector<float> h(VOCAB);
+    CK(cudaMemcpy(h.data(), acc, VOCAB * 4, cudaMemcpyDeviceToHost));
+    FILE* o = fopen(a.str("out").c_str(), "wb"); fwrite(h.data(), 4, VOCAB, o); fwrite(cnt.data(), 4, VOCAB, o); fclose(o);
+    printf("vocabstat: %ld steps -> %s (soft mass [VOCAB] f32, sampled counts [VOCAB] f32)\n", steps, a.str("out").c_str());
+    return 0;
+}
+
 // ------------------------------------------------------------------------------------------ orn mtpbench
 // time of one draft entry (graph), MTP block + globals only: --reps N, --depth D (cache entries before the timed ones)
 static int cmd_mtpbench(const Args& a) {
@@ -935,13 +1023,18 @@ static int cmd_mtpbench(const Args& a) {
 static int cmd_routes(const Args& a);
 static int cmd_xbench(const Args& a);
 static int cmd_vtest(const Args& a);
+static int cmd_bf16test(const Args& a);
+static int cmd_vbench(const Args& a);
 static bool spec_cmd(const std::string& c, const Args& a, int* rc) {
     if (c == "mtpcheck") { *rc = cmd_mtpcheck(a); return true; }
     if (c == "mtpeval") { *rc = cmd_mtpeval(a); return true; }
     if (c == "mtpbench") { *rc = cmd_mtpbench(a); return true; }
     if (c == "routes") { *rc = cmd_routes(a); return true; }
+    if (c == "vocabstat") { *rc = cmd_vocabstat(a); return true; }
     if (c == "xbench") { *rc = cmd_xbench(a); return true; }
     if (c == "vtest") { *rc = cmd_vtest(a); return true; }
+    if (c == "bf16test") { *rc = cmd_bf16test(a); return true; }
+    if (c == "vbench") { *rc = cmd_vbench(a); return true; }
     return false;
 }
 

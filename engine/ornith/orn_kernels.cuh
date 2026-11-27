@@ -67,6 +67,7 @@ struct Scr {
     float* logits;            // [VOCAB]
     float* bmax; int* bidx;   // argmax partials
     const int* forced;        // [T][NL][TOPK] forced expert ids by position, or nullptr
+    float* dnS;               // [NSLOT][E] per-slot down rows (FP8 path, k_ffn_dn_f8_slots)
 };
 
 // block sum (fixed order) of one value per thread, NW warps; result valid in thread 0

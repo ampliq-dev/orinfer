@@ -31,7 +31,9 @@ using namespace ink;  // F_* formats
 constexpr int BM = 128, BK = 64, LDS = BK + 8;  // smem row stride in halves (144 B: ldmatrix conflict-free)
 constexpr int GT_ = 256;                        // GEMM threads (8 warps)
 constexpr size_t gemm_smem(int bn) { return 2 * (BM + bn) * LDS * sizeof(half); }
-enum { EPI_F32 = 0, EPI_SWIGLU = 1, EPI_SOFTCAP = 2 };
+enum { EPI_F32 = 0, EPI_SWIGLU = 1, EPI_SOFTCAP = 2, EPI_F32H = 3, EPI_H16 = 4, EPI_GATE = 5 };
+// EPI_F32H: f32 rows Y and an f16 copy Yh (same ld). EPI_H16: Yh[n][col(m)] = f16(scale v), col(m) = (m / ogrp) * ostride
+// + m % ogrp (ogrp 0: m). EPI_GATE: Yh[n][m] = f16(v sigmoid(gate[n][m])) (+ f32 Y if non-null).
 
 struct Planes { const void *p0, *p1, *p2, *p3; };
 struct GemmP {
@@ -47,6 +49,9 @@ struct GemmP {
     half* act; int ldact;      // EPI_SWIGLU out [n][M/2]
     const int4* jobs; const int* njobs; int rows_per_exp;  // grouped: job = {expert, p0, count, -}
     int epi;
+    half* Yh; float scale; int ogrp, ostride;     // EPI_F32H / EPI_H16 / EPI_GATE
+    const float* gate; int ldg;                  // EPI_GATE
+    int xgrp, xcol;            // per-head activations: rows [g xgrp, (g+1) xgrp) read X columns from g xcol (0: off)
 };
 
 __device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const half* p) {
@@ -81,7 +86,14 @@ __device__ __forceinline__ long tile_row(const GemmP& p, int m0, int r, bool& up
 }
 
 // raw weight data one thread stages for its (row, 32-value half) of a k-tile (Q4_K)
-struct WRaw { int4 a, b; int4 m; };
+struct WRaw { int4 a, b; int4 m; unsigned h; half d; };
+// unsigned bytes of u -> f16 pairs (1024 + byte) - off, times d (Inkling's conversion-free dequant; exact codes)
+__device__ __forceinline__ unsigned h2u(half2 h) { return *reinterpret_cast<unsigned*>(&h); }
+__device__ __forceinline__ half2 u2h(unsigned u) { return *reinterpret_cast<half2*>(&u); }
+__device__ __forceinline__ void u8x4_h(unsigned u, half2 off, half2 d, unsigned& o0, unsigned& o1) {
+    o0 = h2u(__hmul2(__hsub2(u2h(__byte_perm(u, 0x64646464u, 0x4140)), off), d));
+    o1 = h2u(__hmul2(__hsub2(u2h(__byte_perm(u, 0x64646464u, 0x4342)), off), d));
+}
 
 template <int FMT, int K> struct GW { using R = WRaw; static constexpr bool generic = false; };
 template <int K> struct GW<F_Q6_K, K> { using F = mv::FQ6K<K>; using R = typename F::R; static constexpr bool generic = true; };
@@ -90,8 +102,13 @@ template <int FMT, int K>
 __device__ __forceinline__ void w_load2(const Planes& w, long row, int kt, int part, typename GW<FMT, K>::R& r) {
     if constexpr (GW<FMT, K>::generic) {
         GW<FMT, K>::F::mk(w.p0, w.p1, w.p2, w.p3).template load<false>(row, kt * 2 + part, r);
+    } else if constexpr (FMT == F_Q5_0) {
+        const long b = row * (K / 32) + kt * 2 + part;
+        r.a = __ldg(reinterpret_cast<const int4*>((const uint8_t*) w.p0 + b * 16));
+        r.h = __ldg((const unsigned*) w.p1 + b);
+        r.d = __ldg((const half*) w.p2 + b);
     } else {
-        static_assert(FMT == F_Q4_K, "GEMM formats: Q4_K, Q6_K");
+        static_assert(FMT == F_Q4_K, "GEMM formats: Q4_K, Q6_K, Q5_0");
         const int sb = kt >> 2, g = kt & 3;
         const int4* q = reinterpret_cast<const int4*>((const uint8_t*) w.p0 + row * (K / 2) + sb * 128 + g * 32);
         r.a = __ldg(q); r.b = __ldg(q + 1);
@@ -107,6 +124,20 @@ __device__ __forceinline__ void w_store2(const typename GW<FMT, K>::R& r, int kt
 #pragma unroll
         for (int i = 0; i < 4; ++i)
             d4[i] = make_int4(pack2(w[8 * i], w[8 * i + 1]), pack2(w[8 * i + 2], w[8 * i + 3]), pack2(w[8 * i + 4], w[8 * i + 5]), pack2(w[8 * i + 6], w[8 * i + 7]));
+    } else if constexpr (FMT == F_Q5_0) {   // Inkling's Q5_0 tile store
+        unsigned o[16];
+        const half2 d = __half2half2(r.d), off = __float2half2_rn(1040.f);  // (1024 + q) - 1040 = q - 16
+        const unsigned w[4] = {(unsigned) r.a.x, (unsigned) r.a.y, (unsigned) r.a.z, (unsigned) r.a.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned hl = (((r.h >> (4 * i)) & 0xFu) * 0x02040810u) & 0x10101010u;
+            const unsigned hh = (((r.h >> (16 + 4 * i)) & 0xFu) * 0x02040810u) & 0x10101010u;
+            u8x4_h((w[i] & 0x0F0F0F0Fu) | hl, off, d, o[2 * i], o[2 * i + 1]);
+            u8x4_h(((w[i] >> 4) & 0x0F0F0F0Fu) | hh, off, d, o[8 + 2 * i], o[8 + 2 * i + 1]);
+        }
+        int4* d4 = reinterpret_cast<int4*>(dst);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) d4[i] = make_int4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]);
     } else {
         unsigned o[16];
         const int g = kt & 3, j = 2 * g + part;  // sub-block
@@ -150,8 +181,20 @@ __device__ __forceinline__ void epi_quad(const GemmP& p, int m0, int rloc, int n
         for (int c = 0; c < 2; ++c) {
             if (n + c >= cnt) continue;
             const float v = a[2 * hf + c];
-            if (p.epi == EPI_SOFTCAP) p.Y[(long) (outp0 + n + c) * p.ldy + m] = SOFTCAP * tanhf(v / SOFTCAP);
-            else p.Y[(long) (outp0 + n + c) * p.ldy + m] = v;
+            const long t = outp0 + n + c;
+            if (p.epi == EPI_SOFTCAP) p.Y[t * p.ldy + m] = SOFTCAP * tanhf(v / SOFTCAP);
+            else if (p.epi == EPI_H16) {
+                const int col = p.ogrp ? (m / p.ogrp) * p.ostride + m % p.ogrp : m;
+                p.Yh[t * p.ldy + col] = __float2half_rn(v * p.scale);
+            } else if (p.epi == EPI_GATE) {
+                const float g = p.gate[t * p.ldg + m];
+                const float y = v / (1.f + expf(-g));
+                if (p.Y) p.Y[t * p.ldy + m] = y;
+                p.Yh[t * p.ldy + m] = __float2half_rn(y);
+            } else {
+                p.Y[t * p.ldy + m] = v;
+                if (p.epi == EPI_F32H) p.Yh[t * p.ldy + m] = __float2half_rn(v);
+            }
         }
     }
 }
@@ -189,7 +232,7 @@ __device__ __forceinline__ void gemm_body(const GemmP& p) {
     const half* arow = nullptr;
     if (astage && ar < cnt) {
         const int src = p.gather ? p.gather[n0 + ar] : n0 + ar;
-        arow = p.X + (long) src * p.ldx + aq * APT * 8;
+        arow = p.X + (long) src * p.ldx + aq * APT * 8 + (p.xgrp ? (long) (m0 / p.xgrp) * p.xcol : 0);
     }
     constexpr int KT = K / BK;
     typename GW<FMT, K>::R w[2]; int4 x[2][APT];
@@ -331,6 +374,7 @@ __global__ void __launch_bounds__(FD_T) k_gemm_fd(GemmP p) {
     }
     constexpr int APR = KS / 8;
     constexpr int ACH = BN_ * APR / FD_T > 0 ? BN_ * APR / FD_T : 1;
+    const long xoff = p.xgrp ? (long) (m0 / p.xgrp) * p.xcol : 0;
     int arow[ACH];
 #pragma unroll
     for (int j = 0; j < ACH; ++j) {
@@ -348,7 +392,7 @@ __global__ void __launch_bounds__(FD_T) k_gemm_fd(GemmP p) {
             for (int j = 0; j < ACH; ++j) {
                 const int id = tid + FD_T * j, r = id / APR, pc = id % APR;
                 if (id < BN_ * APR)
-                    cp_async16(act + (r * LDB + pc * 8) * 2, p.X + (long) max(arow[j], 0) * p.ldx + pc * 8 + st * KS, arow[j] >= 0);
+                    cp_async16(act + (r * LDB + pc * 8) * 2, p.X + (long) max(arow[j], 0) * p.ldx + pc * 8 + st * KS + xoff, arow[j] >= 0);
             }
         }
         asm volatile("cp.async.commit_group;");
@@ -438,6 +482,7 @@ template <int K>
 void gemm_fmt(int fmt, const GemmP& g, int gx, int bn, cudaStream_t s) {
     if (fmt == F_Q4_K) gemm_launch<F_Q4_K, K>(g, gx, bn, s);
     else if (fmt == F_Q6_K) gemm_launch<F_Q6_K, K>(g, gx, bn, s);
+    else if (fmt == F_Q5_0) gemm_launch<F_Q5_0, K>(g, gx, bn, s);
     else { fprintf(stderr, "g4 prefill GEMM: format %d not supported\n", fmt); exit(1); }
 }
 // runtime K -> compiled K
@@ -448,6 +493,8 @@ inline void gemm_any(int K, int fmt, const GemmP& g, int gx, int bn, cudaStream_
         case MLA_QR: gemm_fmt<MLA_QR>(fmt, g, gx, bn, s); break;
         case FF: gemm_fmt<FF>(fmt, g, gx, bn, s); break;
         case FF0: gemm_fmt<FF0>(fmt, g, gx, bn, s); break;
+        case MLA_KVR: gemm_fmt<MLA_KVR>(fmt, g, gx, bn, s); break;
+        case MLA_DN: gemm_fmt<MLA_DN>(fmt, g, gx, bn, s); break;
         default: fprintf(stderr, "g4 prefill GEMM: K %d not compiled\n", K); exit(1);
     }
 }

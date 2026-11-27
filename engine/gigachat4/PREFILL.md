@@ -21,9 +21,9 @@ Tags: **[M]** measured on this box, **[I]** inferred.
 
 `bool g4_prefill_handles(const Engine& e, int pos0, int T)` says whether a chunk is accepted. Accepted:
 - 1 ≤ T ≤ 2,048 (`pf4::PF_TMAX`), pos0 ≥ 0, pos0 + T ≤ `e.max_ctx`;
-- pos0 + T ≤ 2,048 (every row attends to every earlier position) — **stage 1, verified**. Chunks that reach beyond
-  2,048 positions (real indexer selection) run only when `pf4::allow_deep()` is true (or `G4PF_DEEP=1`); the
-  selection path is implemented but not yet verified, so it is off by default.
+- any depth: rows with ≤ 2,048 positions attend to every earlier position (stage 1), deeper rows to their indexer
+  selection (stage 2, verified on S5 below). `G4PF_NODEEP=1` / `pf4::allow_deep() = false` restricts acceptance
+  to pos0 + T ≤ 2,048 (51b24c4 had this restriction as its default).
 - Anything else: `g4_prefill` prints the reason and calls `exit(1)` before launching any kernel (T ≤ 0 returns
   without doing anything). It never leaves partially written state for a refused chunk.
 
@@ -77,8 +77,7 @@ only on the row's inputs, never on the chunk boundaries or the other rows of a t
 ## Status
 
 - Stage 1 (contexts up to 2,048 positions, every earlier position attended): **correct** (numbers below).
-- Stage 2 (real selection beyond 2,048 positions): implemented (decode selection kernels over groups of 64 rows,
-  per-query attention over the selection list); verification in progress.
+- Stage 2 (real selection beyond 2,048 positions): **correct** on S5 (3,000 tokens; numbers below).
 - Speed: in progress.
 
 ## Correctness, stage 1 [M]
@@ -98,6 +97,22 @@ Jobs: `tools/g4/pf_job_s1.sh` (log `/data/orinfer-g4p-out/j2.log`), FP64 compari
 | MLA caches after S2 vs decode path, free / forced | kv rel 8.6e-2 / 2.3e-2, ik 6.2e-2 / 1.7e-2 | |
 | chunk-size independence, S2: one chunk of 1,100 vs chunks of 300, 550 and 1 | S, conv, kv, ik, last logits: **0 bytes differ** in every case | bit-identical state: **met**; caches and logits also bit-identical |
 | GDN chunk kernels (`g4_pf_gdn.cuh`) vs `gdn_enqueue_rows` on the same chunk | S, conv, caches, all 141M all-row logits: 0 differ | bit-identical |
+
+## Correctness, stage 2 (selection beyond 2,048 positions) [M]
+
+Job: `tools/g4/pf_job_s2.sh` (log `/data/orinfer-g4p-out/j4.log`). S5 = 3,000 tokens of text (llama.cpp set).
+
+| Check | Result |
+|---|---|
+| S5 vs decode path, chunks of 1000, free: all-row logits | KLD mean 1.68e-2, median 2.0e-4, top-1 97.67 %; per 100-position block after position 2,048: 2.0e-3 … 6.2e-3 (no rise where selection starts; the large blocks are at 800–1000, as on S2) |
+| same, routing forced from the llama.cpp S5 dump | KLD mean 1.19e-3 (≤ 3e-3: **met**), median 2.0e-5, top-1 99.17 %; blocks after 2,048: 1.3e-4 … 5.5e-4 |
+| last-row logits, free / forced | KLD 1.1e-3 / 5.9e-4, top-1 equal |
+| greedy 16 after S5 (chunks 2048 + 952) | 13/16 identical; first difference at step 13 where the decode path's top-2 gap is 0.095 (the owner's engine vs llama.cpp diverged at a gap of 0.10 on S3) |
+| chunk-size independence at depth: 2048 + 952 vs chunks of 300 vs chunks of 1000 | S, conv, kv, ik, last logits: **0 bytes differ** |
+
+The selection itself is the decode block's kernels (`k_idx_scan`, `k_topk_a/b/c`) run over groups of 64 rows: a
+row's scores, threshold and list are exactly those of the one-row decode call for the same query and caches
+(mla.cuh's verify-row tests).
 
 How to read the decode-path comparison:
 - The chunk path is ~300× closer to the FP64 reference than the decode path (KLD 1.2e-6 vs 4.0e-4 on 140 forced

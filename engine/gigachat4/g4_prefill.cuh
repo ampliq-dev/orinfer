@@ -56,6 +56,7 @@ struct Buf {
     float* dout;     // [8T][E]; the MLA latent [T][32][512] aliases it
     half* qa;        // [T][1536]
     float* qb;       // [T][14336]
+    half* qbh;       // [T][14336] f16 copy
     half* Q;         // [T][32][576]
     half* iq;        // [T][64][128]
     float* iw;       // [T][64]
@@ -83,61 +84,74 @@ __device__ __forceinline__ float bfw(unsigned u, int j) { return __uint_as_float
 // ---------------------------------------------------------------------------------------------- GatedNorm (E)
 // y = 2 * (v * rs * w) * sigmoid(down . silu(rs * (up . (w * v))))   (iface.h GNW; spec §2), one token per block,
 // thread i owns elements 8i .. 8i+7. Block sums of the 17 partials in a fixed order.
-struct GnSh { float red[GNW_][17]; float tot[17]; float u[16]; };
-__device__ __forceinline__ void gn_apply(const GNW& g, const float (&v)[8], float (&y)[8], GnSh& sh) {
+// NT tokens per block: each weight load serves NT tokens; per token the arithmetic and the reduction order are the
+// same whatever NT is (so a token's result does not depend on which tokens share its block).
+template <int NT>
+struct GnSh { float red[GNW_][NT][17]; float tot[NT][17]; float u[NT][16]; };
+template <int NT>
+__device__ __forceinline__ void gn_apply(const GNW& g, const float (&v)[NT][8], float (&y)[NT][8], GnSh<NT>& sh) {
     const int tid = threadIdx.x, i0 = tid * 8, warp = tid >> 5, lane = tid & 31;
-    float wv[8], w[8];
+    float w[8];
     {
         const float4 a = *reinterpret_cast<const float4*>(g.w + i0), b = *reinterpret_cast<const float4*>(g.w + i0 + 4);
         w[0] = a.x; w[1] = a.y; w[2] = a.z; w[3] = a.w; w[4] = b.x; w[5] = b.y; w[6] = b.z; w[7] = b.w;
     }
-#pragma unroll
-    for (int j = 0; j < 8; ++j) wv[j] = w[j] * v[j];
-    float p[17];
+    float p[NT][17];
 #pragma unroll
     for (int r = 0; r < 16; ++r) {
         const uint4 u = *reinterpret_cast<const uint4*>(g.up + (size_t) r * E + i0);
         const unsigned uu[4] = {u.x, u.y, u.z, u.w};
-        float a = 0.f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) a = fmaf(bfw(uu[j >> 1], j), wv[j], a);
-        p[r] = a;
-    }
-    {
-        float a = 0.f;
+        for (int k = 0; k < NT; ++k) {
+            float a = 0.f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) a = fmaf(v[j], v[j], a);
-        p[16] = a;
+            for (int j = 0; j < 8; ++j) a = fmaf(bfw(uu[j >> 1], j), w[j] * v[k][j], a);
+            p[k][r] = a;
+        }
     }
 #pragma unroll
-    for (int j = 0; j < 17; ++j) p[j] = dec::warp_sum(p[j]);
+    for (int k = 0; k < NT; ++k) {
+        float a = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) a = fmaf(v[k][j], v[k][j], a);
+        p[k][16] = a;
+    }
+#pragma unroll
+    for (int k = 0; k < NT; ++k)
+#pragma unroll
+        for (int j = 0; j < 17; ++j) p[k][j] = dec::warp_sum(p[k][j]);
     if (lane == 0) {
 #pragma unroll
-        for (int j = 0; j < 17; ++j) sh.red[warp][j] = p[j];
+        for (int k = 0; k < NT; ++k)
+#pragma unroll
+            for (int j = 0; j < 17; ++j) sh.red[warp][k][j] = p[k][j];
     }
     __syncthreads();
-    if (tid < 17) {
+    if (tid < 17 * NT) {
+        const int k = tid / 17, j = tid % 17;
         float a = 0.f;
 #pragma unroll
-        for (int k = 0; k < GNW_; ++k) a += sh.red[k][tid];
-        sh.tot[tid] = a;
+        for (int q = 0; q < GNW_; ++q) a += sh.red[q][k][j];
+        sh.tot[k][j] = a;
     }
     __syncthreads();
-    const float rs = rsqrtf(sh.tot[16] / (float) E + EPS);
-    if (tid < 16) sh.u[tid] = dec::silu(rs * sh.tot[tid]);
-    __syncthreads();
-    float u[16];
+    float rs[NT];
 #pragma unroll
-    for (int r = 0; r < 16; ++r) u[r] = sh.u[r];
+    for (int k = 0; k < NT; ++k) rs[k] = rsqrtf(sh.tot[k][16] / (float) E + EPS);
+    if (tid < 16 * NT) { const int k = tid / 16, r = tid % 16; sh.u[k][r] = dec::silu(rsqrtf(sh.tot[k][16] / (float) E + EPS) * sh.tot[k][r]); }
+    __syncthreads();
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const uint4* dp = reinterpret_cast<const uint4*>(g.down + (size_t) (i0 + j) * 16);
         const uint4 a = dp[0], b = dp[1];
         const unsigned wd[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-        float s = 0.f;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) s += __uint_as_float(wd[k] << 16) * u[2 * k] + __uint_as_float(wd[k] & 0xFFFF0000u) * u[2 * k + 1];
-        y[j] = 2.f * (v[j] * rs * w[j]) * dec::sigm(s);
+        for (int k = 0; k < NT; ++k) {
+            float s = 0.f;
+#pragma unroll
+            for (int q = 0; q < 8; ++q) s += __uint_as_float(wd[q] << 16) * sh.u[k][2 * q] + __uint_as_float(wd[q] & 0xFFFF0000u) * sh.u[k][2 * q + 1];
+            y[k][j] = 2.f * (v[k][j] * rs[k] * w[j]) * dec::sigm(s);
+        }
     }
     __syncthreads();   // sh is reused by the next call
 }
@@ -157,7 +171,7 @@ __device__ __forceinline__ void load8f(const float* src, float (&y)[8]) {
 
 // embedding (Q4_K row, dequantized as k_embed does) -> x; GatedNorm(attn_norm of layer 0) -> ah
 __global__ void __launch_bounds__(GNT) k_embed_gn(const int* toks, WQ emb, GNW g, float* x, half* ah) {
-    __shared__ GnSh sh;
+    __shared__ GnSh<1> sh;
     const int t = blockIdx.x, i0 = threadIdx.x * 8;
     const long row = toks[t];
     const int sb = i0 / 256, j = (i0 % 256) / 32, l0 = i0 % 32;
@@ -166,54 +180,69 @@ __global__ void __launch_bounds__(GNT) k_embed_gn(const int* toks, WQ emb, GNW g
     const float d = __half2float(*(const half*) meta), dmin = __half2float(*(const half*) (meta + 2));
     int sc, mm;
     mv::q4k_sm(j, meta + 4, sc, mm);
-    float v[8], y[8];
+    float v[1][8], y[1][8];
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
         const int l = l0 + k;
         const int c = (j & 1) ? (qs[l] >> 4) : (qs[l] & 0xF);
-        v[k] = __fsub_rn(__fmul_rn(__fmul_rn(d, (float) sc), (float) c), __fmul_rn(dmin, (float) mm));
+        v[0][k] = __fsub_rn(__fmul_rn(__fmul_rn(d, (float) sc), (float) c), __fmul_rn(dmin, (float) mm));
     }
-    store8f(x + (size_t) t * E + i0, v);
+    store8f(x + (size_t) t * E + i0, v[0]);
     gn_apply(g, v, y, sh);
-    store8h(ah + (size_t) t * E + i0, y);
+    store8h(ah + (size_t) t * E + i0, y[0]);
 }
 
 // x += GN_post(m'); then GN_next(x) -> ah (f16) and af (f32, optional). m' = m, or for MoE layers the slot-order
 // combine of the decode path: ((0 + w0 o0) + ... + w7 o7) + 1 * shared, o_k = dout[pidx[t][k]], shared = m.
-template <bool MOE>
+template <bool MOE, int NT>
 __global__ void __launch_bounds__(GNT) k_gn_post_pre(const float* m, const float* dout, const int* pidx, const float* wts, GNW gpost, GNW gnext,
-                                                     float* x, half* ah, float* af) {
-    __shared__ GnSh sh;
-    const int t = blockIdx.x, i0 = threadIdx.x * 8;
-    float v[8], y[8], xv[8];
-    if constexpr (MOE) {
-        int pi[TOPK]; float w[TOPK];
+                                                     float* x, half* ah, float* af, int T) {
+    __shared__ GnSh<NT> sh;
+    const int t0 = blockIdx.x * NT, i0 = threadIdx.x * 8;
+    float v[NT][8], y[NT][8];
 #pragma unroll
-        for (int k = 0; k < TOPK; ++k) { pi[k] = pidx[t * TOPK + k]; w[k] = wts[t * TOPK + k]; }
-        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int k = 0; k < NT; ++k) {
+        const int t = min(t0 + k, T - 1);   // padding tokens of the last block repeat the last row (not stored)
+        if constexpr (MOE) {
+            int pi[TOPK]; float w[TOPK];
 #pragma unroll
-        for (int k = 0; k < TOPK; ++k) {
+            for (int q = 0; q < TOPK; ++q) { pi[q] = pidx[t * TOPK + q]; w[q] = wts[t * TOPK + q]; }
+            float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int q = 0; q < TOPK; ++q) {
+                float o[8];
+                load8f(dout + (size_t) pi[q] * E + i0, o);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[j] += w[q] * o[j];
+            }
             float o[8];
-            load8f(dout + (size_t) pi[k] * E + i0, o);
+            load8f(m + (size_t) t * E + i0, o);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) acc[j] += w[k] * o[j];
+            for (int j = 0; j < 8; ++j) v[k][j] = acc[j] + 1.f * o[j];
+        } else {
+            load8f(m + (size_t) t * E + i0, v[k]);
         }
-        float o[8];
-        load8f(m + (size_t) t * E + i0, o);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) v[j] = acc[j] + 1.f * o[j];
-    } else {
-        load8f(m + (size_t) t * E + i0, v);
     }
-    gn_apply(gpost, v, y, sh);
-    load8f(x + (size_t) t * E + i0, xv);
+    gn_apply<NT>(gpost, v, y, sh);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) xv[j] = xv[j] + y[j];
-    store8f(x + (size_t) t * E + i0, xv);
-    gn_apply(gnext, xv, y, sh);
-    store8h(ah + (size_t) t * E + i0, y);
-    if (af) store8f(af + (size_t) t * E + i0, y);
+    for (int k = 0; k < NT; ++k) {
+        const int t = min(t0 + k, T - 1);
+        float xv[8];
+        load8f(x + (size_t) t * E + i0, xv);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) v[k][j] = xv[j] + y[k][j];
+        if (t0 + k < T) store8f(x + (size_t) t * E + i0, v[k]);
+    }
+    gn_apply<NT>(gnext, v, y, sh);
+#pragma unroll
+    for (int k = 0; k < NT; ++k) {
+        if (t0 + k >= T) break;
+        const int t = t0 + k;
+        store8h(ah + (size_t) t * E + i0, y[k]);
+        if (af) store8f(af + (size_t) t * E + i0, y[k]);
+    }
 }
+constexpr int GN_TOK = 4;   // tokens per GatedNorm block
 
 // ---------------------------------------------------------------------------------------------- router
 // logits = W[e] . af[t] (W bf16 [192][2560], f32 activation), probs = sigmoid. Block: RT_TOK tokens, 8 warps; warp w
@@ -249,6 +278,44 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ af, co
             if (lane == 0 && k < nt) rp[(size_t) (t0 + k) * NEXP + e] = dec::sigm(z);
         }
     }
+}
+// register-tiled variant (Inkling's k_pf_router_p shape): block = 8 tokens x 16 experts, warp = 4 experts x 8 tokens;
+// lane l sums the 8-value groups l + 32 i in order (fixed order per (token, expert), whatever the tile), butterfly.
+constexpr int RPT = 8, RPE = 16;
+__global__ void __launch_bounds__(128) k_router_t(const float* __restrict__ af, const uint16_t* __restrict__ W, float* rp, int T) {
+    const int t0 = blockIdx.x * RPT, e0 = blockIdx.y * RPE + (threadIdx.x >> 5) * 4, lane = threadIdx.x & 31;
+    const int nt = min(RPT, T - t0);
+    const float4* x[RPT];
+#pragma unroll
+    for (int k = 0; k < RPT; ++k) x[k] = reinterpret_cast<const float4*>(af + (size_t) (t0 + min(k, nt - 1)) * E);
+    const uint4* w[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) w[j] = reinterpret_cast<const uint4*>(W + (size_t) (e0 + j) * E);
+    float a[4][RPT] = {};
+#pragma unroll 2
+    for (int i = 0; i < E / 8 / 32; ++i) {
+        const int g = lane + 32 * i;
+        uint4 wv[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) wv[j] = __ldg(w[j] + g);
+#pragma unroll
+        for (int k = 0; k < RPT; ++k) {
+            const float4 x0 = __ldg(x[k] + 2 * g), x1 = __ldg(x[k] + 2 * g + 1);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned u[4] = {wv[j].x, wv[j].y, wv[j].z, wv[j].w};
+                a[j][k] += bfw(u[0], 0) * x0.x + bfw(u[0], 1) * x0.y + bfw(u[1], 0) * x0.z + bfw(u[1], 1) * x0.w +
+                           bfw(u[2], 0) * x1.x + bfw(u[2], 1) * x1.y + bfw(u[3], 0) * x1.z + bfw(u[3], 1) * x1.w;
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int k = 0; k < RPT; ++k) {
+            const float z = dec::warp_sum(a[j][k]);
+            if (lane == 0 && k < nt) rp[(size_t) (t0 + k) * NEXP + e0 + j] = dec::sigm(z);
+        }
 }
 // top 8 by p + bias (ties: lower id), weights p / (sum + 1e-20) * 2.5; forced ids by absolute position (decode's
 // Scr::forced layout [pos][NL][TOPK]); one warp per token
@@ -370,7 +437,7 @@ inline Buf& buf_for(int max_ctx) {
     b->jobs = pf_alloc<int4>(MAXJOBS, a); b->njobs = pf_alloc<int>(1, a);
     b->act = pf_alloc<half>(std::max(T * TOPK * FF, T * FF0), a); b->acts = pf_alloc<half>(T * FF, a);
     b->dout = pf_alloc<float>(std::max(T * TOPK * E, T * MLA_H * MLA_KVR), a);
-    b->qa = pf_alloc<half>(T * MLA_QR, a); b->qb = pf_alloc<float>(T * MLA_QBROWS, a);
+    b->qa = pf_alloc<half>(T * MLA_QR, a); b->qb = pf_alloc<float>(T * MLA_QBROWS, a); b->qbh = pf_alloc<half>(T * MLA_QBROWS, a);
     b->Q = pf_alloc<half>(T * MLA_H * MLA_KV, a); b->iq = pf_alloc<half>(T * IDX_H * IDX_D, a);
     b->iw = pf_alloc<float>(T * IDX_H, a); b->rope = pf_alloc<float>(T * 64, a);
     b->sel = pf_alloc<int>(T * IDX_TOPK, a); b->posv = pf_alloc<int>(T, a);
@@ -388,9 +455,9 @@ inline Buf& buf_for(int max_ctx) {
 }  // namespace pf4
 
 // ================================================================================================== entry point
-// Chunks with rows beyond 2,048 positions (real selection) are refused until that path is verified: set
-// pf4::allow_deep() = true (tests) or G4PF_DEEP=1 to run them.
-namespace pf4 { inline bool& allow_deep() { static bool a = getenv("G4PF_DEEP") != nullptr; return a; } }
+// Chunks with rows beyond 2,048 positions (real selection) are accepted (verified on S5, PREFILL.md); G4PF_NODEEP=1
+// or pf4::allow_deep() = false makes g4_prefill_handles() refuse them.
+namespace pf4 { inline bool& allow_deep() { static bool a = getenv("G4PF_NODEEP") == nullptr; return a; } }
 // what g4_prefill accepts: 1 <= T <= 2048, pos0 + T <= max_ctx, and (unless allow_deep) pos0 + T <= 2048.
 // Callers check this first and use the token path otherwise; g4_prefill exits with a message on anything else.
 inline bool g4_prefill_handles(const Engine& e, int pos0, int T) {
@@ -443,17 +510,22 @@ inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cu
             Rg r_("mla.glue");
             pfm::k_pf_mla_glue1<<<dim3(mla::G1_NB, T), mla::G1_T, 0, s>>>(g1);
             CK(cudaGetLastError());
-            {
+            const int bn = pfg::bn_dense(T), gx = (T + bn - 1) / bn;
+            {   // q_b | iq_b -> f32 rows (+ f16 copy: the absorption GEMM's activation)
                 Rg r2_("gemm.qb");
                 pfg::GemmP g{};
-                g.w = pfg::planes(W.qb_cat); g.M = MLA_QBROWS; g.X = B.qa; g.ldx = MLA_QR; g.T = T; g.Y = B.qb; g.ldy = MLA_QBROWS; g.epi = pfg::EPI_F32;
-                const int bn = pfg::bn_dense(T);
-                pfg::gemm_any(MLA_QR, W.qb_cat.fmt, g, (T + bn - 1) / bn, bn, s);
+                g.w = pfg::planes(W.qb_cat); g.M = MLA_QBROWS; g.X = B.qa; g.ldx = MLA_QR; g.T = T; g.Y = B.qb; g.Yh = B.qbh; g.ldy = MLA_QBROWS;
+                g.epi = pfg::EPI_F32H;
+                pfg::gemm_any(MLA_QR, W.qb_cat.fmt, g, gx, bn, s);
             }
-            mla::Scr sc{};
-            sc.qb = B.qb; sc.rope = B.rope; sc.Q = B.Q; sc.iq = B.iq;
-            mla::G2P g2{(const uint8_t*) W.k_b.p[0], (const uint32_t*) W.k_b.p[1], (const half*) W.k_b.p[2], sc};
-            mla::k_mla_glue2<<<dim3(mla::G2_NB, T), 128, 0, s>>>(g2);
+            {   // q_abs_h = k_b[h] q_nope_h (rows h*512 + c, K = 128; head h reads q_nope at column 192 h), x scale -> Q
+                Rg r2_("gemm.kb");
+                pfg::GemmP g{};
+                g.w = pfg::planes(W.k_b); g.M = MLA_H * MLA_KVR; g.X = B.qbh; g.ldx = MLA_QBROWS; g.T = T; g.xgrp = MLA_KVR; g.xcol = MLA_QHD;
+                g.Yh = B.Q; g.ldy = MLA_H * MLA_KV; g.scale = (float) MLA_SCALE; g.ogrp = MLA_KVR; g.ostride = MLA_KV; g.epi = pfg::EPI_H16;
+                pfg::gemm_any(MLA_DN, W.k_b.fmt, g, gx, bn, s);
+            }
+            pfm::k_pf_qrope<<<T, 256, 0, s>>>(B.qb, B.rope, B.Q, B.iq);
             CK(cudaGetLastError());
             if (deep) {   Rg r2_("mla.select"); // selection for the rows beyond 2048 positions, groups of MLA_PF_G rows (decode kernels)
                 const int r_first = std::max(0, IDX_TOPK - pos0);   // first row with pos + 1 > 2048
@@ -473,7 +545,7 @@ inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cu
                     CK(cudaGetLastError());
                 }
             }
-            float* lat = B.dout;
+            half* lat = reinterpret_cast<half*>(B.dout);
             Rg r3_("mla.attn");
             // rows with <= 2048 positions: pairs of queries per block (k_pf_attn2) unless G4PF_ATT1; deeper rows:
             // one query per block over its selection list. Both give the same per-row results.
@@ -489,14 +561,18 @@ inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cu
                 pfm::k_pf_attn<<<T - r1, pfm::AT_T, pfm::AT_SMEM, s>>>(ac);
             }
             CK(cudaGetLastError());
-            pfm::OutC oc{B.proj, ldp, (const uint8_t*) W.v_b.p[0], (const uint8_t*) W.v_b.p[1], lat, B.vh, D.dump ? B.vf : nullptr};
-            { Rg r4_("mla.out"); pfm::k_pf_mla_out<<<dim3(MLA_H, T), 256, 0, s>>>(oc); }
-            CK(cudaGetLastError());
+            {   // v_b[h] (rows h*128 + d, K = 512) against head h's latent, x sigmoid(gate) -> f16 (+ f32) rows
+                Rg r4_("gemm.vb");
+                pfg::GemmP g{};
+                g.w = pfg::planes(W.v_b); g.M = MLA_H * MLA_DV; g.X = lat; g.ldx = MLA_H * MLA_KVR; g.T = T; g.xgrp = MLA_DV; g.xcol = MLA_KVR;
+                g.Yh = B.vh; g.Y = D.dump ? B.vf : nullptr; g.ldy = GDN_VD; g.gate = B.proj + MLA_P_GATE; g.ldg = ldp; g.epi = pfg::EPI_GATE;
+                pfg::gemm_any(MLA_KVR, W.v_b.fmt, g, gx, bn, s);
+            }
         }
         if (D.dump) dump("attn_block", il, B.vf, GDN_VD);
         { Rg r_("gemm.out"); pfg::dense(L.out, GDN_VD, B.vh, GDN_VD, T, B.m, E, s); }
         dump("attn_out", il, B.m, E);
-        { Rg r_("norm"); k_gn_post_pre<false><<<T, GNT, 0, s>>>(B.m, nullptr, nullptr, nullptr, L.post_attn_norm, L.ffn_norm, B.x, B.ah, L.dense ? nullptr : B.af); }
+        { Rg r_("norm"); k_gn_post_pre<false, GN_TOK><<<(T + GN_TOK - 1) / GN_TOK, GNT, 0, s>>>(B.m, nullptr, nullptr, nullptr, L.post_attn_norm, L.ffn_norm, B.x, B.ah, L.dense ? nullptr : B.af, T); }
         CK(cudaGetLastError());
         dump("attn_residual", il, B.x, E);
         const GNW& next = il + 1 < NL ? M.L[il + 1].attn_norm : M.out_norm;
@@ -504,10 +580,10 @@ inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cu
             { Rg r_("gemm.ffn0"); pfg::dense_swiglu(L.gate, L.up, FF0, B.ah, T, B.act, s);
             pfg::dense(L.down, FF0, B.act, FF0, T, B.m, E, s); }
             dump("ffn_out", il, B.m, E);
-            { Rg r_("norm"); k_gn_post_pre<false><<<T, GNT, 0, s>>>(B.m, nullptr, nullptr, nullptr, L.post_ffw_norm, next, B.x, B.ah, nullptr); }
+            { Rg r_("norm"); k_gn_post_pre<false, GN_TOK><<<(T + GN_TOK - 1) / GN_TOK, GNT, 0, s>>>(B.m, nullptr, nullptr, nullptr, L.post_ffw_norm, next, B.x, B.ah, nullptr, T); }
         } else {
             Rg rr_("router");
-            k_router<<<(T + RT_TOK - 1) / RT_TOK, 256, 0, s>>>(B.af, L.router, B.rp, T);
+            k_router_t<<<dim3((T + RPT - 1) / RPT, NEXP / RPE), 128, 0, s>>>(B.af, L.router, B.rp, T);
             k_topk8<<<(T + 7) / 8, 256, 0, s>>>(B.rp, L.exp_b, e.s.forced, e.s.pos, il, T, B.ids, B.wts);
             const int jb = pfg::bn_exp(T);
             k_group<<<1, GRP_T, 0, s>>>(B.ids, T, jb, B.perm, B.pidx, B.jobs, B.njobs);
@@ -530,7 +606,7 @@ inline void g4_prefill(Engine& e, const int* d_toks, int T, bool want_logits, cu
             }
             { Rg r_("gemm.sh"); pfg::dense(L.sh_down, FF, B.acts, FF, T, B.m, E, s); }
             Rg rn_("norm");
-            k_gn_post_pre<true><<<T, GNT, 0, s>>>(B.m, B.dout, B.pidx, B.wts, L.post_ffw_norm, next, B.x, B.ah, nullptr);
+            k_gn_post_pre<true, GN_TOK><<<(T + GN_TOK - 1) / GN_TOK, GNT, 0, s>>>(B.m, B.dout, B.pidx, B.wts, L.post_ffw_norm, next, B.x, B.ah, nullptr, T);
         }
         CK(cudaGetLastError());
         dump("l_out", il, B.x, E);

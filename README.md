@@ -1,4 +1,4 @@
-# orinfer: Inkling-2-Mini on the Jetson AGX Orin
+# orinfer: Inkling-2-Mini, GigaChat4 and Ornith on the Jetson AGX Orin
 
 orinfer is a from-scratch CUDA inference engine for **Inkling-2-Mini**, a 26.4B mixture-of-experts model with
 5.4B active parameters, on one Jetson AGX Orin 64 GB. It has three parts:
@@ -14,6 +14,60 @@ is still open. Everything below was re-verified on `main` on both weights files 
 
 Everything runs on the Jetson (`ssh orin@192.168.0.84`). The box is shared with other agents. Any run that
 loads a model goes through `/data/locks/gpu-run` (see "Shared machine" below).
+
+## Models (branch v0.2-rc)
+
+Branch `v0.2-rc` (worktree `/data/orinfer-rc`) holds three model modules, one binary each. Each binary builds
+from this tree. Integration notes and the code duplicated between modules are in `docs/v0.2-notes.md`. The sections
+after this one describe the Inkling module.
+
+| Model | Module | Files | Build (from the repo root) | Binary |
+|---|---|---|---|---|
+| Inkling-2-Mini (26.4B MoE) | `engine/inkling/` + `engine/core/` | `/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf` (default), `/data/models/Inkling-2-Mini-AD-Q4_K.gguf` | `GPU_RUN_GB=3 /data/locks/gpu-run build make -j6` | `build/orinfer` |
+| GigaChat4-37B-A4B | `engine/gigachat4/` | `/data/models/gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf` (declare 28 GB), `/data/models/gigachat4-fp8-gguf/GigaChat4-37B-A4B-FP8-native.gguf` (declare 44 GB) | `GPU_RUN_GB=3 /data/locks/gpu-run build make -f engine/gigachat4/Makefile -j6 all full` | `build/g4/g4_full` |
+| Ornith-1.5-35B-A3B | `engine/ornith/` | `/data/models/ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf` (declare 24 GB), `/data/models/ornith-1.5-35b-a3b-fp8-gguf/Ornith-1.5-35B-A3B-FP8-native.gguf` (declare 41 GB) | `GPU_RUN_GB=3 /data/locks/gpu-run build make -f engine/ornith/Makefile -j6 all` | `build/orn/orn` |
+
+Servers (one model on the box at a time; stop one before starting another):
+
+| Model, file | Port | Start |
+|---|---|---|
+| Inkling, UD (default) | 8080 | `/home/user/tools/orinfer-on` (systemd service, runs `serve/server.py` from `/data/orinfer-main`); for this tree's binary, a copy of `serve/orinfer.json` with `engine`, `log` and `engine_log` pointing into `/data/orinfer-rc`, then `GPU_RUN_GB=24 /data/locks/gpu-run model python3 serve/server.py --config <copy>` |
+| GigaChat4, Q4_K_M | 8101 | `GPU_RUN_GB=28 /data/locks/gpu-run model python3 /data/orinfer-g4s-out/bundles/1ab7680-q4/serve/server.py --config /data/orinfer-g4s-out/bundles/1ab7680-q4/g4serve.json` |
+| GigaChat4, FP8 | 8102 | same with `1ab7680-fp8`, `GPU_RUN_GB=44` |
+| Ornith, Q4_K_M | 8103 | `GPU_RUN_GB=24 /data/locks/gpu-run model python3 /data/orinfer-orns-out/bundles/d95dffe-q4/serve/run_server.py --config /data/orinfer-orns-out/bundles/d95dffe-q4/ornserve.json` |
+| Ornith, FP8 | 8104 | same with `d95dffe-fp8`, `GPU_RUN_GB=41` |
+
+The GigaChat4 and Ornith bundles hold frozen copies of the engine binary and HTTP server, built from `g4-spec` and
+`ornith-spec`. The regressions below show that the binaries built from this tree give bit-identical logits. GigaChat4
+and Ornith servers take a request field `speculation` (`auto` | `off`). With `auto` the model's own MTP block drafts
+and one verify pass checks the drafts (lossless: greedy output is identical to plain decoding, sampled output keeps
+the plain sampler's distribution).
+
+Measured decode speed, tok/s, plain -> speculative, through the server at temperature 0 (5 tasks x 256 tokens,
+exclusive hold, MAXN + `jetson_clocks`):
+
+| Model | Q4_K_M (4-bit) | FP8 |
+|---|---|---|
+| GigaChat4-37B-A4B | 61.7 -> 64.4 | 38.5 -> 47.8 |
+| Ornith-1.5-35B-A3B | 70.8 -> 84.3 | 38.6 -> 57.5 |
+
+Inkling-2-Mini, UD file, recorded in `STATUS.md` (engine level, not through the server): plain tg128 37.8 tok/s;
+speculative (DFlash2 + lookup, greedy, `seval`, 256 tokens) code / essay / facts 57.3 / 50.0 / 49.0 tok/s.
+
+GigaChat4, first speculative round after a 30,000-token prompt (MTP cache catch-up): 0.19 s (Q4_K_M) / 0.13 s (FP8),
+down from 8.7 / 17.4 s. The 1ab7680 bundles measured 61.5 -> 64.3 (Q4_K_M) and 38.4 -> 47.8 (FP8) at T = 0.
+
+Regressions run on this tree (logs `/data/orinfer-rc-out/reg/`):
+
+| Model, file | Check | Result |
+|---|---|---|
+| GigaChat4 Q4_K_M | `tools/g4/reg4.sh` (S1 forced + free logits, two greedy generations), sha256 | identical to `g4-spec` and to the verified `reg4/base` sums |
+| GigaChat4 FP8 | `tools/g4/reg4.sh` with the FP8 file, sha256 | identical to `g4-spec` |
+| GigaChat4 both files | `g4_full sgen`, 8 prompts x 256, greedy, gate and k1 | speculative == plain 8 / 8; token hashes and acceptance identical to `g4-spec` |
+| Ornith Q4_K_M | S1 logits, attention kernels 1 and 2 (`tools/orn/job_regress.sh` commands) | bit-identical to the verified logits |
+| Ornith FP8 | `orn runs` script of the FP8 check (S1 graph / block scales / eager, 400-token token path and chunk path + 32 generated) | 6 / 6 bit-identical to the verified logits |
+| Ornith both files | `tools/orn/spec_check.py`, T = 0 and 0.5 | all checks passed (greedy == plain, same seed == same text) |
+| Inkling UD | `tools/check.sh` (S1 forced, S2 1,100-token free run) | logits bit-identical to `core`; KLD 5.747e-4, top-1 98.73 % as recorded |
 
 ## Build
 

@@ -96,6 +96,16 @@ __global__ void __launch_bounds__(HD_NW_F * 32) k_head_f8(WQ w, const float* __r
     wf8::mv_block_f8<E, HD_NW_F, 1, 1, 2, wf8::SC_BLK>(f8w_d(w, E), row0, x, 0, red, out);
     if (threadIdx.x < 16) y[row0 + threadIdx.x] = SOFTCAP * tanhf(out[threadIdx.x] / SOFTCAP);
 }
+// draft head (vocabulary subset): gather rows ids[0..n) of a row-major matrix (row bytes rb) into dst; scatter the
+// subset's logits to their ids (every other logit of the MTP buffer stays -inf)
+__global__ void k_gather_rows(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, const int* __restrict__ ids, long rb, int n) {
+    for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < (long) n * rb; i += (long) gridDim.x * blockDim.x)
+        dst[i] = src[(long) ids[i / rb] * rb + i % rb];
+}
+__global__ void k_scatter(const float* __restrict__ v, const int* __restrict__ ids, int n, float* __restrict__ y) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) y[ids[i]] = v[i];
+}
+__global__ void k_fill(float* y, int n, float v) { for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) y[i] = v; }
 // probability of the argmax under softmax(logits) (the draft's confidence): 64 blocks, the last one combines
 constexpr int CF_B = 64;
 __global__ void __launch_bounds__(256) k_conf(const float* __restrict__ lg, float* part, int* ticket, float* out) {
@@ -162,6 +172,44 @@ struct Mtp {
     bool fx = false;
     WQ head8{};                       // FP8 file: FP8 copy of the BF16 MTP head (drafting), empty = use the BF16 head
     bool use8 = true;                 // use head8 when present (recapture after changing)
+    int dh_n = 0;                     // draft head rows (0 = none); dh_ids [dh_n] token ids, dh_lg [dh_n] logits
+    int* dh_ids = nullptr; float* dh_lg = nullptr;
+    WQ dhw{};                         // the subset rows: FP8 copy (fx) or gathered Q4_K rows (qs, meta)
+    bool use_dh = true;               // use the draft head when present (recapture after changing)
+    void make_dh(const std::string& path, int n) {
+        std::vector<int> r;
+        if (FILE* f = fopen(path.c_str(), "rb")) { int v; while (fread(&v, 4, 1, f) == 1) r.push_back(v); fclose(f); }
+        n = std::min<int>(n, (int) r.size()) / 128 * 128;
+        if (n <= 0) { fprintf(stderr, "mtp: draft head rank file %s unreadable\n", path.c_str()); exit(1); }
+        const Model& m = e.m;
+        dh_n = n;
+        CK(cudaMalloc(&dh_ids, n * 4)); CK(cudaMalloc(&dh_lg, n * 4));
+        CK(cudaMemcpy(dh_ids, r.data(), n * 4, cudaMemcpyHostToDevice));
+        dhw = WQ{}; dhw.rows = n;
+        size_t bytes = 0;
+        if (fx) {   // gather BF16 rows, FP8 copy of the subset (scales per 128 x 128 block of the subset)
+            uint16_t* tmp; CK(cudaMalloc(&tmp, (size_t) n * E * 2));
+            spk::k_gather_rows<<<1024, 256, 0, e.st>>>((const uint8_t*) m.mtp_head.p[0], (uint8_t*) tmp, dh_ids, (long) E * 2, n);
+            uint8_t* q; float* sc;
+            CK(cudaMalloc(&q, (size_t) n * E)); CK(cudaMalloc(&sc, (size_t) (n / 128) * (E / 128) * 4));
+            spk::k_f8_scales<<<(n / 128) * (E / 128), 256, 0, e.st>>>(tmp, E, sc);
+            spk::k_f8_codes<<<1024, 256, 0, e.st>>>(tmp, (long) n * E, E, sc, q);
+            CK(cudaStreamSynchronize(e.st)); CK(cudaFree(tmp));
+            dhw.fmt = F_F8; dhw.p[0] = q; dhw.p[1] = sc;
+            bytes = (size_t) n * E + (n / 128) * (E / 128) * 4;
+        } else {    // Q4_K rows as repacked (mv::FQ4K: qs E/2 bytes per row, meta E/256 x 16 bytes per row)
+            uint8_t *qs, *meta;
+            CK(cudaMalloc(&qs, (size_t) n * (E / 2))); CK(cudaMalloc(&meta, (size_t) n * (E / 256) * 16));
+            spk::k_gather_rows<<<1024, 256, 0, e.st>>>((const uint8_t*) m.mtp_head.p[0], qs, dh_ids, E / 2, n);
+            spk::k_gather_rows<<<1024, 256, 0, e.st>>>((const uint8_t*) m.mtp_head.p[1], meta, dh_ids, (E / 256) * 16, n);
+            CK(cudaStreamSynchronize(e.st));
+            dhw.fmt = F_Q4_K; dhw.p[0] = qs; dhw.p[1] = meta;
+            bytes = (size_t) n * (E / 2 + (E / 256) * 16);
+        }
+        spk::k_fill<<<256, 256, 0, e.st>>>(ms.logits, VOCAB, -INFINITY);
+        CK(cudaStreamSynchronize(e.st));
+        printf("mtp: draft head, %d most probable rows (%s, %.1f MB)\n", n, fx ? "FP8" : "Q4_K", bytes / 1e6);
+    }
     float* conf_part = nullptr; int* conf_ticket = nullptr;
     void make_head8() {
         const Model& m = e.m;
@@ -202,6 +250,8 @@ struct Mtp {
         act5 = (int8_t*) da(q8_bytes(2 * E));
         conf_part = (float*) da(spk::CF_B * 2 * 4); conf_ticket = (int*) da(16);
         if (fx && !getenv("G4_MTP_HEAD_BF16")) make_head8();
+        CK(cudaDeviceSynchronize());
+        if (!g_dh_rank.empty() && g_dh_n > 0) make_dh(g_dh_rank, g_dh_n);
         // cudaMemset runs on the legacy stream, which a non-blocking stream does not wait for: without this, a
         // zeroing (of these buffers or of the engine's scratch) can land after the first step has written them
         CK(cudaDeviceSynchronize());
@@ -334,7 +384,15 @@ struct Mtp {
         cudaStream_t st = e.st;
         gn_pre(ms, m.mtp_shead_norm, ms.hout, st);
         tap("hout", ms.hout, E);
-        if (fx && head8.p[0] && use8) {
+        if (dh_n && use_dh) {   // draft head: the subset rows, scattered into the -inf filled logits
+            if (fx) spk::k_head_f8<<<dh_n / 16, HD_NW_F * 32, 0, st>>>(dhw, ms.hout, dh_lg);
+            else {
+                auto f = mv::FQ4K<E>::mk(dhw.p[0], dhw.p[1], 0, 0);
+                const int rows_per_block = HEAD_NW * mv::rpw_for(E / 32);
+                k_head<mv::FQ4K<E>><<<(dh_n + rows_per_block - 1) / rows_per_block, HEAD_NW * 32, 0, st>>>(f, ms.actE, dh_lg);
+            }
+            spk::k_scatter<<<(dh_n + 255) / 256, 256, 0, st>>>(dh_lg, dh_ids, dh_n, ms.logits);
+        } else if (fx && head8.p[0] && use8) {
             spk::k_head_f8<<<VOCAB / 16, HD_NW_F * 32, 0, st>>>(head8, ms.hout, ms.logits);
         } else if (fx) {
             k_head_bf<<<VOCAB / 16, HD_NW_F * 32, 0, st>>>((const uint16_t*) m.mtp_head.p[0], ms.hout, ms.logits);
@@ -603,11 +661,14 @@ static int cmd_mtpeval(const Args& a) {
         printf("trunk step: %.3f ms\n", ms / 32);
     }
     std::vector<float> lg(VOCAB);
-    std::vector<int> heads{1};
+    std::vector<int> heads{M.dh_n ? 2 : 1};   // 2 = draft head (subset), 1 = FP8 copy / file head, 0 = BF16 head
     if (a.has("both-heads") && M.head8.p[0]) heads = {1, 0};
-    for (const int h8 : heads) {
-    if (M.head8.p[0]) {
-        M.use8 = h8; M.g_head = M.g_nohead = nullptr; M.capture();
+    if (a.has("dh-compare") && M.dh_n) heads = {2, 1};
+    for (const int hv : heads) {
+    const int h8 = hv >= 1;
+    if (M.head8.p[0] || M.dh_n) {
+        M.use8 = h8; M.use_dh = hv == 2; M.g_head = M.g_nohead = nullptr; M.capture();
+        if (hv == 2) spk::k_fill<<<256, 256, 0, e.st>>>(M.ms.logits, VOCAB, -INFINITY);
         cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
         M.set(nullptr, 1, 0);
         for (int i = 0; i < 5; ++i) M.step(true);
@@ -615,7 +676,7 @@ static int cmd_mtpeval(const Args& a) {
         for (int i = 0; i < 50; ++i) M.step(true);
         CK(cudaEventRecord(e1, e.st)); CK(cudaEventSynchronize(e1));
         float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
-        printf("\n######## MTP head %s: draft step %.3f ms\n", h8 ? "FP8 copy" : "BF16", ms / 50);
+        printf("\n######## MTP head %s: draft step %.3f ms\n", hv == 2 ? "draft head (subset)" : h8 ? (M.fx ? "FP8 copy" : "Q4_K") : "BF16", ms / 50);
     }
     for (const double temp : temps) {
     const bool sampled = temp > 0;
@@ -900,6 +961,9 @@ struct CostModel {
     const char* name;
     double plain[CM_ND], draft[CM_ND];
     double ver[VR_MAX + 1][CM_ND];
+    // sampling at T > 0 (GPU candidate step + host draw, gpu_sample.cuh): one row (a plain step or a draft), and the
+    // verify rows of a round (one launch for all rows, then the host distributions of the rows consulted)
+    double samp1 = 0, sampv = 0;
     static double at(const double* y, int pos) {
         if (pos <= CM_DEPTH[0]) return y[0];
         for (int i = 1; i < CM_ND; ++i)
@@ -919,7 +983,9 @@ struct Gate {
     double w = 16;               // prior weight (pseudo-observations)
     int backoff = 8, plain_left = 0;
     bool probe_next = false;
+    bool sampled = false;
     void reset(const g4fe::SamplerCfg& sc) {
+        sampled = sc.temp > 0.f;
         for (int i = 0; i < VR_MAX; ++i) n[i] = acc[i] = 0;
         prior = kAccPrior[sc.temp <= 0.f ? 0 : sc.temp <= 0.75f ? 1 : 2];
         backoff = 8; plain_left = 0; probe_next = false;
@@ -937,12 +1003,13 @@ struct Gate {
     int pick(int pos, int kmax) {
         if (plain_left > 0) { if (--plain_left == 0) probe_next = true; return 0; }
         if (probe_next) { probe_next = false; return 1; }
-        double best = 1.0 / CostModel::at(cm->plain, pos);
+        const double s1 = sampled ? cm->samp1 : 0.0, sv = sampled ? cm->sampv : 0.0;
+        double best = 1.0 / (CostModel::at(cm->plain, pos) + s1);
         int bk = 0;
         double ek = 1, pr = 1;
         for (int k = 1; k <= kmax; ++k) {
             pr *= a(k - 1); ek += pr;
-            const double cost = k * CostModel::at(cm->draft, pos) + CostModel::at(cm->ver[k + 1], pos);
+            const double cost = k * (CostModel::at(cm->draft, pos) + s1) + CostModel::at(cm->ver[k + 1], pos) + sv;
             if (ek / cost > best) { best = ek / cost; bk = k; }
         }
         if (bk == 0) { plain_left = backoff; backoff = std::min(256, backoff * 2); }
@@ -956,38 +1023,12 @@ struct Gate {
 
 // the target distribution of the plain sampler (g4fe::Sampler::sample), as a sparse list: logits after bias and
 // penalties, top_k or the 1024 largest, softmax at T, min_p, top_p
-struct SDist { std::vector<int> id; std::vector<double> p; };
+#include "../spec_sample.h"
+#include "../gpu_sample.cuh"
+using specs::SDist; using specs::dist_at;
 static void sampler_dist(const g4fe::SamplerCfg& c, const std::vector<int>& counts, const float* lg0, SDist& D) {
-    const int n = VOCAB;
-    static thread_local std::vector<float> lg;
-    lg.assign(lg0, lg0 + n);
-    for (auto& b : c.bias) if (b.first >= 0 && b.first < n) lg[b.first] += b.second;
-    if (c.presence != 0.f || c.frequency != 0.f)
-        for (int i = 0; i < n; ++i) if (counts[i]) lg[i] -= c.presence + c.frequency * (float) counts[i];
-    const int k = (c.top_k > 0 && c.top_k < n) ? c.top_k : std::min(n, 1024);
-    static thread_local std::vector<int> idx;
-    idx.resize(n);
-    std::iota(idx.begin(), idx.end(), 0);
-    auto cmp = [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); };
-    if (k < n) std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), cmp); else std::sort(idx.begin(), idx.end(), cmp);
-    std::vector<double> p(k);
-    const double m = lg[idx[0]];
-    double sum = 0;
-    for (int i = 0; i < k; ++i) { p[i] = std::exp((lg[idx[i]] - m) / c.temp); sum += p[i]; }
-    int keep = k;
-    if (c.min_p > 0.f) { for (int i = 0; i < k; ++i) if (p[i] < c.min_p * p[0]) { keep = std::max(1, i); break; } }
-    if (c.top_p < 1.f) {
-        double s2 = 0; for (int i = 0; i < keep; ++i) s2 += p[i];
-        double cum = 0;
-        for (int i = 0; i < keep; ++i) { cum += p[i] / s2; if (cum >= c.top_p) { keep = i + 1; break; } }
-    }
-    double s = 0;
-    for (int i = 0; i < keep; ++i) s += p[i];
-    D.id.assign(idx.begin(), idx.begin() + keep);
-    D.p.resize(keep);
-    for (int i = 0; i < keep; ++i) D.p[i] = p[i] / s;
+    specs::sampler_dist(c, counts, lg0, VOCAB, D);
 }
-static double dist_at(const SDist& D, int t) { for (size_t i = 0; i < D.id.size(); ++i) if (D.id[i] == t) return D.p[i]; return 0.0; }
 
 struct Spec {
     Engine& e;
@@ -1000,6 +1041,7 @@ struct Spec {
     int mtp_n = 1;             // MTP cache holds the pairs q = 1 .. mtp_n - 1 (rows 0 .. mtp_n - 2)
     int* d_drafts = nullptr;
     std::mt19937_64 rng;
+    gsamp::GSampler G;         // GPU candidate step of the sampler (gpu_sample.cuh)
     Gate gate;
     const CostModel* cm = nullptr;
     explicit Spec(Session& s) : e(s.e), ses(s), M(s.e), MR(s.e, M), V(s.e) {
@@ -1086,10 +1128,10 @@ struct Spec {
         rng.seed(c.sc.seed ^ 0x9E3779B97F4A7C15ull);
         gate.reset(c.sc);
         gate.cm = cm;
-        std::uniform_real_distribution<double> uni(0.0, 1.0);
         std::vector<float> lg(VOCAB), ml(VOCAB);
+        if (!G.n) G.init(VOCAB, VR_MAX);
+        const bool gs = gsamp::usable(c.sc, VOCAB);   // sampling on the GPU (same stream as the host sampler)
         std::vector<SDist> qd(VR_MAX);
-        SDist pd;
         int n_emit = 0;
         while (n_emit < maxn) {
             const int P = (int) ses.fed.size();
@@ -1101,10 +1143,10 @@ struct Spec {
             if (k <= 0 || hall_n < P || host_greedy) {
                 // plain step
                 const auto t0 = clk::now();
-                plain_step(y, &lg);
+                plain_step(y, gs ? nullptr : &lg);
+                const int nx = gs ? gsamp::draw(smp, G, e.s.logits, e.st) : smp.sample(lg);
                 ++S.plain;
                 S.ms_plain += ms_since(t0);
-                const int nx = smp.sample(lg);
                 ++n_emit;
                 if (!emit(nx)) break;
                 y = nx;
@@ -1123,11 +1165,13 @@ struct Spec {
                 CK(cudaStreamSynchronize(e.st));
             } else {
                 for (int i = 0; i < k; ++i) {
-                    CK(cudaMemcpyAsync(ml.data(), M.ms.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
-                    CK(cudaStreamSynchronize(e.st));
-                    sampler_dist(c.sc, smp.counts, ml.data(), qd[i]);
-                    std::discrete_distribution<int> dd(qd[i].p.begin(), qd[i].p.end());
-                    d[i] = qd[i].id[dd(rng)];
+                    if (gs) gsamp::dist(c.sc, smp.counts, G, M.ms.logits, e.st, qd[i]);
+                    else {
+                        CK(cudaMemcpyAsync(ml.data(), M.ms.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+                        CK(cudaStreamSynchronize(e.st));
+                        sampler_dist(c.sc, smp.counts, ml.data(), qd[i]);
+                    }
+                    d[i] = specs::draw(qd[i], rng);
                     if (i + 1 < k) {
                         M.chain();
                         const int tt = d[i];
@@ -1154,26 +1198,13 @@ struct Spec {
                 while (a < k && pr[a] == d[a]) ++a;
                 nx = pr[a];
             } else {
-                for (; a <= k; ++a) {
-                    CK(cudaMemcpyAsync(lg.data(), V.row_logits(a), VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+                const int K = gs ? gsamp::rows(c.sc, smp.counts, d.data(), G, V.row_logits(0), VOCAB, R, e.st) : 0;
+                a = specs::accept_round(k, d.data(), qd.data(), [&](int r, SDist& pd) {
+                    if (gs) { specs::dist_from_cands(c.sc, G.h_id + (size_t) r * K, G.h_v + (size_t) r * K, K, pd); return; }
+                    CK(cudaMemcpyAsync(lg.data(), V.row_logits(r), VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
                     CK(cudaStreamSynchronize(e.st));
                     sampler_dist(c.sc, smp.counts, lg.data(), pd);
-                    if (a == k) {   // bonus: all drafts accepted
-                        std::discrete_distribution<int> dd(pd.p.begin(), pd.p.end());
-                        nx = pd.id[dd(rng)];
-                        break;
-                    }
-                    const double p = dist_at(pd, d[a]), q = dist_at(qd[a], d[a]);
-                    if (uni(rng) * q < p) { smp.accept(d[a]); continue; }
-                    // rejected: residual max(0, p - q)
-                    std::vector<double> w(pd.id.size());
-                    double ws = 0;
-                    for (size_t i = 0; i < pd.id.size(); ++i) { w[i] = std::max(0.0, pd.p[i] - dist_at(qd[a], pd.id[i])); ws += w[i]; }
-                    if (ws <= 0) { std::discrete_distribution<int> dd(pd.p.begin(), pd.p.end()); nx = pd.id[dd(rng)]; }
-                    else { std::discrete_distribution<int> dd(w.begin(), w.end()); nx = pd.id[dd(rng)]; }
-                    break;
-                }
-                for (int i = 0; i < a; ++i) smp.counts[d[i]]--;   // re-accepted below in emit order
+                }, smp.counts, rng, nx);
             }
             S.ms_verify += ms_since(t1);
             ++S.rounds; S.drafted += k; S.accepted += a; ++S.width[R];
@@ -1569,7 +1600,7 @@ struct SpecServe : SpecIface {
     Spec sp;
     explicit SpecServe(Session& s) : sp(s) { sp.capture_all(4); }
     int generate(int y, int maxn, const g4fe::SamplerCfg& sc, g4fe::Sampler& smp, const std::function<bool(int)>& emit, std::string& stats) override {
-        SpecCfg c; c.sc = sc;
+        SpecCfg c; c.sc = sc; c.k = sc.spec_k;
         SpecStats S;
         const int n = sp.generate(y, maxn, c, smp, emit, S);
         stats = "{\"mode\":\"auto\",\"drafter\":\"mtp\"," + S.json().substr(1);
@@ -1578,8 +1609,72 @@ struct SpecServe : SpecIface {
 };
 static const bool g_spec_bound = [] { g_make_spec = [](Session& s) -> SpecIface* { return new SpecServe(s); }; return true; }();
 
+// ------------------------------------------------------------------------------------------ g4 vocabstat
+// Rank file of the draft head: the trunk generates --n tokens (sampled at --temp, default 1, seeds 7..) from each
+// prompt file (--prompts a,b; ".raw" / ".think" as sgen) and every generated position adds softmax(logits) to a
+// soft-mass vector; --rank-out FILE gets the token ids sorted by soft mass (descending, ties by id), int32.
+__global__ void __launch_bounds__(1024) k_softacc(const float* __restrict__ lg, float* acc) {
+    const int t = threadIdx.x;
+    __shared__ float r[32]; __shared__ float bc;
+    float m = -INFINITY;
+    for (int i = t; i < VOCAB; i += 1024) m = fmaxf(m, lg[i]);
+    m = warp_max(m); if ((t & 31) == 0) r[t >> 5] = m; __syncthreads();
+    if (t == 0) { float x = r[0]; for (int i = 1; i < 32; ++i) x = fmaxf(x, r[i]); bc = x; } __syncthreads();
+    const float M = bc; __syncthreads();
+    float z = 0.f;
+    for (int i = t; i < VOCAB; i += 1024) z += __expf(lg[i] - M);
+    for (int o = 16; o > 0; o >>= 1) z += __shfl_xor_sync(0xffffffffu, z, o);
+    if ((t & 31) == 0) r[t >> 5] = z; __syncthreads();
+    if (t == 0) { float x = 0.f; for (int i = 0; i < 32; ++i) x += r[i]; bc = x; } __syncthreads();
+    const float iz = 1.f / bc;
+    for (int i = t; i < VOCAB; i += 1024) acc[i] += __expf(lg[i] - M) * iz;
+}
+static int cmd_vocabstat(const Args& a) {
+    apply_rope_flag(a);
+    const std::string model = a.str("model", DEF_MODEL);
+    if (!g4fe::init(model.c_str())) return 1;
+    std::vector<std::string> files;
+    { std::stringstream ss(a.str("prompts")); std::string x; while (std::getline(ss, x, ',')) if (!x.empty()) files.push_back(x); }
+    const int NG = (int) a.num("n", 600), reps = (int) a.num("reps", 1);
+    Engine e;
+    e.init(model.c_str(), 4096);
+    e.capture_all();
+    Session ses(e);
+    float* acc; CK(cudaMalloc(&acc, VOCAB * 4)); CK(cudaMemset(acc, 0, VOCAB * 4)); CK(cudaDeviceSynchronize());
+    long steps = 0;
+    for (int rep = 0; rep < reps; ++rep)
+    for (const auto& fn : files) {
+        auto v = read_file(fn);
+        std::string text(v.begin(), v.end());
+        const bool raw = fn.find(".raw") != std::string::npos, think = fn.find(".think") != std::string::npos;
+        const std::vector<int> ids = g4fe::tokenize(raw ? text : g4fe::chat_prompt(text, "", think), true);
+        ses.prefill(ids, false, false);
+        g4fe::SamplerCfg sc; sc.temp = (float) atof(a.str("temp", "1").c_str()); sc.seed = 7 + steps;
+        g4fe::Sampler smp; smp.reset(sc, VOCAB);
+        int n = 0;
+        while (n < NG) {
+            k_softacc<<<1, 1024, 0, e.st>>>(e.s.logits, acc);
+            const int nx = smp.sample(ses.logits); smp.accept(nx); ++steps; ++n;
+            if (nx == 128001 || g4fe::is_eog(nx)) break;
+            ses.feed(nx, true);
+        }
+        printf("%s: %d tokens\n", fn.c_str(), n); fflush(stdout);
+    }
+    std::vector<float> h(VOCAB);
+    CK(cudaMemcpy(h.data(), acc, VOCAB * 4, cudaMemcpyDeviceToHost));
+    std::vector<int> idx(VOCAB); std::iota(idx.begin(), idx.end(), 0);
+    std::stable_sort(idx.begin(), idx.end(), [&](int x, int y) { return h[x] > h[y]; });
+    double tot = 0, c32 = 0, c64 = 0;
+    for (int i = 0; i < VOCAB; ++i) { tot += h[idx[i]]; if (i < 32768) c32 += h[idx[i]]; if (i < 65536) c64 += h[idx[i]]; }
+    FILE* o = fopen(a.str("rank-out").c_str(), "wb"); fwrite(idx.data(), 4, VOCAB, o); fclose(o);
+    printf("vocabstat: %ld steps -> %s; soft-mass coverage of the first 32,768 / 65,536 ids: %.4f / %.4f\n", steps, a.str("rank-out").c_str(), c32 / tot, c64 / tot);
+    return 0;
+}
+
 // ------------------------------------------------------------------------------------------ dispatch
 static int spec_main(const std::string& c, const Args& a) {
+    g_dh_rank = a.str("dh-rank", ""); g_dh_n = (int) a.num("dh-n", 65536);
+    if (c == "vocabstat") return cmd_vocabstat(a);
     if (c == "mtpcheck") return cmd_mtpcheck(a);
     if (c == "mtpeval") return cmd_mtpeval(a);
     if (c == "vcheck") return cmd_vcheck(a);

@@ -2,6 +2,7 @@
 // vocabulary from the GGUF metadata and is identical to the reference tokenizer for this model (engine/tok/README.md).
 #include "g4_front.h"
 #include "../tok/tok.h"
+#include "../spec_sample.h"
 
 #include <algorithm>
 #include <cmath>
@@ -38,31 +39,19 @@ std::string chat_prompt(const std::string& user, const std::string& system, bool
 
 int Sampler::sample(std::vector<float>& lg) {
     const int n = (int) lg.size();
-    for (auto& b : c.bias) if (b.first >= 0 && b.first < n) lg[b.first] += b.second;
-    if (c.presence != 0.f || c.frequency != 0.f)
-        for (int i = 0; i < n; ++i)
-            if (counts[i]) lg[i] -= c.presence + c.frequency * (float) counts[i];
-    if (c.temp <= 0.f) return (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
-    // candidates: top_k, else at most 1024 (as the Inkling GPU sampler caps top-p / min-p; a full sort of 128k
-    // logits per token would cost ~20 ms)
-    int k = (c.top_k > 0 && c.top_k < n) ? c.top_k : std::min(n, 1024);
-    std::vector<int> idx(n);
-    std::iota(idx.begin(), idx.end(), 0);
-    if (k < n) std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
-    else std::sort(idx.begin(), idx.end(), [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
-    std::vector<double> p(k);
-    const double m = lg[idx[0]];
-    double sum = 0;
-    for (int i = 0; i < k; ++i) { p[i] = std::exp((lg[idx[i]] - m) / c.temp); sum += p[i]; }
-    int keep = k;
-    if (c.min_p > 0.f) { for (int i = 0; i < k; ++i) if (p[i] < c.min_p * p[0]) { keep = std::max(1, i); break; } }
-    if (c.top_p < 1.f) {
-        double s2 = 0; for (int i = 0; i < keep; ++i) s2 += p[i];
-        double cum = 0;
-        for (int i = 0; i < keep; ++i) { cum += p[i] / s2; if (cum >= c.top_p) { keep = i + 1; break; } }
+    if (c.temp <= 0.f) {
+        for (auto& b : c.bias) if (b.first >= 0 && b.first < n) lg[b.first] += b.second;
+        if (c.presence != 0.f || c.frequency != 0.f)
+            for (int i = 0; i < n; ++i)
+                if (counts[i]) lg[i] -= specs::pen_of(c, counts[i]);
+        return (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
     }
-    std::discrete_distribution<int> d(p.begin(), p.begin() + keep);
-    return idx[d(rng)];
+    // candidates (spec_sample.h): top_k, else at most 1024 (a full sort of the vocabulary per token would cost
+    // ~20 ms); the GPU path (gpu_sample.cuh) computes the same candidates on the device
+    static thread_local std::vector<int> ids;
+    static thread_local std::vector<float> vals;
+    const int K = specs::host_cands(c, counts, lg.data(), n, ids, vals);
+    return specs::sample_cands(c, ids.data(), vals.data(), K, rng);
 }
 
 std::string Utf8Stream::push(const std::string& bytes) {

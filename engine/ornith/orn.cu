@@ -147,6 +147,7 @@ struct Engine {
         att_scr = dalloc<uint8_t>(attn_scratch_bytes());
         printf("state: %.1f MB (max_ctx %d)\n", state / 1e6, max_ctx);
         check_formats();
+        CK(cudaDeviceSynchronize());   // the cudaMemset of dalloc run on the legacy stream; st is non-blocking
     }
     // Accepted format sets (one binary, format per tensor class from the file):
     //   4-bit file: embedding Q4_K, head Q6_K, output projections Q4_K, experts gate/up Q4_K, down Q4_K / Q6_K

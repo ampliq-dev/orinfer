@@ -349,6 +349,7 @@ inline Buf& buf() {
     b->jobs = pf_alloc<int4>(MAXJOBS, a); b->njobs = pf_alloc<int>(2, a); b->tjobs = pf_alloc<int4>(NEXP, a);
     b->act = pf_alloc<half>(T * TOPK * FF, a); b->acts = pf_alloc<half>(T * FF, a);
     b->dout = pf_alloc<float>(T * TOPK * E, a);
+    CK(cudaDeviceSynchronize());
     fprintf(stderr, "orn prefill: scratch %.1f MB for chunks of %d tokens\n", a / 1e6, PF_TMAX);
     return *b;
 }

@@ -748,6 +748,7 @@ static int cmd_bytes(const Args& a) {
 #include "orn_serve.cuh"
 #include "orn_check.cuh"
 #include "orn_mtp.cuh"
+#include "orn_vr.cuh"
 
 int main(int argc, char** argv) {
     if (argc < 2) {

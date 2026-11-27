@@ -45,6 +45,52 @@ Tags: **[M]** measured on this box, **[I]** inferred.
   3. Decode budget: routers (31 × 12.5 µs), GatedNorm finishes (129 × 6 µs), the head (1.5 ms).
   4. A GPU sampler for temperature > 0 (greedy already runs on the device).
 
+## Decode speed work, 2026-11-27 evening (b4d3271, 84fc799, eb841ae) [M]
+
+Tools: `build/g4/g4pf dreg` (one load: S1 140 forced + free + 256 greedy, s2 512 forced + free through the decode
+graph, every logits row hashed; variants `MASK[:PF_KB[:POL[:HEAD_MODE]]]` compared row by row; `--tg N --tgreps K`
+timing; `--noseq` timing only; `--hashdir DIR`; `--hout F` head inputs; `--score LIST --score-out DIR`). Job scripts in
+`/data/orinfer-g4a-out/s1/` (`job.sh BIN TAG CORRECTNESS_VARIANTS TIMING_VARIANTS [fp8,q4]`, `job2.sh`); logs
+`s1/v1.log` (options), `s1/v2.log` (screened head check + timing), `s1/v3.log` (options one by one, screened head on the
+plain schedule), `s1/study.log` (head study). The row hashes of 6b0a248 (`s1/base/{fp8,q4}/opt0.hash`) are the
+reference for the plain path (opt 0) of later builds.
+
+- b4d3271: device synchronisation after the load and after the engine allocations (legacy-stream copies / memsets
+  before work on the non-blocking stream).
+- 84fc799, step 1 (overlap of fixed work with streaming): options SIDE (shared expert on a second captured stream),
+  FIN2 (post + pre finish in one kernel, 20-block barrier), DNSUM (slot sum in the down kernel), PF (L2 prefetch of the
+  next weight kernel's leading bytes on a third stream). All bit-identical (dreg: 0 rows differ, both files). None pays:
+  FP8 plain 27.56 ms; SIDE +0.29, FIN2 +0.01, DNSUM +0.23, all three +0.40, with PF +1.2 to +2.4; Q4_K_M plain 16.13,
+  SIDE+FIN2 +0.69, all + PF +1.0. Default off (`g4opt() = 0`); candidates for removal from g4.cu.
+- eb841ae, step 2 (screened head, `head_screen.cuh`, proof in its header): int8 copy with a F32 scale per row and 128
+  columns (343 MB extra, built on the device at the first `set_head_mode(1)`), bound |raw - screen| <= er_r ||x||,
+  er_r = ||W_r - Wq_r|| + 1e-3 ||W_r||; candidates = rows whose upper bound reaches the K-th largest lower bound;
+  exact recompute with the head kernel's block function on gathered rows; all other logits -inf. Head study (200 real
+  head inputs, `tools/g4/head_screen_study.py`): int8 g128 is the only screen tight enough (int6 / int5 / int4 leave
+  thousands to all rows). `g4pf hscheck` (908 rows): top-K identical in index and bits for K = 1 / 40 / 1024, greedy
+  identical, host-sampler streams identical (temp 1 top-p 0.95; temp 0.5 top-k 40 min-p 0.05); candidates per row
+  K=1 mean 2 (max 36), K=40 mean 238 (max 808), K=1024 mean 5,192 (max 8,965). Speed, FP8, plain schedule:
+  27.56 -> **25.84 ms (38.70 tok/s)**, K = 1. Not yet used by gen / serve (head_mode defaults to 0).
+
+Next (in this order):
+1. Wire the screened head into `gen` / `serve` (g4_serve.cuh): before a decode loop `e.set_head_mode(1)` and
+   `e.set_head_k(temp <= 0 ? 1 : (top_k > 0 && top_k < 1024 ? top_k : 1024))`. With bias / penalties the ranking must
+   use the adjusted values: add the adjustment to lo / hi in `k_hs_screen`, or fall back to `set_head_mode(0)`.
+   Requests for all-row logits (`run --logits`, scoring, logprobs) keep head_mode 0. Prompt-end checkpoints store
+   logits: those must come from the full head (the chunk path's head is full; the token-path prompt uses the decode
+   graph). Then `g4 gen` timing, the 4-bit regression (`reg4.sh`, add `wait-free` between its four loads first) and a
+   bundle check on port 8097.
+2. Step 3: output projections (79 us, 133 GB/s in the graph vs 65 us standalone): port the warp-per-tile stream of
+   `engine/ornith/orn_f8k.cuh` (ornith-decode 678359c, `ws::stream`) to SC_BLK (per k-unit fresh accumulator,
+   `__fmaf_rn(scale, cb, acc)` per chain as in `mv_block_f8`); check: `g4pf dreg --opts 0 --hashdir ...` hashes equal
+   `s1/base`.
+3. Remove the step-1 options from g4.cu unless a later use appears.
+4. Perplexity (coordinator's request): `dreg ... --score LIST --score-out /data/orinfer-g4a-out/ppl/<file>
+   --max-ctx 8200` on a benchmark hold of each file once `/data/orinfer-ppl-texts/` is complete (list lines
+   `<category> <tokens.i32>`; tokenize with `build/g4/g4pf tok --file F --out F.i32`, chat with the model template);
+   compare with `tools/g4/score_cmp.py DIR_Q4 DIR_FP8 --names Q4 FP8`.
+5. Owner's steps 4-6 (GPU sampler, prefill at depth, bundles): not started.
+
 ## FP8 weights (publisher release `/data/models/gigachat4-fp8/`), started 2026-11-27
 
 Source format [R, transformers `integrations/finegrained_fp8.py` 5.24.1 in `/data/deps/pyconv`]: E4M3FN codes,

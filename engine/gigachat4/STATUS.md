@@ -293,33 +293,9 @@ a rigorous per-row bound, exact BF16 recompute of the candidates), (3) streaming
 first), (4) Q4_K_M: routers, GatedNorm finishes, GPU sampler for temperature > 0, (5) prefill at 8k / 32k, (6) fresh
 bundles.
 
-## Speculative decoding (MTP drafter): parked for FP8 support, 2026-11-27
+## Speculative decoding
 
-Stage 1 (the MTP head as a drafter) was started and is **not verified**. The work is in the stash named
-`g4-mtp-wip: MTP drafter forward pass + mtpcheck/mtpeval, enqueue_layer refactor (stage 1, unverified)`. The stash
-list is shared by every worktree of the repository, so find it by name (`git stash list`), not by index.
-
-What the stash holds:
-- `g4.cu`: the per-layer body of `enqueue_token` moved into `Engine::enqueue_layer(Scr&, il)`. `pre` and `post` take
-  the scratch set, `--mtp` loads blk.32, and `Engine::load_mask` allows partial loads. Intended to leave the decode
-  graph unchanged; this was **not checked** (no logits memcmp against the old binary).
-- `g4_mtp.cuh`: `Mtp` (one MTP step on its own scratch set, graph capture, normed / prenorm chain switch),
-  `g4 mtpcheck` (forward pass vs llama.cpp MTP dumps or the FP64 reference, MTP block + globals only, about 1 GB) and
-  `g4 mtpeval` (offline draft-1/2/3 acceptance against the trunk's own continuation, greedy and sampled, both
-  first-token conventions, step cost).
-
-First measurements (`mtpcheck`, one-layer job) [M]:
-- llama.cpp `s1` (24 rows, zero-hidden row 0): enorm/hnorm inputs identical to llama.cpp on rows 1..23 (rel 0), and
-  eh_proj within 1e-4 to 1.7e-3 there. **Row 0 differs**: llama.cpp's enorm of row 0 is not the GatedNorm of BOS's
-  `nextn.embed_tokens` row (rel 2.24, max |v| 0.15 vs 0.44, and no other token of the prompt matches either). That
-  cache row reaches every later row through attention, so attn_out is 0.51 rel off and logits KLD 0.30 (top-1 23/24).
-  Next: read how g4dump / `common/speculative.cpp` build row 0's embedding input.
-- FP64 `s1` (139 rows, no zero row): eh_proj 9.1e-3, attn_out 0.25, logits KLD 7.6e-2, top-1 129/139. Cause of the
-  attention error, found but not yet fixed: the harness placed row i at MTP position i, which leaves cache row 0
-  unwritten (zeros) while the dense attention still reads it. Without the zero row the pair (h_{q-1}, x_q) must sit
-  at position q-1, as SGLang does.
-
-Not started: verify rows, the loop, the gate, the server. Resume from the stash after FP8.
+Moved to branch `g4-spec`: see `STATUS-spec.md` (stages, numbers, next steps).
 
 ## Merged chunk path c22018d (split fix 43e350c + expert tail jobs, 16-row scan tiles) [M]
 

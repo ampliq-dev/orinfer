@@ -211,7 +211,7 @@ struct FfnR {
     const Uni* U; int R;
 };
 template <class F, int FW>
-__global__ void __launch_bounds__(GU_NW * 32, 2) k_ffn_gu_u(F g, F u, F gs, F us, FfnR P, int dense) {
+__global__ void __launch_bounds__(GU_NW * 32, 1) k_ffn_gu_u(F g, F u, F gs, F us, FfnR P, int dense) {
     constexpr int RPW = 2;
     static_assert(mv::rpw_for(F::CPR) == RPW, "gate/up: 2 rows per warp");
     constexpr int ACT = q8_bytes(FW);
@@ -221,92 +221,96 @@ __global__ void __launch_bounds__(GU_NW * 32, 2) k_ffn_gu_u(F g, F u, F gs, F us
     if (ue >= nu) return;
     const bool sh = ue == 0;
     const long row0 = (sh ? 0 : (long) P.U->exp[ue] * FW) + blockIdx.x * 32 + warp * RPW;
-    const F fg = sh && !dense ? gs : g;
-    const F fu = sh && !dense ? us : u;
-    mv::Tile<F, RPW> tg, tu;
-    mv::tile_load<F, E, RPW>(fg, row0, tg);
-    mv::tile_load<F, E, RPW>(fu, row0, tu);
-    __shared__ float v[32];
+    __shared__ float o_s[2][VR_MAX][32];
+    // one tile live at a time (gate, then up): each row's dot is the decode kernel's tile_dot on the same tile
+#pragma unroll 1
+    for (int gu = 0; gu < 2; ++gu) {
+        const F f = gu == 0 ? (sh && !dense ? gs : g) : (sh && !dense ? us : u);
+        mv::Tile<F, RPW> t;
+        mv::tile_load<F, E, RPW>(f, row0, t);
+#pragma unroll 1
+        for (int r = 0; r < P.R; ++r) {
+            const int slot = dense ? 0 : P.U->slot[ue][r];
+            if (slot < 0) continue;
+            float o[RPW];
+            mv::tile_dot<F, E, RPW>(f, t, mv::Act<E>{P.a + (size_t) r * P.lda}, o);
+            if (lane < RPW) o_s[gu][r][warp * RPW + lane] = lane ? o[1] : o[0];
+        }
+    }
+    __syncthreads();
+    if (warp != 0) return;
 #pragma unroll 1
     for (int r = 0; r < P.R; ++r) {
         const int slot = dense ? 0 : P.U->slot[ue][r];
         if (slot < 0) continue;
-        float og[RPW], ou[RPW];
-        mv::tile_dot<F, E, RPW>(fg, tg, mv::Act<E>{P.a + (size_t) r * P.lda}, og);
-        mv::tile_dot<F, E, RPW>(fu, tu, mv::Act<E>{P.a + (size_t) r * P.lda}, ou);
-        if (lane < RPW) {
-            const float gg = fminf(lane ? og[1] : og[0], SWIGLU_LIM);
-            const float uu = fminf(fmaxf(lane ? ou[1] : ou[0], -SWIGLU_LIM), SWIGLU_LIM);
-            v[warp * RPW + lane] = silu(gg) * uu;
-        }
-        __syncthreads();
-        if (warp == 0) q8_group(P.actD + (size_t) r * P.ldd + slot * ACT, FW, blockIdx.x, v[lane]);
-        __syncthreads();
+        const float gg = fminf(o_s[0][r][lane], SWIGLU_LIM);
+        const float uu = fminf(fmaxf(o_s[1][r][lane], -SWIGLU_LIM), SWIGLU_LIM);
+        q8_group(P.actD + (size_t) r * P.ldd + slot * ACT, FW, blockIdx.x, silu(gg) * uu);
     }
 }
 
-// down over the union entries (k_ffn_dn), then each row's sum in its own slot order and its partials
+// down over the union entries: block (NW warps x RPW rows of E, entry u) -> per-row, per-slot outputs in outS
+// (row r slot s at outS + (r * NSLOT + s) * E); the slot-order sum is k_ffn_dn_sum_r
 template <class F, int FW, int NW>
-__global__ void __launch_bounds__(NW * 32) k_ffn_dn_u(F d, F ds, FfnR P, const float* wts, int ldw, float* __restrict__ m, GNW g, float* parts,
-                                                     int dense) {
+__global__ void __launch_bounds__(NW * 32) k_ffn_dn_u(F d, F ds, FfnR P, float* __restrict__ outS, int dense) {
     constexpr int RPW = mv::rpw_for(F::CPR);
     constexpr int ACT = q8_bytes(FW);
-    constexpr int NS = NSLOT;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int ue = blockIdx.y;
+    if (ue >= (dense ? 1 : P.U->nu)) return;
     const int row0 = (blockIdx.x * NW + warp) * RPW;
-    __shared__ float o_s[NW][VR_MAX][NS][RPW];
-    const int nu = dense ? 1 : P.U->nu;
-#pragma unroll 1
-    for (int ue = 0; ue < nu; ++ue) {
-        const bool sh = ue == 0;
-        mv::Tile<F, RPW> t;
-        mv::tile_load<F, FW, RPW>(sh ? ds : d, (sh ? 0 : (long) P.U->exp[ue] * E) + row0, t);
-#pragma unroll 1
-        for (int r = 0; r < P.R; ++r) {
-            const int sl = dense ? 0 : P.U->slot[ue][r];
-            if (sl < 0) continue;
-            float out[RPW];
-            mv::tile_dot<F, FW, RPW>(sh ? ds : d, t, mv::Act<FW>{P.actD + (size_t) r * P.ldd + sl * ACT}, out);
-            if (lane == 0) {
-#pragma unroll
-                for (int i = 0; i < RPW; ++i) o_s[warp][r][sl][i] = out[i];
-            }
-        }
-    }
-    __syncwarp();
-    __shared__ float shp[NW][NP];
+    const bool sh = ue == 0;
+    mv::Tile<F, RPW> t;
+    mv::tile_load<F, FW, RPW>(sh ? ds : d, (sh ? 0 : (long) P.U->exp[ue] * E) + row0, t);
 #pragma unroll 1
     for (int r = 0; r < P.R; ++r) {
-        float acc[RPW];
+        const int sl = dense ? 0 : P.U->slot[ue][r];
+        if (sl < 0) continue;
+        float out[RPW];
+        mv::tile_dot<F, FW, RPW>(sh ? ds : d, t, mv::Act<FW>{P.actD + (size_t) r * P.ldd + sl * ACT}, out);
+        float* o = outS + ((size_t) r * NSLOT + sl) * E;
 #pragma unroll
-        for (int i = 0; i < RPW; ++i) acc[i] = 0.f;
-        const int nsl = dense ? 1 : NS;
-        for (int sl = 0; sl < nsl; ++sl) {
-            const bool sh = dense || sl == TOPK;
-            const float wt = sh ? 1.f : wts[r * ldw + sl];
+        for (int i = 0; i < RPW; ++i) if (lane == i) o[row0 + i] = out[i];
+    }
+}
+// each row's down outputs summed in slot order (routed weighted, shared / dense weight 1) and the partials of g, with
+// the block / warp / row layout of the decode kernel k_ffn_dn<F, FW, NS, NW> (blockIdx.y = row)
+template <int RPW, int NW>
+__global__ void __launch_bounds__(NW * 32) k_ffn_dn_sum_r(const float* __restrict__ outS, const float* wts, int ldw, float* __restrict__ m, GNW g,
+                                                         float* parts, int dense) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.y;
+    const int row0 = (blockIdx.x * NW + warp) * RPW;
+    float acc[RPW];
 #pragma unroll
-            for (int i = 0; i < RPW; ++i) acc[i] += wt * o_s[warp][r][sl][i];
+    for (int i = 0; i < RPW; ++i) acc[i] = 0.f;
+    const int ns = dense ? 1 : NSLOT;
+    for (int sl = 0; sl < ns; ++sl) {
+        const bool sh = dense || sl == TOPK;
+        const float wt = sh ? 1.f : wts[r * ldw + sl];
+        const float* o = outS + ((size_t) r * NSLOT + sl) * E + row0;
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) acc[i] += wt * o[i];
+    }
+    float* mr = m + (size_t) r * E;
+#pragma unroll
+    for (int i = 0; i < RPW; ++i) if (lane == i) mr[row0 + i] = acc[i];
+    __shared__ float sh[NW][NP];
+    if (lane < NP) {
+        float p = 0.f;
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) {
+            const int rr = row0 + i;
+            p += lane < 16 ? bf2f(g.up[lane * E + rr]) * (g.w[rr] * acc[i]) : acc[i] * acc[i];
         }
-        float* mr = m + (size_t) r * E;
+        sh[warp][lane] = p;
+    }
+    __syncthreads();
+    if (threadIdx.x < NP) {
+        float p = 0.f;
 #pragma unroll
-        for (int i = 0; i < RPW; ++i) if (lane == i) mr[row0 + i] = acc[i];
-        if (lane < NP) {
-            float p = 0.f;
-#pragma unroll
-            for (int i = 0; i < RPW; ++i) {
-                const int rr = row0 + i;
-                p += lane < 16 ? bf2f(g.up[lane * E + rr]) * (g.w[rr] * acc[i]) : acc[i] * acc[i];
-            }
-            shp[warp][lane] = p;
-        }
-        __syncthreads();
-        if (threadIdx.x < NP) {
-            float p = 0.f;
-#pragma unroll
-            for (int w = 0; w < NW; ++w) p += shp[w][threadIdx.x];
-            parts[(size_t) r * MAX_PARTS * NP + blockIdx.x * NP + threadIdx.x] = p;
-        }
-        __syncthreads();
+        for (int w = 0; w < NW; ++w) p += sh[w][threadIdx.x];
+        parts[(size_t) r * MAX_PARTS * NP + blockIdx.x * NP + threadIdx.x] = p;
     }
 }
 
@@ -705,7 +709,8 @@ struct Verify {
                     using F = decltype(d);
                     constexpr int RPW = mv::rpw_for(F::CPR);
                     nparts = E / (8 * RPW);
-                    k_ffn_dn_u<F, FF0, 8><<<nparts, 256, 0, st>>>(d, d, P, wts, TOPK, M, L.post_ffw_norm, partB, 1);
+                    k_ffn_dn_u<F, FF0, 8><<<dim3(nparts, 1), 256, 0, st>>>(d, d, P, dnS, 1);
+                    k_ffn_dn_sum_r<RPW, 8><<<dim3(nparts, R), 256, 0, st>>>(dnS, wts, TOPK, M, L.post_ffw_norm, partB, 1);
                 });
             } else {
                 rows(R, [&](int r, cudaStream_t s) { k_router<<<RT_BLOCKS, RT_NW * 32, 0, s>>>(row(r), L.router, L.exp_b, il); });
@@ -720,7 +725,8 @@ struct Verify {
                     constexpr int RPW = mv::rpw_for(F::CPR);
                     nparts = E / (8 * RPW);
                     const F dsh = F::mk(dsw.p[0], dsw.p[1], dsw.p[2], dsw.p[3]);
-                    k_ffn_dn_u<F, FF, 8><<<nparts, 256, 0, st>>>(d, dsh, P, wts, TOPK, M, L.post_ffw_norm, partB, 0);
+                    k_ffn_dn_u<F, FF, 8><<<dim3(nparts, TOPK * R + 1), 256, 0, st>>>(d, dsh, P, dnS, 0);
+                    k_ffn_dn_sum_r<RPW, 8><<<dim3(nparts, R), 256, 0, st>>>(dnS, wts, TOPK, M, L.post_ffw_norm, partB, 0);
                 });
             }
             CK(cudaGetLastError());

@@ -19,6 +19,7 @@
 #include <cmath>
 #include <numeric>
 #include <random>
+#include <cuda_fp8.h>
 #include "g4_verify.cuh"
 
 namespace g4 {
@@ -68,6 +69,68 @@ __global__ void __launch_bounds__(256) k_q8_n(const float* src, int K, int8_t* a
     q8_group(act, K, i / 32, src[i]);
 }
 
+// FP8 copy of a BF16 matrix for drafting (the MTP head of the FP8 file): E4M3 codes with one F32 scale per 128 x 128
+// block (amax / 448), the layout of the file's own FP8 tensors (F_F8). Proposals only: the verified output never
+// depends on it.
+__global__ void __launch_bounds__(256) k_f8_scales(const uint16_t* __restrict__ w, int K, float* sc) {
+    const int bc = K / 128, br = blockIdx.x / bc, bk = blockIdx.x % bc;
+    float m = 0.f;
+    for (int i = threadIdx.x; i < 128 * 128; i += 256) m = fmaxf(m, fabsf(bf2f(w[(size_t) (br * 128 + i / 128) * K + bk * 128 + i % 128])));
+    m = warp_max(m);
+    __shared__ float sh[8];
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = m;
+    __syncthreads();
+    if (threadIdx.x == 0) { float a = 0.f; for (int j = 0; j < 8; ++j) a = fmaxf(a, sh[j]); sc[blockIdx.x] = a > 0.f ? a / 448.f : 1.f; }
+}
+__global__ void k_f8_codes(const uint16_t* __restrict__ w, long n, int K, const float* sc, uint8_t* q) {
+    for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) {
+        const long r = i / K; const int c = (int) (i % K);
+        const float s = sc[(r / 128) * (K / 128) + c / 128];
+        q[i] = (uint8_t) __nv_cvt_float_to_fp8(bf2f(w[i]) / s, __NV_SATFINITE, __NV_E4M3);
+    }
+}
+__global__ void __launch_bounds__(HD_NW_F * 32) k_head_f8(WQ w, const float* __restrict__ x, float* __restrict__ y) {
+    __shared__ __align__(16) float red[wf8::red_floats<HD_NW_F, 1>()];
+    __shared__ float out[16];
+    const long row0 = (long) blockIdx.x * 16;
+    wf8::mv_block_f8<E, HD_NW_F, 1, 1, 2, wf8::SC_BLK>(f8w_d(w, E), row0, x, 0, red, out);
+    if (threadIdx.x < 16) y[row0 + threadIdx.x] = SOFTCAP * tanhf(out[threadIdx.x] / SOFTCAP);
+}
+// probability of the argmax under softmax(logits) (the draft's confidence): 64 blocks, the last one combines
+constexpr int CF_B = 64;
+__global__ void __launch_bounds__(256) k_conf(const float* __restrict__ lg, float* part, int* ticket, float* out) {
+    const int per = (VOCAB + CF_B - 1) / CF_B, b0 = blockIdx.x * per, b1 = min(b0 + per, VOCAB);
+    float m = -INFINITY;
+    for (int i = b0 + threadIdx.x; i < b1; i += 256) m = fmaxf(m, lg[i]);
+    __shared__ float sh[8];
+    m = warp_max(m);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = m;
+    __syncthreads();
+    m = sh[0]; for (int j = 1; j < 8; ++j) m = fmaxf(m, sh[j]);
+    __syncthreads();
+    float z = 0.f;
+    for (int i = b0 + threadIdx.x; i < b1; i += 256) z += __expf(lg[i] - m);
+    z = warp_sum(z);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = z;
+    __syncthreads();
+    __shared__ int last;
+    if (threadIdx.x == 0) {
+        float a = 0.f; for (int j = 0; j < 8; ++j) a += sh[j];
+        part[2 * blockIdx.x] = m; part[2 * blockIdx.x + 1] = a;
+        __threadfence();
+        last = atomicAdd(ticket, 1) == CF_B - 1;
+    }
+    __syncthreads();
+    if (!last || threadIdx.x) return;
+    __threadfence();
+    float M = -INFINITY;
+    for (int b = 0; b < CF_B; ++b) M = fmaxf(M, __ldcg(part + 2 * b));
+    float Z = 0.f;
+    for (int b = 0; b < CF_B; ++b) Z += __ldcg(part + 2 * b + 1) * __expf(__ldcg(part + 2 * b) - M);
+    *out = 1.f / Z;
+    *ticket = 0;
+}
+
 __global__ void k_copyE(const float* __restrict__ src, float* __restrict__ dst) {
     for (int i = threadIdx.x; i < E; i += blockDim.x) dst[i] = src[i];
 }
@@ -97,6 +160,22 @@ struct Mtp {
     cudaGraphExec_t g_head = nullptr, g_nohead = nullptr;
     std::map<std::string, std::vector<float>>* taps = nullptr;   // eager runs: per-step copies of intermediates
     bool fx = false;
+    WQ head8{};                       // FP8 file: FP8 copy of the BF16 MTP head (drafting), empty = use the BF16 head
+    bool use8 = true;                 // use head8 when present (recapture after changing)
+    float* conf_part = nullptr; int* conf_ticket = nullptr;
+    void make_head8() {
+        const Model& m = e.m;
+        const size_t n = (size_t) VOCAB * E;
+        uint8_t* q; float* sc;
+        CK(cudaMalloc(&q, n)); CK(cudaMalloc(&sc, (size_t) (VOCAB / 128) * (E / 128) * 4));
+        spk::k_f8_scales<<<(VOCAB / 128) * (E / 128), 256, 0, e.st>>>((const uint16_t*) m.mtp_head.p[0], E, sc);
+        spk::k_f8_codes<<<1024, 256, 0, e.st>>>((const uint16_t*) m.mtp_head.p[0], (long) n, E, sc, q);
+        CK(cudaStreamSynchronize(e.st));
+        head8 = WQ{}; head8.fmt = F_F8; head8.p[0] = q; head8.p[1] = sc; head8.rows = VOCAB;
+        printf("mtp: FP8 copy of the MTP head for drafting (%.1f MB instead of %.1f)\n", (n + (VOCAB / 128) * (E / 128) * 4) / 1e6, n * 2 / 1e6);
+    }
+    // confidence of the last step's argmax -> out (device float)
+    void conf(float* out) { spk::k_conf<<<spk::CF_B, 256, 0, e.st>>>(ms.logits, conf_part, conf_ticket, out); CK(cudaGetLastError()); }
 
     explicit Mtp(Engine& en) : e(en) {
         const Model& m = e.m;
@@ -121,6 +200,8 @@ struct Mtp {
         h = (float*) da(E * 4); ebuf = (float*) da(E * 4); cat = (float*) da(2 * E * 4); xpre = (float*) da(E * 4);
         partE = (float*) da(GN_B * NP * 4); partH = (float*) da(GN_B * NP * 4);
         act5 = (int8_t*) da(q8_bytes(2 * E));
+        conf_part = (float*) da(spk::CF_B * 2 * 4); conf_ticket = (int*) da(16);
+        if (fx && !getenv("G4_MTP_HEAD_BF16")) make_head8();
         // cudaMemset runs on the legacy stream, which a non-blocking stream does not wait for: without this, a
         // zeroing (of these buffers or of the engine's scratch) can land after the first step has written them
         CK(cudaDeviceSynchronize());
@@ -253,7 +334,9 @@ struct Mtp {
         cudaStream_t st = e.st;
         gn_pre(ms, m.mtp_shead_norm, ms.hout, st);
         tap("hout", ms.hout, E);
-        if (fx) {
+        if (fx && head8.p[0] && use8) {
+            spk::k_head_f8<<<VOCAB / 16, HD_NW_F * 32, 0, st>>>(head8, ms.hout, ms.logits);
+        } else if (fx) {
             k_head_bf<<<VOCAB / 16, HD_NW_F * 32, 0, st>>>((const uint16_t*) m.mtp_head.p[0], ms.hout, ms.logits);
         } else {
             auto f = mv::FQ4K<E>::mk(m.mtp_head.p[0], m.mtp_head.p[1], 0, 0);
@@ -520,6 +603,20 @@ static int cmd_mtpeval(const Args& a) {
         printf("trunk step: %.3f ms\n", ms / 32);
     }
     std::vector<float> lg(VOCAB);
+    std::vector<int> heads{1};
+    if (a.has("both-heads") && M.head8.p[0]) heads = {1, 0};
+    for (const int h8 : heads) {
+    if (M.head8.p[0]) {
+        M.use8 = h8; M.g_head = M.g_nohead = nullptr; M.capture();
+        cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+        M.set(nullptr, 1, 0);
+        for (int i = 0; i < 5; ++i) M.step(true);
+        CK(cudaEventRecord(e0, e.st));
+        for (int i = 0; i < 50; ++i) M.step(true);
+        CK(cudaEventRecord(e1, e.st)); CK(cudaEventSynchronize(e1));
+        float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
+        printf("\n######## MTP head %s: draft step %.3f ms\n", h8 ? "FP8 copy" : "BF16", ms / 50);
+    }
     for (const double temp : temps) {
     const bool sampled = temp > 0;
     printf("\n######## temperature %.2f top_p %.2f\n", temp, top_p);
@@ -627,6 +724,7 @@ static int cmd_mtpeval(const Args& a) {
                    1 + c[0] + c[0] * c[1] + c[0] * c[1] * c[2]);
         }
     fflush(stdout);
+    }
     }
     return 0;
 }
@@ -787,9 +885,65 @@ struct SpecStats {
     }
 };
 struct SpecCfg {
-    int k = 1;                   // drafts per round (0 = plain steps only)
+    int k = -1;                  // drafts per round: > 0 fixed, 0 = plain steps only, -1 = the gate (up to kmax)
+    int kmax = 3;
     g4fe::SamplerCfg sc;         // the request's sampler
     bool verbose = false;
+};
+
+// Cost of a plain step, a draft step (MTP with head) and a verify call of R rows, in ms, by depth (measured with
+// `g4 vbench` on each file under an exclusive hold; linear interpolation, flat beyond the last column). The gate only
+// compares these numbers with each other: no wall clock enters a decision.
+constexpr int CM_ND = 4;
+constexpr int CM_DEPTH[CM_ND] = {0, 2048, 8192, 32768};
+struct CostModel {
+    const char* name;
+    double plain[CM_ND], draft[CM_ND];
+    double ver[VR_MAX + 1][CM_ND];
+    static double at(const double* y, int pos) {
+        if (pos <= CM_DEPTH[0]) return y[0];
+        for (int i = 1; i < CM_ND; ++i)
+            if (pos <= CM_DEPTH[i]) return y[i - 1] + (y[i] - y[i - 1]) * (pos - CM_DEPTH[i - 1]) / (double) (CM_DEPTH[i] - CM_DEPTH[i - 1]);
+        return y[CM_ND - 1];
+    }
+};
+#include "g4_spec_costs.h"
+// acceptance priors of drafts 1..3 (conditional on the earlier ones), offline measurement (mtpeval, 8 prompts)
+static const double kAccPrior[3][3] = {{0.81, 0.70, 0.68},    // greedy
+                                       {0.80, 0.66, 0.59},    // T <= 0.75
+                                       {0.81, 0.68, 0.61}};   // T > 0.75
+struct Gate {
+    const CostModel* cm = nullptr;
+    double n[VR_MAX] = {}, acc[VR_MAX] = {};
+    const double* prior = kAccPrior[0];
+    double w = 16;               // prior weight (pseudo-observations)
+    int backoff = 8, plain_left = 0;
+    bool probe_next = false;
+    void reset(const g4fe::SamplerCfg& sc) {
+        for (int i = 0; i < VR_MAX; ++i) n[i] = acc[i] = 0;
+        prior = kAccPrior[sc.temp <= 0.f ? 0 : sc.temp <= 0.75f ? 1 : 2];
+        backoff = 8; plain_left = 0; probe_next = false;
+    }
+    double a(int i) const { const double p = i < 3 ? prior[i] : prior[2]; return (p * w + acc[i]) / (w + n[i]); }
+    // drafts for the next round at position pos (0 = plain step)
+    int pick(int pos, int kmax) {
+        if (plain_left > 0) { if (--plain_left == 0) probe_next = true; return 0; }
+        if (probe_next) { probe_next = false; return 1; }
+        double best = 1.0 / CostModel::at(cm->plain, pos);
+        int bk = 0;
+        double ek = 1, pr = 1;
+        for (int k = 1; k <= kmax; ++k) {
+            pr *= a(k - 1); ek += pr;
+            const double cost = k * CostModel::at(cm->draft, pos) + CostModel::at(cm->ver[k + 1], pos);
+            if (ek / cost > best) { best = ek / cost; bk = k; }
+        }
+        if (bk == 0) { plain_left = backoff; backoff = std::min(256, backoff * 2); }
+        else backoff = 8;
+        return bk;
+    }
+    void update(int k, int accepted) {
+        for (int i = 0; i < k && i <= accepted; ++i) { n[i] += 1; if (i < accepted) acc[i] += 1; }
+    }
 };
 
 // the target distribution of the plain sampler (g4fe::Sampler::sample), as a sparse list: logits after bias and
@@ -838,12 +992,15 @@ struct Spec {
     int mtp_n = 1;             // MTP cache holds the pairs q = 1 .. mtp_n - 1 (rows 0 .. mtp_n - 2)
     int* d_drafts = nullptr;
     std::mt19937_64 rng;
+    Gate gate;
+    const CostModel* cm = nullptr;
     explicit Spec(Session& s) : e(s.e), ses(s), M(s.e), MR(s.e, M), V(s.e) {
         CK(cudaMalloc(&hall, (size_t) e.max_ctx * E * 4));
         CK(cudaMalloc(&d_drafts, VR_MAX * 4));
         M.reset_cache();
         CK(cudaDeviceSynchronize());
         ses.on_fed = [this](int a, int T, bool chunk) { fed_hook(a, T, chunk); };
+        cm = cost_model_for(e.fx);
     }
     void capture_all(int rmax) {
         M.capture();
@@ -911,13 +1068,16 @@ struct Spec {
     }
 
     // Generation from token y (already sampled from ses.logits and emitted by the caller; not fed). emit(t) for each
-    // further token; false ends the turn (t is then not fed). Returns the number of tokens passed to emit.
+    // further token (emit must call smp.accept(t), as the server's handler does); false ends the turn (t is then not
+    // fed). Returns the number of tokens passed to emit.
     int generate(int y, int maxn, const SpecCfg& c, g4fe::Sampler& smp, const std::function<bool(int)>& emit, SpecStats& S) {
         using clk = std::chrono::steady_clock;
         auto ms_since = [](clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); };
         const auto t_start = clk::now();
         const bool greedy = c.sc.temp <= 0.f;
         rng.seed(c.sc.seed ^ 0x9E3779B97F4A7C15ull);
+        gate.reset(c.sc);
+        gate.cm = cm;
         std::uniform_real_distribution<double> uni(0.0, 1.0);
         std::vector<float> lg(VOCAB), ml(VOCAB);
         std::vector<SDist> qd(VR_MAX);
@@ -927,15 +1087,16 @@ struct Spec {
             const int P = (int) ses.fed.size();
             const int room = ses.ctx() - P;                  // positions left
             if (room <= 0) break;
-            int k = std::min({c.k, VR_MAX - 1, room - 1, maxn - n_emit - 1});
-            if (k <= 0 || hall_n < P) {
+            const bool host_greedy = greedy && (!c.sc.bias.empty() || c.sc.presence != 0.f || c.sc.frequency != 0.f);
+            int k = c.k >= 0 ? c.k : gate.pick(P, c.kmax);
+            k = std::min({k, VR_MAX - 1, room - 1, maxn - n_emit - 1});
+            if (k <= 0 || hall_n < P || host_greedy) {
                 // plain step
                 const auto t0 = clk::now();
                 plain_step(y, &lg);
                 ++S.plain;
                 S.ms_plain += ms_since(t0);
                 const int nx = smp.sample(lg);
-                smp.accept(nx);
                 ++n_emit;
                 if (!emit(nx)) break;
                 y = nx;
@@ -1011,9 +1172,9 @@ struct Spec {
             // emit d_1..d_a, then nx; a stop at d_i commits rows 0..i-1 only
             int n_commit = a + 1;
             bool stop = false;
+            if (c.k < 0) gate.update(k, a);
             for (int i = 0; i <= a; ++i) {
                 const int t = i < a ? d[i] : nx;
-                smp.accept(t);
                 ++n_emit;
                 const bool cont = emit(t) && n_emit < maxn;
                 if (!cont) { n_commit = i + 1; stop = true; break; }
@@ -1046,7 +1207,9 @@ static std::vector<int> spec_prompt(const Args& a) {
     }
     std::string text = a.str("p", "Write a short story about a lighthouse keeper.");
     if (a.has("prompt-file")) { auto v = read_file(a.str("prompt-file")); text.assign(v.begin(), v.end()); }
-    return g4fe::tokenize(a.has("raw") ? text : g4fe::chat_prompt(text, "", a.has("think")), true);
+    auto ids = g4fe::tokenize(a.has("raw") ? text : g4fe::chat_prompt(text, "", a.has("think")), true);
+    if (a.has("n0") && (size_t) a.num("n0", 0) < ids.size()) ids.resize(a.num("n0", 0));
+    return ids;
 }
 struct StateSnap {   // GDN S + conv of every GDN layer, MLA kv / ik rows [0, P) of every MLA layer
     std::vector<std::vector<char>> gdn, kv;
@@ -1184,6 +1347,7 @@ static void ensure_clocks() {
 }
 // cost of a verify call of each width against a plain step, at the depth of the prompt (--tokens F --n0 D)
 static int cmd_vbench(const Args& a) {
+    if (a.has("mtp")) g_mtp = true;
     apply_rope_flag(a);
     ensure_clocks();
     const std::string model = a.str("model", DEF_MODEL);
@@ -1197,6 +1361,18 @@ static int cmd_vbench(const Args& a) {
     ses.prefill(ids, false, false);
     Verify V(e);
     if (a.has("serial")) V.fork_rows = false;
+    if (a.has("check")) {   // identity first (same process): the prompt itself and the --check-n0 cases of --check-tokens
+        bool cap = false;
+        int fails = vcheck_one(e, ses, V, ids, a, cap);
+        if (a.has("check-tokens")) {
+            auto t = read_i32(a.str("check-tokens"));
+            std::stringstream ss(a.str("check-n0", "2040")); std::string x;
+            while (std::getline(ss, x, ',')) if (!x.empty()) fails += vcheck_one(e, ses, V, std::vector<int>(t.begin(), t.begin() + std::min<size_t>(t.size(), atol(x.c_str()))), a, cap);
+        }
+        printf("vcheck: %d cases failed\n", fails);
+        ses.reset();
+        ses.prefill(ids, false, false);
+    }
     V.capture_all(RMAX);
     cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
     std::vector<int> t(VR_MAX);
@@ -1216,11 +1392,25 @@ static int cmd_vbench(const Args& a) {
         }
         return best;
     };
+    if (a.has("only")) {   // profiling: one width only
+        const int R = (int) a.num("only", 2);
+        const float v = time_it([&] { V.run(R); });
+        printf("verify R=%d: %.3f ms\n", R, v);
+        return 0;
+    }
     // plain step at this depth: run the graph without advancing (pos restored each time)
     int pos0 = 0; CK(cudaMemcpy(&pos0, e.s.pos, 4, cudaMemcpyDeviceToHost));
     const float plain = time_it([&] { CK(cudaMemcpyAsync(e.s.pos, &pos0, 4, cudaMemcpyHostToDevice, e.st)); e.launch(true); });
     CK(cudaMemcpy(e.s.pos, &pos0, 4, cudaMemcpyHostToDevice));
     printf("vbench: depth %d, plain step %.3f ms (%s)\n", pos0, plain, e.fx ? "FP8" : "4-bit");
+    if (e.mtp) {
+        Mtp M(e);
+        M.capture();
+        M.set(nullptr, 1, pos0 > 0 ? pos0 - 1 : 0);
+        const float dh = time_it([&] { M.step(true); });
+        const float dn = time_it([&] { M.step(false); });
+        printf("  draft step (MTP with head%s): %.3f ms = %.3f x plain; catch-up step %.3f ms\n", M.head8.p[0] ? ", FP8 copy" : "", dh, dh / plain, dn);
+    }
     for (int R = 1; R <= RMAX; ++R) {
         const float v = time_it([&] { V.run(R); });
         printf("  verify R=%d: %.3f ms = %.3f x plain\n", R, v, v / plain);
@@ -1251,7 +1441,7 @@ static int cmd_sgen(const Args& a) {
     e.capture_all();
     Session ses(e);
     Spec sp(ses);
-    int kmax = 1; for (int k : ks) kmax = std::max(kmax, k + 1);
+    int kmax = 4; for (int k : ks) kmax = std::max(kmax, k + 1);
     sp.capture_all(kmax);
     if (a.has("prenorm")) sp.M.chain_prenorm = 1;
     using clk = std::chrono::steady_clock;
@@ -1299,7 +1489,7 @@ static int cmd_sgen(const Args& a) {
             SpecCfg cfg; cfg.k = ks[ki]; cfg.sc = sc;
             SpecStats S;
             const auto c0 = clk::now();
-            if (!is_stop(t0)) sp.generate(t0, maxn - 1, cfg, smp, [&](int t) { B.push_back(t); return !is_stop(t); }, S);
+            if (!is_stop(t0)) sp.generate(t0, maxn - 1, cfg, smp, [&](int t) { smp.accept(t); B.push_back(t); return !is_stop(t); }, S);
             const double ts = std::chrono::duration<double>(clk::now() - c0).count();
             tot_t[ki] += ts; tot_n[ki] += B.size() - 1;
             SpecStats& T = tot_s[ki];
@@ -1324,6 +1514,20 @@ static int cmd_sgen(const Args& a) {
     if (sc.temp <= 0) printf("greedy identity: %s (%d differ)\n", fails ? "FAILED" : "all identical", fails);
     return fails;
 }
+
+// ------------------------------------------------------------------------------------------ server binding
+struct SpecServe : SpecIface {
+    Spec sp;
+    explicit SpecServe(Session& s) : sp(s) { sp.capture_all(4); }
+    int generate(int y, int maxn, const g4fe::SamplerCfg& sc, g4fe::Sampler& smp, const std::function<bool(int)>& emit, std::string& stats) override {
+        SpecCfg c; c.sc = sc;
+        SpecStats S;
+        const int n = sp.generate(y, maxn, c, smp, emit, S);
+        stats = "{\"mode\":\"auto\",\"drafter\":\"mtp\"," + S.json().substr(1);
+        return n;
+    }
+};
+static const bool g_spec_bound = [] { g_make_spec = [](Session& s) -> SpecIface* { return new SpecServe(s); }; return true; }();
 
 // ------------------------------------------------------------------------------------------ dispatch
 static int spec_main(const std::string& c, const Args& a) {

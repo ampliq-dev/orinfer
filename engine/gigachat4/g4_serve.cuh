@@ -339,6 +339,16 @@ static int cmd_tok(const Args& a) {
 }
 
 // ------------------------------------------------------------------------------------------ g4 serve
+// speculative decoding (g4_spec.cuh, compiled in with both attention blocks): created by cmd_serve when the engine
+// runs with --spec auto|off (the MTP block is then loaded); requests choose with "speculation": "auto" | "off"
+struct SpecIface {
+    virtual ~SpecIface() {}
+    // y already sampled and handled; emit(t) handles further tokens (false = stop); stats: JSON for the done event
+    virtual int generate(int y, int maxn, const g4fe::SamplerCfg& sc, g4fe::Sampler& smp, const std::function<bool(int)>& emit, std::string& stats) = 0;
+};
+inline SpecIface* (*g_make_spec)(Session&) = nullptr;
+static std::string g_spec_mode = "none";   // --spec: none (MTP not loaded) | off | auto (the request default)
+
 struct LineQueue {
     std::mutex m; std::condition_variable cv; std::deque<std::string> q; bool eof = false;
     void reader() {
@@ -362,7 +372,10 @@ struct Server {
     std::string cur_id; int cur_gen = 0; long long served = 0;
     std::deque<sj::Value> pending;   // requests that arrived during a generation
     bool cancel_cur = false;
-    Server(Engine& en, FILE* o) : e(en), ses(en, g_ckpts, g_ckpts, g_ckpt_every), out(o) {}
+    SpecIface* sp = nullptr;
+    Server(Engine& en, FILE* o) : e(en), ses(en, g_ckpts, g_ckpts, g_ckpt_every), out(o) {
+        if (g_spec_mode != "none" && g_make_spec) sp = g_make_spec(ses);
+    }
     void emit(const std::string& s) { fputs(s.c_str(), out); fputc('\n', out); fflush(out); }
     void error(const std::string& idk, const std::string& id, const char* code, const std::string& msg) {
         emit(sj::Obj().str("ev", "error").str(idk.c_str(), id).str("code", code).str("msg", msg).done());
@@ -474,7 +487,30 @@ struct Server {
             return true;
         };
         // greedy without penalties / bias: argmax and feed on the device (Session::greedy_device), same tokens
-        const bool fast = sc.temp <= 0.f && sc.presence == 0.f && sc.frequency == 0.f && sc.bias.empty() && !g_host_sampler;
+        const std::string spec_req = r.str("speculation", g_spec_mode == "auto" ? "auto" : "off");
+        const bool use_spec = sp && spec_req == "auto";
+        std::string spec_json = "{\"mode\":\"off\"}";
+        const bool fast = !use_spec && sc.temp <= 0.f && sc.presence == 0.f && sc.frequency == 0.f && sc.bias.empty() && !g_host_sampler;
+        if (use_spec) {
+            poll();
+            const int t0 = cancel_cur ? -1 : smp.sample(ses.logits);
+            if (cancel_cur) reason = "cancel";
+            else if (handle(t0) && maxn > 1) {
+                if ((int) ses.fed.size() >= ses.ctx()) reason = "context";
+                else {
+                    bool ended = false;
+                    std::string st;
+                    fed_dec = sp->generate(t0, maxn - 1, sc, smp, [&](int t) {
+                        poll();
+                        if (cancel_cur) { reason = "cancel"; ended = true; return false; }
+                        if (!handle(t)) { ended = true; return false; }
+                        return true;
+                    }, st);
+                    spec_json = st;
+                    if (!ended && cur_gen < maxn) reason = "context";
+                }
+            }
+        }
         if (fast) {
             poll();
             const int t0 = cancel_cur ? -1 : smp.sample(ses.logits);
@@ -493,7 +529,7 @@ struct Server {
                 }
             }
         }
-        for (int g = 0; !fast && g < maxn; ++g) {
+        for (int g = 0; !fast && !use_spec && g < maxn; ++g) {
             poll();
             if (cancel_cur) { reason = "cancel"; break; }
             const int t = smp.sample(ses.logits);
@@ -517,7 +553,7 @@ struct Server {
                  .str("source", src).integer("prefilled", prefilled).integer("gen_tokens", cur_gen).num("prefill_s", pf_s)
                  .num("decode_s", dc_s).num("prefill_tps", prefilled / std::max(pf_s, 1e-9)).num("decode_tps", fed_dec / std::max(dc_s, 1e-9))
                  .integer("pos", (long long) ses.fed.size()).integer("seed", (long long) sc.seed).raw("vision", "null")
-                 .raw("spec", "{\"mode\":\"off\"}").done());
+                 .raw("spec", spec_json).done());
         cur_id.clear(); ++served;
     }
     void run(double load_s) {
@@ -525,7 +561,7 @@ struct Server {
         rd.detach();
         emit(sj::Obj().str("ev", "ready").str("model", "gigachat4").integer("ctx", ses.ctx()).integer("vocab", VOCAB).num("load_s", load_s)
                  .raw("eog", "[2]").integer("pid", getpid()).integer("prefill_chunk", ses.pf_mode ? 2048 : 1).boolean("vision", false).boolean("add_bos", true)
-                 .raw("speculation", "{\"default\":\"off\"}").done());
+                 .raw("speculation", sp ? (g_spec_mode == "auto" ? "{\"default\":\"auto\",\"drafter\":\"mtp\"}" : "{\"default\":\"off\",\"drafter\":\"mtp\"}") : "{\"default\":\"off\"}").done());
         for (;;) {
             sj::Value r;
             if (!pending.empty()) { r = pending.front(); pending.pop_front(); }
@@ -553,6 +589,9 @@ static int cmd_serve(const std::string& model, const Args& a) {
     auto t0 = std::chrono::steady_clock::now();
     apply_rope_flag(a);
     if (!g4fe::init(model.c_str())) { fprintf(stderr, "tokenizer: cannot load %s\n", model.c_str()); return 1; }
+    g_spec_mode = a.str("spec", "none");
+    if (g_spec_mode != "none" && g_spec_mode != "off" && g_spec_mode != "auto") { fprintf(stderr, "--spec: none | off | auto\n"); return 1; }
+    if (g_spec_mode != "none") g_mtp = true;
     Engine e;
     e.init(model.c_str(), (int) a.num("ctx", 32768));
     e.capture_all();

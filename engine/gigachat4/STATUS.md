@@ -195,15 +195,23 @@ Bundles:
 - No Q8_0 bundle yet (port 8098).
 
 Not done / half-done:
-- **4-bit regression of the new binary has never run**: the memory watchdog killed `reg4/fx1` at 10:57 when it was
-  admitted beside a 40 GB load. Rerun `tools/g4/reg4.sh` with build/g4/g4_full_c6 (GPU_RUN_GB=26, alone) and compare
-  with `reg4/base/sums.txt`; then merge g4-fp8 into g4-decode. Not merged.
+- 4-bit regression of c6dc7bd (`reg4/c6`, run alone after the stop) [M]: forced FP64 logits, free logits, greedy en / ru:
+  sha256 identical to `reg4/base/sums.txt`. g4-fp8 fast-forwarded into g4-decode (5ccdfea).
 - FP64 512-token reference (`ref8/s2_512`): never ran (queued CPU job killed at the stop). Requeue it.
-- Q8_0 file (llama.cpp's FP8src-Q8_0), c6dc7bd [M]: loads (arena 39.40 GiB, VmHWM 41.01 GB), `gen` ru coherent, decode
-  graph x2 = eager bit-identical, arena = gguf-py dequantization (0 of 1,036 hashes differ), bytes per token
-  4,370.6 MB. Dumps written but **not yet compared**: `q8/v1/free`, `q8/v1/forced` (+ logits), `q8/v1/c140_forced.logits`
-  vs the FP64 reference on the Q8_0 values `ref8/q8_s1` (done). Next: cmp_dump on them, then the remaining checks of
-  `fp8/b2.sh` after its "Q8_0 forced" section (misaligned chunks, S2 splits, pfcheck, ckcheck), then a bundle on 8098.
+- Q8_0 file (llama.cpp's FP8src-Q8_0), c6dc7bd [M]: loads (arena 39.40 GiB, VmHWM 41.01 GB), arena = gguf-py
+  dequantization (0 of 1,036 hashes differ), decode graph x2 = eager bit-identical, bytes per token 4,370.6 MB.
+  Against FP64 on the Q8_0 values (`ref8/q8_s1`, S1 140):
+
+  | Check | Q8_0 file | bar | native FP8 (same check) |
+  |---|---|---|---|
+  | per layer, routing + selection forced | worst attn_block 4.2e-4 (L27), l_out <= 1.7e-4 | 2.5e-2: met | 3.7e-4 |
+  | logits forced | KLD 3.0e-8, top-1 100 %, router 4340/4340 | 1e-3: met | 2.8e-8 |
+  | logits free | KLD 3.3e-4 (max 1.5e-2), top-1 99.29 %, router L1-5 100 % (all 98.82 %) | 3e-3 / 98.5 %: met | 1.0e-4, 99.29 % |
+  | chunk path forced | worst attn_out 1.26e-3, l_out <= 8.2e-4; logits KLD 6.4e-7, rel 3.2e-4 | 1e-3 rel: met | 5.0e-4 rel |
+
+  Engine on the Q8_0 file vs engine on the native file, free decode S1 140: logits KLD 2.60e-3 (max 4.9e-2), top-1
+  97.14 %, NLL +0.52 % against the text (FP64 vs FP64: KLD 2.80e-3, top-1 98.57 %, NLL +0.67 %): what requantizing
+  FP8 -> Q8_0 costs. Splits / pfcheck / ckcheck / HTTP and the bundle 5ccdfea-q8 (port 8098): `q8/q2.sh`, running.
 - Q8_0 decode kernel choice, measured (`build/g4/q8test`, `fp8/q8test1.log`): f32 activations on the tensor cores
   (`q8f.cuh`) rel 0.7-1.3e-7 vs FP64 at 133-154 GB/s; the q8_1 dp4a matvec rel 8.3e-3 - 1.2e-2 at 152-175 GB/s.
   Chosen: f32 activations (80,000x more accurate, ~13 % slower kernels).

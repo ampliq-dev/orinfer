@@ -133,7 +133,19 @@ Proof of no change [M] (logs `/data/orinfer-core-ref/g0/` and `sass2*.txt`, obje
   - Server: mock 36 / 36; `spec_server_check.py` UD 23 / 23, AD 23 / 23; `spec_engine_check.py --long` 24 / 24.
   - Bench (exclusive): UD tg128 37.73, @8192 34.34, pp39 / 256 / 1024 / 2048 = 266.2 / 686.0 / 997.5 / 1060.0, pp256 @
     8192 657.1; AD tg128 36.52, @8192 33.34 (merge binary: UD 37.77 / 34.36 / 266.3 / 685.7 / 998.5 / 1058.8 / 657.3).
-(continued below as runs finish)
+- Still owed (queued twice, never admitted while the comparison run held memory; stopped so nothing starts
+  unattended): the 32k prose point on the restructured build (`OUT=/data/orinfer-core-ref/g0 gpu-run bench
+  tools/deep_e2e.sh ud 32768 ud_32k_prose --tasks prose`; the merge binary gave 37.45 / 35.26 tok/s, and the kernels
+  and gate are proven identical) and the rewritten smoke test of the frozen bundle
+  (`/data/orinfer-core-ref/bundle_smoke.sh`, logs outside the bundle; the comparison worker has been running the
+  bundle since 02:00, which exercises the same path). `build/orinfer` is now the restructured native-tokenizer build.
+
+### Next step
+Inkling's adapter to `core::IModel` (engine/core/model_api.h): wrap Engine + Spec + serve.cuh's checkpoint code, then
+move serve.cuh's request handling, checkpoint store and image cache to the core over the interface, with the same
+proofs (SASS, check.sh, vtest, seval hashes, server suites). Until then a second model plugs in at the architecture
+seam (`engine/main.cu` -> its own `cli_main`) and uses `core/` (fmt.h, mv.cuh, gguf.h, tokenizer.h); it does not yet
+get the shared server for free.
 
 ### Native tokenizer on `core` (branch `tokenizer` 10cc32e merged as 77a5ef9; switch-over 05cc357)
 - `make` builds with `TOKENIZER=native` (`engine/tok/`, no llama.cpp for tokenization); `make TOKENIZER=llama` keeps the

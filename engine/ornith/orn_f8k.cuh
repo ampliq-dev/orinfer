@@ -96,17 +96,37 @@ __global__ void __launch_bounds__(NW * 32) k_ffn_dn_f8(WQ d, WQ ds, const float*
 // unweighted rows to outS[NSLOT][E]; k_ffn_dn_sum forms the same slot-order fmaf chain, the residual and the partials
 // (16 rows per block: the same 128 partials). The per-slot values come from the same block function with the same
 // template arguments, so m, x and the partials are bit-identical to k_ffn_dn_f8 (checked: bench --ab-ffn compares the
-// logits). ffn_serial() = true (ORN_FFN_SERIAL=1 or --ffn-serial) selects k_ffn_dn_f8.
-inline bool& ffn_serial() { static bool v = getenv("ORN_FFN_SERIAL") != nullptr; return v; }
-template <int NW>
+// logits). Measured (ornpf f8bench, synthetic banks of the real shapes, and the nsys budget of the token graph): with
+// K = 512 a slot is only 8 KB per block, and the parallel version is slower (slots<4,1> + sum 171 us, <4,4> 110 us, in
+// sequence 73 us; graph 172 vs 90 us). Default: in sequence (ffn_serial() = true); ORN_FFN_SLOTS=1 / --ffn-slots
+// selects the parallel version.
+inline bool& ffn_serial() { static bool v = getenv("ORN_FFN_SLOTS") == nullptr; return v; }
+// RT tiles of 16 rows per block (grid E / (16 RT) x NSLOT): a row's arithmetic does not depend on RT (same split-K
+// over the NW warps, same reduction order), so every RT gives the same bits.
+template <int NW, int RT = 1>
 __global__ void __launch_bounds__(NW * 32) k_ffn_dn_f8_slots(WQ d, WQ ds, const float* __restrict__ actDf, const int* ids, float* __restrict__ outS) {
-    __shared__ __align__(16) float red[wf8::red_floats<NW, 1>()];
-    __shared__ float out[16];
+    __shared__ __align__(16) float red[wf8::red_floats<NW, RT>()];
+    __shared__ float out[16 * RT];
     const int sl = ((int) blockIdx.y + TOPK) % NSLOT;   // the shared slot first
     const bool sh = sl == TOPK;
-    const long row0 = (long) blockIdx.x * 16;
-    wf8::mv_block_f8<FF, NW, 1, 1, F8_SPLIT, wf8::SC_ROWF>(f8w(sh ? ds : d), (sh ? 0 : (long) ids[sl] * E) + row0, actDf + sl * FF, FF, red, out);
-    if (threadIdx.x < 16) outS[(long) sl * E + row0 + threadIdx.x] = out[threadIdx.x];
+    const long row0 = (long) blockIdx.x * 16 * RT;
+    wf8::mv_block_f8<FF, NW, RT, 1, F8_SPLIT, wf8::SC_ROWF>(f8w(sh ? ds : d), (sh ? 0 : (long) ids[sl] * E) + row0, actDf + sl * FF, FF, red, out);
+    if (threadIdx.x < 16 * RT) outS[(long) sl * E + row0 + threadIdx.x] = out[threadIdx.x];
+}
+// gate/up with T2 row tiles of each matrix per block (grid FF / (16 T2) x NSLOT, shared slot first) and MINB blocks
+// per SM in the launch bounds; per-row arithmetic as k_ffn_gu_f8<NW> (same NW: same bits)
+template <int NW, int T2, int MINB>
+__global__ void __launch_bounds__(NW * 32, MINB) k_ffn_gu_f8t(WQ g, WQ u, WQ gs, WQ us, const float* __restrict__ xin, const int* ids, float* actDf) {
+    __shared__ __align__(16) float red[wf8::red_floats<NW, 2 * T2>()];
+    __shared__ float out[32 * T2];
+    const int slot = ((int) blockIdx.y + TOPK) % NSLOT;
+    const bool sh = slot == TOPK;
+    const long r0 = (sh ? 0 : (long) ids[slot] * FF) + blockIdx.x * 16 * T2;
+    wf8::F8W wt[2 * T2]; long rr[2 * T2];
+#pragma unroll
+    for (int k = 0; k < T2; ++k) { wt[k] = f8w(sh ? gs : g); wt[T2 + k] = f8w(sh ? us : u); rr[k] = rr[T2 + k] = r0 + 16 * k; }
+    wf8::mv_block_f8<E, NW, 2 * T2, 1, F8_SPLIT, wf8::SC_ROWF>(wt, rr, xin, E, red, out);
+    if (threadIdx.x < 16 * T2) actDf[slot * FF + blockIdx.x * 16 * T2 + threadIdx.x] = silu(out[threadIdx.x]) * out[16 * T2 + threadIdx.x];
 }
 __global__ void __launch_bounds__(32) k_ffn_dn_sum(const float* __restrict__ outS, const float* wts, float* __restrict__ m, float* __restrict__ x,
                                                    float* parts) {

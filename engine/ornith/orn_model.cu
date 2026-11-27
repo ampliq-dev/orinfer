@@ -455,6 +455,9 @@ void load_model(const char* path, Model& m, uint64_t mask, bool globals, int ver
         if (bad) { fprintf(stderr, "%s: %d F32 values are not exactly bf16; refusing to round\n", r.name.c_str(), bad); exit(1); }
         ++fmt_count[std::string(fmt_name(r.w.fmt)) + (r.store == 2 ? "(f32)" : "")];
     }
+    // the vector copies above (cudaMemcpy device to device) do not block the host, and the engine's kernels run on a
+    // non-blocking stream: finish every copy before returning
+    CK(cudaDeviceSynchronize());
     CK(cudaFree(d_bad));
     auto T1 = std::chrono::steady_clock::now();
     if (verbose) {

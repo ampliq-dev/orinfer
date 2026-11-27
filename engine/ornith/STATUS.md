@@ -240,7 +240,7 @@ logits bit-identical to the previous binary with `--att 1` and with `--att 2`.
 | Check | Result | Bar |
 |---|---|---|
 | dequantization hashes, engine arena vs gguf-py (`deq_hash.py`, E4M3 x row scale), trunk + globals | 1,013 tensors (incl. the scale tensors), **0 differ** | bit-identical: met |
-| engine values vs the publisher's safetensors (`fp8_pubcheck.py hash`) | running (`nat/pubhash.txt`) | |
+| engine values vs the publisher's safetensors (`fp8_pubcheck.py hash`, `nat/pubhash.txt`) | 983 / 1,013 tensors hash-equal; the 30 others are the `ssm_a` vectors (-exp(A_log), computed by the converter): `stats` 76 of 960 values differ, rel. RMS <= 8.5e-8 (last-bit exp differences, as on the 4-bit file) | met (ssm_a to 1 ulp) |
 | s1, token path, forced to FP64: per-layer | l_out worst 3.5e-4, ffn_out 1.1e-3, mixer 8.8e-4 | <= 2.5e-2: met (70x margin) |
 | s1 logits, forced | **KLD 1.2e-7** (max 1.4e-6), top-1 23/23 | <= 1e-3: met (8,000x) |
 | s1 free vs FP64 | KLD 7.8e-4 (max 1.7e-2), top-1 23/23, router 99.35 % (6 mismatches, largest reference gap 2.5e-2) | 4-bit: 1.0e-2 |
@@ -258,6 +258,45 @@ Decode in this hold (shared GPU, not a timing): 26.3 tok/s; prompt 1,530 tok/s o
 Chunk-path note: rows of routed experts whose BF16 scale is subnormal (dead rows, scale down to 1.8e-40) become 0 in the
 f16 weight tiles (their values are below the f16 range anyway); the decode path multiplies the F32 scale in f32 and keeps
 them.
+
+### 7a'. Native FP8 speed [M]
+
+Exclusive (`gpu-run bench`, jetson_clocks), `tools/orn/job_fp8bench.sh` (logs `nat/bench1.log`, `nat/bench2.log`),
+nsys budget inside the token graph (`tools/orn/prof_dec.sh`, `/data/orinfer-orn-out/prof/nat_*.budget.txt`).
+Bytes per token (`orn bytes`): 4,495 MB (4-bit file: 1,934 MB).
+
+| | decode tg128 | pp256 | pp1024 | pp2048 | pp512 @ 8k | pp512 @ 32k (fast depth) |
+|---|---|---|---|---|---|---|
+| b7d0701 (bundle b7d0701-nat): gate/up 1 tile, down slots + sum | 27.04 tok/s (36.99 ms) | 989 | 1,492 | 1,648 | 1,086 | 919 |
+| same binary, down slots in sequence | 29.69 (33.68 ms) | | | | | |
+| 07fe7f3: gate/up 2 tiles per block, down in sequence | **31.73 tok/s (31.52 ms)** | 990 | 1,491 | 1,650 | 1,086 | 919 |
+
+07fe7f3's s1 logits are bit-identical to the verified b7d0701 binary (`nat/bench2.log`). The chunk path is as fast as
+on the 4-bit file (weight tiles are dequantized to f16 either way).
+
+nsys budget of b7d0701 with the down in sequence (34.1 ms/token, 344 kernels; GB/s from code bytes):
+
+| kernel | ms/token | us each | GB/s |
+|---|---|---|---|
+| GDN projections, BF16 `k_mv_bf16` (12,352 x 2,048) | 8.93 | 298 | ~170 |
+| expert gate/up `k_ffn_gu_f8` (9 slots) | 8.55 | 214 | ~88 (102 registers + 304-byte stack) |
+| head, BF16 (248,320 x 2,048) | 5.70 | 5,698 | ~178 |
+| output projections `k_out_w` (BF16 GDN / F8 attention) | 4.07 | 102 | ~143 |
+| expert down `k_ffn_dn_f8` (9 slots in sequence) | 3.61 | 90 | ~104 |
+| attention projections `k_mv_f8` | 1.21 | 121 | ~156 |
+| k_gdn / router / norms / attention | 0.96 / 0.57 / 0.21 / 0.27 | | |
+
+Kernel variants on synthetic banks of the real shapes (`ornpf f8bench`, build slot, not exclusive; bits vs the
+current kernel): gate/up `k_ffn_gu_f8t<NW, tiles, min blocks>`: <8,1,1> 169 us, **<8,2,1> 153 us** (same bits, in use),
+<8,2,2> 181, <4,2,2> 130 (different split-K: different bits), <16,*> 259-323; current 219. Down: in sequence 73 us;
+slots + sum <4,1> 171, <4,2> 128, <4,4> 110 (same bits); <2,2> 83, <1,4> 77 (different bits). The GigaChat4 finding
+(parallel slots faster) does not carry over at K = 512: a slot is 8 KB per block and the per-block overhead dominates.
+
+Remaining gap [I]: gate/up (~153 us, ~123 GB/s) and down (~90 us) still stream well below ~170 GB/s; at 170 GB/s they and
+the output projections would save ~3.5 ms (-> ~36 tok/s). The block function (fp8.cuh mv_block_f8) loads all of a
+warp's weights, then computes, then reduces across warps through shared memory: no overlap of loads and math inside a
+block, and few blocks per SM. Next: a pipelined variant (prefetch of the next k-units while the current ones are
+multiplied) for gate/up and down, then the output projections.
 
 ### 7b. llama.cpp's Q8_0 file
 
@@ -383,12 +422,17 @@ by the decode graph ends it (chunk rows and token rows differ), so reuse never d
 answer + new tail vs cold (2,401): **state (S, ring, KV rows), logits and 16 greedy tokens bit-identical in all 5
 cases**. VmHWM 22.5 GB with 8 checkpoints and the chunk scratch.
 
+Load / stream ordering (900cd88): `load_model` ends with a device synchronisation (its vector copies are device-to-device `cudaMemcpy` that do not block the host), as do `Engine::init` (legacy-stream memsets), the chunk scratch and the checkpoint allocation; the engine stream is non-blocking. 4-bit s1 logits after the change: token path bit-identical to 2decc14, chunk path bit-identical to 54cd6bd.
+
 ## Next (in the coordinator's order)
 
-1. 4-bit bundle with the chunk path and checkpoints on port 8093 + HTTP test (in progress).
-2. FP8-class files (both exist): Q8_0 file and native file, one model hold each: `orn runs` with `tools/orn/pf_fp8.txt`
-   (engine deq hashes vs `deq_hash.py`, token path vs FP64 on the file's values (refq8/, refnat/), determinism, chunk
-   path vs FP64, gen en / ru); `fp8_pubcheck.py` hash (native) / stats (Q8_0); decode + prefill timings, bytes per
-   token, VmHWM; bundles on 8097 (native) and 8099 (Q8_0).
-3. Real-fill prefill timing at depth; the three slow decode kernels: expert down (~120 GB/s), output projections
-   (133), router (75); q8_1 accuracy items of the token path.
+1. Native FP8 decode speed (31.7 tok/s at 07fe7f3): pipelined FP8 expert gate/up and down (load the next k-units while
+   multiplying; or per-warp full-K rows like the 4-bit k_ffn_gu with a deterministic reduction), output projections
+   (143 GB/s), then a fresh 8097 bundle. Ideas from the GigaChat4 worker: overlap compute-bound fixed work with weight
+   streaming; screened BF16 head (5.7 ms, already at ~178 GB/s, so only a screen can shorten it). The read ceiling is
+   ~178-180 GB/s (rdbench sweep, /data/orinfer-g4a/tools/g4/).
+2. 4-bit decode: expert down (k_ffn_dn, 9 slots per block in sequence, ~120 GB/s), output projections k_mv_res (133),
+   router (75); GPU sampling in gen / serve (server ~59-64 tok/s vs 71 in the bench). Keep the 4-bit logits bit-identical.
+3. Real-fill prefill timing at 8k / 32k on both files (`orn bench --pp 512@8192 --fill 2048`), decode at 8k / 30k on FP8.
+4. Fresh bundles when numbers move (4-bit 8093, native 8097).
+5. Q8_0 file: full-model hold only if it costs one hold (references: refq8/s1 done, t400 to rerun).

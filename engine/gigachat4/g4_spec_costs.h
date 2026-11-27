@@ -11,6 +11,7 @@ static const CostModel kCost4 = {
     {1.92, 1.94, 1.97, 2.02},      // draft (MTP with head + catch-up rows), in the loop
     {{0}, {17.68, 17.93, 18.09, 18.41}, {24.73, 25.57, 25.52, 26.41}, {32.32, 33.05, 33.40, 34.09}, {38.64, 39.64, 40.39, 41.31},
      {47.43, 48.64, 49.95, 50.88}, {54.98, 56.20, 57.50, 58.40}, {63.61, 64.80, 66.10, 67.10}, {70.50, 71.70, 73.00, 74.00}},
+    0.13, 0.20,   // sampling at T > 0: one row / the verify rows of a round (gstest, GPU candidate step + host draw)
 };
 static const CostModel kCost8 = {
     "GigaChat4-37B-A4B-FP8-native",
@@ -18,5 +19,6 @@ static const CostModel kCost8 = {
     {3.75, 3.77, 3.80, 3.85},
     {{0}, {26.47, 26.75, 26.90, 27.22}, {32.28, 33.20, 33.06, 34.05}, {40.87, 41.13, 42.19, 42.32}, {46.22, 47.00, 48.74, 48.78},
      {68.91, 69.97, 71.83, 72.12}, {76.28, 77.30, 79.20, 79.50}, {85.17, 86.20, 88.10, 88.40}, {89.55, 90.60, 92.50, 92.80}},
+    0.13, 0.20,   // sampling at T > 0: one row / the verify rows of a round (gstest, GPU candidate step + host draw)
 };
 inline const CostModel* cost_model_for(bool fx) { return fx ? &kCost8 : &kCost4; }

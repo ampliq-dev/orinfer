@@ -3,6 +3,7 @@
 // engine/serve.cuh, subset: generate / tokenize / detokenize / status / reset / cancel / quit).
 #pragma once
 #include "../serve_json.h"
+#include "../gpu_sample.cuh"
 #include "g4_front.h"
 
 #include <unistd.h>
@@ -98,14 +99,14 @@ struct Session {
     }
     int ctx() const { return e.max_ctx; }
     // feed one token at position fed.size(); head = compute logits (copied to host)
-    void feed(int tok, bool head) {
+    void feed(int tok, bool head, bool copy = true) {   // copy = false: logits stay on the device (GPU sampler)
         CK(cudaMemcpyAsync(e.s.tok, &tok, 4, cudaMemcpyHostToDevice, e.st));
         e.launch(head);
         if (on_fed) on_fed((int) fed.size(), 1, false);
         if (canon == (int) fed.size() && token_canonical(canon)) ++canon;
         fed.push_back(tok);
-        logits_ok = head;
-        if (head) {
+        logits_ok = head && copy;
+        if (head && copy) {
             CK(cudaMemcpyAsync(logits.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
             CK(cudaStreamSynchronize(e.st));
         }
@@ -356,6 +357,10 @@ struct SpecIface {
     virtual int generate(int y, int maxn, const g4fe::SamplerCfg& sc, g4fe::Sampler& smp, const std::function<bool(int)>& emit, std::string& stats) = 0;
 };
 inline SpecIface* (*g_make_spec)(Session&) = nullptr;
+// draft head: --dh-rank FILE (token ids in rank order, int32) --dh-n N (default 65,536): the MTP head computes only the
+// N most probable rows (4-bit file: those Q4_K rows; FP8 file: an FP8 copy of those BF16 rows); proposals only
+inline std::string g_dh_rank;
+inline int g_dh_n = 65536;
 static std::string g_spec_mode = "none";   // --spec: none (MTP not loaded) | off | auto (the request default)
 
 struct LineQueue {
@@ -378,6 +383,7 @@ struct LineQueue {
 
 struct Server {
     Engine& e; Session ses; FILE* out; LineQueue lq;
+    gsamp::GSampler gs;   // GPU candidate step of the plain sampler
     std::string cur_id; int cur_gen = 0; long long served = 0;
     std::deque<sj::Value> pending;   // requests that arrived during a generation
     bool cancel_cur = false;
@@ -500,7 +506,9 @@ struct Server {
         };
         // greedy without penalties / bias: argmax and feed on the device (Session::greedy_device), same tokens
         const std::string spec_req = r.str("speculation", g_spec_mode == "auto" ? "auto" : "off");
-        const bool use_spec = sp && spec_req == "auto";
+        const bool spec_fixed = spec_req.size() == 2 && spec_req[0] == 'k' && spec_req[1] >= '1' && spec_req[1] <= '4';
+        if (spec_fixed) sc.spec_k = spec_req[1] - '0';   // fixed drafts per round (tests)
+        const bool use_spec = sp && (spec_req == "auto" || spec_fixed);
         std::string spec_json = "{\"mode\":\"off\"}";
         const bool fast = !use_spec && sc.temp <= 0.f && sc.presence == 0.f && sc.frequency == 0.f && sc.bias.empty() && !g_host_sampler;
         if (use_spec) {
@@ -541,10 +549,12 @@ struct Server {
                 }
             }
         }
+        if (!gs.n) gs.init(VOCAB, 1);
+        bool dev_logits = false;   // the step's logits are on the device only (GPU sampler); the first come from the prompt
         for (int g = 0; !fast && !use_spec && g < maxn; ++g) {
             poll();
             if (cancel_cur) { reason = "cancel"; break; }
-            const int t = smp.sample(ses.logits);
+            const int t = dev_logits ? gsamp::draw(smp, gs, e.s.logits, e.st) : smp.sample(ses.logits);
             smp.accept(t);
             ++cur_gen;
             const bool is_stop = std::find(stop.begin(), stop.end(), t) != stop.end() || (!ignore_eos && g4fe::is_eog(t));
@@ -556,7 +566,8 @@ struct Server {
             emit(sj::Obj().str("ev", "tok").str("id", id).integer("t", t).str("s", u8.push(g4fe::piece(t))).boolean("sp", g4fe::is_control(t)).done());
             if (g + 1 == maxn) break;
             if ((int) ses.fed.size() >= ses.ctx()) { reason = "context"; break; }
-            ses.feed(t, true);
+            dev_logits = gsamp::usable(sc, VOCAB);
+            ses.feed(t, true, !dev_logits);
             ++fed_dec;
         }
         auto t2 = std::chrono::steady_clock::now();
@@ -602,6 +613,8 @@ static int cmd_serve(const std::string& model, const Args& a) {
     apply_rope_flag(a);
     if (!g4fe::init(model.c_str())) { fprintf(stderr, "tokenizer: cannot load %s\n", model.c_str()); return 1; }
     g_spec_mode = a.str("spec", "none");
+    g_dh_rank = a.str("dh-rank", ""); g_dh_n = (int) a.num("dh-n", 65536);
+    gsamp::g_gpu_sampler = a.str("sampler", "gpu") != "host";   // --sampler host: copy the logits, sample on the host
     g_head_screen = a.num("head-screen", 1) != 0;
     if (g_spec_mode != "none" && g_spec_mode != "off" && g_spec_mode != "auto") { fprintf(stderr, "--spec: none | off | auto\n"); return 1; }
     if (g_spec_mode != "none") g_mtp = true;

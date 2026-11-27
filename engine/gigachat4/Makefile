@@ -4,7 +4,7 @@ NVCC = /usr/local/cuda/bin/nvcc
 NVFLAGS = -O3 -arch=sm_87 -std=c++17 -lineinfo -Xcudafe --diag_suppress=177
 B = build/g4
 D = engine/gigachat4
-HDR = $(D)/*.h $(D)/*.cuh engine/mv.cuh engine/model.h engine/gguf.h
+HDR = $(D)/*.h $(D)/*.cuh engine/mv.cuh engine/model.h engine/gguf.h engine/spec_sample.h engine/gpu_sample.cuh
 # GDN=real / MLA=real compile in gdn.cuh / mla.cuh; default: stubs that inject dumped block outputs
 GDN ?= stub
 MLA ?= stub
@@ -12,7 +12,7 @@ MLA ?= stub
 FRONT = $(B)/g4_front.o $(B)/tok/tok.o $(B)/tok/pretok.o $(B)/tok/unicode.o
 ADEF = $(if $(filter real,$(GDN)),-DG4_GDN_REAL) $(if $(filter real,$(MLA)),-DG4_MLA_REAL)
 
-all: $(B)/g4 $(B)/g4test
+all: $(B)/g4 $(B)/g4test $(B)/spectest $(B)/gstest
 
 # variant with the real GDN block and the MLA stub (until mla.cuh is merged)
 gdn: $(B)/g4_gdn
@@ -35,7 +35,7 @@ $(B)/g4.o: $(D)/g4.cu $(HDR) | $(B)
 	$(NVCC) $(NVFLAGS) $(ADEF) -c $< -o $@
 
 
-$(B)/g4_front.o: $(D)/g4_front.cpp $(D)/g4_front.h engine/tok/tok.h | $(B)
+$(B)/g4_front.o: $(D)/g4_front.cpp $(D)/g4_front.h engine/spec_sample.h engine/tok/tok.h | $(B)
 	g++ -O2 -std=c++17 -c $< -o $@
 
 $(B)/tok/%.o: engine/tok/%.cpp engine/tok/tok.h engine/tok/pretok.h engine/tok/unicode.h
@@ -73,3 +73,9 @@ $(B)/vfxbench: $(D)/vfxbench.cu $(HDR) | $(B)
 
 $(B):
 	mkdir -p $(B)
+
+$(B)/spectest: engine/spectest.cpp engine/spec_sample.h | $(B)
+	g++ -O2 -std=c++17 $< -o $@
+
+$(B)/gstest: engine/gstest.cu engine/gpu_sample.cuh engine/spec_sample.h | $(B)
+	$(NVCC) $(NVFLAGS) $< -o $@

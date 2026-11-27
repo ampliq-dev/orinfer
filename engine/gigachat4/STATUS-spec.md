@@ -216,7 +216,7 @@ sampled, seed 11; greedy off == auto text on every task, same-seed auto runs ide
 | ru_code | 61.8 / 62.6 | 60.3 / 60.9 | 60.3 / 61.1 |
 | all | 61.7 / 64.0 (1.04x) | 60.3 / 61.9 (1.03x) | 60.3 / 60.9 (1.01x) |
 
-## Next (in this order)
+## Next (old, in this order, state at 617c4db)
 
 1. 4-bit extra rows (owner's item 5): the 4-bit verify costs 1.07 / 1.50 / 1.97 / 2.37x for R = 1..4 and the loop pays
    only 1.01-1.04x through the server. Exact route: the activation-only part of the Q4_K offset term once per row; the
@@ -229,3 +229,129 @@ sampled, seed 11; greedy off == auto text on every task, same-seed auto runs ide
 4. Chunked MTP prompt catch-up (lazy, 8 pairs per pass: ~2-3 s at 30k [I]); block drafter (dflash_draft) later.
 5. Port to g4-decode: the head-mode graph cache in g4.cu and the serve wiring (`head_k_for`) live only on g4-spec.
 
+
+## Sampled speculation keeps the plain distribution (2026-11-27) [M] — bar met
+
+The rule now lives in `engine/spec_sample.h` (shared with the other model's tree): `sampler_dist` (the plain sampler's
+target distribution), `draw`, `accept_round` (accept draft a with probability min(1, p/q); on the first rejection draw
+from max(0, p - q); bonus token from the last row; counts of accepted drafts visible to the following rows' penalties).
+`Spec::generate` calls it; the request field `"speculation": "k1".."k4"` fixes the drafts per round (tests).
+
+Unit level (`build/<m>/spectest 1000000`, CPU, log `/data/orinfer-orns-out/spectest.log`): a synthetic target
+p(x | last two tokens) and a different draft q over 6 tokens, the loop of `Spec::generate` (k drawn per round from
+0..3, drafts from q with the round-start counts, `accept_round`), 3 emitted tokens, 10^6 runs per setting, against the
+exact plain-sampler probabilities of all 216 sequences. Settings: T = 1; T = 0.5; T = 1 top_p 0.8 min_p 0.05; T = 0.5
+top_k 3; T = 1 presence 0.6 frequency 0.4 + bias; T = 0.7 top_p 0.9 presence 0.8; each with a far draft (acceptance
+~0.42) and a near one (~0.92). Pass: chi-square p > 1e-3. All 24 rule / plain runs pass (p 0.015-0.92, total variation
+0.0007-0.0034, equal to plain sampling's own noise); the two broken rules fail every time (verify against a q other than
+the drafted one: p < 1e-100; penalty counts frozen at the round start: p < 1e-100), so the test has power.
+
+Full model (`tools/sdist.py`, the engine's serve protocol, Q4_K_M, 3,000 seeds per arm, first 4 generated tokens,
+"speculation" "off" against "k3", disjoint seeds; two-sample chi-square on the joint 4-token sequences, cells with
+fewer than 10 pooled, plus each position's marginal; pass: every p > 1e-3; log `/data/orinfer-g4s-out/sdist/`):
+
+| prompt | T | sequences | chi2 | df | p (joint) | min p (positions) | acceptance |
+|---|---|---|---|---|---|---|---|
+| story | 0.5 | 37 | 10.5 | 12 | 0.573 | 0.395 | 0.431 (8,295 drafts) |
+| story | 1.0 | 336 | 25.8 | 41 | 0.969 | 0.471 | 0.452 (8,038) |
+| capital | 0.5 | 103 | 23.3 | 27 | 0.669 | 0.396 | 0.209 (8,448) |
+| capital | 1.0 | 1,070 | 88.3 | 71 | 0.080 | 0.285 | 0.296 (8,120) |
+| fruit | 0.5 | 82 | 14.1 | 12 | 0.294 | 0.118 | 0.810 (6,050) |
+| fruit | 1.0 | 1,555 | 58.8 | 54 | 0.304 | 0.059 | 0.587 (6,943) |
+
+All pass; acceptance 0.21-0.81, so rejected and accepted drafts are both exercised. Power at this size [I]: 3,000
+seeds per arm detect a shift of roughly 0.03-0.05 in the probability of a frequent sequence; the unit test above is the
+fine-grained check.
+
+## Sampling on the GPU (2026-11-27) [M]
+
+`engine/gpu_sample.cuh` (shared with the other model's tree): the plain sampler's candidate step on the device — bias
+and penalty edits, then the K largest logits (K = top_k or 1024; greedy with bias / penalties: K = 1) sorted by value
+descending, ties to the lower id, i.e. exactly `specs::host_cands`. A histogram of the top 12 key bits (16 blocks per
+row), then one block per row collects the elements above the boundary bin and the boundary-bin candidates, sorts them
+on 64-bit keys and sorts the K survivors (exact 4-pass radix select when the boundary bin holds more than 4,096, e.g.
+a screened head with K above its finite count). Only the K (id, value) pairs are copied; the host finishes with
+`specs::finish_probs` and the same `std::discrete_distribution` draw, so a seed gives the same token stream as the host
+sampler. Used for: plain sampled steps in the server and in the speculation loop, every draft's distribution, and all
+verify rows of a round in one launch (each row's penalty counts include the drafts before it). `--sampler host` keeps
+the old path; `ORINFER_GSAMPLE_CHECK=1` compares every GPU candidate list with `host_cands` on the same logits.
+
+Equivalence:
+- `build/<m>/gstest` (synthetic rows: normal, many ties, mostly -inf, +0 / -0; vocabularies 128,256 and 248,320;
+  K = 1 / 20 / 1024 / 4096; with and without bias + presence + frequency edits and per-row extra tokens): 768 of 768
+  candidate lists byte-identical (ids and value bits) to `host_cands`.
+- Model logits, check mode, Q4_K_M, both models, 2 prompts x T = 1 / 0.5 x 40 seeds x 24 tokens x off / k3 with
+  presence 0.4, frequency 0.2, top_p 0.95 (logs `/data/orinfer-g4s-out/sdist/{g4,orn}_check.json.engine.log`):
+  GigaChat4 11,500 lists, Ornith 9,500 lists, 0 differ (first kernel version; the faster selection kernel is checked by
+  gstest above and by the check-mode runs of the new bundles).
+- What differs from the old host path: the penalty is now `presence + (frequency x count)` with the product rounded on
+  its own (`specs::pen_of`, no fused multiply-add) on both host and GPU, so penalised logits can differ from the previous
+  build in the last bit; streams of requests with penalties may therefore differ from the old bundles. Without
+  penalties nothing changed.
+
+Cost (`gstest`, exclusive, edits + launch + copy + sync + host distributions, `/data/orinfer-orns-out/gstest_bench.log`):
+
+| vocabulary | 1 row | 4 rows | 1 row, penalties over 500 tokens | 4 rows, penalties |
+|---|---|---|---|---|
+| 128,256 (GigaChat4) | 0.13 ms | 0.20 ms | 0.34 ms | 0.46 ms |
+| 248,320 (Ornith) | 0.18 ms | 0.28 ms | 0.48 ms | 0.82 ms |
+
+against the host path's 1 MB / 0.5 MB logits copy + partial sort per row (~0.85 ms per token GigaChat4 4-bit, ~0.6 ms
+per draft and per verify row Ornith). Gate: `CostModel::samp1` (one row: a plain step or a draft) and `sampv` (the verify
+rows of a round) are added to the plain / draft / verify costs when T > 0: GigaChat4 0.13 / 0.20 ms, Ornith 0.18 /
+0.28 ms (the no-penalty values). Server tok/s at T = 0.5 / 1: the new bundles (Stage 4 update below).
+
+## Cheap draft head (vocabulary subset) [M] — measured, does not pay, left off (opt-in)
+
+`--dh-rank FILE [--dh-n 65536]` (engine and server): the MTP head computes only the N most probable rows (4-bit file:
+those Q4_K rows gathered; FP8 file: an FP8 copy of those BF16 rows) and scatters them into a -inf filled logits buffer;
+proposals only. Rank file `/data/orinfer-g4s-out/vocab/soft_rank.i32` (`g4 vocabstat`: the Q4_K_M trunk sampling at
+T = 1 from 12 held-out prompts x 2 seeds x 600 tokens, 14,012 positions, ids by summed softmax mass; coverage of the
+first 32,768 / 65,536 ids 0.9997 / 0.9999 in sample). `g4 mtpeval --dh-compare` (exclusive, the 8 task prompts x 256
+tokens, logs `/data/orinfer-g4s-out/vocab/dh_{q4,f8}.log`), tokens per round for k = 1 / 2 / 3:
+
+| file | head | draft step | greedy | T = 1 |
+|---|---|---|---|---|
+| Q4_K_M | Q4_K, all rows | 1.645 ms | 1.810 / 2.371 / 2.753 | 1.800 / 2.322 / 2.618 |
+| Q4_K_M | Q4_K, 65,536 rows | 1.137 ms | 1.775 / 2.294 / 2.632 | 1.763 / 2.240 / 2.502 |
+| FP8 | FP8 copy, all rows | 3.320 ms | 1.819 / 2.405 / 2.806 | see log |
+| FP8 | FP8 copy, 65,536 rows | 2.448 ms | 1.777 / 2.306 / 2.647 | 1.785 / 2.306 / 2.617 |
+
+With the gate's cost tables (tokens per round / (k x draft-in-loop + verify(k + 1))) the subset head changes the best
+expected rate by -0.4 % to +0.6 % [I] on both files: the draft step is a small part of a round here (verify 24-41 ms),
+and the subset loses 2-6 % of tokens per round. Not enabled in the bundles.
+
+## 4-bit extra verify rows: lens and bound (2026-11-27) — bar missed, stopped as instructed
+
+Bar: an extra verify row on the 4-bit file at <= 0.25-0.3 of a plain step, exactly (identity tests byte for byte).
+Now: 1.07 / 1.49 / 1.95 / 2.35x for R = 1..4 (`prof/vb2.log`), i.e. +0.42-0.46 of a step per extra row.
+
+Lens [M] (`cuobjdump --dump-resource-usage build/g4/g4_full.o`): the 4-bit verify kernels take the row count at run
+time (the FP8 path was fixed by making it a template parameter):
+
+| kernel | registers | stack bytes | note |
+|---|---|---|---|
+| `k_ffn_gu_u<FQ4K>` (gate/up over the union) | 115 | 0 | `__launch_bounds__(.., 1)`, runtime R |
+| `k_ffn_dn_u<FQ4K, 768>` / `<FQ6K, 768>` | 74 / 64 | 32 / 64 | runtime R, stack frame |
+| `k_ffn_dn_u<FQ4K, 8192>` / `<FQ6K, 8192>` (dense layer) | 168 / 128 | 32 / 64 | |
+| `k_out_q4_r<.., R = 1..4>` | 60 / 82 / 100 / 128 | 16 | R templated already |
+| `k_mv_seg_r` | 127 | 0 | runtime R |
+
+Bound [I] (arithmetic from measured numbers): at R = 2 the expert kernels cost 7.1 + 4.5 + 0.46 = 12.06 ms against
+6.8 ms in decode (1.77x), while the expert union of two neighbouring rows is 14 entries against 9 (1.56x, vfxbench
+routing). Even with gate/up and down exactly at the union-bytes bound (what the template-R rewrite reached on FP8:
+MoE 1.52x), the expert part of an extra row is 6.8 x 0.56 = 3.8 ms = 0.24 of a step, and the other extra work measured
+by nsys (output projection +1.0 ms, per-row GatedNorm finishes / router / union +1.6 ms, projections +0.4 ms) adds
+another 0.19: an extra row at about 0.40-0.43 of a step, not 0.25-0.3. Int8 tensor-core partial sums and per-row offset
+sums only cut instructions, which cannot take the expert part below the union-bytes floor. Reaching 0.25-0.3 would
+need fewer bytes per extra row (a different expert format or routing), which changes decode arithmetic: owner's call.
+Not done: the template-R rewrite of `k_ffn_gu_u` / `k_ffn_dn_u` (expected [I]: R = 2 from 1.49 to ~1.40x).
+
+## Next (2026-11-27 ~21:45)
+
+1. Fresh bundles with GPU sampling (both files, T = 0 / 0.5 / 1 table) and the first-draft catch-up at a 30k prompt:
+   see the Stage 4 update when present.
+2. 4-bit extra rows: template-R rewrite of `k_ffn_gu_u` / `k_ffn_dn_u` (expected R = 2 from 1.49 to ~1.40x [I]); the
+   0.25-0.3 bar needs fewer bytes per extra row (owner's decision, see the bound above).
+3. Chunked MTP prompt catch-up (lazy, 8 pairs per pass) if the 30k catch-up time is large; block drafter later.
+4. Port to g4-decode: the head-mode graph cache in g4.cu and the serve wiring (`head_k_for`) live only on g4-spec.

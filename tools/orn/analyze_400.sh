@@ -4,7 +4,7 @@ cd /data/orinfer-orn
 P="/data/venv/bin/python -I"
 C=tools/orn/cmp_dump.py
 O=${1:-/data/orinfer-orn-out/t400}   # optional: output directory of a flagged job
-R=/data/orinfer-orn-out/ref400
+R=${REF:-/data/orinfer-orn-out/ref400}
 L=/data/orinfer-ornith-ref/dumps/s2
 TK=/data/orinfer-orn-out/text400.i32
 echo "tokens: text400 = first 400 of llama.cpp's s2 tokens: $($P -c "

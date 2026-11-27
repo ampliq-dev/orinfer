@@ -79,7 +79,7 @@ splits per KV head, one warp per query head, ticket merge) and v2 (64 splits, a 
 its KV head per position, separate merge kernel) for depth; both give identical errors in the unit test.
 
 
-### 3. The whole token (one CUDA graph, 334 kernels) [M]
+### 3. The whole token (one CUDA graph, 334 kernels with attention v1, 344 with v2) [M]
 
 Jobs `tools/orn/job_s1.sh`, `job_400.sh`; analyses `analyze_s1.sh` -> `/data/orinfer-orn-out/s1/analyze.txt`,
 `analyze_400.sh` -> `.../t400/analyze.txt`. Bars: DESIGN-ornith O2 (per-layer l_out <= 2.5e-2 forced, vs llama.cpp and
@@ -161,32 +161,97 @@ Candidates: expert down (2.1 ms at ~120 GB/s), output projections (1.4 ms at 133
 single-block merge (20 µs at tiny depth). Depth not measured yet (llama.cpp: 44.46 at 8k, 39.42 at 32k).
 
 Depth [M] (`tools/orn/job_depth_bench.sh`, `job_depth.sh`; logs `/data/orinfer-orn-out/depthb.log`, `depth.log`):
-- exclusive, tg64 at depth 8192, attention v1 (default): **52.10 tok/s (19.19 ms)**; llama.cpp 44.46. The v1
+- exclusive, tg64 at depth 8192, attention v1 (then the default): **52.10 tok/s (19.19 ms)**; llama.cpp 44.46. The v1
   kernel's KV read costs ~5 ms per token at 8k (19.2 - 14.1), i.e. ~33 GB/s on 168 MB: far from bandwidth, but
   already ahead of llama.cpp here.
 - attention v2 (`--att 2`), exclusive (`/data/orinfer-orn-out/att.log`): depth 0 **71.31 tok/s** (v1 71.36, same
-  run), depth 8192 **62.57 tok/s** (v1 52.10). At depth 30,000, non-exclusive (`depth.log`): v1 30.70, v2 48.68 tok/s
-  (llama.cpp exclusive at 32k: 39.42). v2 is the kernel to use at depth; it is NOT the default yet because its
-  full-model logits have not been compared (unit test: same error as v1). Next: rerun `job_s1.sh` with `--att 2`,
-  check bit-identical determinism and the same FP64 numbers, then make v2 the default.
-- `bench --both-att` (switching kernels in one process and recapturing) crashes with an illegal memory access on the
-  second measurement in some orders (v2 -> v1 at 8k; v1 -> v2 at 8k printed nothing; v1 -> v2 at 30k worked). Only
-  this bench switch is affected; separate processes per kernel are fine. Not investigated.
+  run), depth 8192 **62.57 tok/s** (v1 52.10). At depth 30,000, non-exclusive (`depth.log`): v1 30.70, v2 48.68 tok/s.
+- `bench --both-att` crash: cause found [M by reading, fixed]. The bench sized the KV cache for depth + N + 16
+  positions, and the second measurement (other kernel, same state) decodes N more tokens, writing K/V rows past the
+  end of each layer's cache; whether that faulted depended on what lay behind the allocation. Now sized for
+  depth + 2N + 16 (and --max-ctx below that is refused). Not a kernel-switch problem: capture/recapture is fine.
 - needle test, 8,961-token prompt (README copies + "secret launch code 7341-ALPHA" in the middle): "The secret
   launch code mentioned in the document is **7341-ALPHA**. The document is mainly about how to build and install
   llama.cpp ... on different hardware backends" — correct.
-- needle test at ~30k: the first prompt came out at 33,264 tokens (> ctx 32,768, refused); `job_needle30k.sh`
-  (29,000-token target) was queued (`/data/orinfer-orn-out/n30.log`); result not read yet.
+- needle test, 29,022-token prompt (v1, `/data/orinfer-orn-out/n30.log`): "The secret launch code mentioned in the
+  document is **7341-ALPHA**. The document is primarily a build guide for **llama.cpp** ... with various hardware
+  backends (CPU, CUDA, Vulkan, Metal, etc.)" — correct (prompt 615 s token by token, decode 29.6 tok/s, GPU shared).
+
+#### Attention v2 is the default (since 2decc14) [M]
+
+FP64 comparison with `--att 2` (`job_s1.sh --att 2`, `job_400.sh --att 2`; analyses `/data/orinfer-orn-out/s1_att2/analyze.txt`,
+`t400_att2/analyze.txt`), next to v1 (§3):
+
+| Check | v2 | v1 | Bar |
+|---|---|---|---|
+| s1 forced vs FP64: l_out worst | 2.46e-2 (L37) | 2.38e-2 | <= 2.5e-2: met (both) |
+| s1 forced vs llama.cpp steps: l_out worst | 2.47e-2 | 2.47e-2 | met (both, narrowly) |
+| s1 forced vs FP64: logits KLD | **4.78e-3** (max 7.5e-2), top-1 23/23 | 1.33e-3 | <= 1e-3: miss (both) |
+| s1 forced, `--out-f32` | KLD 9.3e-4, top-1 23/23 | 1.02e-3 | met (v2) / missed narrowly (v1) |
+| 400 forced vs FP64: logits | **KLD 6.96e-4** (max 2.0e-2), top-1 99.00 %, NLL +0.45 % | 6.8e-4, 99.50 %, +0.39 % | <= 1e-3: met (both) |
+| 400 forced: per-layer l_out | > 2.5e-2 from layer 27 (worst 3.44e-2, L32) | from layer 30 (3.36e-2) | miss (both) |
+| 400 forced, `--out-f32` | KLD 4.0e-4 | 4.6e-4 | |
+| 400 free vs FP64 | KLD 1.01e-2, top-1 **98.50 %**, NLL -0.50 % | 1.20e-2, 97.50 % | top-1 >= 98.5 %: met exactly (v2), missed (v1); llama.cpp 97.25 % |
+| determinism (graph x2, graph vs eager, dumps on/off; s1 and 400) | bit-identical | bit-identical | met |
+
+Why the s1 KLD and the late per-layer errors move [M]: the kernels themselves agree to rounding. Layer 3 (first
+attention layer, identical inputs in both runs) of the 400-token run: v2 vs v1 attention output rel. 2.2e-7 per token
+(max 3.7e-7). By layer 7 the inputs already differ by ~1e-2 rel.: q8_1 rounding of the activations turns 1e-7
+differences into different rounding decisions, so which way the noise falls on a given row is chance. On 400 tokens
+the logits KLD is the same (6.96e-4 vs 6.8e-4); the 23-token s1 mean is dominated by one row (max 7.5e-2). With f32
+output projections (less q8_1 rounding) v2 is as good or better (s1 9.3e-4, 400 4.0e-4).
+
+Speed, exclusive (`tools/orn/job_depth2.sh A|B`, logs `/data/orinfer-orn-out/depth2_A.log`, `depth2_B.log`):
+NOT MEASURED YET: the two exclusive calls queued 75 minutes behind memory admission and were stopped at the end of
+the session. Next: `GPU_RUN_GB=24 gpu-run bench bash tools/orn/job_depth2.sh A`, then `... B` (depth 0 x3, 8k real
+fill vs --fast-depth, 30k fast with both kernels, --both-att switch at 8k: confirms the crash fix). Until then the
+v2 numbers are the earlier ones above (71.31 / 62.57 exclusive; 48.68 at 30k shared). No new 4-bit bundle on 8093
+yet (made after these timings: `tools/orn/make_bundle.sh 8093 <4-bit gguf> q4 24 NOTES.txt`, then
+`tools/orn/http_test.sh <bundle>/ornserve.json`).
+
+4-bit regression of the FP8-capable binary (`tools/orn/job_regress.sh`, `/data/orinfer-orn-out/regress.log`) [M]: s1
+logits bit-identical to the previous binary with `--att 1` and with `--att 2`.
+
+## 7. FP8 files (in progress)
+
+Formats: `/data/orinfer-fp8/FORMATS.md`. Two files will be loaded by the same binary:
+- native (bit-exact): F8_E4M3 code bytes + `<base>.weight_scale_blk` F32 [1, rows] (KV `orinfer.fp8.block_rows` 1,
+  `block_cols` 0) for routed experts, shared expert, attention q/k/v/o; BF16 elsewhere;
+- llama.cpp's (`convert_hf_to_gguf.py --fp8-as-q8`): Q8_0 where the publisher has FP8, BF16 elsewhere.
+
+Done (2decc14):
+- Loader: format per tensor from the GGUF type: F8_E4M3 -> `F_F8` planes (codes [rows][K] as in the file, scale F32
+  [rows]; NaN codes refused; scale tensors placed as F32 vectors and hashed by `deqcheck`), Q8_0 -> mv.cuh planes,
+  BF16 copied, BF16 vectors widened to F32; KV check for per-row scales. `engine/gguf.h` knows type 43, `engine/model.h`
+  `F_F8`. The 4-bit file loads and decodes bit-identically (above).
+- Decode kernels for both files (`orn_f8k.cuh` on the shared `fp8.cuh`, copied unchanged from g4-decode 65ddf14):
+  native file: f32 activations everywhere (norm f32 output -> BF16 / FP8 tensor-core matvecs with exact weights;
+  embedding and head BF16; output projections with residual epilogue; fused gate+up of the 9 slots; down over the 9
+  slots in slot order); llama.cpp file: Q8_0 attention / experts on mv.cuh's FQ8 with q8_1 activations (as llama.cpp's
+  MMVQ), BF16 GDN projections / ssm_out / embedding / head through the f32 kernels. Warps per block untuned
+  (NW 8, down 4). Not yet run: the files do not exist yet.
+- Tools: `fp8_pubcheck.py hash` (every tensor `deqcheck` lists against the publisher's safetensors: FP8 = e4m3 * bf16
+  scale with one f32 rounding, BF16 as is, with the converter's rearrangements; candidate roundings for 1 + w and
+  -exp(A_log) named), `fp8_pubcheck.py stats` (GGUF values vs publisher: exact for the native file, requantization
+  error for Q8_0), `deq_hash.py` (F8_E4M3 * scale), `ref_fp8.py` (the FP64 reference unchanged, FP8 tensors
+  dequantized as above). Name mapping checked against the shards present so far (only not-yet-downloaded layers
+  unmapped). Full checkpoint downloaded (sha256 all OK): all 753 tensor names map. Transform check on the 4-bit file's
+  unquantized F32 tensors (`/data/orinfer-orn-out/pubcheck_q4f32.txt`) [M]: all norms equal 1 + w (f32 add), conv taps,
+  dt_bias, routers, shared gates, ssm_norm exact; ssm_a (-exp(A_log), computed by the converter) 943/960 values exact,
+  17 differ by 1 ulp (exp implementation): judge ssm_a with `stats` (1 ulp), not the hash.
+- Job scripts: `job_s1.sh` / `job_400.sh` / analyses take `REF=<FP64 dir>` and `TAG=<suffix>` for the FP8 files.
+- Memory [I]: native file trunk arena ~34 GiB (experts 32.2 GB FP8, GDN 2.0 GB, head + embedding 2.0 GB, attention
+  0.27 GB, shared 0.13 GB) + KV 0.67 GB at ctx 32768 + 0.5 GB staging during load: declare 42 GB until measured.
+  `deqcheck` also loads the MTP block (BF16 experts, ~1.6 GB more).
 
 ## Next (in the coordinator's order)
 
-1. FP8 (`/data/orinfer-fp8/FORMATS.md`): loader chooses the format per tensor (E4M3 + per-row BF16 scale in the
-   native GGUF; llama.cpp's `--fp8-as-q8` Q8_0 file via mv.cuh's FQ8), arena / ctx for ~37 GiB (declare ~40 GB),
-   deq_hash.py and ornith_ref.py on the FP8 file; the FP8 / BF16 matvec header comes from the GigaChat4 module
-   (do not write one). Expected bytes per token [I, from shapes]: GDN projections BF16 2.02 GB, head BF16 1.02 GB,
-   routed experts FP8 1.01 GB, attention FP8 0.27 GB, shared FP8 0.13 GB, router 0.04 GB: ~4.5 GB + 0.13 GB state
-   -> ~29–31 ms at 150–160 GB/s, ~32–35 tok/s.
-2. Chunked prefill from `g4-prefill` (43e350c) + own GQA chunk attention (model: orinfer-main prefill.cuh), for both
-   files; split independence byte for byte; vs llama.cpp 693 / 925 / 917.
-3. Decode kernels: expert down (~120 GB/s), output projections (133), router (75); attention v2 default; prompt
-   checkpoints; q8_1 accuracy items (per-layer misses from layer 30, s1 logits KLD 1.3e-3).
+1. FP8, when the files exist: `deqcheck` + `fp8_pubcheck.py hash` (native) / `deq_hash.py` + `stats` (Q8_0); FP64
+   reference on the native file (`ref_fp8.py run`, s1 and 400 tokens) and on the Q8_0 file (`ornith_ref.py`
+   directly); `job_s1.sh` / `job_400.sh` with `--model`; gen / HTTP en + ru; decode timing, `orn bytes`, nsys budget,
+   VmHWM; tune NW; bundles on 8097 (native) and 8099 (Q8_0). Expected bytes per token [I]: ~4.5 GB -> ~32–35 tok/s.
+2. Chunked prefill from the GigaChat4 module (`g4_prefill.cuh` and `g4_pf_*.cuh` at g4-decode head) + own GQA chunk
+   attention (model: orinfer-main prefill.cuh), for all three files; split independence byte for byte; vs llama.cpp
+   693 / 925 / 917.
+3. Prompt checkpoints; decode kernels: expert down (~120 GB/s), output projections (133), router (75); q8_1 accuracy
+   items (per-layer misses from layer 27-30, s1 logits KLD).

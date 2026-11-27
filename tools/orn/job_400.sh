@@ -5,9 +5,9 @@
 set -u
 cd /data/orinfer-orn
 B=build/orn/orn
-X="$*"; SUF=$(echo "$X" | tr -d " -")
+X="$*"; SUF=${TAG:-$(echo "$X" | tr -d " -")}   # TAG: output suffix (e.g. for --model PATH)
 O=/data/orinfer-orn-out/t400${SUF:+_$SUF}
-R=/data/orinfer-orn-out/ref400
+R=${REF:-/data/orinfer-orn-out/ref400}   # REF: FP64 reference on other weights
 TK=/data/orinfer-orn-out/text400.i32
 mkdir -p $O
 echo "== forced to FP64"; $B run $X --tokens $TK --force $R --dump $O/fp_forced --logits $O/fp_forced.logits 2>&1 | grep -E "tokens in|forced|mem"

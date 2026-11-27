@@ -8,7 +8,7 @@
 // norm, so every residual update costs: producer (with partials) -> post finish -> pre finish.
 #pragma once
 #include "g4_model.h"
-#include "base/mv.cuh"
+#include "../core/mv.cuh"
 
 namespace g4 {
 // decode-pipeline kernels live in g4::dec so that their names (Scr, warp_sum, silu, ...) cannot collide with the

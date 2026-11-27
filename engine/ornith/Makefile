@@ -6,7 +6,7 @@ CXXFLAGS = -O2 -std=c++17
 B = build/orn
 D = engine/ornith
 T = engine/tok
-HDR = $(D)/*.h $(D)/*.cuh $(D)/base/mv.cuh $(D)/base/model.h $(D)/base/gguf.h $(D)/base/serve_json.h engine/spec_sample.h engine/gpu_sample.cuh
+HDR = $(D)/*.h $(D)/*.cuh engine/core/mv.cuh $(D)/base/model.h $(D)/base/gguf.h engine/core/serve_json.h engine/spec_sample.h engine/gpu_sample.cuh
 TOKO = $(B)/tok.o $(B)/pretok.o $(B)/unicode.o
 
 all: $(B)/orn $(B)/orntest $(B)/orn_tok $(B)/ornpf $(B)/spectest $(B)/gstest

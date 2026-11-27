@@ -37,7 +37,7 @@
 #include <cuda_runtime.h>
 
 #include "orn_model.h"
-#include "base/mv.cuh"
+#include "../core/mv.cuh"
 #include "fp8.cuh"
 
 namespace orn {

@@ -27,7 +27,7 @@
 #include <cuda_runtime.h>
 
 #include "g4_model.h"
-#include "base/mv.cuh"
+#include "../core/mv.cuh"
 #include "fp8.cuh"
 
 namespace g4 {

@@ -5,7 +5,7 @@ NVCC = /usr/local/cuda/bin/nvcc
 NVFLAGS = -O3 -arch=sm_87 -std=c++17 -lineinfo -Xcudafe --diag_suppress=177
 B = build/g4
 D = engine/gigachat4
-HDR = $(D)/*.h $(D)/*.cuh $(D)/base/mv.cuh $(D)/base/model.h $(D)/base/gguf.h
+HDR = $(D)/*.h $(D)/*.cuh engine/core/mv.cuh $(D)/base/model.h $(D)/base/gguf.h
 FRONT = $(B)/g4_front.o $(B)/tok/tok.o $(B)/tok/pretok.o $(B)/tok/unicode.o
 
 all: $(B)/g4pf

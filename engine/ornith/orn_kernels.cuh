@@ -10,7 +10,7 @@
 // pre-finish per update.)
 #pragma once
 #include "orn_model.h"
-#include "base/mv.cuh"
+#include "../core/mv.cuh"
 
 namespace orn {
 // pipeline kernels in orn::dec so that their names cannot collide with the mixers' own helpers (gdn.cuh, attn.cuh)

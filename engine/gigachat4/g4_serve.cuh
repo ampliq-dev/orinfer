@@ -2,7 +2,7 @@
 // the decode graph; a chunked prefill comes later), `g4 gen` and `g4 serve` (the JSON-lines protocol of
 // engine/serve.cuh, subset: generate / tokenize / detokenize / status / reset / cancel / quit).
 #pragma once
-#include "base/serve_json.h"
+#include "../core/serve_json.h"
 #include "../gpu_sample.cuh"
 #include "g4_front.h"
 

@@ -151,12 +151,33 @@ tokens of local docs / code (`vocab_rank.sh`): held-out coverage of the eval gen
 32k / 64k / 98k rows (id order 0.767 / 0.820 / 0.844) — the corpus is too small; soft counts (summed softmax per
 generation step, `vocabstat`) running. Not yet measured: draft cost and acceptance per candidate.
 
-## Next
-1. Expert path per extra row (dominant): instruction work per (row, expert) pair; ideas: activation sums of the Q4_K
-   min term once per row (exact integers, bit-identity kept), integer partial sums on int8 tensor cores with the decode
-   float epilogue unchanged, fewer per-row launches (norms, routers, attention), the union build.
-2. Draft head candidates measured (cost, acceptance per position vs full head, both files).
-3. FP8 verify pass (multi-token FP8 kernels + `k_mv_bf16_nt`), its vtest and vbench.
+## Next (state at the stop, 2026-11-27 ~16:45; exact)
+
+Binary: `make -f engine/ornith/Makefile -j3 B=build/orn2 build/orn2/orn` under `GPU_RUN_GB=4 gpu-run build`, then copy
+to `build/orn/orn` (jobs run `build/orn/orn`). `ornith-decode` merged through 4ced972 (cd06aab).
+
+Half-done, in order:
+1. **FP8 verify pass: built, never run.** Code: `orn_vr8.cuh` (`vr_enqueue_f8`, `vr8::k_mv_f8_nt`, `k_out_nt`, `k_gu_nt`,
+   `k_dn_nt`, `k_mv_bf16_nt`), dispatched from `vr_enqueue` when the experts are F8. Run first (one hold, ~40 GB, alone):
+   `GPU_RUN_GB=41 /data/locks/gpu-run bench build/orn/orn vtest --model /data/models/ornith-1.5-35b-a3b-fp8-gguf/Ornith-1.5-35B-A3B-FP8-native.gguf --tokens /data/orinfer-orns-out/vocab/gen.i32 --depths 0,700 --widths 1,2,3,4 --bench 0,8192 --reps 10`
+   (jetson_clocks check first). Expect identity against the warp-streaming decode kernels (they are bit-identical to
+   the block kernels used here by their author's construction; if a case fails, compare per layer with `--f8-block` /
+   `ORN_F8_BLOCK=1` decode). Plain step reference: 28.5 ms. Resource usage: `k_gu_nt` STACK 304 (F8W arrays in local
+   memory), `k_dn_nt` 144 — check whether that costs time.
+2. **4-bit expert path**: `k_vr_gu` spilled (64 regs, STACK 56-104 vs decode 0); fixed in source (one weight tile live
+   at a time), build was finishing at the stop — check `cuobjdump --dump-resource-usage build/orn/orn | c++filt` for
+   `k_vr_gu<mv::FQ4K` STACK 0, rerun `vtest` (4-bit, `--depths 0,700 --widths 1,2,3,4 --bench 256,8192`, GPU_RUN_GB=24
+   under bench) and compare with 1.17 / 1.47 / 1.87 / 2.33x. Then in order (coordinator): one-row overhead (target R=1
+   = plain + commit; the other model's worker gets 1.07x; union build `k_vr_union` + per-row norm/router/attention
+   launches), activation-only sums of the Q4_K min term once per row (exact ints), int8 tensor-core partial sums with
+   decode's float epilogue unchanged. Target: an extra row <= 0.25 plain step. Reference for split down
+   (per-entry slot outputs + per-row slot-order sum): `/data/orinfer-g4s` (branch g4-spec, read-only).
+3. **Draft head**: soft-count ranking done (`/data/orinfer-orns-out/vocab/soft.f32` = [VOCAB] softmax mass then
+   [VOCAB] sampled counts, 32 held-out prompts, T=1). Not yet: build a rank file from it (ids by mass, desc) and check
+   held-out coverage like `vocab_rank.sh`; then `mtpeval --dh-rank RANK --dh-list "full;q4:all;q5:all;q8:all;q6k:65536;q4:65536;q4:32768" --temps 0,1 -n 256`
+   (4-bit, GPU_RUN_GB=24) and `mtpbench --dh q4 --dh-n N` for cost (both files; FP8 head is BF16: q4/q5/q8 copies cut
+   the 5.7 ms head read). Pick by expected tok/s with the vbench costs.
+4. Loop / gate / server (stages 3-4): not started.
 
 ## Next (old)
 Stage 2: verify rows (multi-row q8_1 matvecs with one weight read, tile_dot_rows as in the Inkling verify path; GDN

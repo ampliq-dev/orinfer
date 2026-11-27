@@ -1,46 +1,33 @@
-// g4_front.cpp — see g4_front.h. Links libllama from /data/llama.cpp-gigachat4/build/bin (unmodified, read-only).
+// g4_front.cpp — see g4_front.h. Tokenizer: the engine's own (engine/tok, otok::Tokenizer), which reads the
+// vocabulary from the GGUF metadata and is identical to the reference tokenizer for this model (engine/tok/README.md).
 #include "g4_front.h"
-#include "llama.h"
+#include "../tok/tok.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <numeric>
 
 namespace g4fe {
-static llama_model* g_model = nullptr;
-static const llama_vocab* g_vocab = nullptr;
-
-static void quiet_log(ggml_log_level, const char*, void*) {}
+static std::unique_ptr<otok::Tokenizer> g_tok;
 
 bool init(const char* path) {
-    llama_log_set(quiet_log, nullptr);
-    llama_backend_init();
-    auto mp = llama_model_default_params();
-    mp.vocab_only = true;
-    mp.n_gpu_layers = 0;
-    g_model = llama_model_load_from_file(path, mp);
-    if (!g_model) return false;
-    g_vocab = llama_model_get_vocab(g_model);
+    std::string err;
+    g_tok = otok::Tokenizer::load(path, &err);
+    if (!g_tok) { fprintf(stderr, "tokenizer: %s\n", err.c_str()); return false; }
     return true;
 }
-int n_vocab() { return llama_vocab_n_tokens(g_vocab); }
+int n_vocab() { return g_tok->n_vocab(); }
 
 std::vector<int> tokenize(const std::string& text, bool add_special) {
-    std::vector<llama_token> t(text.size() + 16);
-    int n = llama_tokenize(g_vocab, text.c_str(), (int) text.size(), t.data(), (int) t.size(), add_special, true);
-    if (n < 0) { t.resize(-n); n = llama_tokenize(g_vocab, text.c_str(), (int) text.size(), t.data(), (int) t.size(), add_special, true); }
-    t.resize(std::max(n, 0));
+    auto t = g_tok->tokenize(text, add_special, true);
     return std::vector<int>(t.begin(), t.end());
 }
 
-std::string piece(int tok) {
-    char buf[512];
-    int n = llama_token_to_piece(g_vocab, tok, buf, sizeof buf, 0, true);
-    return n > 0 ? std::string(buf, n) : std::string();
-}
-bool is_eog(int tok) { return llama_vocab_is_eog(g_vocab, tok); }
-bool is_control(int tok) { return llama_vocab_is_control(g_vocab, tok); }
+std::string piece(int tok) { return std::string(g_tok->piece(tok)); }
+bool is_eog(int tok) { return g_tok->is_eog(tok); }
+bool is_control(int tok) { return tok >= 0 && tok < g_tok->n_vocab() && g_tok->is_control(tok); }
 
 std::string chat_prompt(const std::string& user, const std::string& system, bool reasoning) {
     std::string s = "system<|role_sep|>\n" + system + "<|message_sep|>\n\n";

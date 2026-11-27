@@ -1,5 +1,4 @@
-// g4_front.h — GigaChat4 tokenizer (libllama of /data/llama.cpp-gigachat4, vocab only), chat prompt, host sampler.
-// Interim: a native tokenizer (engine/tok/) will replace the libllama dependency.
+// g4_front.h — GigaChat4 tokenizer (the engine's own, engine/tok), chat prompt, host sampler.
 #pragma once
 #include <cstdint>
 #include <random>

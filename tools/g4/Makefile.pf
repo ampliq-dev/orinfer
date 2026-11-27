@@ -6,18 +6,17 @@ NVFLAGS = -O3 -arch=sm_87 -std=c++17 -lineinfo -Xcudafe --diag_suppress=177
 B = build/g4
 D = engine/gigachat4
 HDR = $(D)/*.h $(D)/*.cuh engine/mv.cuh engine/model.h engine/gguf.h
-LLAMA = /data/llama.cpp-gigachat4
-LLLIB = -L$(LLAMA)/build/bin -lllama -lggml -lggml-base -Xlinker -rpath -Xlinker $(LLAMA)/build/bin
+FRONT = $(B)/g4_front.o $(B)/tok/tok.o $(B)/tok/pretok.o $(B)/tok/unicode.o
 
 all: $(B)/g4pf
 
 $(B)/g4pf.o: tools/g4/g4pf.cu $(D)/g4.cu $(HDR) | $(B)
 	$(NVCC) $(NVFLAGS) -DG4_GDN_REAL -DG4_MLA_REAL -c $< -o $@
 
-$(B)/g4pf: $(B)/g4pf.o $(B)/g4_model.o $(B)/g4_front.o
-	$(NVCC) $(NVFLAGS) $^ -o $@ $(LLLIB)
+$(B)/g4pf: $(B)/g4pf.o $(B)/g4_model.o $(FRONT)
+	$(NVCC) $(NVFLAGS) $^ -o $@
 
-$(B)/g4_model.o $(B)/g4_front.o:
+$(B)/g4_model.o $(FRONT):
 	$(MAKE) -f $(D)/Makefile B=$(B) $@
 
 $(B):

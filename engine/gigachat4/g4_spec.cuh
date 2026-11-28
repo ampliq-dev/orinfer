@@ -1801,6 +1801,7 @@ static int spec_main(const std::string& c, const Args& a) {
     if (c == "dfcheck") return df::cmd_dfcheck(a);
     if (c == "dfsel") return df::cmd_dfsel(a);
     if (c == "dfunit") return df::cmd_dfunit(a);
+    if (c == "dfload") return df::cmd_dfload(a);
     return -1;
 }
 

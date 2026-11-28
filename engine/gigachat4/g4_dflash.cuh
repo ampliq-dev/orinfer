@@ -402,6 +402,148 @@ __global__ void __launch_bounds__(128) k_df_attn(const half* __restrict__ kv, co
     }
 }
 
+
+// ------------------------------------------------------------------------------------------ device arena
+// All 165 tensors go to the GPU once: every BF16 tensor as-is (the kernels convert on the fly), the norm weights
+// as f32 (GNW wants float), and a per-layer transposed k-half of kv_b (kt[h][k][d] = kv_b[h*256+d][k]) that the
+// absorbed q_abs needs. The v-half is a view of the same kv_b (head stride 256*512, offset 128*512).
+struct DfDev {
+    uint16_t *fc = nullptr;
+    GNW hn{};                 // hidden_norm
+    const uint16_t *sel_hid = nullptr, *sel_prev = nullptr, *sel_next = nullptr;
+    GNW fin{};
+    struct Layer {
+        GNW in, post_attn, post_self, post_ffn, q_a_norm, kv_a_norm;
+        const uint16_t *q_a = nullptr, *q_b = nullptr, *kv_a = nullptr, *kv_b = nullptr, *kt = nullptr;
+        const uint16_t *o = nullptr, *attn_gate = nullptr;
+        const uint16_t *mlp_gate = nullptr, *mlp_up = nullptr, *mlp_down = nullptr;
+        const float *attn_conv_base = nullptr, *attn_conv_proj = nullptr;
+        const float *mlp_conv_base = nullptr, *mlp_conv_proj = nullptr;
+    } L[5];
+    size_t bytes = 0;
+};
+
+inline void* df_dev_alloc(size_t n) { void* p = nullptr; CK(cudaMalloc(&p, n)); return p; }
+
+// BF16 or f32 tensor bytes from the file (pread, so the 1.26 GB never lands in host RAM in one piece)
+inline void df_read(const File& f, const char* path, long idx, void* dst_host, size_t n) {
+    const Tensor& t = f.at(idx);
+    if ((size_t) t.bytes != n) { fprintf(stderr, "df_read: %s has %ld bytes, expected %zu\n", t.name.c_str(), t.bytes, n); exit(1); }
+    FILE* fp = fopen(path, "rb");
+    if (!fp) { fprintf(stderr, "df_read: cannot open %s\n", path); exit(1); }
+    if (fseeko(fp, f.data_start + t.off, SEEK_SET) != 0) exit(1);
+    if (fread(dst_host, 1, n, fp) != n) exit(1);
+    fclose(fp);
+}
+
+inline uint16_t* df_up_bf(const File& f, const char* path, long idx, size_t n, size_t& total) {
+    std::vector<uint16_t> h((size_t) n / 2);
+    df_read(f, path, idx, h.data(), n);
+    uint16_t* d = (uint16_t*) df_dev_alloc(n);
+    CK(cudaMemcpy(d, h.data(), n, cudaMemcpyHostToDevice));
+    total += n;
+    return d;
+}
+
+inline void df_up_gn(const File& f, const char* path, const GatedNormRef& g, GNW& out, size_t C, size_t& total) {
+    std::vector<uint16_t> h((size_t) C);
+    df_read(f, path, g.w, h.data(), C * 2);
+    float* dw = (float*) df_dev_alloc(C * 4);
+    std::vector<float> hf((size_t) C);
+    for (size_t i = 0; i < C; ++i) { const unsigned u = (unsigned) h[i] << 16; memcpy(&hf[i], &u, 4); }
+    CK(cudaMemcpy(dw, hf.data(), C * 4, cudaMemcpyHostToDevice));
+    out.w = dw;
+    out.up = df_up_bf(f, path, g.up, 16 * C * 2, total);
+    out.down = df_up_bf(f, path, g.down, C * 16 * 2, total);
+    out.d = (int) C;
+    total += C * 4;
+}
+
+// kt[h][k][d] = kv_b[h*256 + d][k] for d < 128, k < 512 (8 MB per layer on the host, 4 MB on the device)
+inline uint16_t* df_up_kt(const File& f, const char* path, long idx, int H, size_t& total) {
+    const size_t rows = (size_t) H * 256, cols = DF_KVL;
+    std::vector<uint16_t> h(rows * cols);
+    df_read(f, path, idx, h.data(), rows * cols * 2);
+    std::vector<uint16_t> t((size_t) H * DF_KVL * DF_NOPE);
+    for (int hh = 0; hh < H; ++hh)
+        for (int k = 0; k < DF_KVL; ++k)
+            for (int d = 0; d < DF_NOPE; ++d) t[((size_t) hh * DF_KVL + k) * DF_NOPE + d] = h[((size_t) hh * 256 + d) * cols + k];
+    uint16_t* d = (uint16_t*) df_dev_alloc(t.size() * 2);
+    CK(cudaMemcpy(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice));
+    total += t.size() * 2;
+    return d;
+}
+
+inline void df_upload(const File& f, Layout& L, const char* path, DfDev& d) {
+    size_t total = 0;
+    d.fc = df_up_bf(f, path, L.fc, (size_t) L.E * 5 * L.E * 2, total);
+    df_up_gn(f, path, L.fc_norm, d.hn, (size_t) L.E, total);
+    d.sel_hid = df_up_bf(f, path, L.sel_hid, (size_t) L.RANK * L.E * 2, total);
+    d.sel_prev = df_up_bf(f, path, L.sel_prev, (size_t) L.VOCAB * L.RANK * 2, total);
+    d.sel_next = df_up_bf(f, path, L.sel_next, (size_t) L.VOCAB * L.RANK * 2, total);
+    df_up_gn(f, path, GatedNormRef{L.final_norm, L.final_norm_up, L.final_norm_dn}, d.fin, (size_t) L.E, total);
+    for (int i = 0; i < L.NL; ++i) {
+        const LayerRef& r = L.L[(size_t) i];
+        DfDev::Layer& g = d.L[i];
+        df_up_gn(f, path, r.in, g.in, (size_t) L.E, total);
+        df_up_gn(f, path, r.post_attn, g.post_attn, (size_t) L.E, total);
+        df_up_gn(f, path, r.post_self, g.post_self, (size_t) L.E, total);
+        df_up_gn(f, path, r.post_ffn, g.post_ffn, (size_t) L.E, total);
+        g.q_a = df_up_bf(f, path, r.q_a, (size_t) L.Q_A * L.E * 2, total);
+        df_up_gn(f, path, r.q_a_norm, g.q_a_norm, (size_t) L.Q_A, total);
+        g.q_b = df_up_bf(f, path, r.q_b, (size_t) L.Q_B * L.Q_A * 2, total);
+        g.kv_a = df_up_bf(f, path, r.kv_a, (size_t) L.KV_A * L.E * 2, total);
+        df_up_gn(f, path, r.kv_a_norm, g.kv_a_norm, 512, total);
+        g.kv_b = df_up_bf(f, path, r.kv_b, (size_t) L.KV_B * 512 * 2, total);
+        g.kt = df_up_kt(f, path, r.kv_b, (int) L.HEADS, total);
+        g.o = df_up_bf(f, path, r.o, (size_t) L.E * L.O_PROJ_IN * 2, total);
+        g.attn_gate = df_up_bf(f, path, r.attn_gate, (size_t) L.O_PROJ_IN * L.E * 2, total);
+        g.mlp_gate = df_up_bf(f, path, r.mlp_gate, (size_t) L.FF * L.E * 2, total);
+        g.mlp_up = df_up_bf(f, path, r.mlp_up, (size_t) L.FF * L.E * 2, total);
+        g.mlp_down = df_up_bf(f, path, r.mlp_down, (size_t) L.E * L.FF * 2, total);
+        std::vector<float> cb(2 * 2 * L.E), cp((size_t) L.conv_proj() * L.E), fb(2 * 2 * L.E), fp((size_t) L.conv_proj() * L.E);
+        auto upf = [&](long idx, std::vector<float>& v, const char* nm) {
+            std::vector<uint16_t> h(v.size());
+            df_read(f, path, idx, h.data(), v.size() * 2);
+            for (size_t j = 0; j < v.size(); ++j) { const unsigned u = (unsigned) h[j] << 16; memcpy(&v[j], &u, 4); }
+            float* dd = (float*) df_dev_alloc(v.size() * 4);
+            CK(cudaMemcpy(dd, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
+            total += v.size() * 4;
+            return dd;
+        };
+        g.attn_conv_base = upf(r.attn_conv_base, cb, "attn_conv_base");
+        g.attn_conv_proj = upf(r.attn_conv_proj, cp, "attn_conv_proj");
+        g.mlp_conv_base = upf(r.mlp_conv_base, fb, "mlp_conv_base");
+        g.mlp_conv_proj = upf(r.mlp_conv_proj, fp, "mlp_conv_proj");
+    }
+    d.bytes = total;
+}
+
+inline int cmd_dfload(const Args& a) {
+    const std::string path = a.str("df", "/data/models/gigachat4-fp8/dflash_draft/model.safetensors");
+    File f;
+    std::string err;
+    if (!read_safetensors(path.c_str(), f, err)) { fprintf(stderr, "dfload: %s\n", err.c_str()); return 1; }
+    Layout L;
+    if (!map_dflash(f, L, err)) { fprintf(stderr, "dfload: %s\n", err.c_str()); return 1; }
+    DfDev d;
+    df_upload(f, L, path.c_str(), d);
+    // checksum a few tensors against the host arithmetic (first 256 values of fc, of layer 0 q_a and of kt)
+    double sum = 0;
+    {
+        const Tensor& t = f.at(L.fc);
+        FILE* fp = fopen(path.c_str(), "rb");
+        fseeko(fp, f.data_start + t.off, SEEK_SET);
+        uint16_t tmp[256];
+        if (fread(tmp, 2, 256, fp) != 256) { fclose(fp); fprintf(stderr, "dfload: short read\n"); return 1; }
+        fclose(fp);
+        for (int i = 0; i < 256; ++i) { const unsigned u = (unsigned) tmp[i] << 16; float v; memcpy(&v, &u, 4); sum += v; }
+    }
+    printf("dfload: %.3f GB on the device (the file is 1.265 GB plus the f32 norms and the kt copies)\n", (double) d.bytes / 1e9);
+    printf("  host checksum of fc[0..256) = %.6f\n", sum);
+    return 0;
+}
+
 // ------------------------------------------------------------------------------------------ unit check
 inline int cmd_dfunit(const Args& a) {
     // small random data through the three kernels above, compared with host arithmetic

@@ -410,7 +410,7 @@ static int g_pf_chunk_flag = 2048;
 static int g_ckpts = 4, g_ckpt_every = 1024;   // serve: --ckpts N (end-of-prompt and interval pools), --ckpt-every N
 static void apply_flags(const Args& a) {
     g_out_q8 = !a.has("out-f32");                       // --out-f32: output projections from the f32 mixer output
-    attn_version() = (int) a.num("att", attn_version());  // --att 1|2: attention kernel (attn.cuh; default 2)
+    attn_version() = (int) a.num("att", attn_version());  // --att 1|2|3: attention kernel (attn.cuh; default 3)
     if (a.has("ffn-slots")) ffn_serial() = false;         // FP8 path: expert down slots in parallel + sum (slower, A/B)
     if (a.has("f8-block")) f8_ws() = false;               // FP8 path: block kernels instead of warp-streaming (A/B)
     g_pf_chunk_flag = a.has("token-prompt") ? 0 : (int) a.num("pf-chunk", 2048);   // gen / serve prompt path
@@ -579,6 +579,7 @@ static int cmd_runs(const Args& a) {
         std::vector<char*> av; av.push_back((char*) "orn"); av.push_back((char*) "run");
         for (auto& x : w) av.push_back(&x[0]);
         Args la((int) av.size(), av.data(), 2);
+        apply_flags(la);   // per-line --att / --out-f32 / --ffn-slots / ... (A/B in one model load)
         printf("== run %s\n", line.c_str()); fflush(stdout);
         if (la.has("deqcheck")) { deq_hashes(e.m, la.str("deqcheck")); continue; }
         if (la.has("ckcheck")) {

@@ -114,13 +114,13 @@ struct Gate {
                                  // give up on the noise of the first rounds: at 5 the 1k cell saw 1 draft in 6 and
                                  // stopped (69.4 tok/s against 76.3), while the acceptance recovers a few rounds later
     int backoff = 8, plain_left = 0;
-    bool probe_next = false;
+    bool probe_next = false, probed = false;
     bool sampled = false;
     void reset(const ornfe::SamplerCfg& sc) {
         sampled = sc.temp > 0.f;
         for (int i = 0; i < vr::RMAX; ++i) n[i] = acc[i] = 0;
         prior = kAccPrior[sc.temp <= 0.f ? 0 : sc.temp <= 0.75f ? 1 : 2];
-        backoff = 8; plain_left = 0; probe_next = false;
+        backoff = 8; plain_left = 0; probe_next = false; probed = false;
     }
     // acceptance of draft i given drafts 0..i-1 accepted: prior pseudo-counts + this request's counts; the prior of a
     // deeper draft follows the request's own first-draft rate
@@ -139,7 +139,9 @@ struct Gate {
             const double s1p = sampled ? cm->samp1 : 0.0, svp = sampled ? cm->sampv : 0.0;
             const double best1 = (1.0 + 0.95) /
                 (CostModel::at(cm->draft, pos) + CostModel::at(cm->ver[2], pos) + s1p + svp) * CostModel::at(cm->plain, pos);
-            if (best1 > 1.02) return 1;
+            if (best1 > 1.02 && !probed) { probed = true; return 1; }   // one probe per request: its catch-up costs a
+                                                                       // fixed ~55 ms at depth (a chunk pass over
+                                                                       // the MTP layer) and the answer rarely changes
         }
         const double s1 = sampled ? cm->samp1 : 0.0, sv = sampled ? cm->sampv : 0.0;
         // 5 % safety margin: the tables are measured to +-5-10 %, and a round that only ties a plain step loses 5-10 %

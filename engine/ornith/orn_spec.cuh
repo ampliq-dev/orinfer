@@ -110,8 +110,9 @@ struct Gate {
     const CostModel* cm = nullptr;
     double n[vr::RMAX] = {}, acc[vr::RMAX] = {};
     const double* prior = kAccPrior[0];
-    double w = 5;                // prior weight (pseudo-observations): acceptance varies a lot by prompt and depth
-                                 // (87 % on repeated text, 21 % on 65k prose), so the request must overrule the prior fast
+    double w = 16;               // prior weight (pseudo-observations). Lower values adapt faster to a bad prompt but
+                                 // give up on the noise of the first rounds: at 5 the 1k cell saw 1 draft in 6 and
+                                 // stopped (69.4 tok/s against 76.3), while the acceptance recovers a few rounds later
     int backoff = 8, plain_left = 0;
     bool probe_next = false;
     bool sampled = false;

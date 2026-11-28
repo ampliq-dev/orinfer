@@ -192,3 +192,20 @@ is the anchor token or the anchor's successor.
    `SpecCfg` choose. The verify path does not change (proposals only), so greedy identity is a text comparison.
 7. **Measurement.** `spec_check.py` for the lossless checks, then acceptance per position and tok/s at 1k/8k/65k/256k
    against the MTP head; the block's 13 ms per round is the floor.
+
+### The prompt run for the anchor injection (API confirmed in the source)
+
+`Scr` (in `g4_kernels.cuh`) is `int *pos, *tok, *pred;` so a prompt loop in `cmd_dfblock` is
+
+    eng.df_tap = true; eng.df_taps = (float*) df_dev_alloc(5 * E * 4);
+    for (size_t i = 0; i < pids.size(); ++i) {
+        CK(cudaMemcpy(eng.s.tok, &pids[i], 4, cudaMemcpyHostToDevice));
+        eng.enqueue_token(0, i + 1 == pids.size());      // the last one also runs the head
+    }
+    // the five rows of the last position are the encoder input (5 x 2560, exactly what fc expects)
+    df_encoder_cache(d, cache.data(), 1, (int) pids.size() - 1, eng.df_taps, 1, fh, kva, cn,
+                     eng.m.rope_freq, mla::mla_rope_mode(), powf(1e5f, -2.f / 64.f));
+
+`enqueue_token(feed, head)` is public, advances the position itself when `head` is false, and the tap copies `s.x`
+after each of layers 1/8/15/22/29. After this the block runs at `pos0 = pids.size() - 1` with a cache that holds the
+anchor's own context, and the drafts stop being meaningless.

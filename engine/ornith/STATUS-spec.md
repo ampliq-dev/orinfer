@@ -498,3 +498,19 @@ the last 20 %, and the kernel is already at its compute limit — more warps wit
 accumulation on tensor cores (`mma.m16n8k16`: 2 mma per 16 positions instead of 32 FFMA per position); with
 4 query heads in 16 mma rows the fragment wastes 75 % (or the accumulator needs 128 registers, or a per-tile
 repack), so the realistic gain is 138 -> ~160 GB/s, i.e. the 262k decode 19.3 -> ~21.5 tok/s.
+
+### Next: P·V on tensor cores (plan)
+`attcost` says 172 GB/s is reachable with the score dot and the softmax in SIMT; only the output accumulation
+costs the last 20 %. A tile-based FA2 for the P·V part keeps the K read and the score math as they are and
+changes the accumulation:
+- a tile of 16 positions: 4 score vectors per lane are not enough to feed `mma`, so the scores of the tile must
+  live in the mma layout (16x16 = 8 f32 per lane, as in FA2: row max and sum over 4 lanes with two shuffles);
+- P (f16, relative to the tile max) is the A operand: 4 query heads in rows 0-3 of 16, 16 positions as K;
+- V (f16) is the B operand: K = 16 positions, N = 8 dims per `mma.m16n8k16`, 32 tiles for 256 dims; V must be
+  staged in shared (8 KB per tile) for `ldmatrix`, since the B fragment wants 4 halves of one dim across
+  4 positions;
+- O stays in the C layout: 32 n8 tiles x 4 values = 128 registers per lane for 8 heads (2 warps per KV head:
+  64 dims each, 32 registers), rescaled once per tile instead of once per position.
+Steps: (1) unit kernel on synthetic data, values against the SIMT path (bit-exact is impossible with f16 P, so a
+1e-3 relative bar and the FP64 chain); (2) integrate as `k_att4` behind `--att 4`, run `vtest` (verify rows) and
+the 400-token FP64 comparison; (3) measure 30k/65k/262k, keep it only if the 262k decode gains >= 8 %.

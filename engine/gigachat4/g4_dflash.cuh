@@ -705,6 +705,28 @@ inline void df_encoder_norm(const DfDev& d, int R, const half* x5h, float* acc, 
     k_df_gn<2560><<<R, 256>>>(acc, 2560, d.hn, y, 2560);
 }
 
+
+// ------------------------------------------------------------------------------------------ cache injection
+// The encoder half of DFlash2: the fused target features of the prompt positions go through each layer's kv_a, the
+// 512 latents get the GatedNorm, the 64 rope dims are roped at their absolute position, and both land in the
+// drafter's cache row. That is all the drafter needs from the prompt; the other four projections only run on the
+// block itself.
+inline void df_encoder_cache(const DfDev& d, half* const* cache, int N, int pos0, const float* feat, int maxN,
+                             half* fh, float* kva, float* cn, const double* rope, int mode, float theta) {
+    for (int li = 0; li < 5; ++li) {
+        const DfDev::Layer& L = d.L[li];
+        for (int done = 0; done < N; done += maxN) {
+            const int T = std::min(N - done, maxN);
+            k_df_f2h<<<64, 256>>>(feat + (size_t) done * 2560, fh, T * 2560);
+            WQ w{};
+            w.fmt = F_BF16; w.rows = 576; w.p[0] = (void*) L.kv_a;
+            pfg::dense(w, 2560, fh, 2560, T, kva, 576, 0);
+            for (int r = 0; r < T; ++r) k_df_gn<512><<<1, 256, 0>>>(kva + (size_t) r * 576, 576, L.kv_a_norm, cn + (size_t) r * 512, 512);
+            k_df_kv_write<<<T, 128>>>(cn, kva, cache[li], pos0 + done, T, mode, rope, theta);
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------ block forward
 // One block of R = 8 positions through the five layers. Buffer roles are fixed (see df_block); every layer follows
 // the pre_post GigaChat layout with DFlash2's local convolution around the attention and the FFN:
@@ -803,6 +825,25 @@ inline int cmd_dfblock(const Args& a) {
     CK(cudaMalloc(&d_last, 4));
     const int last = R - 1;
     CK(cudaMemcpy(d_last, &last, 4, cudaMemcpyHostToDevice));
+    {   // cache injection on 16 synthetic prompt positions, then the block runs at pos0 = 8
+        const int N = 16;
+        float* feat = (float*) df_dev_alloc((size_t) N * E * 4);
+        half* fh = (half*) df_dev_alloc((size_t) 2048 * E * 2);
+        float* kva = (float*) df_dev_alloc((size_t) 2048 * 576 * 4);
+        float* cn = (float*) df_dev_alloc((size_t) 2048 * 512 * 4);
+        std::vector<float> hf((size_t) N * E);
+        unsigned s2 = 7;
+        for (auto& v : hf) { s2 = s2 * 1103515245u + 12345u; v = 0.05f * (((int) (s2 >> 9) % 2001 - 1000) / 1000.f); }
+        CK(cudaMemcpy(feat, hf.data(), hf.size() * 4, cudaMemcpyHostToDevice));
+        df_encoder_cache(d, cache.data(), N, 0, feat, 2048, fh, kva, cn, nullptr, 0, powf(1e5f, -2.f / 64.f));
+        CK(cudaDeviceSynchronize());
+        std::vector<half> chk((size_t) 16 * DF_KV);
+        CK(cudaMemcpy(chk.data(), cache[0], chk.size() * 2, cudaMemcpyDeviceToHost));
+        int bad = 0;
+        for (auto v : chk) if (!std::isfinite(__half2float(v))) ++bad;
+        printf("  injection: 16 rows into 5 caches, non-finite values in layer 0: %d\n", bad);
+        CK(cudaFree(feat)); CK(cudaFree(fh)); CK(cudaFree(kva)); CK(cudaFree(cn));
+    }
     cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
     df_block(d, b, cache.data(), 0, d_last, nullptr, 0, powf(1e5f, -2.f / 64.f));   // warm-up (attributes)
     CK(cudaDeviceSynchronize());

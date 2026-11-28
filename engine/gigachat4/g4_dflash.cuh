@@ -891,6 +891,78 @@ inline int cmd_dfblock(const Args& a) {
     return ok ? 0 : 1;
 }
 
+
+// ------------------------------------------------------------------------------------------ logits to drafts
+__global__ void k_df_gather(const uint16_t* __restrict__ prev, const uint16_t* __restrict__ next, const int* __restrict__ ids,
+                            int K, int T, int R, uint16_t* __restrict__ out) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= T * K * 2 * R) return;
+    const int r = e % R, c = (e / R) % (2 * K), t = e / (R * 2 * K);
+    const int k = c / 2, which = c % 2, id = ids[t * K + k];
+    out[e] = which ? next[(size_t) id * R + r] : prev[(size_t) id * R + r];
+}
+
+// Block logits -> the drafts: top-K per position on the host (the logits copy is T*V floats), the K codebook rows
+// gathered on the device, then the same Viterbi as df_selector_ref. Returns false if fewer than K candidates.
+inline bool df_drafts(const float* lg_dev, int V, const float* gate_dev, int R, const uint16_t* prev_dev,
+                      const uint16_t* next_dev, int T, int K, int anchor, std::vector<int>& ids, double& score) {
+    if (T < 2 || K < 1 || K > 32) return false;
+    std::vector<float> lg((size_t) T * V), gh((size_t) T * R);
+    CK(cudaMemcpy(lg.data(), lg_dev, lg.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(gh.data(), gate_dev, gh.size() * 4, cudaMemcpyDeviceToHost));
+    std::vector<int> cand((size_t) T * K);
+    std::vector<float> unary((size_t) T * K);
+    for (int t = 0; t < T; ++t) {
+        std::vector<int> idx((size_t) V);
+        for (int i = 0; i < V; ++i) idx[(size_t) i] = i;
+        std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) {
+            const float ya = lg[(size_t) t * V + a], yb = lg[(size_t) t * V + b];
+            return ya > yb || (ya == yb && a < b);
+        });
+        for (int k = 0; k < K; ++k) { cand[(size_t) t * K + k] = idx[(size_t) k]; unary[(size_t) t * K + k] = lg[(size_t) t * V + idx[(size_t) k]]; }
+    }
+    int* d_ids = nullptr; uint16_t* d_g = nullptr; uint16_t* d_anchor = nullptr;
+    CK(cudaMalloc(&d_ids, (size_t) T * K * 4));
+    CK(cudaMalloc(&d_g, (size_t) T * K * 2 * R * 2));
+    CK(cudaMalloc(&d_anchor, (size_t) R * 2));
+    CK(cudaMemcpy(d_ids, cand.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice));
+    k_df_gather<<<(T * K * 2 * R + 255) / 256, 256>>>(prev_dev, next_dev, d_ids, K, T, R, d_g);
+    CK(cudaMemcpy(d_anchor, prev_dev + (size_t) anchor * R, (size_t) R * 2, cudaMemcpyDeviceToDevice));
+    std::vector<uint16_t> g((size_t) T * K * 2 * R), ga((size_t) R);
+    CK(cudaMemcpy(g.data(), d_g, g.size() * 2, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(ga.data(), d_anchor, (size_t) R * 2, cudaMemcpyDeviceToHost));
+    CK(cudaFree(d_ids)); CK(cudaFree(d_g)); CK(cudaFree(d_anchor));
+    auto bf = [](uint16_t u) { const unsigned t = (unsigned) u << 16; float f; memcpy(&f, &t, 4); return f; };
+    auto pair = [&](int t, int c, int p) {
+        double acc = 0;
+        for (int r = 0; r < R; ++r) {
+            const double sc = bf(g[((size_t) t * K + c) * 2 * R + R + r]);
+            const double pr = (t == 1) ? bf(ga[(size_t) r]) : bf(g[((size_t) (t - 1) * K + p) * 2 * R + r]);
+            acc += sc * gh[(size_t) t * R + r] * pr;
+        }
+        return acc;
+    };
+    std::vector<double> best((size_t) K), nb((size_t) K);
+    std::vector<int> bp((size_t) T * K, 0);
+    for (int c = 0; c < K; ++c) best[(size_t) c] = unary[(size_t) K + c] + pair(1, c, 0);
+    for (int t = 2; t < T; ++t) {
+        for (int c = 0; c < K; ++c) {
+            double b = -1e30; int bj = 0;
+            for (int p = 0; p < K; ++p) { const double v = best[(size_t) p] + pair(t, c, p); if (v > b) { b = v; bj = p; } }
+            nb[(size_t) c] = b + unary[(size_t) t * K + c]; bp[(size_t) t * K + c] = bj;
+        }
+        best = nb;
+    }
+    int bj = 0;
+    for (int c = 1; c < K; ++c) if (best[(size_t) c] > best[(size_t) bj]) bj = c;
+    score = best[(size_t) bj];
+    ids.assign((size_t) T, 0);
+    ids[0] = anchor;
+    ids[(size_t) T - 1] = cand[(size_t) (T - 1) * K + bj];
+    for (int t = T - 1; t >= 2; --t) { bj = bp[(size_t) t * K + bj]; ids[(size_t) t - 1] = cand[(size_t) (t - 1) * K + bj]; }
+    return true;
+}
+
 // ------------------------------------------------------------------------------------------ unit check
 inline int cmd_dfunit(const Args& a) {
     // small random data through the three kernels above, compared with host arithmetic
@@ -1239,10 +1311,38 @@ inline int cmd_dfsel(const Args& a) {
     for (auto& x : gate) x = rnd();
     for (auto& x : prev) x = rnd();
     for (auto& x : next) x = rnd();
+    {   // the arena keeps the codebooks as BF16; round the test data the same way so both paths see the same numbers
+        auto tob3 = [](float f) { unsigned u; memcpy(&u, &f, 4); return (uint16_t) (u >> 16); };
+        auto bf3 = [](uint16_t u) { const unsigned t = (unsigned) u << 16; float f; memcpy(&f, &t, 4); return f; };
+        for (auto& x : prev) x = bf3(tob3(x));
+        for (auto& x : next) x = bf3(tob3(x));
+    }
     const int anchor = 7;
     const SelOut r = df_selector_ref(lg, V, gate, R, prev, next, T, K, anchor);
     const SelOut b = df_selector_brute(lg, V, gate, R, prev, next, T, K, anchor);
-    const bool same = r.path == b.path && std::fabs(r.score - b.score) < 1e-9 * (1.0 + std::fabs(b.score));
+    bool same = r.path == b.path && std::fabs(r.score - b.score) < 1e-9 * (1.0 + std::fabs(b.score));
+    {
+        // the production path: logits on the device -> df_drafts, with the codebooks read row-wise on the device
+        float *dlg = nullptr, *dgate = nullptr; uint16_t *dp = nullptr, *dn = nullptr;
+        CK(cudaMalloc(&dlg, lg.size() * 4)); CK(cudaMalloc(&dgate, gate.size() * 4));
+        CK(cudaMalloc(&dp, prev.size() * 2)); CK(cudaMalloc(&dn, next.size() * 2));
+        CK(cudaMemcpy(dlg, lg.data(), lg.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dgate, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice));
+        {   // the codebooks live as BF16 in the arena; the host reference keeps them as floats
+            std::vector<uint16_t> pb(prev.size()), nb(next.size());
+            auto tob2 = [](float f) { unsigned u; memcpy(&u, &f, 4); return (uint16_t) (u >> 16); };
+            for (size_t i = 0; i < prev.size(); ++i) pb[i] = tob2(prev[i]);
+            for (size_t i = 0; i < next.size(); ++i) nb[i] = tob2(next[i]);
+            CK(cudaMemcpy(dp, pb.data(), pb.size() * 2, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dn, nb.data(), nb.size() * 2, cudaMemcpyHostToDevice));
+        }
+        std::vector<int> ids; double sc = 0;
+        const bool okd = df_drafts(dlg, V, dgate, R, dp, dn, T, K, anchor, ids, sc);
+        const bool dsame = okd && ids == r.path && std::fabs(sc - r.score) < 1e-6 * (1.0 + std::fabs(r.score));
+        printf("  df_drafts (device logits): %.9f, path %s\n", sc, dsame ? "SAME as the reference" : "DIFFER");
+        same = same && dsame;
+        CK(cudaFree(dlg)); CK(cudaFree(dgate)); CK(cudaFree(dp)); CK(cudaFree(dn));
+    }
     printf("dfsel: V %d, rank %d, T %d, K %d -> viterbi %.9f, brute %.9f; %s\n", V, R, T, K, r.score, b.score,
            same ? "SAME" : "DIFFER");
     printf("  viterbi:");

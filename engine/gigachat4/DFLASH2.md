@@ -1,0 +1,114 @@
+# DFlash2 drafter for GigaChat4 — what it is and how to port it
+
+Source of truth: the publisher's checkpoint `/data/models/gigachat4-fp8/dflash_draft/`
+(`config.json` + `model.safetensors`, 1.26 GB BF16, 165 tensors) and the reference implementation in llama.cpp
+PR [#27342](https://github.com/ggml-org/llama.cpp/pull/27342) (`src/models/dflash.cpp`, fetched as
+`/home/ampliq/d/jetson/dflash/pr27342.diff`). The engine's current drafter is the target's MTP block (`blk.40`),
+which is a different, smaller thing: DFlash2 is a separate 5-layer model that drafts a whole block of 8 positions
+in one forward pass.
+
+## Metadata (`dflash_draft/config.json`)
+
+```
+hidden 2560, 5 layers, dense SwiGLU ffn 8192, vocab 128256, MLA (32 heads, kv_lora 512, q_lora 1536,
+qk_nope 128, qk_rope 64, v 128, gated attention, GatedNorm), RoPE yarn factor 32, theta 1e5,
+final_logit_softcapping 30.0
+dflash_config: block_size 8, mask_token_id 128016, target_layer_ids [1, 8, 15, 22, 29],
+conv_kernel_size 2, conv_group_size 16 (n_groups 160, projected 2*2*160 = 640),
+selector_rank 256, selector_top_k 16, attention_mode "mla", shift_label true
+```
+
+## Tensors (all BF16)
+
+| group | tensors | shape (torch) |
+|---|---|---|
+| input fusion | `fc.weight` | [2560, 12800] (= 5 × 2560 target hiddens concatenated) |
+| | `hidden_norm.{weight,gate_up,gate_down}` | [2560], [16,2560], [2560,16] (GatedNorm) |
+| candidate selector | `candidate_selector.hidden_projection.weight` | [256, 2560] (rank 256) |
+| | `candidate_selector.predecessor_codebook` | [128256, 256] |
+| | `candidate_selector.successor_codebook` | [128256, 256] |
+| per layer ×5 | `input_layernorm`, `post_attention_layernorm`, `post_self_attn_layernorm`, `post_feedforward_layernorm` | each a GatedNorm: `weight`, `gate_up_projection.weight [16,C]`, `gate_down_projection.weight [C,16]` |
+| | `self_attn.q_a_proj [1536,2560]`, `q_a_layernorm` (GatedNorm on 1536), `q_b_proj [6144,1536]` | |
+| | `self_attn.kv_a_proj_with_mqa [576,2560]`, `kv_a_layernorm` (GatedNorm on 512), `kv_b_proj [8192,512]` | |
+| | `self_attn.o_proj [2560,4096]`, `self_attn.gate_proj [4096,2560]` | attention output gate, like the target's MLA |
+| | `mlp.gate_proj [8192,2560]`, `mlp.up_proj [8192,2560]`, `mlp.down_proj [2560,8192]` | dense, no MoE |
+| | `attention_conv.base_kernel [2,2,2560]`, `attention_conv.kernel_projection.weight [640,2560]` | local conv, see below |
+| | `mlp_conv.base_kernel [2,2,2560]`, `mlp_conv.kernel_projection.weight [640,2560]` | |
+| final | `norm.{weight,gate_up,gate_down}` | GatedNorm before the head; the head is the *target's* output head |
+
+There is **no indexer** (unlike the target's DSA layers): the drafter's attention is plain MLA over its whole cache.
+
+## The two modes
+
+1. **Encoder / injection** (`ubatch.embd`): the target's hidden states of layers [1,8,15,22,29] at the prompt
+   positions are concatenated (5 × 2560), passed through `fc` and `hidden_norm`, then through the 5 layers
+   (`q_a_proj` → `q_a_layernorm` → `q_b_proj`; `kv_a_proj_with_mqa` → `kv_a_layernorm` → `kv_b_proj`; K gets
+   RoPE, RMS norm and is written into the drafter's KV cache at the prompt positions; V likewise). That is the
+   drafter's context: it is the *target's* features, not the drafter's own tokens.
+2. **Noise block** (`token` batch): for a generation step, one block of `block_size = 8` positions
+   `[anchor, MASK × 7]` runs through the same 5 layers (with `inp_pos` = the block positions), attending over
+   `[injected context, block]`, and produces logits for all 8 positions in one forward pass. The anchor is the
+   last committed target token. Positions after the anchor are the mask token `128016`.
+
+## The local convolution (DFlash2's "two-tap")
+
+Applied at four places per layer (before attention on `noise_norm`, after attention on `cur`, before the FFN, after
+the FFN), each with its own `base`/`proj` pair and `side ∈ {0,1}`:
+
+```
+dyn   = W_proj @ hidden                    # [640, T]  (projected = 2 * kernel * n_groups)
+coef  = dyn.view(n_groups=160, kernel=2, side=2, T)   # pick [:, :, side]
+w     = coef[:, tap] + base[tap, side]     # broadcast over group_size = 16 channels
+out[t] = sum_{tap<2} w[tap][t] * hidden[t - tap]     # tap 0 = itself, tap 1 = previous block position
+```
+
+`hidden` is the block reshaped `[2560, 8, n_blocks]`, so the conv is *within* a block (position t-1, t), not
+across blocks. At tap = 1, position 0 has no previous position (zeros are prepended).
+
+## The selector (path walk)
+
+After the block forward (logits `[8, 128256]` per block, after `final_logit_softcapping: tanh(x/30)*30`):
+
+1. per position, `top_k = 16` candidates by logit; keep their unary logits;
+2. `gate = W_sel_hidden(2560→256) @ embd_of_that_position` (the block's *input* embedding, `res->t_embd`);
+3. pairwise score of candidate `c` at position `t` given the choice `p` at `t-1`:
+   `score = unary[c] + <successor_codebook[c], gate ⊙ predecessor_codebook[p]>` (both codebooks 128256×256);
+4. the first position's predecessor is the anchor token id (one id, not a candidate set); from position 2 on the
+   predecessor is the candidate set of the previous position, so the walk keeps `top_k × top_k` pairwise scores
+   and picks the best path (a small dynamic program over 8 positions × 16 candidates).
+
+The result is 7 draft tokens (positions 1..7 of the block); they go into the *existing* lossless verify path
+(`g4_verify`/`g4_vfx`), which is bit-identical to plain steps, so the output cannot change.
+
+## Port to orinfer — plan
+
+The drafter's MLA has exactly the target's shapes, so `mla.cuh`'s block can be reused with the drafter's weights and
+its own `AttState`; `pfg`/`vf` provide the GEMMs, and the engine already has the GatedNorm finishers
+(`k_gn_rows`, `GnFin`) used by the MTP path. New code:
+
+1. **Loader** (`g4_model.cu` extension or a separate `dflash_model.cu`): read the BF16 safetensors directly (no
+   GGUF needed — a 165-tensor reader is ~150 lines) into an arena laid out like the engine's, mapping names to
+   roles; a `dfcheck` command that fails on any unmapped tensor and prints the per-layer byte count.
+2. **Conv kernel** (`k_dflash_conv`): 2 taps, group 16, dynamic coefficients from a 2560×640 GEMM; one block per
+   8-position block, `hidden` in f32, ~40 lines.
+3. **Block forward**: 8 rows through 5 layers — the existing `vr`-style multi-row GEMMs (`tile_dot_rows`) can carry
+   the projections, `mla` the attention (with the injected cache), plus the conv and the GatedNorms. The block's
+   attention is causal-within-block over the whole cache.
+4. **Selector**: one 2560×256 GEMM + two `get_rows` codebook gathers (2 × 65 MB per position set) + the DP over
+   `8 × 16 × 16`; ~80 lines, runs on the host or one small kernel.
+5. **Injection**: the target's 5 layer hiddens must be captured during decode/prefill (5 × 2560 floats per
+   position) and fed through `fc`+`hidden_norm`+the 5 layers' K/V path in chunks; that is the expensive part of
+   the port (it re-runs 5 layers over every prompt row, ~1/40 of the target's prefill work).
+6. **Spec integration**: a `DraftSource` interface next to the existing `Mtp` one in `g4_spec.cuh`; the verify and
+   acceptance code is unchanged.
+
+Order of work and checkpoints:
+- [ ] loader + `dfcheck` (all 165 tensors mapped, byte counts match)
+- [ ] one block forward on synthetic input vs a Python reference written from this document (the reference is
+      cheap: numpy over the same tensor map — no torch on the box, but numpy is enough for 8 positions)
+- [ ] selector walk; a unit check that the walk reproduces the reference's chosen path on random scores
+- [ ] injection from a real target run (`vbench`-style: hiddens dumped from the target, then fc + 5 layers)
+- [ ] integration + acceptance measurement on the 8 task prompts; expected 50-70 % per position for the first
+      3-4 positions on code/JSON (the reference's DFlash2 numbers) against the MTP head's 81/70/68 %
+- [ ] speed: the block forward is 5 layers × 8 positions; at 1.26 GB it reads ~0.2 GB of weights per step
+      (0.6-1.5 GB with the codebooks), so ~2-5 ms per block, i.e. 7 drafts per 2-5 ms — that is the point of it.

@@ -884,7 +884,7 @@ inline int cmd_dfblock(const Args& a) {
                t_gemm, 42.0 / (t_gemm * 1e-3) / 1e3, t_gn, t_conv, t_att);
         printf("  pfg::dense on the same weight: %.2f ms (%.0f GB/s)\n", t_pfg, 42.0 / (t_pfg * 1e-3) / 1e3);
     }
-    printf("dfblock: 5 layers x %d rows in %.3f ms (%.2f GB of weights read => %.0f GB/s)\n", R, ms, 1.26, 1.26 / (ms * 1e-3) / 1e3);
+    printf("dfblock: 5 layers x %d rows in %.3f ms (%.2f GB of weights read => %.0f GB/s)\n", R, ms, 1.26, 1.26e3 / ms);
     printf("  final normed hidden: |mean| %.4f, min %.3f, max %.3f, non-finite %d\n", absmean, mn, mx, (int) nan);
     const bool ok = nan == 0 && std::isfinite(mn) && std::isfinite(mx);
     printf("dfblock: %s\n", ok ? "finite, assembly runs" : "FAILED (non-finite values)");

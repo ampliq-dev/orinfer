@@ -997,8 +997,8 @@ struct SpecCfg {
 // Cost of a plain step, a draft step (MTP with head) and a verify call of R rows, in ms, by depth (measured with
 // `g4 vbench` on each file under an exclusive hold; linear interpolation, flat beyond the last column). The gate only
 // compares these numbers with each other: no wall clock enters a decision.
-constexpr int CM_ND = 4;
-constexpr int CM_DEPTH[CM_ND] = {0, 2048, 8192, 32768};
+constexpr int CM_ND = 5;
+constexpr int CM_DEPTH[CM_ND] = {0, 2048, 8192, 32768, 262144};
 struct CostModel {
     const char* name;
     double plain[CM_ND], draft[CM_ND];
@@ -1022,8 +1022,9 @@ struct Gate {
     const CostModel* cm = nullptr;
     double n[VR_MAX] = {}, acc[VR_MAX] = {};
     const double* prior = kAccPrior[0];
-    double w = 5;                // prior weight (pseudo-observations): acceptance varies a lot by prompt and depth
-                                 // (87 % on repeated text, 21 % on 65k prose), so the request must overrule the prior fast
+    double w = 16;               // prior weight (pseudo-observations). Lower values adapt faster to a bad prompt but
+                                 // give up on the noise of the first rounds: at 5 the 1k cell saw 1 draft in 6 and
+                                 // stopped (69.4 tok/s against 76.3), while the acceptance recovers a few rounds later
     int backoff = 8, plain_left = 0;
     bool probe_next = false;
     bool sampled = false;

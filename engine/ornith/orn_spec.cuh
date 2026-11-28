@@ -110,7 +110,8 @@ struct Gate {
     const CostModel* cm = nullptr;
     double n[vr::RMAX] = {}, acc[vr::RMAX] = {};
     const double* prior = kAccPrior[0];
-    double w = 16;               // prior weight (pseudo-observations)
+    double w = 5;                // prior weight (pseudo-observations): acceptance varies a lot by prompt and depth
+                                 // (87 % on repeated text, 21 % on 65k prose), so the request must overrule the prior fast
     int backoff = 8, plain_left = 0;
     bool probe_next = false;
     bool sampled = false;
@@ -130,9 +131,19 @@ struct Gate {
     }
     int pick(int pos, int kmax) {
         if (plain_left > 0) { if (--plain_left == 0) probe_next = true; return 0; }
-        if (probe_next) { probe_next = false; return 1; }
+        if (probe_next) {
+            probe_next = false;
+            // A probe costs the MTP catch-up (0.35 s at 256k) and only pays if the drafts are accepted often: skip it
+            // when even a 95 % first draft would not beat a plain step (at 262k an extra verify row re-reads the cache).
+            const double s1p = sampled ? cm->samp1 : 0.0, svp = sampled ? cm->sampv : 0.0;
+            const double best1 = (1.0 + 0.95) /
+                (CostModel::at(cm->draft, pos) + CostModel::at(cm->ver[2], pos) + s1p + svp) * CostModel::at(cm->plain, pos);
+            if (best1 > 1.02) return 1;
+        }
         const double s1 = sampled ? cm->samp1 : 0.0, sv = sampled ? cm->sampv : 0.0;
-        double best = 1.0 / (CostModel::at(cm->plain, pos) + s1);
+        // 5 % safety margin: the tables are measured to +-5-10 %, and a round that only ties a plain step loses 5-10 %
+        // when the acceptance comes in below the prior (the 65k 4-bit cell did: 1.6 % predicted, -6 % measured).
+        double best = 1.05 / (CostModel::at(cm->plain, pos) + s1);
         int bk = 0;
         double ek = 1, pr = 1;
         for (int k = 1; k <= kmax && k + 1 <= vr::RMAX; ++k) {

@@ -1022,7 +1022,8 @@ struct Gate {
     const CostModel* cm = nullptr;
     double n[VR_MAX] = {}, acc[VR_MAX] = {};
     const double* prior = kAccPrior[0];
-    double w = 16;               // prior weight (pseudo-observations)
+    double w = 5;                // prior weight (pseudo-observations): acceptance varies a lot by prompt and depth
+                                 // (87 % on repeated text, 21 % on 65k prose), so the request must overrule the prior fast
     int backoff = 8, plain_left = 0;
     bool probe_next = false;
     bool sampled = false;
@@ -1044,9 +1045,19 @@ struct Gate {
     // drafts for the next round at position pos (0 = plain step)
     int pick(int pos, int kmax) {
         if (plain_left > 0) { if (--plain_left == 0) probe_next = true; return 0; }
-        if (probe_next) { probe_next = false; return 1; }
+        if (probe_next) {
+            probe_next = false;
+            // A probe costs the MTP catch-up (0.35 s at 256k) and only pays if the drafts are accepted often: skip it
+            // when even a 95 % first draft would not beat a plain step (at 262k an extra verify row re-reads the cache).
+            const double s1p = sampled ? cm->samp1 : 0.0, svp = sampled ? cm->sampv : 0.0;
+            const double best1 = (1.0 + 0.95) /
+                (CostModel::at(cm->draft, pos) + CostModel::at(cm->ver[2], pos) + s1p + svp) * CostModel::at(cm->plain, pos);
+            if (best1 > 1.02) return 1;
+        }
         const double s1 = sampled ? cm->samp1 : 0.0, sv = sampled ? cm->sampv : 0.0;
-        double best = 1.0 / (CostModel::at(cm->plain, pos) + s1);
+        // 5 % safety margin: the tables are measured to +-5-10 %, and a round that only ties a plain step loses 5-10 %
+        // when the acceptance comes in below the prior (the 65k 4-bit cell did: 1.6 % predicted, -6 % measured).
+        double best = 1.05 / (CostModel::at(cm->plain, pos) + s1);
         int bk = 0;
         double ek = 1, pr = 1;
         for (int k = 1; k <= kmax; ++k) {
@@ -1547,9 +1558,15 @@ static int cmd_vbench(const Args& a) {
     if (depths.empty()) depths.push_back(-1);
     std::unique_ptr<Mtp> M;
     if (e.mtp) { M.reset(new Mtp(e)); M->capture(); }
+    const bool fast = a.has("fast-depths");   // timing only: set pos, leave the cache rows uninitialised (same kernel work)
     for (long dep : depths) {
         if (dep >= 0) {
             ses.reset();
+            if (fast) {
+                ses.prefill(std::vector<int>(ids.begin(), ids.begin() + 1), false, false);
+                const int dp = (int) dep;
+                CK(cudaMemcpy(e.s.pos, &dp, 4, cudaMemcpyHostToDevice));
+            } else
             ses.prefill(std::vector<int>(ids.begin(), ids.begin() + std::min<size_t>(ids.size(), (size_t) std::max(1L, dep))), false, false);
             V.set_tokens(t.data(), VR_MAX);
             CK(cudaMemcpy(e.s.tok, &t[0], 4, cudaMemcpyHostToDevice));

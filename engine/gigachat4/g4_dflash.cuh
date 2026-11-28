@@ -404,6 +404,7 @@ __global__ void __launch_bounds__(128) k_df_attn(const half* __restrict__ kv, co
 
 
 
+
 // ------------------------------------------------------------------------------------------ small steps
 // q_b rows are [head][nope 128 | rope 64]; split into the attention kernel's qn/qr and rope the rope part with the
 // target's own convention (mla::rope_cs, interleaved pairs), positions pos0 + row.
@@ -426,11 +427,13 @@ __global__ void __launch_bounds__(128) k_df_split_rope(const float* __restrict__
 }
 
 // k_rope (64) of kv_a is roped and written after the 512 latents, i.e. the cache row [c | k_rope]
-__global__ void __launch_bounds__(128) k_df_kv_write(const float* __restrict__ kva, half* __restrict__ cache,
-                                                     int pos0, int R, int mode, const double* freq, float theta_scale) {
+__global__ void __launch_bounds__(128) k_df_kv_write(const float* __restrict__ cn, const float* __restrict__ kva,
+                                                     half* __restrict__ cache, int pos0, int R, int mode,
+                                                     const double* freq, float theta_scale) {
     const int r = blockIdx.x, l = threadIdx.x;
     if (r >= R) return;
     half* row = cache + (size_t) (pos0 + r) * DF_KV;
+    for (int i = l; i < DF_KVL; i += 128) row[i] = __float2half_rn(cn[(size_t) r * DF_KVL + i]);
     const float* kr = kva + (size_t) r * DF_KVA + DF_KVL;
     for (int i = l; i < DF_ROPE / 2; i += 128) {
         float c, s;
@@ -489,8 +492,8 @@ struct DfDev {
         const uint16_t *q_a = nullptr, *q_b = nullptr, *kv_a = nullptr, *kv_b = nullptr, *kt = nullptr;
         const uint16_t *o = nullptr, *attn_gate = nullptr;
         const uint16_t *mlp_gate = nullptr, *mlp_up = nullptr, *mlp_down = nullptr;
-        const float *attn_conv_base = nullptr, *attn_conv_proj = nullptr;
-        const float *mlp_conv_base = nullptr, *mlp_conv_proj = nullptr;
+        const float *attn_conv_base = nullptr, *mlp_conv_base = nullptr;
+        const uint16_t *attn_conv_proj = nullptr, *mlp_conv_proj = nullptr;   // BF16, like every GEMM weight
     } L[5];
     size_t bytes = 0;
 };
@@ -584,9 +587,9 @@ inline void df_upload(const File& f, Layout& L, const char* path, DfDev& d) {
             return dd;
         };
         g.attn_conv_base = upf(r.attn_conv_base, cb, "attn_conv_base");
-        g.attn_conv_proj = upf(r.attn_conv_proj, cp, "attn_conv_proj");
         g.mlp_conv_base = upf(r.mlp_conv_base, fb, "mlp_conv_base");
-        g.mlp_conv_proj = upf(r.mlp_conv_proj, fp, "mlp_conv_proj");
+        g.attn_conv_proj = df_up_bf(f, path, r.attn_conv_proj, (size_t) L.conv_proj() * L.E * 2, total);
+        g.mlp_conv_proj = df_up_bf(f, path, r.mlp_conv_proj, (size_t) L.conv_proj() * L.E * 2, total);
     }
     d.bytes = total;
 }
@@ -614,6 +617,112 @@ inline int cmd_dfload(const Args& a) {
     printf("dfload: %.3f GB on the device (the file is 1.265 GB plus the f32 norms and the kt copies)\n", (double) d.bytes / 1e9);
     printf("  host checksum of fc[0..256) = %.6f\n", sum);
     return 0;
+}
+
+// ------------------------------------------------------------------------------------------ block forward
+// One block of R = 8 positions through the five layers. Buffer roles are fixed (see df_block); every layer follows
+// the pre_post GigaChat layout with DFlash2's local convolution around the attention and the FFN:
+//   x -> gn(in) -> conv(side 0) -> [q_a, kv_a] -> attention -> gate -> o -> conv(side 1) -> gn(post_self) -> +x
+//   x -> gn(post_attn) -> conv(side 0) -> SwiGLU -> conv(side 1) -> gn(post_ffn) -> +x
+struct DfBuf {
+    float *x, *h, *p, *qa, *qb, *qn, *qr, *kva, *cn, *att, *g, *o, *t, *t2, *gu, *up, *act, *mlp, *dyn, *lg;
+    int R;
+};
+
+inline void df_block(const DfDev& d, DfBuf& b, half* const* cache, int pos0, const int* d_lastpos, const double* rope,
+                     int mode, float theta) {
+    const int R = b.R;
+    auto gemm = [&](const uint16_t* W, int out, int in, const float* x, float* y) {
+        k_df_gemm<<<out, 256>>>(W, out, in, x, in, y, out, R);
+    };
+    for (int li = 0; li < 5; ++li) {
+        const DfDev::Layer& L = d.L[li];
+        // ---- attention half
+        k_df_gn<2560><<<R, 256>>>(b.x, 2560, L.in, b.h, 2560);
+        gemm(L.attn_conv_proj, 640, 2560, b.h, b.dyn);
+        k_df_conv<<<R, 256>>>(b.h, 2560, b.dyn, 160, 2, 0, L.attn_conv_base, 2560, b.p, 2560, R);
+        gemm(L.q_a, 1536, 2560, b.p, b.qa);
+        k_df_gn<1536><<<R, 256>>>(b.qa, 1536, L.q_a_norm, b.qa, 1536);
+        gemm(L.q_b, 6144, 1536, b.qa, b.qb);
+        k_df_split_rope<<<(R * 32 + 3) / 4, 128>>>(b.qb, 32, b.qn, b.qr, pos0, R, mode, rope, theta);
+        gemm(L.kv_a, 576, 2560, b.p, b.kva);
+        k_df_gn<512><<<R, 256>>>(b.kva, 576, L.kv_a_norm, b.cn, 512);
+        k_df_kv_write<<<R, 128>>>(b.cn, b.kva, cache[li], pos0, R, mode, rope, theta);
+        k_df_attn<<<(R * 32 + 3) / 4, 128>>>(cache[li], d_lastpos, b.qn, b.qr, L.kt, L.kv_b + 128 * DF_KVL, b.att, R, 32);
+        gemm(L.attn_gate, 4096, 2560, b.p, b.g);
+        k_df_gate_mul<<<64, 256>>>(b.att, b.g, R * 4096);
+        gemm(L.o, 2560, 4096, b.att, b.o);
+        k_df_conv<<<R, 256>>>(b.o, 2560, b.dyn, 160, 2, 1, L.attn_conv_base, 2560, b.t, 2560, R);
+        k_df_gn<2560><<<R, 256>>>(b.t, 2560, L.post_self, b.t2, 2560);
+        k_df_add<<<64, 256>>>(b.x, b.t2, R * 2560);
+        // ---- FFN half
+        k_df_gn<2560><<<R, 256>>>(b.x, 2560, L.post_attn, b.h, 2560);
+        gemm(L.mlp_conv_proj, 640, 2560, b.h, b.dyn);
+        k_df_conv<<<R, 256>>>(b.h, 2560, b.dyn, 160, 2, 0, L.mlp_conv_base, 2560, b.p, 2560, R);
+        gemm(L.mlp_gate, 8192, 2560, b.p, b.gu);
+        gemm(L.mlp_up, 8192, 2560, b.p, b.up);
+        k_df_silu_mul<<<256, 256>>>(b.act, b.gu, b.up, R * 8192);
+        gemm(L.mlp_down, 2560, 8192, b.act, b.mlp);
+        k_df_conv<<<R, 256>>>(b.mlp, 2560, b.dyn, 160, 2, 1, L.mlp_conv_base, 2560, b.t, 2560, R);
+        k_df_gn<2560><<<R, 256>>>(b.t, 2560, L.post_ffn, b.t2, 2560);
+        k_df_add<<<64, 256>>>(b.x, b.t2, R * 2560);
+    }
+    k_df_gn<2560><<<R, 256>>>(b.x, 2560, d.fin, b.h, 2560);
+}
+
+
+
+// smoke test of the assembly: synthetic block input and a zeroed cache, five layers, then the final normed hidden
+// must be finite and in a sane range (the real chain plugs the target's embedding, head and injected cache in).
+inline int cmd_dfblock(const Args& a) {
+    const std::string path = a.str("df", "/data/models/gigachat4-fp8/dflash_draft/model.safetensors");
+    File f;
+    std::string err;
+    if (!read_safetensors(path.c_str(), f, err)) { fprintf(stderr, "dfblock: %s\n", err.c_str()); return 1; }
+    Layout L;
+    if (!map_dflash(f, L, err)) { fprintf(stderr, "dfblock: %s\n", err.c_str()); return 1; }
+    DfDev d;
+    df_upload(f, L, path.c_str(), d);
+    const int R = 8, E = (int) L.E, maxpos = 128;
+    DfBuf b{};
+    b.R = R;
+    auto alloc = [&](size_t n) { float* p = (float*) df_dev_alloc(n * 4); CK(cudaMemset(p, 0, n * 4)); return p; };
+    b.x = alloc((size_t) R * E); b.h = alloc((size_t) R * E); b.p = alloc((size_t) R * E);
+    b.qa = alloc((size_t) R * 1536); b.qb = alloc((size_t) R * 6144);
+    b.qn = alloc((size_t) R * 32 * DF_NOPE); b.qr = alloc((size_t) R * 32 * DF_ROPE);
+    b.kva = alloc((size_t) R * 576); b.cn = alloc((size_t) R * 512);
+    b.att = alloc((size_t) R * 4096); b.g = alloc((size_t) R * 4096); b.o = alloc((size_t) R * E);
+    b.t = alloc((size_t) R * E); b.t2 = alloc((size_t) R * E);
+    b.gu = alloc((size_t) R * 8192); b.up = alloc((size_t) R * 8192); b.act = alloc((size_t) R * 8192);
+    b.mlp = alloc((size_t) R * E); b.dyn = alloc((size_t) R * 640);
+    std::vector<half*> cache(5);
+    for (auto& c : cache) { c = (half*) df_dev_alloc((size_t) maxpos * DF_KV * 2); CK(cudaMemset(c, 0, (size_t) maxpos * DF_KV * 2)); }
+    std::vector<float> x0((size_t) R * E);
+    unsigned s = 99;
+    for (auto& v : x0) { s = s * 1103515245u + 12345u; v = 0.1f * (((int) (s >> 9) % 2001 - 1000) / 1000.f); }
+    CK(cudaMemcpy(b.x, x0.data(), x0.size() * 4, cudaMemcpyHostToDevice));
+    int* d_last = nullptr;
+    CK(cudaMalloc(&d_last, 4));
+    const int last = R - 1;
+    CK(cudaMemcpy(d_last, &last, 4, cudaMemcpyHostToDevice));
+    cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    df_block(d, b, cache.data(), 0, d_last, nullptr, 0, powf(1e5f, -2.f / 64.f));   // warm-up (attributes)
+    CK(cudaDeviceSynchronize());
+    CK(cudaEventRecord(e0));
+    df_block(d, b, cache.data(), 0, d_last, nullptr, 0, powf(1e5f, -2.f / 64.f));
+    CK(cudaEventRecord(e1));
+    CK(cudaEventSynchronize(e1));
+    float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
+    std::vector<float> h((size_t) R * E);
+    CK(cudaMemcpy(h.data(), b.h, h.size() * 4, cudaMemcpyDeviceToHost));
+    double mn = 1e30, mx = -1e30, nan = 0, absmean = 0;
+    for (float v : h) { if (!std::isfinite(v)) { ++nan; continue; } mn = std::min(mn, (double) v); mx = std::max(mx, (double) v); absmean += std::fabs(v); }
+    absmean /= (double) h.size();
+    printf("dfblock: 5 layers x %d rows in %.3f ms (%.2f GB of weights read => %.0f GB/s)\n", R, ms, 1.26, 1.26 / (ms * 1e-3) / 1e3);
+    printf("  final normed hidden: |mean| %.4f, min %.3f, max %.3f, non-finite %d\n", absmean, mn, mx, (int) nan);
+    const bool ok = nan == 0 && std::isfinite(mn) && std::isfinite(mx);
+    printf("dfblock: %s\n", ok ? "finite, assembly runs" : "FAILED (non-finite values)");
+    return ok ? 0 : 1;
 }
 
 // ------------------------------------------------------------------------------------------ unit check

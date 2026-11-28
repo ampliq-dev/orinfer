@@ -514,3 +514,63 @@ changes the accumulation:
 Steps: (1) unit kernel on synthetic data, values against the SIMT path (bit-exact is impossible with f16 P, so a
 1e-3 relative bar and the FP64 chain); (2) integrate as `k_att4` behind `--att 4`, run `vtest` (verify rows) and
 the 400-token FP64 comparison; (3) measure 30k/65k/262k, keep it only if the 262k decode gains >= 8 %.
+
+## P·V on tensor cores: built, measured, **not** faster than v3 (2026-11-28) [M]
+
+`bench/attcost.cu` now has `kAtt4<STAGE>`: the same launch as `k_att3` (64 blocks x 128, 4 query heads per warp, one KV
+head, 256 dims), the score dots unchanged (reduce-scatter without the broadcast), and the output accumulation on
+`mma.m16n8k16` (f16 A and B, f32 C) in 16-position tiles:
+
+- pass 1: per position the four scores as in v3; the scattered score of head h is written to a `[pos][head]` f16 tile by
+  lane 8h, V of the position goes to shared (`[pos][dim]`, +8 halves of row padding: without it the 8 ldmatrix rows of a
+  matrix all hit the same 4 banks);
+- `ldmatrix.trans x2` on the score tile *is* the mma A fragment (lane = head, k = position pair), the tile max is a
+  2-shuffle reduction over the 4 lanes of a head, P = exp(s - m) as f16, one accumulator rescale per tile;
+- V through `ldmatrix.trans x4` (2 n8 tiles = 16 dims) feeds 32 mma per tile; C stays in the C layout (only rows 0-3 =
+  lanes 0-15 are real, rows 8-15 are the duplicated A rows and are discarded).
+
+30,000 positions, exclusive, `jetson_clocks`, one binary (`build/attcost 30000 10`):
+
+| variant | ms | GB/s |
+|---|---|---|
+| loads + score dots | 0.354 | 173.6 |
+| + online softmax | 0.355 | 173.3 |
+| SIMT full (`o += e*v`, the v3 inner loop) | 0.463 | 132.8 |
+| mma path, pass 1 only (loads + scores + shared staging) | 0.357 | 172.1 |
+| + the score ldmatrix / max / exp / A path | 0.482 | 127.4 |
+| + 32 ldmatrix.x4 and 32 mma per tile (full, 4 blocks/SM) | 0.534 | 115.0 |
+| the mma block with a garbage B fragment, no ldmatrix | 0.578 | 106.3 |
+
+Accuracy, per split (before the 64-way merge), normalised output of the mma path against the SIMT path: 0 of 1024
+(split, kv, head) entries differ by more than 1e-2 relative, worst 3.6e-3, typical ~1e-3 [M]. f16 P relative to the tile
+max is therefore inside the tolerance, but the path is not faster, so it was **not integrated**: there is no `--att 4`,
+`attn.cuh` is untouched and v3's output is bit-identical by construction.
+
+Why it loses [I]:
+
+1. The C-layout waste is paid in registers. Four real query heads occupy 4 of the 16 mma rows, so C holds 64 f32 per
+   lane of which 32 are useful. The kernel needs 168 registers, runs 3 blocks/SM, and the 64-block grid needs 4 — the
+   remaining 16 blocks run as a second wave with a quarter of the memory parallelism, which alone takes it from 0.53 to
+   0.84 ms (72 GB/s). `__launch_bounds__(128, 4)` gets the 4 blocks back at the price of ~264 B of spill stores per
+   thread; every mma number above is with it.
+2. With the occupancy fixed the new block still costs 0.177 ms where the 32 FFMA + 8 cvt per position that it replaces
+   cost 0.106. It issues ~10 instructions per position against 40, so this is latency, not issue: the warps all reach
+   the block together and issue no global loads while it runs, and with 16 warps/SM the DRAM pipeline drains. The
+   "hmma with no ldmatrix at all" row shows the same cost with the shared-memory read removed, so it is neither bank
+   conflicts nor ldmatrix throughput (a standalone `ldmatrix.x4.trans` costs 2-4 cycles of issue), and rotating the
+   discarded C rows over 4 accumulator pairs — worth 42 % in isolation (19.0 -> 32.9 TFLOP/s of a 32-mma run) — changes
+   nothing measurable in the kernel.
+
+What would have to change to retry [I]:
+
+- **Transposed V in the cache.** The B fragment wants 4 halves of one dim across 4 positions; in a `[dim][pos]` copy of V
+  that is one coalesced 8-byte load per lane and 32-byte sectors per dim, so no shared memory, no ldmatrix and no
+  `__syncwarp`. Cost: a second V copy (512 B per position per layer, i.e. twice the V cache, +2.7 GB at 262k x 10
+  layers) written once per token by `k_att_pre`. This is the only variant that removes the round trip.
+- Or overlap staging with the mma: two half-tiles of 128 dims (4 KiB each, the same 32 KiB per block) so tile T's mma
+  runs while tile T+1's V is staged.
+- Or make C fully useful: 8 query heads in A rows 0-7, 2 warps per KV head, 128 dims per warp -> 32 C registers, ~105
+  registers in total, 4 blocks/SM without spills.
+
+The bar was 155 GB/s; the mma path reaches 115 at 30k, below v3's 133. The depth numbers of stage 5 (19.3 tok/s at
+262k, and the note that only tensor cores would make an extra verify row cheap there) stand unchanged.

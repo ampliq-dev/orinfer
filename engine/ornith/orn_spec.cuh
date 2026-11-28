@@ -130,6 +130,21 @@ struct Gate {
         const double p = std::min(0.98, (i < 3 ? prior[i] : prior[2]) * a(0) / p0);
         return (p * w + acc[i]) / (w + n[i]);
     }
+    // the best k the tables would choose at pos, without touching the backoff state (used to decide whether to fill
+    // the drafter's cache before the first token)
+    int peek(int pos, int kmax) const {
+        const double s1 = sampled ? cm->samp1 : 0.0, sv = sampled ? cm->sampv : 0.0;
+        double best = 1.05 / (CostModel::at(cm->plain, pos) + s1);
+        int bk = 0;
+        double ek = 1, pr = 1;
+        for (int k = 1; k <= kmax && k + 1 <= vr::RMAX; ++k) {
+            pr *= a(k - 1); ek += pr;
+            const double cost = k * (CostModel::at(cm->draft, pos) + s1) + CostModel::at(cm->ver[k + 1], pos) + sv;
+            if (ek / cost > best) { best = ek / cost; bk = k; }
+        }
+        return bk;
+    }
+    bool may_probe = true;   // false when the drafter's cache was not filled for this request
     int pick(int pos, int kmax) {
         if (plain_left > 0) { if (--plain_left == 0) probe_next = true; return 0; }
         if (probe_next) {
@@ -139,7 +154,7 @@ struct Gate {
             const double s1p = sampled ? cm->samp1 : 0.0, svp = sampled ? cm->sampv : 0.0;
             const double best1 = (1.0 + 0.95) /
                 (CostModel::at(cm->draft, pos) + CostModel::at(cm->ver[2], pos) + s1p + svp) * CostModel::at(cm->plain, pos);
-            if (best1 > 1.02 && !probed) { probed = true; return 1; }   // one probe per request: its catch-up costs a
+            if (best1 > 1.02 && !probed && may_probe) { probed = true; return 1; }   // one probe per request: its catch-up costs a
                                                                        // fixed ~55 ms at depth (a chunk pass over
                                                                        // the MTP layer) and the answer rarely changes
         }
@@ -324,6 +339,14 @@ struct Spec {
         const bool gs = gsamp::usable(c.sc, VOCAB);   // sampling on the GPU (same stream as the host sampler)
         std::vector<SDist> qd(vr::RMAX);
         int n_emit = 0;
+        // The drafter's cache costs ~0.35 s to fill at depth (a pass over its window). Fill it before the first token
+        // when the gate expects to draft there, so the cost lands in the prompt's tail instead of the first rounds;
+        // otherwise never fill it and never probe (a probe would pay that 0.35 s for a decision that rarely changes).
+        {
+            const int P0 = (int) ses.fed.size();
+            gate.may_probe = c.k != 0 && (c.k > 0 || gate.peek(P0, c.kmax) > 0);
+            if (gate.may_probe) catch_up();
+        }
         while (n_emit < maxn) {
             const int P = (int) ses.fed.size();
             const int room = ses.ctx() - P;

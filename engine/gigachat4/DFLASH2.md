@@ -149,3 +149,12 @@ Not done yet, in order:
 
 Known numbers: block 12.95 ms for 5 layers x 8 rows (about 8 ms of matmuls at 106 GB/s and 4.5 ms of attention,
 norms, convs and rope); q_abs/v reads now 16 B per lane instead of 2 B.
+
+### Where the tap goes (checked in the source, not yet written)
+
+`engine/gigachat4/g4.cu`, `enqueue_token`: the residual stream after a layer is `s.x` at the line
+`dump("l_out", il, s.x, E);` (just before the loop's closing brace, after the FFN's residual add). The tap is five
+`cudaMemcpyAsync` of `E` floats into a `[5][E]` side buffer when `il` is one of `{1, 8, 15, 22, 29}`, guarded by a
+flag that only a drafter turns on. The prefill path needs the same five copies of the chunk rows (the chunk path's
+final residual, `k_hidden_rows`, is the analogue). Everything downstream already exists:
+`df_encoder_cache` turns those five hiddens (5 x 2560 per position) into the drafter's per-layer cache.

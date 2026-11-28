@@ -303,6 +303,17 @@ struct Engine {
         CK(cudaGetLastError());
     }
 
+    // DFlash2 tap: the drafter's encoder is fed the target's residual stream after five layers
+    // (config target_layer_ids = 1/8/15/22/29). Inert unless a drafter turns it on.
+    bool df_tap = false;
+    float* df_taps = nullptr;                 // [5][E]
+    void df_tap_layer(int il, const float* x) {
+        static const int kLayer[5] = {1, 8, 15, 22, 29};
+        if (!df_tap || !df_taps) return;
+        for (int i = 0; i < 5; ++i)
+            if (kLayer[i] == il) CK(cudaMemcpyAsync(df_taps + (size_t) i * E, x, E * 4, cudaMemcpyDeviceToDevice, st));
+    }
+
     // one token: s.tok at s.pos -> s.logits, s.pred; pos += 1 (feed: tok = pred)
     void enqueue_token(int feed, bool head = true) {
         pf_fork(m.L[0].proj[0].w.p[0], plane0_bytes(m.L[0].proj[0].w, E));
@@ -495,6 +506,7 @@ struct Engine {
             }
             dump("ffn_post_norm", il, ypost, E);
             dump("l_out", il, s.x, E);
+            df_tap_layer(il, s.x);
         }
         if (!head) { pf_join(); k_advance<<<1, 1, 0, st>>>(s.pos); CK(cudaGetLastError()); return; }
         if (!pre_done) pre(m.out_norm, s.hout);

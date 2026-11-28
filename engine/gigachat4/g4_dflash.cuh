@@ -902,6 +902,14 @@ __global__ void k_df_gather(const uint16_t* __restrict__ prev, const uint16_t* _
     out[e] = which ? next[(size_t) id * R + r] : prev[(size_t) id * R + r];
 }
 
+// selector gate: gate = sel_hid (256 x 2560) @ embd_of_the_position, the vector the pairwise score gates with
+inline void df_selector_gate(const DfDev& d, const float* embd, int T, float* gate, half* eh) {
+    k_df_f2h<<<64, 256>>>(embd, eh, T * 2560);
+    WQ w{};
+    w.fmt = F_BF16; w.rows = 256; w.p[0] = (void*) d.sel_hid;
+    pfg::dense(w, 2560, eh, 2560, T, gate, 256, 0);
+}
+
 // Block logits -> the drafts: top-K per position on the host (the logits copy is T*V floats), the K codebook rows
 // gathered on the device, then the same Viterbi as df_selector_ref. Returns false if fewer than K candidates.
 inline bool df_drafts(const float* lg_dev, int V, const float* gate_dev, int R, const uint16_t* prev_dev,
@@ -1321,6 +1329,47 @@ inline int cmd_dfsel(const Args& a) {
     const SelOut r = df_selector_ref(lg, V, gate, R, prev, next, T, K, anchor);
     const SelOut b = df_selector_brute(lg, V, gate, R, prev, next, T, K, anchor);
     bool same = r.path == b.path && std::fabs(r.score - b.score) < 1e-9 * (1.0 + std::fabs(b.score));
+    {   // selector gate: 2560 -> 256 through sel_hid, against a host dot
+        const int T = 4;
+        std::vector<float> em((size_t) T * 2560);
+        for (auto& v : em) v = 0.1f * rnd();
+        File ff; Layout LL;
+        std::string ee;
+        if (read_safetensors("/data/models/gigachat4-fp8/dflash_draft/model.safetensors", ff, ee) && map_dflash(ff, LL, ee)) {
+            DfDev dd;
+            df_upload(ff, LL, "/data/models/gigachat4-fp8/dflash_draft/model.safetensors", dd);
+            float *dem = nullptr, *dg = nullptr; half* deh = nullptr;
+            CK(cudaMalloc(&dem, em.size() * 4)); CK(cudaMalloc(&dg, (size_t) T * 256 * 4));
+            CK(cudaMalloc(&deh, (size_t) T * 2560 * 2));
+            CK(cudaMemcpy(dem, em.data(), em.size() * 4, cudaMemcpyHostToDevice));
+            df_selector_gate(dd, dem, T, dg, deh);
+            CK(cudaDeviceSynchronize());
+            std::vector<float> g((size_t) T * 256);
+            CK(cudaMemcpy(g.data(), dg, g.size() * 4, cudaMemcpyDeviceToHost));
+            // host: read the 256 rows of sel_hid and dot with the same embedding
+            const Tensor& th = ff.at(LL.sel_hid);
+            std::vector<uint16_t> wh((size_t) 256 * 2560);
+            FILE* fp = fopen("/data/models/gigachat4-fp8/dflash_draft/model.safetensors", "rb");
+            fseeko(fp, ff.data_start + th.off, SEEK_SET);
+            fread(wh.data(), 2, wh.size(), fp);
+            fclose(fp);
+            double worst = 0;
+            for (int t = 0; t < T; ++t)
+                for (int r = 0; r < 256; ++r) {
+                    double a = 0;
+                    for (int i = 0; i < 2560; ++i) {
+                        const unsigned u = (unsigned) wh[(size_t) r * 2560 + i] << 16;
+                        float wv; memcpy(&wv, &u, 4);
+                        a += (double) wv * em[(size_t) t * 2560 + i];
+                    }
+                    const double got = g[(size_t) t * 256 + r];
+                    worst = std::max(worst, std::fabs(got - a) / (1.0 + std::fabs(a)));
+                }
+            printf("dfsel: selector gate worst relative %.3e (T %d, 2560 -> 256)\n", worst, T);
+            same = same && worst < 2e-3;
+            CK(cudaFree(dem)); CK(cudaFree(dg)); CK(cudaFree(deh));
+        }
+    }
     {
         // the production path: logits on the device -> df_drafts, with the codebooks read row-wise on the device
         float *dlg = nullptr, *dgate = nullptr; uint16_t *dp = nullptr, *dn = nullptr;

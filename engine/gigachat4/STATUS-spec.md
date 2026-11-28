@@ -429,3 +429,14 @@ with a predecessor/successor path walk. [M] for everything below, all checked in
 Not done: the tap wiring into `df_encoder_cache`, the target's embeddings/head in `dfblock`, the `DraftSource` in
 `g4_spec.cuh`, and the acceptance/speed measurement against the MTP head. `DFLASH2.md` ends with the exact call
 sequence for all four.
+
+Update (late 2026-11-28): the chain now runs end-to-end on real weights. `g4 dfblock --model <gguf>` gathers the
+block's rows from `token_embd` (must be BF16 - the FP8 file is), runs the five layers, the target's head with the
+softcap, the selector gate and `df_drafts`, and prints a path:
+`chain on real weights (anchor 9906, empty cache): score 66.598, drafts 1292 1200 28778 3 403 19 22826`
+(commits 602141e..bd89a04; the block is 13.0 ms). The drafts are meaningless until the cache is filled: the tap hook
+(1c4cb0f) plus `df_encoder_cache` (4e38d93) are in place, and the missing line is one call after a prompt run -
+`eng.df_tap = true` with `eng.df_taps = df_dev_alloc(5*E*4)`, then the five rows of the last prompt position *are*
+the encoder input (the 5 x 2560 concatenation the `fc` expects), so
+`df_encoder_cache(d, cache, 1, pos, eng.df_taps, ...)` fills one position and the drafts become real for that
+anchor. Tapping the whole prompt needs the same five copies in the prefill chunk path.

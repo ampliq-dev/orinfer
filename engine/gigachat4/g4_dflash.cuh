@@ -799,6 +799,11 @@ inline void df_block(const DfDev& d, DfBuf& b, half* const* cache, int pos0, con
 
 // smoke test of the assembly: synthetic block input and a zeroed cache, five layers, then the final normed hidden
 // must be finite and in a sane range (the real chain plugs the target's embedding, head and injected cache in).
+// defined after this command (they need the arena and the selector helpers)
+inline void df_selector_gate(const DfDev& d, const float* embd, int T, float* gate, half* eh);
+inline bool df_drafts(const float* lg_dev, int V, const float* gate_dev, int R, const uint16_t* prev_dev,
+                      const uint16_t* next_dev, int T, int K, int anchor, std::vector<int>& ids, double& score);
+
 inline int cmd_dfblock(const Args& a) {
     const std::string path = a.str("df", "/data/models/gigachat4-fp8/dflash_draft/model.safetensors");
     File f;
@@ -894,6 +899,45 @@ inline int cmd_dfblock(const Args& a) {
         printf("  phases: gemm 8192x2560 %.2f ms (42 MB => %.0f GB/s), gn %.2f, conv %.2f, attn(128 keys) %.2f\n",
                t_gemm, 42.0 / (t_gemm * 1e-3) / 1e3, t_gn, t_conv, t_att);
         printf("  pfg::dense on the same weight: %.2f ms (%.0f GB/s)\n", t_pfg, 42.0 / (t_pfg * 1e-3) / 1e3);
+    }
+    // With --model the whole chain runs on real weights: the block's eight rows come from the target's embedding
+    // table, the head is the target's, and the selector's codebooks are the drafter's. The cache is still synthetic
+    // (the tap that fills it needs a decode), so the drafts are meaningless - this only proves the wiring.
+    if (a.has("model")) {
+        const std::string model = a.str("model", DEF_MODEL);
+        if (!g4fe::init(model.c_str())) return 1;
+        Engine eng;
+        eng.init(model.c_str(), 4096);
+        eng.capture_all();
+        const int VOCAB = 128256, MASK = 128016;
+        std::vector<int> ids((size_t) R, MASK);
+        ids[0] = (int) a.num("anchor", 9906);
+        int* d_ids = nullptr;
+        CK(cudaMalloc(&d_ids, (size_t) R * 4));
+        CK(cudaMemcpy(d_ids, ids.data(), R * 4, cudaMemcpyHostToDevice));
+        if (eng.m.tok_embd.fmt != F_BF16) {
+            fprintf(stderr, "dfblock: token_embd is not BF16 on this file (fmt %d), the block input gather assumes BF16\n",
+                    (int) eng.m.tok_embd.fmt);
+            return 1;
+        }
+        k_df_embed_bf<<<R, 256>>>((const uint16_t*) eng.m.tok_embd.p[0], (int) E, d_ids, R, b.x);
+        CK(cudaDeviceSynchronize());
+        const int pos0 = (int) a.num("pos", 0);
+        df_block(d, b, cache.data(), pos0, d_last, eng.m.rope_freq, mla::mla_rope_mode(), powf(1e5f, -2.f / 64.f));
+        float* lg = (float*) df_dev_alloc((size_t) R * VOCAB * 4);
+        for (int r = 0; r < R; ++r) k_df_head<<<VOCAB, 256>>>((const uint16_t*) eng.m.head.p[0], VOCAB, (int) E, b.h + (size_t) r * E, lg + (size_t) r * VOCAB, 30.f);
+        float* gate = (float*) df_dev_alloc((size_t) R * 256 * 4);
+        half* eh = (half*) df_dev_alloc((size_t) R * E * 2);
+        df_selector_gate(d, b.h, R, gate, eh);
+        CK(cudaDeviceSynchronize());
+        std::vector<int> drafts; double sc = 0;
+        if (df_drafts(lg, VOCAB, gate, 256, d.sel_prev, d.sel_next, R, 4, ids[0], drafts, sc)) {
+            printf("  chain on real weights (anchor %d, empty cache): score %.3f, drafts", ids[0], sc);
+            for (int i = 1; i < R; ++i) printf(" %d", drafts[(size_t) i]);
+            printf("\n");
+        } else {
+            printf("  chain on real weights: df_drafts refused\n");
+        }
     }
     printf("dfblock: 5 layers x %d rows in %.3f ms (%.2f GB of weights read => %.0f GB/s)\n", R, ms, 1.26, 1.26e3 / ms);
     printf("  final normed hidden: |mean| %.4f, min %.3f, max %.3f, non-finite %d\n", absmean, mn, mx, (int) nan);

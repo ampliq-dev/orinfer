@@ -336,6 +336,11 @@ __global__ void __launch_bounds__(256) k_df_gemm_t(const uint16_t* __restrict__ 
         for (int rr = 0; rr < R; ++rr) y[(size_t) rr * ldy + r] = acc[rr];
 }
 
+
+__global__ void k_df_f2h(const float* __restrict__ x, half* __restrict__ y, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) y[i] = __float2half_rn(x[i]);
+}
+
 // ------------------------------------------------------------------------------------------ block attention
 // Absorbed MLA over the drafter's cache (DFLASH2.md): cache row = [c 512 | k_rope 64] f16, so a head's K and V come
 // out of the same 576 values (k_nope = W_k[h] (128x512) @ c, v = W_v[h] (128x512) @ c). The query is absorbed the
@@ -656,14 +661,20 @@ inline int cmd_dfload(const Args& a) {
 //   x -> gn(post_attn) -> conv(side 0) -> SwiGLU -> conv(side 1) -> gn(post_ffn) -> +x
 struct DfBuf {
     float *x, *h, *p, *qa, *qb, *qn, *qr, *kva, *cn, *att, *g, *o, *t, *t2, *gu, *up, *act, *mlp, *dyn, *lg;
+    half* xh;    // f16 copy of the GEMM input (pfg::dense takes half activations)
     int R;
 };
 
 inline void df_block(const DfDev& d, DfBuf& b, half* const* cache, int pos0, const int* d_lastpos, const double* rope,
                      int mode, float theta) {
     const int R = b.R;
+    // the engine's tensor-core chunk GEMM: 0.40 ms against 1.32 ms for the scalar kernel on the same 8192x2560
+    // weight (106 vs 32 GB/s), at the price of f16 activations (the chunk path uses the same precision).
     auto gemm = [&](const uint16_t* W, int out, int in, const float* x, float* y) {
-        k_df_gemm_t<<<(out + 7) / 8, 256>>>(W, out, in, x, in, y, out, R);
+        k_df_f2h<<<64, 256>>>(x, b.xh, R * in);
+        WQ w{};
+        w.fmt = F_BF16; w.p[0] = (void*) W; w.rows = out;
+        pfg::dense(w, in, b.xh, in, R, y, out, 0);
     };
     for (int li = 0; li < 5; ++li) {
         const DfDev::Layer& L = d.L[li];
@@ -725,6 +736,7 @@ inline int cmd_dfblock(const Args& a) {
     b.t = alloc((size_t) R * E); b.t2 = alloc((size_t) R * E);
     b.gu = alloc((size_t) R * 8192); b.up = alloc((size_t) R * 8192); b.act = alloc((size_t) R * 8192);
     b.mlp = alloc((size_t) R * E); b.dyn = alloc((size_t) R * 640);
+    b.xh = (half*) df_dev_alloc((size_t) R * 8192 * 2);
     std::vector<half*> cache(5);
     for (auto& c : cache) { c = (half*) df_dev_alloc((size_t) maxpos * DF_KV * 2); CK(cudaMemset(c, 0, (size_t) maxpos * DF_KV * 2)); }
     std::vector<float> x0((size_t) R * E);
@@ -766,8 +778,14 @@ inline int cmd_dfblock(const Args& a) {
         const float t_gn = timeit([&] { k_df_gn<2560><<<R, 256>>>(b.x, 2560, L0.in, b.h, 2560); });
         const float t_conv = timeit([&] { k_df_conv<<<R, 256>>>(b.h, 2560, b.dyn, 4, 2, 0, L0.attn_conv_base, 2560, b.p, 2560, R); });
         const float t_att = timeit([&] { k_df_attn<<<(R * 32 + 3) / 4, 128>>>(cache[0], d_last, b.qn, b.qr, L0.kt, L0.kv_b + 128 * DF_KVL, b.att, R, 32); });
+        // the same matmul through the engine's tensor-core chunk GEMM (f16 activations, f32 epilogue)
+        half* xh = (half*) df_dev_alloc((size_t) R * 2560 * 2);
+        k_df_f2h<<<64, 256>>>(b.p, xh, R * 2560);
+        WQ w{}; w.fmt = F_BF16; w.p[0] = (void*) L0.mlp_gate; w.rows = 8192;
+        const float t_pfg = timeit([&] { pfg::dense(w, 2560, xh, 2560, R, b.gu, 8192, 0); });
         printf("  phases: gemm 8192x2560 %.2f ms (42 MB => %.0f GB/s), gn %.2f, conv %.2f, attn(128 keys) %.2f\n",
                t_gemm, 42.0 / (t_gemm * 1e-3) / 1e3, t_gn, t_conv, t_att);
+        printf("  pfg::dense on the same weight: %.2f ms (%.0f GB/s)\n", t_pfg, 42.0 / (t_pfg * 1e-3) / 1e3);
     }
     printf("dfblock: 5 layers x %d rows in %.3f ms (%.2f GB of weights read => %.0f GB/s)\n", R, ms, 1.26, 1.26 / (ms * 1e-3) / 1e3);
     printf("  final normed hidden: |mean| %.4f, min %.3f, max %.3f, non-finite %d\n", absmean, mn, mx, (int) nan);

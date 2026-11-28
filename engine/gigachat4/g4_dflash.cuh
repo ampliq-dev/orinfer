@@ -678,6 +678,7 @@ inline int cmd_dfload(const Args& a) {
     return 0;
 }
 
+
 // ------------------------------------------------------------------------------------------ block forward
 // One block of R = 8 positions through the five layers. Buffer roles are fixed (see df_block); every layer follows
 // the pre_post GigaChat layout with DFlash2's local convolution around the attention and the FFN:

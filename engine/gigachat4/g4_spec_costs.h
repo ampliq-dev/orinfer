@@ -15,6 +15,7 @@ static const CostModel kCost4 = {
      {38.64, 39.64, 40.39, 41.31, 54.13}, {47.43, 48.64, 49.95, 50.88, 62.13}, {54.98, 56.20, 57.50, 58.40, 72.03},
      {63.61, 64.80, 66.10, 67.10, 83.32}, {70.50, 71.70, 73.00, 74.00, 92.36}},
     0.13, 0.20,   // sampling at T > 0: one row / the verify rows of a round (gstest, GPU candidate step + host draw)
+    0.0071,       // one-time MTP window fill: ms per prompt position (measured 14.7 / 55.9 / 235.1 ms at 1.5k / 7.4k / 33k)
 };
 static const CostModel kCost8 = {
     "GigaChat4-37B-A4B-FP8-native",
@@ -24,5 +25,6 @@ static const CostModel kCost8 = {
      {46.22, 47.00, 48.74, 48.78, 63.59}, {68.91, 69.97, 71.83, 72.12, 89.90}, {76.28, 77.30, 79.20, 79.50, 99.51},
      {85.17, 86.20, 88.10, 88.40, 111.08}, {89.55, 90.60, 92.50, 92.80, 116.79}},
     0.13, 0.20,   // sampling at T > 0: one row / the verify rows of a round (gstest, GPU candidate step + host draw)
+    0.0045,       // one-time MTP window fill: ms per prompt position (30k: 0.13 s, the bundle's catch-up figure)
 };
 inline const CostModel* cost_model_for(bool fx) { return fx ? &kCost8 : &kCost4; }

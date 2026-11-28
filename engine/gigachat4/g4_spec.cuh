@@ -1007,6 +1007,9 @@ struct CostModel {
     // sampling at T > 0 (GPU candidate step + host draw, gpu_sample.cuh): one row (a plain step or a draft), and the
     // verify rows of a round (one launch for all rows, then the host distributions of the rows consulted)
     double samp1 = 0, sampv = 0;
+    // the one-time MTP cache fill over the prompt (first draft of a request), ms per prompt position: it grows
+    // linearly with the prompt and is paid once, so the gate has to amortise it over the generation
+    double catchup = 0;
     static double at(const double* y, int pos) {
         if (pos <= CM_DEPTH[0]) return y[0];
         for (int i = 1; i < CM_ND; ++i)
@@ -1029,6 +1032,7 @@ struct Gate {
     int backoff = 8, plain_left = 0;
     bool probe_next = false, probed = false;
     bool sampled = false;
+    bool off = false;            // the request cannot repay the one-time window fill: no drafts at all
     void reset(const g4fe::SamplerCfg& sc) {
         sampled = sc.temp > 0.f;
         for (int i = 0; i < VR_MAX; ++i) n[i] = acc[i] = 0;
@@ -1044,8 +1048,29 @@ struct Gate {
         const double p = std::min(0.98, (i < 3 ? prior[i] : prior[2]) * a(0) / p0);
         return (p * w + acc[i]) / (w + n[i]);
     }
+    // Request-level decision, made before the first draft: the MTP window fill costs catchup*pos once, and a request
+    // of maxn tokens can only repay it if the drafting itself is worth more than that over the whole generation.
+    // Deterministic: cost tables, the prior and the generation length only (no wall clock).
+    void begin(int pos, int maxn) {
+        off = false;
+        if (!cm || maxn <= 1) { off = true; return; }
+        const double s1 = sampled ? cm->samp1 : 0.0, sv = sampled ? cm->sampv : 0.0;
+        const double plain = CostModel::at(cm->plain, pos) + s1;
+        double best = 1.0 / plain, cost = 0, ek = 0;
+        double pr = 1, e = 1;
+        for (int k = 1; k <= 3; ++k) {
+            pr *= a(k - 1); e += pr;
+            const double c = k * (CostModel::at(cm->draft, pos) + s1) + CostModel::at(cm->ver[k + 1], pos) + sv;
+            if (e / c > best) { best = e / c; cost = c; ek = e; }
+        }
+        if (cost == 0) { off = true; return; }                           // no width beats a plain step per round
+        const double plain_total = maxn * plain;
+        const double spec_total = cm->catchup * pos + (maxn / ek) * cost;
+        off = spec_total > 0.98 * plain_total;                            // a tie loses (the 5 % margin of pick)
+    }
     // drafts for the next round at position pos (0 = plain step)
     int pick(int pos, int kmax) {
+        if (off) return 0;
         if (plain_left > 0) { if (--plain_left == 0) probe_next = true; return 0; }
         if (probe_next) {
             probe_next = false;
@@ -1227,11 +1252,13 @@ struct Spec {
         rng.seed(c.sc.seed ^ 0x9E3779B97F4A7C15ull);
         gate.reset(c.sc);
         gate.cm = cm;
+        gate.begin((int) ses.fed.size(), maxn);
         std::vector<float> lg(VOCAB), ml(VOCAB);
         if (!G.n) G.init(VOCAB, VR_MAX);
         const bool gs = gsamp::usable(c.sc, VOCAB);   // sampling on the GPU (same stream as the host sampler)
         std::vector<SDist> qd(VR_MAX);
         int n_emit = 0;
+        bool catchup_printed = false;
         while (n_emit < maxn) {
             const int P = (int) ses.fed.size();
             const int room = ses.ctx() - P;                  // positions left
@@ -1254,6 +1281,10 @@ struct Spec {
             // ---- draft
             const auto t0 = clk::now();
             sync_mtp(y);
+            if (!catchup_printed) {   // the one-time MTP window fill: the gate has to amortise it over the request
+                catchup_printed = true;
+                fprintf(stderr, "first-draft catch-up: %.1f ms at pos %d\n", ms_since(t0), P);
+            }
             std::vector<int> d(k);
             if (greedy) {
                 for (int i = 0; i < k; ++i) {

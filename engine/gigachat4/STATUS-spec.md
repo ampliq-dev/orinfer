@@ -402,3 +402,18 @@ Mismatches 0 (greedy off == auto, same-seed auto runs identical); GPU sampler ch
 2. Port to g4-decode: the head-mode graph cache in g4.cu and the serve wiring (`head_k_for`) live only on g4-spec.
 3. Full-model distribution check on the FP8 file (done on Q4_K_M; the rule is file-independent).
 
+## Gate: the one-time MTP catch-up is amortised over the request (2026-11-28)
+
+The first draft of a request fills the MTP cache over the prompt through the chunk path: measured **14.7 / 55.9 /
+235.1 ms at 1 567 / 7 430 / 32 951 prompt positions** (~7 us per position on the 4-bit file, ~4.5 on FP8, i.e. ~1.8 s
+at 256k). It is paid once, and the old gate ignored it: it decided per round and started drafting, so a short
+generation at a long prompt paid the fill and could not repay it (the 65k 4-bit and 256k FP8 cells of the server
+table). The gate now makes a request-level decision before the first draft (`Gate::begin(P, maxn)`): with the prior
+acceptance it picks the best width k, then stays fully plain when
+
+    catchup(P) + maxn / E[k] * cost[k]  >  0.98 * maxn * plain(P)
+
+Deterministic: cost tables, the prior and the generation length only. Checks: at 51 641 prompt tokens / 128 tokens the
+gate now runs 127 plain steps (57.7 tok/s against 58.1 plain, was drafting at 57.8); at 1k on `en_code` it stays on and
+gives **61.76 -> 70.99 tok/s (+15 %), acceptance 0.880, 2.10 tokens/round, greedy text identical**; at 8k / 256 tokens
+the best width stays k = 1 and the predicted +3 % is kept.

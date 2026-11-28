@@ -112,3 +112,40 @@ Order of work and checkpoints:
       3-4 positions on code/JSON (the reference's DFlash2 numbers) against the MTP head's 81/70/68 %
 - [ ] speed: the block forward is 5 layers × 8 positions; at 1.26 GB it reads ~0.2 GB of weights per step
       (0.6-1.5 GB with the codebooks), so ~2-5 ms per block, i.e. 7 drafts per 2-5 ms — that is the point of it.
+
+## Port status (2026-11-28, end of the session)
+
+Done and committed in `orinfer-g4s` (each with its check):
+
+| piece | commit | check |
+|---|---|---|
+| tensor map + this document | 597397c | every shape against the config |
+| safetensors loader, `g4 dfcheck` | 58b6ad7 | 165/165 tensors, 1.265 GB, every byte used |
+| selector (top-16 + pairwise + Viterbi) | b8d942d | same path and score as an exhaustive walk (T 5/8, K 3/4) |
+| BF16 GEMM, GatedNorm (2560/1536/512), conv | f1448bf | 2.8e-7, 1.3e-7, 2.5e-8 against host arithmetic |
+| absorbed block attention | 02e224f | 1.9e-7; needs the transposed k-half `kt[h][k][d]` |
+| split+rope (target convention), cache write, gate/silu/add, head+softcap | f0e5aa7 | rope invariants (identity at 0, pair norm), bf16 angles by design |
+| device arena (all tensors, f32 norms, `kt`) | b3a7fa5 | 1.319 GB on the device |
+| five-layer block assembly, `g4 dfblock` | bdab912 | finite hidden, 42.8 ms |
+| matmuls through `pfg::dense` | 4665c9b | 106 vs 32 GB/s, block 20.1 ms |
+| attention reads vectorised (bf16 pairs, not f16) | c406afc | 1.9e-7, block **12.95 ms** |
+| GPU selector walk removed | bf376f2 | it disagreed with the reference; the host walk is verified |
+
+Not done yet, in order:
+
+1. **Block input and head.** The block starts from the embeddings of `[anchor, MASK x7]` (the target's
+   `tok_embd`, a row gather) and ends in the target's head (2560 -> 128256, softcap 30, `k_df_head` exists).
+   `pfg::dense` has no K = 12800 compiled, so the encoder's `fc` (12800 -> 2560) must be uploaded as five
+   contiguous `[2560][2560]` blocks and run as five K = 2560 GEMMs summed with `k_df_add` (each of the five is the
+   width the chunk path already compiles).
+2. **Injection.** Tap the target's residual stream after layers 1/8/15/22/29 (five D2D copies of `s.x` per decode
+   step; five copies of the chunk rows in prefill), run each through `fc` + `hidden_norm` (the encoder input) and
+   then through `kv_a` + `kv_a_norm` + rope into the drafter's per-layer cache row (the same `k_df_kv_write`
+   already used for the block). The cache is 5 x maxpos x 1152 B (1.5 GB at 256k).
+3. **Integration.** A `DraftSource` next to `Mtp` in `g4_spec.cuh`: one block forward when `Spec` wants k drafts,
+   the selector's path as the proposals, the existing lossless verify unchanged. Measure acceptance per position
+   and throughput at 1k/8k/65k/256k against the MTP head; the block's 13 ms is the floor per round, so it only pays
+   where the verify is cheap relative to the weights (see the MTP analysis in STATUS-spec).
+
+Known numbers: block 12.95 ms for 5 layers x 8 rows (about 8 ms of matmuls at 106 GB/s and 4.5 ms of attention,
+norms, convs and rope); q_abs/v reads now 16 B per lane instead of 2 B.

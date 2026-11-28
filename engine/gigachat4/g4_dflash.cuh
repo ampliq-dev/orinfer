@@ -210,6 +210,135 @@ inline bool map_dflash(const File& f, Layout& L, std::string& err) {
     return err.empty();
 }
 
+
+// ------------------------------------------------------------------------------------------ selector (reference)
+// The selector walk of DFLASH2.md as host code: top-K candidates per position by logit, the pairwise score
+//     score(t,c) = unary(t,c) + <successor[c], gate(t) * predecessor[p]>
+// and a Viterbi walk; position 1's predecessor is the anchor token. This is the reference the GPU version must match
+// (`g4 dfsel --check` compares it with an exhaustive walk over all paths on small random data).
+struct SelOut {
+    std::vector<int> path;   // T tokens
+    double score = 0.0;      // accumulated in double so the walk and the exhaustive check tie the same way
+};
+
+// logits: [T][V] f32; gate: [T][R] f32; prev/next: [V][R] BF16 (host, already converted to float here)
+static SelOut df_selector_ref(const std::vector<float>& logits, int V, const std::vector<float>& gate, int R,
+                              const std::vector<float>& prev, const std::vector<float>& next, int T, int K,
+                              int anchor) {
+    std::vector<int> cand((size_t) T * K);
+    std::vector<float> unary((size_t) T * K);
+    for (int t = 0; t < T; ++t) {
+        std::vector<int> idx((size_t) V);
+        for (int i = 0; i < V; ++i) idx[(size_t) i] = i;
+        std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) {
+            const float ya = logits[(size_t) t * V + a], yb = logits[(size_t) t * V + b];
+            return ya > yb || (ya == yb && a < b);
+        });
+        for (int k = 0; k < K; ++k) { cand[(size_t) t * K + k] = idx[(size_t) k]; unary[(size_t) t * K + k] = logits[(size_t) t * V + idx[(size_t) k]]; }
+    }
+    auto pair = [&](int t, int c, int p) {
+        const float* sc = next.data() + (size_t) cand[(size_t) t * K + c] * R;
+        const int idp = t == 1 ? anchor : cand[(size_t) (t - 1) * K + p];
+        const float* pc = prev.data() + (size_t) idp * R;
+        const float* g = gate.data() + (size_t) t * R;
+        double acc = 0;
+        for (int r = 0; r < R; ++r) acc += (double) sc[r] * g[r] * pc[r];
+        return acc;
+    };
+    SelOut o;
+    o.path.assign((size_t) T, 0);
+    std::vector<double> best((size_t) K), nb((size_t) K);
+    std::vector<int> bp((size_t) T * K, 0);   // bp[t][c]: the predecessor picked at t-1 for candidate c at t
+    for (int c = 0; c < K; ++c) best[(size_t) c] = (double) unary[(size_t) K + c] + (double) pair(1, c, 0);
+    for (int t = 2; t < T; ++t) {
+        for (int c = 0; c < K; ++c) {
+            double b = -INFINITY; int bj = 0;
+            for (int p = 0; p < K; ++p) {
+                const double v = best[(size_t) p] + (double) pair(t, c, p);
+                if (v > b) { b = v; bj = p; }
+            }
+            nb[(size_t) c] = b + (double) unary[(size_t) t * K + c]; bp[(size_t) t * K + c] = bj;
+        }
+        best = nb;
+    }
+    int bi = 0;
+    for (int c = 1; c < K; ++c) if (best[(size_t) c] > best[(size_t) bi]) bi = c;
+    o.score = best[(size_t) bi];
+    o.path[0] = anchor;   // position 0 of the block is the anchor, not a draft
+    o.path[(size_t) T - 1] = cand[(size_t) (T - 1) * K + bi];
+    for (int t = T - 1; t >= 2; --t) { bi = bp[(size_t) t * K + bi]; o.path[(size_t) t - 1] = cand[(size_t) (t - 1) * K + bi]; }
+    return o;
+}
+
+// exhaustive walk over all paths (small T, K only): the check for the reference above
+static SelOut df_selector_brute(const std::vector<float>& logits, int V, const std::vector<float>& gate, int R,
+                                const std::vector<float>& prev, const std::vector<float>& next, int T, int K,
+                                int anchor) {
+    std::vector<int> cand((size_t) T * K);
+    std::vector<float> unary((size_t) T * K);
+    for (int t = 0; t < T; ++t) {
+        std::vector<int> idx((size_t) V);
+        for (int i = 0; i < V; ++i) idx[(size_t) i] = i;
+        std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) {
+            const float ya = logits[(size_t) t * V + a], yb = logits[(size_t) t * V + b];
+            return ya > yb || (ya == yb && a < b);
+        });
+        for (int k = 0; k < K; ++k) { cand[(size_t) t * K + k] = idx[(size_t) k]; unary[(size_t) t * K + k] = logits[(size_t) t * V + idx[(size_t) k]]; }
+    }
+    auto pair = [&](int t, int c, int p) {
+        const float* sc = next.data() + (size_t) cand[(size_t) t * K + c] * R;
+        const int idp = t == 1 ? anchor : cand[(size_t) (t - 1) * K + p];
+        const float* pc = prev.data() + (size_t) idp * R;
+        const float* g = gate.data() + (size_t) t * R;
+        double acc = 0;
+        for (int r = 0; r < R; ++r) acc += (double) sc[r] * g[r] * pc[r];
+        return acc;
+    };
+    SelOut o;
+    o.path.assign((size_t) T, 0);
+    o.score = -INFINITY;
+    std::vector<int> cur((size_t) T, 0);
+    cur[0] = anchor;
+    // position 0 is the anchor (not drafted); the walk starts at 1
+    std::function<void(int, double, int)> rec = [&](int t, double acc, int prevc) {
+        if (t == T) {
+            if (acc > o.score) { o.score = acc; o.path = cur; }
+            return;
+        }
+        for (int c = 0; c < K; ++c) {
+            const double v = acc + (double) unary[(size_t) t * K + c] + (double) pair(t, c, prevc);
+            cur[(size_t) t] = cand[(size_t) t * K + c];
+            rec(t + 1, v, c);
+        }
+    };
+    rec(1, 0.0, 0);
+    return o;
+}
+
+inline int cmd_dfsel(const Args& a) {
+    const int V = (int) a.num("v", 1024), R = (int) a.num("rank", 64), T = (int) a.num("t", 5), K = (int) a.num("k", 3);
+    if (T < 2 || T > 8 || K < 2 || K > 5) { fprintf(stderr, "dfsel: test sizes T 2..8, K 2..5\n"); return 1; }
+    std::vector<float> lg((size_t) T * V), gate((size_t) T * R), prev((size_t) V * R), next((size_t) V * R);
+    unsigned s = 12345;
+    auto rnd = [&] { s = s * 1103515245u + 12345u; return ((int) (s >> 8) % 20001 - 10000) / 1000.f; };
+    for (auto& x : lg) x = rnd();
+    for (auto& x : gate) x = rnd();
+    for (auto& x : prev) x = rnd();
+    for (auto& x : next) x = rnd();
+    const int anchor = 7;
+    const SelOut r = df_selector_ref(lg, V, gate, R, prev, next, T, K, anchor);
+    const SelOut b = df_selector_brute(lg, V, gate, R, prev, next, T, K, anchor);
+    const bool same = r.path == b.path && std::fabs(r.score - b.score) < 1e-9 * (1.0 + std::fabs(b.score));
+    printf("dfsel: V %d, rank %d, T %d, K %d -> viterbi %.9f, brute %.9f; %s\n", V, R, T, K, r.score, b.score,
+           same ? "SAME" : "DIFFER");
+    printf("  viterbi:");
+    for (int x : r.path) printf(" %d", x);
+    printf("\n  brute  :");
+    for (int x : b.path) printf(" %d", x);
+    printf("\n");
+    return same ? 0 : 1;
+}
+
 inline int cmd_dfcheck(const Args& a) {
     const std::string path = a.str("df", "/data/models/gigachat4-fp8/dflash_draft/model.safetensors");
     File f;

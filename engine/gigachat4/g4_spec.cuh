@@ -17,10 +17,12 @@
 // continuation, greedy and sampled, both conventions, and the cost of a step).
 #pragma once
 #include <cmath>
+#include <functional>
 #include <numeric>
 #include <random>
 #include <cuda_fp8.h>
 #include "g4_verify.cuh"
+#include "g4_dflash.cuh"
 
 namespace g4 {
 namespace spk {
@@ -1026,13 +1028,13 @@ struct Gate {
                                  // give up on the noise of the first rounds: at 5 the 1k cell saw 1 draft in 6 and
                                  // stopped (69.4 tok/s against 76.3), while the acceptance recovers a few rounds later
     int backoff = 8, plain_left = 0;
-    bool probe_next = false;
+    bool probe_next = false, probed = false;
     bool sampled = false;
     void reset(const g4fe::SamplerCfg& sc) {
         sampled = sc.temp > 0.f;
         for (int i = 0; i < VR_MAX; ++i) n[i] = acc[i] = 0;
         prior = kAccPrior[sc.temp <= 0.f ? 0 : sc.temp <= 0.75f ? 1 : 2];
-        backoff = 8; plain_left = 0; probe_next = false;
+        backoff = 8; plain_left = 0; probe_next = false; probed = false;
     }
     // acceptance of draft i given drafts 0..i-1 accepted: prior pseudo-counts + this request's counts. The prior of a
     // deeper draft follows the request's own first-draft rate (deeper drafts are only observed once they are drafted,
@@ -1053,7 +1055,9 @@ struct Gate {
             const double s1p = sampled ? cm->samp1 : 0.0, svp = sampled ? cm->sampv : 0.0;
             const double best1 = (1.0 + 0.95) /
                 (CostModel::at(cm->draft, pos) + CostModel::at(cm->ver[2], pos) + s1p + svp) * CostModel::at(cm->plain, pos);
-            if (best1 > 1.02) return 1;
+            if (best1 > 1.02 && !probed) { probed = true; return 1; }   // one probe per request: its catch-up costs a
+                                                                       // fixed ~55 ms at depth (a chunk pass over
+                                                                       // the MTP layer) and the answer rarely changes
         }
         const double s1 = sampled ? cm->samp1 : 0.0, sv = sampled ? cm->sampv : 0.0;
         // 5 % safety margin: the tables are measured to +-5-10 %, and a round that only ties a plain step loses 5-10 %
@@ -1490,6 +1494,13 @@ static void ensure_clocks() {
     if (v != 2201600) fprintf(stderr, "warning: scaling_min_freq %ld (jetson_clocks not active)\n", v);
 }
 // cost of a verify call of each width against a plain step, at the depth of the prompt (--tokens F --n0 D)
+__global__ void k_fill_rand(half* p, long n, unsigned seed) {
+    unsigned s = seed ^ (blockIdx.x * 2654435761u) ^ threadIdx.x;
+    for (long i = (long) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) {
+        s = s * 1103515245u + 12345u;
+        p[i] = __float2half_rn(((int) (s >> 16) % 2000 - 1000) / 500.f);
+    }
+}
 static int cmd_vbench(const Args& a) {
     if (a.has("mtp")) g_mtp = true;
     apply_rope_flag(a);
@@ -1567,6 +1578,11 @@ static int cmd_vbench(const Args& a) {
                 ses.prefill(std::vector<int>(ids.begin(), ids.begin() + 1), false, false);
                 const int dp = (int) dep;
                 CK(cudaMemcpy(e.s.pos, &dp, 4, cudaMemcpyHostToDevice));
+                // random index keys: all-zero ones make the top-2048 selection see max_ctx equal scores and take a
+                // pathological path (at 1M a step took minutes), which is not what a real cache looks like
+                for (auto& st : e.mst)
+                    if (st.ik) k_fill_rand<<<512, 256>>>(st.ik, (long) std::min<long>(dep + 1, st.max_ctx) * IDX_D, 0x9e3779b9u);
+                CK(cudaDeviceSynchronize());
             } else
             ses.prefill(std::vector<int>(ids.begin(), ids.begin() + std::min<size_t>(ids.size(), (size_t) std::max(1L, dep))), false, false);
             V.set_tokens(t.data(), VR_MAX);
@@ -1782,6 +1798,8 @@ static int spec_main(const std::string& c, const Args& a) {
     if (c == "vcheck") return cmd_vcheck(a);
     if (c == "vbench") return cmd_vbench(a);
     if (c == "sgen") return cmd_sgen(a);
+    if (c == "dfcheck") return df::cmd_dfcheck(a);
+    if (c == "dfsel") return df::cmd_dfsel(a);
     return -1;
 }
 

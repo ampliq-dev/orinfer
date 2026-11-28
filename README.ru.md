@@ -1,0 +1,58 @@
+# orinfer — русская версия
+
+Полная документация — в [README.md](README.md) (английский).
+
+orinfer — движок вывода на C++/CUDA с нуля для трёх MoE-моделей на одной **Jetson AGX Orin 64 ГБ**
+(JetPack 7.2 / L4T R39.2, CUDA 13.2, sm_87): **Inkling-2-Mini (26.4B)**, **GigaChat4-37B-A4B** и
+**Ornith-1.5-35B-A3B**. Без PyTorch и TensorRT: GGUF-веса, свои CUDA-ядра, CUDA-граф на весь токен,
+тензоркорный префилл и lossless-спекулятивное декодирование. Есть HTTP-сервер с OpenAI/Anthropic API и веб-чат.
+
+Против llama.cpp на этой же машине и тех же файлах: декод в 1.5–2.2 раза быстрее, префилл в 1.6–1.9 раза
+(таблицы по глубинам — в README.md).
+
+## Быстрый старт
+
+```bash
+export DATA=/data            # корень данных; модели — в $DATA/models
+export MODELS=$DATA/models
+
+make -j6                                            # Inkling  -> build/orinfer
+make -f engine/gigachat4/Makefile -j6 all full      # GigaChat -> build/g4/g4_full
+make -f engine/ornith/Makefile     -j6 all          # Ornith   -> build/orn/orn
+
+./build/g4/g4_full $MODELS/gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf gen --raw -p "def fact(n):" -n 128
+./build/orn/orn    $MODELS/ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf gen -p "Explain attention."
+```
+
+Первый аргумент каждого бинарника — путь к GGUF-модели. Память: GigaChat4 Q4 ~28 ГБ, FP8 ~44 ГБ;
+Ornith Q4 ~24 ГБ, FP8 ~41 ГБ; Inkling ~21 ГБ.
+
+## Модели и сборка
+
+| Модель | Модуль | Веса (в `$MODELS`) | Сборка | Бинарник |
+|---|---|---|---|---|
+| Inkling-2-Mini | `engine/core/` + `engine/inkling/` | `Inkling-2-Mini-UD-IQ4_XS.gguf` (по умолчанию), `...AD-Q4_K.gguf` | `make -j6` | `build/orinfer` |
+| GigaChat4-37B-A4B | `engine/gigachat4/` | `gigachat4/...Q4_K_M.gguf`, `gigachat4-fp8-gguf/...FP8-native.gguf` | `make -f engine/gigachat4/Makefile -j6 all full` | `build/g4/g4_full` |
+| Ornith-1.5-35B-A3B | `engine/ornith/` | `ornith-1.5-35b-a3b/...Q4_K_M.gguf`, `ornith-1.5-35b-a3b-fp8-gguf/...FP8-native.gguf` | `make -f engine/ornith/Makefile -j6 all` | `build/orn/orn` |
+
+## Спека
+
+Все три движка проверяют черновики целыми строками, поэтому текст **не может измениться** относительно обычного
+декода (жадно — бит-в-бит; с температурой — то же распределение). Драфтеры: у Inkling — DSpark (и DFlash2/lookup
+на ветке `develop`), у GigaChat4 и Ornith — собственная MTP-голова. У GigaChat кэш MTP заливается по промпту
+через chunk-путь, а гейт амортизирует этот разовый платёж на весь запрос, поэтому на длинном промпте при
+короткой генерации спекуляция выключается.
+
+## Данные и общие правила
+
+Все пути в командах и конфигах предполагают корень данных **`/data`**. Если модели лежат в другом месте —
+симлинк: `sudo ln -s /path/to/models-root /data`.
+
+На общей машине всё, что грузит модель, запускается через `gpu-run {bench|model|build} CMD` с
+`GPU_RUN_GB=<ГБ>`; на личной машине это не нужно.
+
+## Документация
+
+- `README.md` — полная английская версия (модели, сборка, сервер, таблицы замеров, оговорки).
+- `STATUS.md`, `engine/*/STATUS*.md` — состояние по модулям и замеры.
+- `DESIGN.md`, `PROFILE.md` — устройство движка и профилирование.

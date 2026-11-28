@@ -312,7 +312,7 @@ __global__ void __launch_bounds__(256) k_df_conv(const float* __restrict__ h, in
 // other way: q_abs = W_k[h] @ q_nope (512), score = q_abs . c + q_rope . k_rope, out = W_v[h] @ (sum p * c).
 // One warp per (row, head): lane l holds 16 of the 512 latent dims and 2 of the 64 rope dims, so a key costs one
 // 16-half load, a warp-reduced score and 16 FMAs of accumulation.
-constexpr int DF_H = 32, DF_NOPE = 128, DF_ROPE = 64, DF_V = 128, DF_KVL = 512, DF_KV = 576;
+constexpr int DF_KVA = 576, DF_H = 32, DF_NOPE = 128, DF_ROPE = 64, DF_V = 128, DF_KVL = 512, DF_KV = 576;
 
 __device__ __forceinline__ float wsum_d(float v) {
 #pragma unroll
@@ -402,6 +402,78 @@ __global__ void __launch_bounds__(128) k_df_attn(const half* __restrict__ kv, co
     }
 }
 
+
+
+// ------------------------------------------------------------------------------------------ small steps
+// q_b rows are [head][nope 128 | rope 64]; split into the attention kernel's qn/qr and rope the rope part with the
+// target's own convention (mla::rope_cs, interleaved pairs), positions pos0 + row.
+__global__ void __launch_bounds__(128) k_df_split_rope(const float* __restrict__ qb, int H, float* __restrict__ qn,
+                                                       float* __restrict__ qr, int pos0, int R, int mode,
+                                                       const double* freq, float theta_scale) {
+    const int idx = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int r = idx / H, h = idx % H, l = threadIdx.x & 31;
+    if (r >= R) return;
+    const float* qbh = qb + ((size_t) r * H + h) * 192;
+    const int pos = pos0 + r;
+    for (int i = l; i < DF_NOPE; i += 32) qn[((size_t) r * H + h) * DF_NOPE + i] = qbh[i];
+    for (int i = l; i < DF_ROPE / 2; i += 32) {
+        float c, s;
+        mla::rope_cs(mode, pos, i, freq, theta_scale, c, s);
+        const float x0 = qbh[DF_NOPE + 2 * i], x1 = qbh[DF_NOPE + 2 * i + 1];
+        qr[((size_t) r * H + h) * DF_ROPE + 2 * i] = x0 * c - x1 * s;
+        qr[((size_t) r * H + h) * DF_ROPE + 2 * i + 1] = x0 * s + x1 * c;
+    }
+}
+
+// k_rope (64) of kv_a is roped and written after the 512 latents, i.e. the cache row [c | k_rope]
+__global__ void __launch_bounds__(128) k_df_kv_write(const float* __restrict__ kva, half* __restrict__ cache,
+                                                     int pos0, int R, int mode, const double* freq, float theta_scale) {
+    const int r = blockIdx.x, l = threadIdx.x;
+    if (r >= R) return;
+    half* row = cache + (size_t) (pos0 + r) * DF_KV;
+    const float* kr = kva + (size_t) r * DF_KVA + DF_KVL;
+    for (int i = l; i < DF_ROPE / 2; i += 128) {
+        float c, s;
+        mla::rope_cs(mode, pos0 + r, i, freq, theta_scale, c, s);
+        const float x0 = kr[2 * i], x1 = kr[2 * i + 1];
+        row[DF_KVL + 2 * i] = __float2half_rn(x0 * c - x1 * s);
+        row[DF_KVL + 2 * i + 1] = __float2half_rn(x0 * s + x1 * c);
+    }
+}
+
+// attn *= sigmoid(gate); act = silu(gate) * up; y = a + b
+__global__ void k_df_gate_mul(float* __restrict__ a, const float* __restrict__ g, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        a[i] *= 1.f / (1.f + __expf(-g[i]));
+}
+__global__ void k_df_silu_mul(float* __restrict__ act, const float* __restrict__ g, const float* __restrict__ u, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const float x = g[i];
+        act[i] = (x / (1.f + __expf(-x))) * u[i];
+    }
+}
+__global__ void k_df_add(float* __restrict__ y, const float* __restrict__ a, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) y[i] += a[i];
+}
+
+// head: logits = W_head (VOCAB x 2560) @ h with the target's softcap 30 (tanh(x/30)*30), one block per vocabulary row
+__global__ void __launch_bounds__(256) k_df_head(const uint16_t* __restrict__ W, int V, int E, const float* __restrict__ h,
+                                                 float* __restrict__ lg, float cap) {
+    const int r = blockIdx.x, t = threadIdx.x;
+    const uint16_t* wr = W + (size_t) r * E;
+    float acc = 0.f;
+    for (int i = t; i < E; i += 256) acc += __uint_as_float((unsigned) wr[i] << 16) * h[i];
+#pragma unroll
+    for (int o = 16; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    __shared__ float sh[8];
+    if ((t & 31) == 0) sh[t >> 5] = acc;
+    __syncthreads();
+    if (t == 0) {
+        float a = 0.f;
+        for (int w = 0; w < 8; ++w) a += sh[w];
+        lg[r] = cap > 0.f ? cap * tanhf(a / cap) : a;
+    }
+}
 
 // ------------------------------------------------------------------------------------------ device arena
 // All 165 tensors go to the GPU once: every BF16 tensor as-is (the kernels convert on the fly), the norm weights
@@ -712,6 +784,40 @@ inline int cmd_dfunit(const Args& a) {
         ok = ok && worst < 2e-3;
         CK(cudaFree(dkv)); CK(cudaFree(dqn)); CK(cudaFree(dqr)); CK(cudaFree(dout));
         CK(cudaFree(dkb)); CK(cudaFree(dvb)); CK(cudaFree(dpos));
+    }
+
+    // rope of the q_b rows: at pos 0 the rotation is the identity, and at any position each (2i, 2i+1) pair keeps
+    // its norm (a rotation). That is all the check the convention allows without the baked frequency table.
+    {
+        const int H = 2, RR = 2, pos0 = 0;
+        std::vector<float> qbh((size_t) RR * H * 192);
+        for (auto& v : qbh) v = rnd();
+        float *dqb = nullptr, *dqn = nullptr, *dqr = nullptr;
+        CK(cudaMalloc(&dqb, qbh.size() * 4)); CK(cudaMalloc(&dqn, (size_t) RR * H * DF_NOPE * 4));
+        CK(cudaMalloc(&dqr, (size_t) RR * H * DF_ROPE * 4));
+        CK(cudaMemcpy(dqb, qbh.data(), qbh.size() * 4, cudaMemcpyHostToDevice));
+        for (int mode = 0; mode < 1; ++mode) {   // mode 1 reads the FP64 table; the assembly passes the target's
+            k_df_split_rope<<<(RR * H + 3) / 4, 128>>>(dqb, H, dqn, dqr, pos0, RR, mode, nullptr, powf(1e5f, -2.f / 64.f));
+            CK(cudaDeviceSynchronize());
+            std::vector<float> qn((size_t) RR * H * DF_NOPE), qr((size_t) RR * H * DF_ROPE);
+            CK(cudaMemcpy(qn.data(), dqn, qn.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(qr.data(), dqr, qr.size() * 4, cudaMemcpyDeviceToHost));
+            double worst = 0;
+            for (int r = 0; r < RR; ++r)
+                for (int h = 0; h < H; ++h) {
+                    const float* in = &qbh[((size_t) r * H + h) * 192];
+                    for (int i = 0; i < DF_NOPE; ++i) worst = std::max(worst, (double) std::fabs(qn[((size_t) r * H + h) * DF_NOPE + i] - in[i]));
+                    for (int i = 0; i < DF_ROPE / 2; ++i) {
+                        const double a0 = in[DF_NOPE + 2 * i], a1 = in[DF_NOPE + 2 * i + 1];
+                        const double g0 = qr[((size_t) r * H + h) * DF_ROPE + 2 * i], g1 = qr[((size_t) r * H + h) * DF_ROPE + 2 * i + 1];
+                        if (r == 0) worst = std::max(worst, std::fabs(g0 - a0) + std::fabs(g1 - a1));   // pos 0: identity
+                        else worst = std::max(worst, std::fabs((g0 * g0 + g1 * g1) - (a0 * a0 + a1 * a1)) / (1.0 + a0 * a0 + a1 * a1));
+                    }
+                }
+            printf("dfunit split_rope (mode %d): worst %.3e\n", mode, worst);
+            ok = ok && worst < (mode == 0 ? 1e-2 : 1e-5);   // mode 0 rounds the angles to bf16 by design
+        }
+        CK(cudaFree(dqb)); CK(cudaFree(dqn)); CK(cudaFree(dqr));
     }
     printf("dfunit: %s\n", ok ? "all checks passed" : "FAILED");
     return ok ? 0 : 1;

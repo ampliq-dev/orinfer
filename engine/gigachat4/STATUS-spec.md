@@ -417,3 +417,13 @@ Deterministic: cost tables, the prior and the generation length only. Checks: at
 gate now runs 127 plain steps (57.7 tok/s against 58.1 plain, was drafting at 57.8); at 1k on `en_code` it stays on and
 gives **61.76 -> 70.99 tok/s (+15 %), acceptance 0.880, 2.10 tokens/round, greedy text identical**; at 8k / 256 tokens
 the best width stays k = 1 and the predicted +3 % is kept.
+
+### FP8 256k: the server step is ~30 ms, and the spec loss was the catch-up too (2026-11-29)
+
+The 256k FP8 cell of REPORT-2026-11-28 said vbench does not reproduce the server step (31.5 against 55.9 ms).
+Measured through the server on the FP8 bundle with a real 219 311-token prefill (one request, cache_prompt): plain
+128 tokens at **32.99 tok/s = 30.3 ms/step**, so the vbench row (31.47) is right and 55.9 ms was never this engine's
+step. The cell's spec loss had the same cause as the others: the old gate drafted, paid the one-time MTP fill over
+the prompt (draft 1 930 ms over 51 rounds = 37.8 ms/round against the 3.9 ms table row; acceptance 0.872, 2.47
+tokens/round, verify 48.4 ms/round) and finished at **28.43 tok/s**. With the request-level amortisation (f1db904)
+the same request runs 127 plain steps, 0 drafts, at **32.8 tok/s: +15 %**.

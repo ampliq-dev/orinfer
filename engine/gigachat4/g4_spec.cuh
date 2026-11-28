@@ -22,7 +22,6 @@
 #include <random>
 #include <cuda_fp8.h>
 #include "g4_verify.cuh"
-#include "g4_dflash.cuh"
 
 namespace g4 {
 namespace spk {
@@ -1650,6 +1649,10 @@ static int cmd_sgen(const Args& a) {
         std::string text(v.begin(), v.end());
         const bool raw = fn.find(".raw") != std::string::npos, think = fn.find(".think") != std::string::npos;
         const std::vector<int> ids = g4fe::tokenize(raw ? text : g4fe::chat_prompt(text, "", think), true);
+        if ((int) ids.size() + 8 >= e.max_ctx) {   // the prompt path writes past the cache otherwise
+            fprintf(stderr, "sgen: prompt %zu tokens does not fit ctx %d\n", ids.size(), e.max_ctx);
+            return 1;
+        }
         auto is_stop = [](int t) { return t == 128001 || g4fe::is_eog(t); };
         // plain
         std::vector<int> A;
@@ -1798,11 +1801,6 @@ static int spec_main(const std::string& c, const Args& a) {
     if (c == "vcheck") return cmd_vcheck(a);
     if (c == "vbench") return cmd_vbench(a);
     if (c == "sgen") return cmd_sgen(a);
-    if (c == "dfcheck") return df::cmd_dfcheck(a);
-    if (c == "dfsel") return df::cmd_dfsel(a);
-    if (c == "dfunit") return df::cmd_dfunit(a);
-    if (c == "dfload") return df::cmd_dfload(a);
-    if (c == "dfblock") return df::cmd_dfblock(a);
     return -1;
 }
 

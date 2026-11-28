@@ -226,7 +226,7 @@ sampled, seed 11; greedy off == auto text on every task, same-seed auto runs ide
    owner's call).
 2. GPU sampling for T > 0 (host sampler costs ~0.85 ms per token on 4-bit: 61.8 greedy vs 58.7-60.3 sampled).
 3. A statistical test of the lossless rule (chi-square of sampled first tokens, plain vs speculative, many seeds).
-4. Chunked MTP prompt catch-up (lazy, 8 pairs per pass: ~2-3 s at 30k [I]); block drafter (dflash_draft) later.
+4. Chunked MTP prompt catch-up (lazy, 8 pairs per pass: ~2-3 s at 30k [I]).
 5. Port to g4-decode: the head-mode graph cache in g4.cu and the serve wiring (`head_k_for`) live only on g4-spec.
 
 
@@ -402,41 +402,3 @@ Mismatches 0 (greedy off == auto, same-seed auto runs identical); GPU sampler ch
 2. Port to g4-decode: the head-mode graph cache in g4.cu and the serve wiring (`head_k_for`) live only on g4-spec.
 3. Full-model distribution check on the FP8 file (done on Q4_K_M; the rule is file-independent).
 
-## DFlash2 drafter port (started 2026-11-28; design in `DFLASH2.md`)
-
-The publisher's drafter is a separate five-layer block-diffusion model (1.26 GB BF16 in
-`/data/models/gigachat4-fp8/dflash_draft/`), not the target's MTP block: `fc` fuses the target hiddens of layers
-1/8/15/22/29, five MLA layers with a dense SwiGLU FFN, GatedNorm, a two-tap local convolution (kernel 2, group 16)
-around the attention and the FFN, a block of eight positions `[anchor, MASK x7]`, and a top-16 candidate selector
-with a predecessor/successor path walk. [M] for everything below, all checked in `g4 dfunit`/`dfcheck`/`dfsel`.
-
-| piece | commit | check |
-|---|---|---|
-| tensor map, algorithm, port plan (`DFLASH2.md`) | 597397c | every shape against the config |
-| safetensors loader, `g4 dfcheck` | 58b6ad7 | 165/165 tensors, 1.265 GB, every byte used |
-| selector | b8d942d | same path and score as an exhaustive walk |
-| GEMM, GatedNorm (2560/1536/512), conv | f1448bf | 2.8e-7 / 1.3e-7 / 2.5e-8 |
-| absorbed block attention | 02e224f | 1.9e-7, needs the transposed k-half |
-| split+rope, cache write, gate/silu, head | f0e5aa7 | rope invariants; head 4.7e-8 |
-| device arena | b3a7fa5 | 1.319 GB |
-| five-layer block, `g4 dfblock` | bdab912 | finite, 42.8 ms |
-| matmuls through `pfg::dense` | 4665c9b | 20.1 ms (106 vs 32 GB/s) |
-| attention reads vectorised (bf16, not f16) | c406afc | **12.95 ms**, 1.9e-7 |
-| encoder input (`fc` in five K = 2560 blocks) | 602141e | 13.02 ms |
-| cache injection (encoder half) | 4e38d93 | 16 rows, 0 non-finite |
-| tap hook in `enqueue_token` (inert) | 1c4cb0f | off by default, decode unchanged |
-
-Not done: the tap wiring into `df_encoder_cache`, the target's embeddings/head in `dfblock`, the `DraftSource` in
-`g4_spec.cuh`, and the acceptance/speed measurement against the MTP head. `DFLASH2.md` ends with the exact call
-sequence for all four.
-
-Update (late 2026-11-28): the chain now runs end-to-end on real weights. `g4 dfblock --model <gguf>` gathers the
-block's rows from `token_embd` (must be BF16 - the FP8 file is), runs the five layers, the target's head with the
-softcap, the selector gate and `df_drafts`, and prints a path:
-`chain on real weights (anchor 9906, empty cache): score 66.598, drafts 1292 1200 28778 3 403 19 22826`
-(commits 602141e..bd89a04; the block is 13.0 ms). The drafts are meaningless until the cache is filled: the tap hook
-(1c4cb0f) plus `df_encoder_cache` (4e38d93) are in place, and the missing line is one call after a prompt run -
-`eng.df_tap = true` with `eng.df_taps = df_dev_alloc(5*E*4)`, then the five rows of the last prompt position *are*
-the encoder input (the 5 x 2560 concatenation the `fc` expects), so
-`df_encoder_cache(d, cache, 1, pos, eng.df_taps, ...)` fills one position and the drafts become real for that
-anchor. Tapping the whole prompt needs the same five copies in the prefill chunk path.

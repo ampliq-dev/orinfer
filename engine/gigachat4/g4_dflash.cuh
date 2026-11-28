@@ -542,7 +542,7 @@ __global__ void __launch_bounds__(256) k_df_head(const uint16_t* __restrict__ W,
 // as f32 (GNW wants float), and a per-layer transposed k-half of kv_b (kt[h][k][d] = kv_b[h*256+d][k]) that the
 // absorbed q_abs needs. The v-half is a view of the same kv_b (head stride 256*512, offset 128*512).
 struct DfDev {
-    uint16_t *fc = nullptr;
+    uint16_t *fc[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};   // fc split into five K = 2560 blocks
     GNW hn{};                 // hidden_norm
     const uint16_t *sel_hid = nullptr, *sel_prev = nullptr, *sel_next = nullptr;
     GNW fin{};
@@ -610,7 +610,20 @@ inline uint16_t* df_up_kt(const File& f, const char* path, long idx, int H, size
 
 inline void df_upload(const File& f, Layout& L, const char* path, DfDev& d) {
     size_t total = 0;
-    d.fc = df_up_bf(f, path, L.fc, (size_t) L.E * 5 * L.E * 2, total);
+    {   // split fc (12800 -> 2560) into five contiguous [2560][2560] blocks: pfg::dense has no K = 12800
+        const size_t rows = L.E, cols = 5 * L.E;
+        std::vector<uint16_t> h(rows * cols);
+        df_read(f, path, L.fc, h.data(), rows * cols * 2);
+        for (int b = 0; b < 5; ++b) {
+            std::vector<uint16_t> blk(rows * L.E);
+            for (size_t r = 0; r < rows; ++r)
+                for (size_t c = 0; c < L.E; ++c) blk[r * L.E + c] = h[r * cols + b * L.E + c];
+            uint16_t* dp = (uint16_t*) df_dev_alloc(blk.size() * 2);
+            CK(cudaMemcpy(dp, blk.data(), blk.size() * 2, cudaMemcpyHostToDevice));
+            d.fc[b] = dp;
+            total += blk.size() * 2;
+        }
+    }
     df_up_gn(f, path, L.fc_norm, d.hn, (size_t) L.E, total);
     d.sel_hid = df_up_bf(f, path, L.sel_hid, (size_t) L.RANK * L.E * 2, total);
     d.sel_prev = df_up_bf(f, path, L.sel_prev, (size_t) L.VOCAB * L.RANK * 2, total);
@@ -678,6 +691,19 @@ inline int cmd_dfload(const Args& a) {
     return 0;
 }
 
+
+// encoder input: h = hidden_norm(sum_b fc_b @ x[2560b .. 2560(b+1)]) over the five target-layer hiddens
+inline void df_encoder_norm(const DfDev& d, int R, const half* x5h, float* acc, float* tmp, float* y) {
+    WQ w{};
+    w.fmt = F_BF16; w.rows = 2560; w.p[0] = (void*) d.fc[0];
+    pfg::dense(w, 2560, x5h, 5 * 2560, R, acc, 2560, 0);
+    for (int i = 1; i < 5; ++i) {
+        w.p[0] = (void*) d.fc[i];
+        pfg::dense(w, 2560, x5h + (size_t) i * 2560, 5 * 2560, R, tmp, 2560, 0);
+        k_df_add<<<64, 256>>>(acc, tmp, R * 2560);
+    }
+    k_df_gn<2560><<<R, 256>>>(acc, 2560, d.hn, y, 2560);
+}
 
 // ------------------------------------------------------------------------------------------ block forward
 // One block of R = 8 positions through the five layers. Buffer roles are fixed (see df_block); every layer follows
@@ -762,12 +788,17 @@ inline int cmd_dfblock(const Args& a) {
     b.gu = alloc((size_t) R * 8192); b.up = alloc((size_t) R * 8192); b.act = alloc((size_t) R * 8192);
     b.mlp = alloc((size_t) R * E); b.dyn = alloc((size_t) R * 640);
     b.xh = (half*) df_dev_alloc((size_t) R * 8192 * 2);
+    float* x5 = alloc((size_t) R * 5 * E);      // the five concatenated target hiddens (the encoder input)
+    half* x5h = (half*) df_dev_alloc((size_t) R * 5 * E * 2);
     std::vector<half*> cache(5);
     for (auto& c : cache) { c = (half*) df_dev_alloc((size_t) maxpos * DF_KV * 2); CK(cudaMemset(c, 0, (size_t) maxpos * DF_KV * 2)); }
-    std::vector<float> x0((size_t) R * E);
+    std::vector<float> x0((size_t) R * 5 * E);
     unsigned s = 99;
     for (auto& v : x0) { s = s * 1103515245u + 12345u; v = 0.1f * (((int) (s >> 9) % 2001 - 1000) / 1000.f); }
-    CK(cudaMemcpy(b.x, x0.data(), x0.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(x5, x0.data(), x0.size() * 4, cudaMemcpyHostToDevice));
+    // encoder input: fc (12800 -> 2560, five K = 2560 blocks) then hidden_norm; the block starts from it
+    k_df_f2h<<<128, 256>>>(x5, x5h, R * 5 * E);
+    df_encoder_norm(d, R, x5h, b.t, b.t2, b.x);
     int* d_last = nullptr;
     CK(cudaMalloc(&d_last, 4));
     const int last = R - 1;

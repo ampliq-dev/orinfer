@@ -27,7 +27,8 @@ namespace att {
 constexpr int NT = 256;
 constexpr int NSPLIT = 16;   // position chunks per KV head (32 blocks for 16 SMs at any depth)
 
-struct Scratch {             // device scratch shared by all attention layers (one runs at a time)
+struct __align__(16) Scratch {  // device scratch shared by all attention layers (one runs at a time); 16-byte
+                                // aligned so that Scratch2 (po writes as float4 in k_att3) starts aligned
     float q[ATT_H][ATT_D];               // normed, roped, scaled query
     float po[ATT_KV][NSPLIT][ATT_G][ATT_D];   // partial outputs (unnormalised)
     float pm[ATT_KV][NSPLIT][ATT_G];     // partial max
@@ -216,7 +217,7 @@ __device__ __forceinline__ void kv_dots(const float (&q)[ATT_G][8], const uint4&
     for (int h = 0; h < ATT_G; ++h) s[h] = __shfl_sync(0xffffffffu, e1, 4 * h);
 }
 
-__global__ void __launch_bounds__(NT2) k_att2(AttState st, const int* pos_p, const Scratch* sc, Scratch2* s2) {
+__global__ void __launch_bounds__(NT2, 3) k_att2(AttState st, const int* pos_p, const Scratch* sc, Scratch2* s2) {
     const int s = blockIdx.x, j = blockIdx.y, w = threadIdx.x >> 5, l = threadIdx.x & 31;
     const int n = *pos_p + 1;
     const int per = (n + NS2 - 1) / NS2;
@@ -235,10 +236,21 @@ __global__ void __launch_bounds__(NT2) k_att2(AttState st, const int* pos_p, con
 #pragma unroll
         for (int i = 0; i < 8; ++i) o[h][i] = 0.f;
     }
+    // Software pipelining: the K/V row of the next position is issued before the current one is consumed, so every
+    // warp holds two rows in flight instead of one (the kernel is memory-latency bound at depth: 8 warps/SM with a
+    // single row in flight reach ~92 GB/s of the 178 the box can do). The last iteration reads the last row of the
+    // chunk again (its result is discarded): p < p1 always holds for the first one.
+    const int last = p1 - 1;
+    const int pA = min(p0 + w + NW2, last);
+    uint4 kr = __ldg(reinterpret_cast<const uint4*>(st.k + ((size_t) (p0 + w) * ATT_KV + j) * ATT_D + l * 8));
+    uint4 vr = __ldg(reinterpret_cast<const uint4*>(st.v + ((size_t) (p0 + w) * ATT_KV + j) * ATT_D + l * 8));
+    uint4 jr = __ldg(reinterpret_cast<const uint4*>(st.k + ((size_t) pA * ATT_KV + j) * ATT_D + l * 8));
+    uint4 jv = __ldg(reinterpret_cast<const uint4*>(st.v + ((size_t) pA * ATT_KV + j) * ATT_D + l * 8));
     for (int p = p0 + w; p < p1; p += NW2) {
-        const size_t row = ((size_t) p * ATT_KV + j) * ATT_D + l * 8;
-        const uint4 kr = __ldg(reinterpret_cast<const uint4*>(st.k + row));
-        const uint4 vr = __ldg(reinterpret_cast<const uint4*>(st.v + row));
+        const int pn = min(p + NW2, last);
+        const size_t row = ((size_t) pn * ATT_KV + j) * ATT_D + l * 8;
+        const uint4 nk = __ldg(reinterpret_cast<const uint4*>(st.k + row));
+        const uint4 nv = __ldg(reinterpret_cast<const uint4*>(st.v + row));
         float sc8[ATT_G];
         kv_dots(q, kr, sc8);
         float v[8];
@@ -247,13 +259,22 @@ __global__ void __launch_bounds__(NT2) k_att2(AttState st, const int* pos_p, con
         for (int i = 0; i < 4; ++i) { const float2 f = __half22float2(vh[i]); v[2 * i] = f.x; v[2 * i + 1] = f.y; }
 #pragma unroll
         for (int h = 0; h < ATT_G; ++h) {
-            const float mn = fmaxf(m[h], sc8[h]);
-            const float corr = __expf(m[h] - mn), e = __expf(sc8[h] - mn);
-            ls[h] = ls[h] * corr + e;
+            // Online softmax: the running max moves only on a new record score, so the accumulator rescale is
+            // skipped while sc8 <= m. The branch is uniform in the warp and almost always taken (it saves 8 FMA
+            // and one exp per head and position).
+            if (sc8[h] > m[h]) {
+                const float corr = __expf(m[h] - sc8[h]);
+                ls[h] *= corr;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) o[h][i] = o[h][i] * corr + e * v[i];
-            m[h] = mn;
+                for (int i = 0; i < 8; ++i) o[h][i] *= corr;
+                m[h] = sc8[h];
+            }
+            const float e = __expf(sc8[h] - m[h]);
+            ls[h] += e;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o[h][i] = fmaf(e, v[i], o[h][i]);
         }
+        kr = nk; vr = nv;
     }
     // merge the 4 warps (fixed order) in shared memory
     __shared__ float so[NW2][ATT_G][ATT_D];
@@ -282,6 +303,112 @@ __global__ void __launch_bounds__(NT2) k_att2(AttState st, const int* pos_p, con
     }
 }
 
+// ------------------------------------------------------------------------------------------ v3 (depth, 4 heads/warp)
+// k_att3 (64 blocks x 128 = 4 warps): warp w takes KV head j = w/2 and its query heads h0 = (w%2)*4 .. h0+3. The four
+// warps walk the same positions of the split together, so the block reads the whole 1 KB of a position (K and V of both
+// KV heads) at once, and the two warps that share a KV head read the same row (one DRAM fetch, the second hits L1).
+// Eight query heads per warp needed 128 registers just for q and o (2 blocks/SM, one row in flight, ~92 GB/s at depth);
+// four heads per warp halves that, and the K/V row of the next two positions is issued before the current one is
+// consumed. Partials go straight to Scratch2 (each head belongs to exactly one warp, no cross-warp merge).
+constexpr int NW3 = 4, NT3 = 128;
+__device__ __forceinline__ void kv_dots4(const float (&q)[4][8], const uint4& kr, float (&s)[4]) {
+    float k[8];
+    const half2* kh = reinterpret_cast<const half2*>(&kr);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { const float2 f = __half22float2(kh[i]); k[2 * i] = f.x; k[2 * i + 1] = f.y; }
+    float d[4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        float a = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) a += q[h][i] * k[i];
+        d[h] = a;
+    }
+    // reduce-scatter as in kv_dots (8 heads): after xor 16 / 8 the lane holds the partial of head (lane >> 3) & 3 over 8
+    // lanes; xor 4 / 2 / 1 sum those 8 lanes; the head is broadcast from lane 8h.
+    const int l = threadIdx.x & 31;
+    const bool b4 = l & 16, b3 = l & 8;
+    float e16[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float send = b4 ? d[i] : d[i + 2], keep = b4 ? d[i + 2] : d[i];
+        e16[i] = keep + __shfl_xor_sync(0xffffffffu, send, 16);
+    }
+    float e8;
+    {
+        const float send = b3 ? e16[0] : e16[1], keep = b3 ? e16[1] : e16[0];
+        e8 = keep + __shfl_xor_sync(0xffffffffu, send, 8);
+    }
+    e8 += __shfl_xor_sync(0xffffffffu, e8, 4);
+    e8 += __shfl_xor_sync(0xffffffffu, e8, 2);
+    e8 += __shfl_xor_sync(0xffffffffu, e8, 1);
+#pragma unroll
+    for (int h = 0; h < 4; ++h) s[h] = __shfl_sync(0xffffffffu, e8, 8 * h);
+}
+
+__global__ void __launch_bounds__(NT3) k_att3(AttState st, const int* pos_p, const Scratch* sc, Scratch2* s2) {
+    const int s = blockIdx.x, w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    const int j = w >> 1, h0 = (w & 1) * 4;
+    const int n = *pos_p + 1;
+    const int per = (n + NS2 - 1) / NS2;
+    const int p0 = s * per, p1 = min(n, p0 + per);
+    float q[4][8];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const float4* qp = reinterpret_cast<const float4*>(sc->q[j * ATT_G + h0 + h] + l * 8);
+        const float4 a = qp[0], b = qp[1];
+        q[h][0] = a.x; q[h][1] = a.y; q[h][2] = a.z; q[h][3] = a.w; q[h][4] = b.x; q[h][5] = b.y; q[h][6] = b.z; q[h][7] = b.w;
+    }
+    float m[4], ls[4], o[4][8];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        m[h] = -INFINITY; ls[h] = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[h][i] = 0.f;
+    }
+    if (p0 < p1) {   // two rows in flight; the tail re-reads the last row (its result is discarded)
+        const int last = p1 - 1, pA = min(p0 + 1, last);
+        uint4 kr = __ldg(reinterpret_cast<const uint4*>(st.k + ((size_t) p0 * ATT_KV + j) * ATT_D + l * 8));
+        uint4 vr = __ldg(reinterpret_cast<const uint4*>(st.v + ((size_t) p0 * ATT_KV + j) * ATT_D + l * 8));
+        uint4 jr = __ldg(reinterpret_cast<const uint4*>(st.k + ((size_t) pA * ATT_KV + j) * ATT_D + l * 8));
+        uint4 jv = __ldg(reinterpret_cast<const uint4*>(st.v + ((size_t) pA * ATT_KV + j) * ATT_D + l * 8));
+        for (int p = p0; p < p1; ++p) {
+            const int pn = min(p + 2, last);
+            const size_t row = ((size_t) pn * ATT_KV + j) * ATT_D + l * 8;
+            const uint4 nk = __ldg(reinterpret_cast<const uint4*>(st.k + row));
+            const uint4 nv = __ldg(reinterpret_cast<const uint4*>(st.v + row));
+            float sc4[4];
+            kv_dots4(q, kr, sc4);
+            float v[8];
+            const half2* vh = reinterpret_cast<const half2*>(&vr);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { const float2 f = __half22float2(vh[i]); v[2 * i] = f.x; v[2 * i + 1] = f.y; }
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                if (sc4[h] > m[h]) {
+                    const float corr = __expf(m[h] - sc4[h]);
+                    ls[h] *= corr;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) o[h][i] *= corr;
+                    m[h] = sc4[h];
+                }
+                const float e = __expf(sc4[h] - m[h]);
+                ls[h] += e;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[h][i] = fmaf(e, v[i], o[h][i]);
+            }
+            kr = jr; vr = jv; jr = nk; jv = nv;
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        float4* op = reinterpret_cast<float4*>(s2->po[j][s][h0 + h] + l * 8);
+        op[0] = make_float4(o[h][0], o[h][1], o[h][2], o[h][3]);
+        op[1] = make_float4(o[h][4], o[h][5], o[h][6], o[h][7]);
+        if (l == 0) { s2->pm[j][s][h0 + h] = m[h]; s2->pl[j][s][h0 + h] = ls[h]; }
+    }
+}
+
 __global__ void __launch_bounds__(ATT_D) k_att_merge(const Scratch2* s2, const float* __restrict__ proj, int8_t* out_q8, float* out_f32) {
     const int hq = blockIdx.x, j = hq / ATT_G, hh = hq % ATT_G, t = threadIdx.x;
     float M = -INFINITY;
@@ -303,21 +430,23 @@ __global__ void __launch_bounds__(ATT_D) k_att_merge(const Scratch2* s2, const f
 
 }  // namespace att
 
-// default 2 (k_att2 + k_att_merge): same results as v1 to rounding (layer 3 of 400 tokens, same inputs: rel. 2.2e-7 per
-// token), much faster at depth (STATUS §6). 1: k_att (ticket merge), --att 1.
-inline int& attn_version() { static int v = 2; return v; }
+// default 3 (k_att3 + k_att_merge): 4 query heads per warp, both KV heads per block, two positions prefetched (~depth
+// speed). 2: the 8-heads-per-warp kernel (same results as v1 to rounding, rel. 2.2e-7 per token), --att 2.
+// 1: k_att (ticket merge), --att 1.
+inline int& attn_version() { static int v = 3; return v; }
 inline size_t attn_scratch_bytes() { return sizeof(att::Scratch) + sizeof(att::Scratch2); }
 
 inline void attn_enqueue(const AttW& w, AttState& st, const AttIO& io, cudaStream_t s) {
     att::Scratch* sc = (att::Scratch*) io.scratch;
     att::k_att_pre<<<ATT_H + ATT_KV, att::NT, 0, s>>>(w, st, io.pos, io.rpos, io.proj, sc);
-    if (attn_version() == 2) {
-        att::Scratch2* s2 = (att::Scratch2*) ((char*) io.scratch + sizeof(att::Scratch));
-        att::k_att2<<<dim3(att::NS2, ATT_KV), att::NT2, 0, s>>>(st, io.pos, sc, s2);
-        att::k_att_merge<<<ATT_H, ATT_D, 0, s>>>(s2, io.proj, io.out_q8, io.out_f32);
-    } else {
+    if (attn_version() == 1) {
         att::k_att<<<dim3(att::NSPLIT, ATT_KV), att::NT, 0, s>>>(st, io.pos, io.proj, sc, io.out_q8, io.out_f32);
+        return;
     }
+    att::Scratch2* s2 = (att::Scratch2*) ((char*) io.scratch + sizeof(att::Scratch));
+    if (attn_version() == 3) att::k_att3<<<att::NS2, att::NT3, 0, s>>>(st, io.pos, sc, s2);
+    else att::k_att2<<<dim3(att::NS2, ATT_KV), att::NT2, 0, s>>>(st, io.pos, sc, s2);
+    att::k_att_merge<<<ATT_H, ATT_D, 0, s>>>(s2, io.proj, io.out_q8, io.out_f32);
 }
 
 }  // namespace orn

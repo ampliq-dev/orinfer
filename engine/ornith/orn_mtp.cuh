@@ -996,7 +996,11 @@ static int cmd_mtpbench(const Args& a) {
     load_model(a.str("model", DEF_MODEL).c_str(), m, 1ull << MTP_LAYER, true);
     cudaStream_t st; CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     const int reps = (int) a.num("reps", 200), depth = (int) a.num("depth", 0);
-    Mtp mt; mt.out_q8 = g_out_q8; mt.init(m, depth + 2 * reps + 64, st);
+    std::vector<int> depths;   // --depths D0,D1,...: the same load, one timing per depth
+    { std::string v = a.str("depths", std::to_string(depth)); size_t q = 0;
+      while (q < v.size()) { size_t z = v.find(',', q); if (z == std::string::npos) z = v.size(); depths.push_back(atoi(v.substr(q, z - q).c_str())); q = z + 1; } }
+    int dmax = 0; for (int d : depths) dmax = std::max(dmax, d);
+    Mtp mt; mt.out_q8 = g_out_q8; mt.init(m, dmax + 2 * reps + 64, st);
     DraftHead dh; dh_from_args(dh, m, a, st); mt.dh = &dh;
     float* hin = zalloc<float>(E);
     std::vector<float> h(E); for (int i = 0; i < E; ++i) h[i] = 0.05f * std::sin(0.37f * i);
@@ -1004,17 +1008,18 @@ static int cmd_mtpbench(const Args& a) {
     mt.set_tok(198); mt.set_pos(0, 1);
     mt.capture(hin);
     cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    for (int dp : depths)
     for (int k = 0; k < 2; ++k) {
-        mt.set_pos(depth, depth + 1); mt.set_tok(198);
+        mt.set_pos(dp, dp + 1); mt.set_tok(198);
         for (int i = 0; i < 8; ++i) CK(cudaGraphLaunch(k ? mt.g_chain : mt.g_ext, st));
-        mt.set_pos(depth, depth + 1);
+        mt.set_pos(dp, dp + 1);
         CK(cudaStreamSynchronize(st));
         CK(cudaEventRecord(e0, st));
         for (int i = 0; i < reps; ++i) CK(cudaGraphLaunch(k ? mt.g_chain : mt.g_ext, st));
         CK(cudaEventRecord(e1, st));
         CK(cudaEventSynchronize(e1));
         float ms; CK(cudaEventElapsedTime(&ms, e0, e1));
-        printf("mtp draft entry (%s, head %s %d rows) @ depth %d: %.3f ms\n", k ? "chained" : "from trunk state", a.str("dh", "full").c_str(), dh.fmt == DH_FULL ? VOCAB : dh.N, depth, ms / reps);
+        printf("mtp draft entry (%s, head %s %d rows) @ depth %d: %.3f ms\n", k ? "chained" : "from trunk state", a.str("dh", "full").c_str(), dh.fmt == DH_FULL ? VOCAB : dh.N, dp, ms / reps);
     }
     print_mem("mtpbench");
     return 0;

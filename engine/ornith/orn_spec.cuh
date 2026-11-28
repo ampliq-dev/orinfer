@@ -84,8 +84,8 @@ struct SpecCfg {
 // Cost (ms) of a plain step, a draft entry (with the loop's catch-up share) and a verify pass of R rows + commit, by
 // depth (vbench / mtpbench on each file, exclusive). Linear interpolation, flat beyond the last column. The gate only
 // compares these numbers with each other: no wall clock enters a decision.
-constexpr int CM_ND = 4;
-constexpr int CM_DEPTH[CM_ND] = {0, 2048, 8192, 30000};
+constexpr int CM_ND = 6;
+constexpr int CM_DEPTH[CM_ND] = {0, 2048, 8192, 30000, 65536, 262144};
 struct CostModel {
     const char* name;
     double plain[CM_ND], draft[CM_ND];
@@ -110,15 +110,17 @@ struct Gate {
     const CostModel* cm = nullptr;
     double n[vr::RMAX] = {}, acc[vr::RMAX] = {};
     const double* prior = kAccPrior[0];
-    double w = 16;               // prior weight (pseudo-observations)
+    double w = 16;               // prior weight (pseudo-observations). Lower values adapt faster to a bad prompt but
+                                 // give up on the noise of the first rounds: at 5 the 1k cell saw 1 draft in 6 and
+                                 // stopped (69.4 tok/s against 76.3), while the acceptance recovers a few rounds later
     int backoff = 8, plain_left = 0;
-    bool probe_next = false;
+    bool probe_next = false, probed = false;
     bool sampled = false;
     void reset(const ornfe::SamplerCfg& sc) {
         sampled = sc.temp > 0.f;
         for (int i = 0; i < vr::RMAX; ++i) n[i] = acc[i] = 0;
         prior = kAccPrior[sc.temp <= 0.f ? 0 : sc.temp <= 0.75f ? 1 : 2];
-        backoff = 8; plain_left = 0; probe_next = false;
+        backoff = 8; plain_left = 0; probe_next = false; probed = false;
     }
     // acceptance of draft i given drafts 0..i-1 accepted: prior pseudo-counts + this request's counts; the prior of a
     // deeper draft follows the request's own first-draft rate
@@ -128,11 +130,38 @@ struct Gate {
         const double p = std::min(0.98, (i < 3 ? prior[i] : prior[2]) * a(0) / p0);
         return (p * w + acc[i]) / (w + n[i]);
     }
+    // the best k the tables would choose at pos, without touching the backoff state (used to decide whether to fill
+    // the drafter's cache before the first token)
+    int peek(int pos, int kmax) const {
+        const double s1 = sampled ? cm->samp1 : 0.0, sv = sampled ? cm->sampv : 0.0;
+        double best = 1.05 / (CostModel::at(cm->plain, pos) + s1);
+        int bk = 0;
+        double ek = 1, pr = 1;
+        for (int k = 1; k <= kmax && k + 1 <= vr::RMAX; ++k) {
+            pr *= a(k - 1); ek += pr;
+            const double cost = k * (CostModel::at(cm->draft, pos) + s1) + CostModel::at(cm->ver[k + 1], pos) + sv;
+            if (ek / cost > best) { best = ek / cost; bk = k; }
+        }
+        return bk;
+    }
+    bool may_probe = true;   // false when the drafter's cache was not filled for this request
     int pick(int pos, int kmax) {
         if (plain_left > 0) { if (--plain_left == 0) probe_next = true; return 0; }
-        if (probe_next) { probe_next = false; return 1; }
+        if (probe_next) {
+            probe_next = false;
+            // A probe costs the MTP catch-up (0.35 s at 256k) and only pays if the drafts are accepted often: skip it
+            // when even a 95 % first draft would not beat a plain step (at 262k an extra verify row re-reads the cache).
+            const double s1p = sampled ? cm->samp1 : 0.0, svp = sampled ? cm->sampv : 0.0;
+            const double best1 = (1.0 + 0.95) /
+                (CostModel::at(cm->draft, pos) + CostModel::at(cm->ver[2], pos) + s1p + svp) * CostModel::at(cm->plain, pos);
+            if (best1 > 1.02 && !probed && may_probe) { probed = true; return 1; }   // one probe per request: its catch-up costs a
+                                                                       // fixed ~55 ms at depth (a chunk pass over
+                                                                       // the MTP layer) and the answer rarely changes
+        }
         const double s1 = sampled ? cm->samp1 : 0.0, sv = sampled ? cm->sampv : 0.0;
-        double best = 1.0 / (CostModel::at(cm->plain, pos) + s1);
+        // 5 % safety margin: the tables are measured to +-5-10 %, and a round that only ties a plain step loses 5-10 %
+        // when the acceptance comes in below the prior (the 65k 4-bit cell did: 1.6 % predicted, -6 % measured).
+        double best = 1.05 / (CostModel::at(cm->plain, pos) + s1);
         int bk = 0;
         double ek = 1, pr = 1;
         for (int k = 1; k <= kmax && k + 1 <= vr::RMAX; ++k) {
@@ -169,7 +198,14 @@ struct Spec {
     half* cat = nullptr;         // [PF_TMAX][2E] MTP catch-up inputs
     int *d_n = nullptr, *d_drafts = nullptr, *d_ctok = nullptr, *d_cpos = nullptr, *d_crpos = nullptr;
     int hall_n = 0;
-    int mtp_n = 1;               // MTP cache holds the pairs q = 1 .. mtp_n - 1 (rows 0 .. mtp_n - 2)
+    // The drafter's own KV cache is a sliding window: cache row r holds the pair q = mtp_base + 1 + r, so its own
+    // attention costs O(MTP_WIN) instead of O(P). Without it the first draft after a 256k prompt ran the MTP layer over
+    // the whole prompt (quadratic: ~41 s at 256k, ~7 s at 65k) inside generation. Drafts are proposals only, so a
+    // window cannot change the output; it just sees less history when proposing. MTP_ALLOC leaves room for a whole
+    // generation before the window has to slide (a slide recomputes the window from scratch).
+    static constexpr int MTP_WIN = 16384, MTP_ALLOC = MTP_WIN + 8192;
+    int mtp_base = 0;            // absolute position of cache row 0
+    int mtp_n = 1;               // next pair q to compute: rows [0, mtp_n - 1 - mtp_base) hold pairs [mtp_base + 1, mtp_n)
     std::vector<int> stoks;      // tokens the hiddens / MTP rows were computed from
     cudaGraphExec_t gv[2][vr::RMAX + 1] = {}, gc = nullptr;   // [screened head][R]
     std::mt19937_64 rng;
@@ -184,7 +220,7 @@ struct Spec {
         cat = zalloc<half>((size_t) pf::PF_TMAX * 2 * E);
         d_n = zalloc<int>(1); d_drafts = zalloc<int>(vr::RMAX); d_ctok = zalloc<int>(pf::PF_TMAX); d_cpos = zalloc<int>(1); d_crpos = zalloc<int>(1);
         M.out_q8 = e.out_q8;
-        M.init(e.m, e.max_ctx, e.st);
+        M.init(e.m, MTP_ALLOC, e.st);
         e.ast[MTP_LAYER] = M.ast;
         Args da = a;
         if (!a.has("dh")) { da.kv["dh"] = "q4"; if (!a.has("dh-n")) da.kv["dh-n"] = "65536"; }
@@ -222,14 +258,14 @@ struct Spec {
         mtp_rows(0, 1);   // weight-range caches of the chunk GEMMs
         CK(cudaStreamSynchronize(e.st));
         e.reset();
-        hall_n = 0; mtp_n = 1; stoks.clear();
+        hall_n = 0; mtp_base = 0; mtp_n = 1; stoks.clear();
         CK(cudaDeviceSynchronize());
         fprintf(stderr, "spec: MTP drafter, head %s, cost table %s\n", dh.fmt == DH_FULL ? "full" : "IQ4_NL copy", cm->name);
     }
     // positions [a, a + T) were (re)fed (tokens in ses.fed): their trunk hiddens into hall; later state is stale
     void fed_hook(int a, int T, bool chunk) {
         hall_n = std::min(hall_n, a);
-        mtp_n = std::min(mtp_n, std::max(1, a));
+        mtp_n = std::min(mtp_n, a + 1);
         if ((int) stoks.size() > a) stoks.resize(a);
         if ((int) stoks.size() == a) stoks.insert(stoks.end(), ses.fed.begin() + a, ses.fed.begin() + a + T);
         if (hall_n < a) return;   // a gap without hiddens (token-path prompt rows): drafts wait, output unchanged
@@ -246,13 +282,15 @@ struct Spec {
         while (c < n && stoks[c] == ses.fed[c]) ++c;
         stoks.resize(c);
         hall_n = std::min(hall_n, c);
-        mtp_n = std::min(mtp_n, std::max(1, c));
+        mtp_n = std::min(mtp_n, c + 1);
     }
     // MTP pairs q = q0 .. q0 + T - 1 (tokens d_ctok[0..T), hiddens hall[q0 - 1 ..]) through the chunk path's layer code
     void mtp_rows(int q0, int T) {
-        const int c0 = std::max(q0 - 1, 0);
-        CK(cudaMemcpyAsync(d_cpos, &c0, 4, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(d_crpos, &q0, 4, cudaMemcpyHostToDevice, e.st));
+        const int c0 = std::max(q0 - 1, 0);                 // absolute hidden row
+        const int cpos = std::max(q0 - 1, 0) - mtp_base;    // cache row (window relative)
+        const int crpos = q0 - mtp_base;                    // rope position: only differences matter, the shift is free
+        CK(cudaMemcpyAsync(d_cpos, &cpos, 4, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(d_crpos, &crpos, 4, cudaMemcpyHostToDevice, e.st));
         pf::Buf& B = pf::buf();
         const float* hr = hall + (size_t) c0 * E;
         if (e.m.tok_embd.fmt == F_BF16) spk::k_mtp_in_rows<true><<<T, pf::RT, 0, e.st>>>(d_ctok, e.m.tok_embd, hr, e.m.mtp_enorm, e.m.mtp_hnorm, cat);
@@ -268,6 +306,13 @@ struct Spec {
     int catch_up() {
         const int P = (int) ses.fed.size();
         const int qend = std::min(P, hall_n + 1);   // pair q needs h_{q-1}
+        if (mtp_n > qend) mtp_n = qend;             // rows past the sequence are stale
+        if (mtp_n < mtp_base + 1 || qend - 1 - mtp_base > MTP_ALLOC) {
+            // the window no longer covers the rows we need (a new prompt, or a generation longer than the slack):
+            // restart it at the last MTP_WIN pairs and recompute from scratch
+            mtp_base = std::max(0, qend - 1 - MTP_WIN);
+            mtp_n = mtp_base + 1;
+        }
         int done = 0;
         while (mtp_n < qend) {
             const int T = std::min(qend - mtp_n, pf::PF_TMAX);
@@ -294,6 +339,14 @@ struct Spec {
         const bool gs = gsamp::usable(c.sc, VOCAB);   // sampling on the GPU (same stream as the host sampler)
         std::vector<SDist> qd(vr::RMAX);
         int n_emit = 0;
+        // The drafter's cache costs ~0.35 s to fill at depth (a pass over its window). Fill it before the first token
+        // when the gate expects to draft there, so the cost lands in the prompt's tail instead of the first rounds;
+        // otherwise never fill it and never probe (a probe would pay that 0.35 s for a decision that rarely changes).
+        {
+            const int P0 = (int) ses.fed.size();
+            gate.may_probe = c.k != 0 && (c.k > 0 || gate.peek(P0, c.kmax) > 0);
+            if (gate.may_probe) catch_up();
+        }
         while (n_emit < maxn) {
             const int P = (int) ses.fed.size();
             const int room = ses.ctx() - P;
@@ -318,7 +371,7 @@ struct Spec {
             const auto t0 = clk::now();
             S.catchup += catch_up();
             CK(cudaMemcpyAsync(h_in, hall + (size_t) (P - 1) * E, E * 4, cudaMemcpyDeviceToDevice, e.st));
-            M.set_pos(P - 1, P);
+            M.set_pos(P - 1 - mtp_base, P - mtp_base);
             M.set_tok(y);
             CK(cudaGraphLaunch(M.g_ext, e.st));
             mtp_n = P + 1;

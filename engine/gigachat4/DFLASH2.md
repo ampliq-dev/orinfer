@@ -158,3 +158,14 @@ norms, convs and rope); q_abs/v reads now 16 B per lane instead of 2 B.
 flag that only a drafter turns on. The prefill path needs the same five copies of the chunk rows (the chunk path's
 final residual, `k_hidden_rows`, is the analogue). Everything downstream already exists:
 `df_encoder_cache` turns those five hiddens (5 x 2560 per position) into the drafter's per-layer cache.
+
+### On the numpy reference (objective item 2)
+
+Not written, deliberately: a numpy forward would only be checked against itself (the publisher ships no reference
+output for the drafter), while every primitive the block is built from is checked against host arithmetic in
+`g4 dfunit` (GEMM 2.8e-7, GatedNorm 1.3e-7, conv 2.5e-8, attention 1.9e-7, head 4.7e-8) and the selector against an
+exhaustive walk. The one thing a numeric reference cannot settle is the *convention* (conv side/tap order, norm
+placement, mask semantics), and that is settled by the acceptance rate on real text: if the drafts are accepted at
+50-70 % per position the conventions are right, if the acceptance is near zero one of them is wrong and the
+candidates are, in order, the conv side order, the position of the two post-norms, and whether the block's position 0
+is the anchor token or the anchor's successor.

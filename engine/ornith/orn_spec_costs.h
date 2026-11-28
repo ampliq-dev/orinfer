@@ -1,27 +1,30 @@
-// orn_spec_costs.h — cost tables of the speculation gate (orn_spec.cuh), ms by depth 0 / 2,048 / 8,192 / 30,000.
-// plain = decode step; draft = one MTP entry with the draft head (mtpbench) + the loop's catch-up share per draft;
-// ver[R] = verify pass of R rows + commit (orn vbench). Measured: STATUS-spec.md "Gate cost tables".
+// orn_spec_costs.h — cost tables of the speculation gate (orn_spec.cuh), ms by depth 0 / 2,048 / 8,192 / 30,000 /
+// 65,536 / 262,144. plain = decode step; draft = one MTP entry with the draft head (mtpbench) + the loop's catch-up
+// share; ver[R] = verify pass of R rows + commit (orn vbench, attention v3). Measured 2026-11-28 on the new attention
+// kernel: costs/*-ext.log (STATUS-spec.md "Gate cost tables"). The verify cost per depth is what decides whether
+// speculation pays: beyond ~30k an extra verify row re-reads the whole KV cache, so it loses there and the gate picks
+// plain steps; the MTP window keeps the catch-up out of the generation path at any depth.
 #pragma once
-static const CostModel kCostQ4 = {   // vbench / mtpbench 2026-11-27 (costs/q4.*.log); draft = entry + 0.7 ms loop share
+static const CostModel kCostQ4 = {   // vbench / mtpbench 2026-11-28 (costs/q4.*-ext.log); draft = entry + 0.7 ms loop
     "4-bit (Q4_K_M)",
-    {13.97, 14.58, 15.96, 20.65},
-    {1.48, 1.54, 1.68, 2.14},
-    {{0, 0, 0, 0},
-     {14.92, 15.53, 16.91, 21.61},
-     {20.75, 20.78, 23.64, 32.93},
-     {26.18, 26.57, 31.00, 44.93},
-     {32.82, 32.98, 38.81, 57.31}},
+    {13.952, 14.321, 15.245, 18.571, 23.964, 52.557},
+    {1.476, 1.513, 1.605, 1.919, 2.445, 5.312},
+    {{0, 0, 0, 0, 0, 0},
+     {14.894, 15.285, 16.216, 19.528, 24.943, 53.543},
+     {20.714, 20.241, 22.135, 28.776, 39.470, 96.670},
+     {26.056, 25.718, 28.744, 38.659, 54.613, 140.379},
+     {32.650, 31.906, 35.837, 48.955, 70.297, 184.480}},
     0.18, 0.28,   // sampling at T > 0: one row / the verify rows of a round (gstest, GPU candidate step + host draw)
 };
-static const CostModel kCostF8 = {   // screened head (K = 1), vbench / mtpbench 2026-11-27 (costs/f8.*.log); draft + 0.7 ms
+static const CostModel kCostF8 = {   // screened head (K = 1), vbench / mtpbench 2026-11-28 (costs/f8.*-ext.log); draft + 0.7
     "native FP8",
-    {25.77, 26.36, 27.73, 32.41},
-    {2.06, 2.12, 2.25, 2.73},
-    {{0, 0, 0, 0},
-     {26.46, 27.08, 28.42, 33.10},
-     {33.07, 31.98, 34.86, 44.42},
-     {37.66, 37.24, 41.48, 55.66},
-     {42.71, 41.25, 46.90, 65.66}},
+    {25.726, 26.041, 26.925, 30.367, 36.157, 66.865},
+    {2.055, 2.087, 2.187, 2.506, 3.036, 5.916},
+    {{0, 0, 0, 0, 0, 0},
+     {26.508, 26.792, 27.663, 31.139, 36.919, 67.587},
+     {33.026, 31.410, 33.329, 40.486, 52.024, 113.245},
+     {37.604, 36.408, 39.202, 49.759, 67.080, 158.784},
+     {42.645, 40.126, 43.781, 57.786, 80.929, 203.347}},
     0.18, 0.28,   // sampling at T > 0: one row / the verify rows of a round (gstest, GPU candidate step + host draw)
 };
 inline const CostModel* cost_model_for(bool fp8) { return fp8 ? &kCostF8 : &kCostQ4; }

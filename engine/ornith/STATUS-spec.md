@@ -479,3 +479,22 @@ when a 95 % first draft would win more than 2 % (it costs the catch-up: 0.35 s a
 Next: tensor cores in the attention (FA2 with `mma.m16n8k16`): 253 SASS instructions per position for 4 heads at
 ~1.25 IPC is what keeps the kernel at 135 of the 175 GB/s the pattern allows, and only tensor cores make a verify
 row cheap enough for speculation to pay at 262k.
+
+## Depth attention: where the limit is (2026-11-28, `bench/attcost.cu`) [M]
+
+The real `k_att3` inner loop with pieces switched off (same 64x128 launch, random K/V), 30k positions:
+
+| variant | GB/s |
+|---|---|
+| loads + score dots (4 heads/warp) | 172.3 |
+| + online softmax (exp, rescale) | 172.1 |
+| + output accumulation (`o += e*v`, 32 FFMA + 8 cvt) | **138.0** |
+| the real kernel (`orn bench`, 30k) | ~135 |
+| 8 warps, 2 heads/warp (32 warps/SM) | 112.2 |
+
+So the score dot and the softmax are free (they overlap with the loads), the output accumulation is what costs
+the last 20 %, and the kernel is already at its compute limit — more warps with fewer heads per warp is worse
+(the row is read by 4 warps instead of 2, and the per-warp overhead doubles). 160+ GB/s needs the P·V
+accumulation on tensor cores (`mma.m16n8k16`: 2 mma per 16 positions instead of 32 FFMA per position); with
+4 query heads in 16 mma rows the fragment wastes 75 % (or the accumulator needs 128 registers, or a per-tile
+repack), so the realistic gain is 138 -> ~160 GB/s, i.e. the 262k decode 19.3 -> ~21.5 tok/s.

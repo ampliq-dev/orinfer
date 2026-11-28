@@ -401,3 +401,31 @@ Mismatches 0 (greedy off == auto, same-seed auto runs identical); GPU sampler ch
    0.25-0.3 bar needs fewer bytes per extra row (owner's decision, see the bound above).
 2. Port to g4-decode: the head-mode graph cache in g4.cu and the serve wiring (`head_k_for`) live only on g4-spec.
 3. Full-model distribution check on the FP8 file (done on Q4_K_M; the rule is file-independent).
+
+## DFlash2 drafter port (started 2026-11-28; design in `DFLASH2.md`)
+
+The publisher's drafter is a separate five-layer block-diffusion model (1.26 GB BF16 in
+`/data/models/gigachat4-fp8/dflash_draft/`), not the target's MTP block: `fc` fuses the target hiddens of layers
+1/8/15/22/29, five MLA layers with a dense SwiGLU FFN, GatedNorm, a two-tap local convolution (kernel 2, group 16)
+around the attention and the FFN, a block of eight positions `[anchor, MASK x7]`, and a top-16 candidate selector
+with a predecessor/successor path walk. [M] for everything below, all checked in `g4 dfunit`/`dfcheck`/`dfsel`.
+
+| piece | commit | check |
+|---|---|---|
+| tensor map, algorithm, port plan (`DFLASH2.md`) | 597397c | every shape against the config |
+| safetensors loader, `g4 dfcheck` | 58b6ad7 | 165/165 tensors, 1.265 GB, every byte used |
+| selector | b8d942d | same path and score as an exhaustive walk |
+| GEMM, GatedNorm (2560/1536/512), conv | f1448bf | 2.8e-7 / 1.3e-7 / 2.5e-8 |
+| absorbed block attention | 02e224f | 1.9e-7, needs the transposed k-half |
+| split+rope, cache write, gate/silu, head | f0e5aa7 | rope invariants; head 4.7e-8 |
+| device arena | b3a7fa5 | 1.319 GB |
+| five-layer block, `g4 dfblock` | bdab912 | finite, 42.8 ms |
+| matmuls through `pfg::dense` | 4665c9b | 20.1 ms (106 vs 32 GB/s) |
+| attention reads vectorised (bf16, not f16) | c406afc | **12.95 ms**, 1.9e-7 |
+| encoder input (`fc` in five K = 2560 blocks) | 602141e | 13.02 ms |
+| cache injection (encoder half) | 4e38d93 | 16 rows, 0 non-finite |
+| tap hook in `enqueue_token` (inert) | 1c4cb0f | off by default, decode unchanged |
+
+Not done: the tap wiring into `df_encoder_cache`, the target's embeddings/head in `dfblock`, the `DraftSource` in
+`g4_spec.cuh`, and the acceptance/speed measurement against the MTP head. `DFLASH2.md` ends with the exact call
+sequence for all four.

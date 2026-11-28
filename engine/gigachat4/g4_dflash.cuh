@@ -289,7 +289,7 @@ __global__ void __launch_bounds__(256) k_df_gn(const float* __restrict__ x, int 
 //   dyn[t][g + G*(tap + K*side)], base[side][tap][c] at c + C*(tap + K*side)
 //   out[t][c] = sum_tap (base[..] + dyn[t][g(c)..]) * h[t - tap][c], tap 1 of position 0 = zeros
 __global__ void __launch_bounds__(256) k_df_conv(const float* __restrict__ h, int ldh, const float* __restrict__ dyn,
-                                                 int G, int K, int side, const float* __restrict__ base, int C,
+                                                 int gshift, int K, int side, const float* __restrict__ base, int C,
                                                  float* __restrict__ out, int ldo, int R) {
     const int t = blockIdx.x, i = threadIdx.x;
     for (int c = i; c < C; c += 256) {
@@ -297,7 +297,8 @@ __global__ void __launch_bounds__(256) k_df_conv(const float* __restrict__ h, in
         for (int tap = 0; tap < K; ++tap) {
             const int src = t - tap;
             const float v = src >= 0 ? h[(size_t) src * ldh + c] : 0.f;
-            const int grp = c / (C / G);
+            const int grp = c >> gshift;                 // C / G is a power of two
+            const int G = C >> gshift;
             const float w = dyn[(size_t) t * (2 * K * G) + grp + G * (tap + K * side)] + base[c + C * (tap + K * side)];
             acc += w * v;
         }
@@ -305,6 +306,35 @@ __global__ void __launch_bounds__(256) k_df_conv(const float* __restrict__ h, in
     }
 }
 
+
+
+// Tiled form of the same GEMM: one warp per output row, eight warps per block, R <= 8 x rows read from L1 (they are
+// the same 8 rows for every output row, so they stay hot) and the weight row streamed coalesced. The one-block-per-
+// row kernel churned through 8192 short blocks and re-read x from L2 for each; this one reaches the memory bound.
+__global__ void __launch_bounds__(256) k_df_gemm_t(const uint16_t* __restrict__ W, int out, int in,
+                                                   const float* __restrict__ x, int ldx, float* __restrict__ y,
+                                                   int ldy, int R) {
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + w;
+    if (r >= out) return;
+    const uint16_t* wr = W + (size_t) r * in;
+    float acc[8];
+#pragma unroll
+    for (int rr = 0; rr < 8; ++rr) acc[rr] = 0.f;
+    // scalar per-lane walk: one 64 B warp load per iteration, ~32 GB/s. The 16-half variant below was slower still
+    // (10 GB/s: the x rows then come 16 floats apart per lane and the compiler spills), so the real fix is the
+    // engine's tensor-core chunk GEMM (pfg::dense) rather than another scalar variant.
+    for (int i = lane; i < in; i += 32) {
+        const float wv = __uint_as_float((unsigned) __ldg(wr + i) << 16);
+        for (int rr = 0; rr < R; ++rr) acc[rr] += wv * x[(size_t) rr * ldx + i];
+    }
+    for (int rr = 0; rr < R; ++rr) {
+#pragma unroll
+        for (int o = 16; o; o >>= 1) acc[rr] += __shfl_xor_sync(0xffffffffu, acc[rr], o);
+    }
+    if (lane == 0)
+        for (int rr = 0; rr < R; ++rr) y[(size_t) rr * ldy + r] = acc[rr];
+}
 
 // ------------------------------------------------------------------------------------------ block attention
 // Absorbed MLA over the drafter's cache (DFLASH2.md): cache row = [c 512 | k_rope 64] f16, so a head's K and V come
@@ -633,14 +663,14 @@ inline void df_block(const DfDev& d, DfBuf& b, half* const* cache, int pos0, con
                      int mode, float theta) {
     const int R = b.R;
     auto gemm = [&](const uint16_t* W, int out, int in, const float* x, float* y) {
-        k_df_gemm<<<out, 256>>>(W, out, in, x, in, y, out, R);
+        k_df_gemm_t<<<(out + 7) / 8, 256>>>(W, out, in, x, in, y, out, R);
     };
     for (int li = 0; li < 5; ++li) {
         const DfDev::Layer& L = d.L[li];
         // ---- attention half
         k_df_gn<2560><<<R, 256>>>(b.x, 2560, L.in, b.h, 2560);
         gemm(L.attn_conv_proj, 640, 2560, b.h, b.dyn);
-        k_df_conv<<<R, 256>>>(b.h, 2560, b.dyn, 160, 2, 0, L.attn_conv_base, 2560, b.p, 2560, R);
+        k_df_conv<<<R, 256>>>(b.h, 2560, b.dyn, 4, 2, 0, L.attn_conv_base, 2560, b.p, 2560, R);
         gemm(L.q_a, 1536, 2560, b.p, b.qa);
         k_df_gn<1536><<<R, 256>>>(b.qa, 1536, L.q_a_norm, b.qa, 1536);
         gemm(L.q_b, 6144, 1536, b.qa, b.qb);
@@ -652,18 +682,18 @@ inline void df_block(const DfDev& d, DfBuf& b, half* const* cache, int pos0, con
         gemm(L.attn_gate, 4096, 2560, b.p, b.g);
         k_df_gate_mul<<<64, 256>>>(b.att, b.g, R * 4096);
         gemm(L.o, 2560, 4096, b.att, b.o);
-        k_df_conv<<<R, 256>>>(b.o, 2560, b.dyn, 160, 2, 1, L.attn_conv_base, 2560, b.t, 2560, R);
+        k_df_conv<<<R, 256>>>(b.o, 2560, b.dyn, 4, 2, 1, L.attn_conv_base, 2560, b.t, 2560, R);
         k_df_gn<2560><<<R, 256>>>(b.t, 2560, L.post_self, b.t2, 2560);
         k_df_add<<<64, 256>>>(b.x, b.t2, R * 2560);
         // ---- FFN half
         k_df_gn<2560><<<R, 256>>>(b.x, 2560, L.post_attn, b.h, 2560);
         gemm(L.mlp_conv_proj, 640, 2560, b.h, b.dyn);
-        k_df_conv<<<R, 256>>>(b.h, 2560, b.dyn, 160, 2, 0, L.mlp_conv_base, 2560, b.p, 2560, R);
+        k_df_conv<<<R, 256>>>(b.h, 2560, b.dyn, 4, 2, 0, L.mlp_conv_base, 2560, b.p, 2560, R);
         gemm(L.mlp_gate, 8192, 2560, b.p, b.gu);
         gemm(L.mlp_up, 8192, 2560, b.p, b.up);
         k_df_silu_mul<<<256, 256>>>(b.act, b.gu, b.up, R * 8192);
         gemm(L.mlp_down, 2560, 8192, b.act, b.mlp);
-        k_df_conv<<<R, 256>>>(b.mlp, 2560, b.dyn, 160, 2, 1, L.mlp_conv_base, 2560, b.t, 2560, R);
+        k_df_conv<<<R, 256>>>(b.mlp, 2560, b.dyn, 4, 2, 1, L.mlp_conv_base, 2560, b.t, 2560, R);
         k_df_gn<2560><<<R, 256>>>(b.t, 2560, L.post_ffn, b.t2, 2560);
         k_df_add<<<64, 256>>>(b.x, b.t2, R * 2560);
     }
@@ -718,6 +748,27 @@ inline int cmd_dfblock(const Args& a) {
     double mn = 1e30, mx = -1e30, nan = 0, absmean = 0;
     for (float v : h) { if (!std::isfinite(v)) { ++nan; continue; } mn = std::min(mn, (double) v); mx = std::max(mx, (double) v); absmean += std::fabs(v); }
     absmean /= (double) h.size();
+    // per-phase timing of one layer's pieces (the block timing above is not diagnostic on its own)
+    {
+        auto timeit = [&](auto&& fn) {
+            for (int i = 0; i < 3; ++i) fn();
+            CK(cudaDeviceSynchronize());
+            CK(cudaEventRecord(e0));
+            for (int i = 0; i < 10; ++i) fn();
+            CK(cudaEventRecord(e1));
+            CK(cudaEventSynchronize(e1));
+            float t = 0; CK(cudaEventElapsedTime(&t, e0, e1));
+            return t / 10.f;
+        };
+        const DfDev::Layer& L0 = d.L[0];
+        const float t_gemm = timeit([&] { k_df_gemm_t<<<(8192 + 7) / 8, 256>>>(L0.mlp_gate, 8192, 2560, b.p, 2560, b.gu, 8192, R); });
+        const float t_gemm_u = timeit([&] { k_df_gemm_t<<<(8192 + 7) / 8, 256>>>(L0.mlp_up, 8192, 2560, b.p, 2560, b.up, 8192, R); });
+        const float t_gn = timeit([&] { k_df_gn<2560><<<R, 256>>>(b.x, 2560, L0.in, b.h, 2560); });
+        const float t_conv = timeit([&] { k_df_conv<<<R, 256>>>(b.h, 2560, b.dyn, 4, 2, 0, L0.attn_conv_base, 2560, b.p, 2560, R); });
+        const float t_att = timeit([&] { k_df_attn<<<(R * 32 + 3) / 4, 128>>>(cache[0], d_last, b.qn, b.qr, L0.kt, L0.kv_b + 128 * DF_KVL, b.att, R, 32); });
+        printf("  phases: gemm 8192x2560 %.2f ms (42 MB => %.0f GB/s), gn %.2f, conv %.2f, attn(128 keys) %.2f\n",
+               t_gemm, 42.0 / (t_gemm * 1e-3) / 1e3, t_gn, t_conv, t_att);
+    }
     printf("dfblock: 5 layers x %d rows in %.3f ms (%.2f GB of weights read => %.0f GB/s)\n", R, ms, 1.26, 1.26 / (ms * 1e-3) / 1e3);
     printf("  final normed hidden: |mean| %.4f, min %.3f, max %.3f, non-finite %d\n", absmean, mn, mx, (int) nan);
     const bool ok = nan == 0 && std::isfinite(mn) && std::isfinite(mx);
@@ -812,7 +863,7 @@ inline int cmd_dfunit(const Args& a) {
     CK(cudaMemcpy(dh, hh.data(), hh.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(ddy, dd.data(), dd.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(db, bb.data(), bb.size() * 4, cudaMemcpyHostToDevice));
-    k_df_conv<<<RR, 256>>>(dh, CC, ddy, G, K, side, db, CC, dout, CC, RR);
+    k_df_conv<<<RR, 256>>>(dh, CC, ddy, 3, K, side, db, CC, dout, CC, RR);
     CK(cudaDeviceSynchronize());
     CK(cudaMemcpy(oo.data(), dout, oo.size() * 4, cudaMemcpyDeviceToHost));
     worst = 0;

@@ -305,6 +305,103 @@ __global__ void __launch_bounds__(256) k_df_conv(const float* __restrict__ h, in
     }
 }
 
+
+// ------------------------------------------------------------------------------------------ block attention
+// Absorbed MLA over the drafter's cache (DFLASH2.md): cache row = [c 512 | k_rope 64] f16, so a head's K and V come
+// out of the same 576 values (k_nope = W_k[h] (128x512) @ c, v = W_v[h] (128x512) @ c). The query is absorbed the
+// other way: q_abs = W_k[h] @ q_nope (512), score = q_abs . c + q_rope . k_rope, out = W_v[h] @ (sum p * c).
+// One warp per (row, head): lane l holds 16 of the 512 latent dims and 2 of the 64 rope dims, so a key costs one
+// 16-half load, a warp-reduced score and 16 FMAs of accumulation.
+constexpr int DF_H = 32, DF_NOPE = 128, DF_ROPE = 64, DF_V = 128, DF_KVL = 512, DF_KV = 576;
+
+__device__ __forceinline__ float wsum_d(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+// kv: [pos][576] for this layer; qn/qr: [R][H][128] / [R][H][64]; kb/vb: [H*128][512] BF16; out: [R][H*128]
+__global__ void __launch_bounds__(128) k_df_attn(const half* __restrict__ kv, const int* __restrict__ pos_p,
+                                                 const float* __restrict__ qn, const float* __restrict__ qr,
+                                                 const uint16_t* __restrict__ kt, const uint16_t* __restrict__ vb,
+                                                 float* __restrict__ out, int R, int H) {
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    const int idx = blockIdx.x * 4 + w;          // (row, head)
+    const int r = idx / H, h = idx % H;
+    if (r >= R) return;
+    const int n = *pos_p + 1;                    // keys 0..n-1 (context + block)
+    // q_abs (512) and q_rope (64) in registers
+    float qa[16];
+    const float* qnh = qn + ((size_t) r * H + h) * DF_NOPE;
+    const float* qrh = qr + ((size_t) r * H + h) * DF_ROPE;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int d = l * 16 + i;
+        const uint16_t* wr = kt + ((size_t) h * DF_KVL + d) * DF_NOPE;   // [h][k][d] transposed k-half
+        float acc = 0.f;
+        for (int k = 0; k < DF_NOPE; ++k) acc += qnh[k] * __uint_as_float((unsigned) wr[k] << 16);
+        qa[i] = acc;
+    }
+    float qrp[2] = {qrh[l * 2], qrh[l * 2 + 1]};
+    float m = -INFINITY, ls = 0.f;
+    float o[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) o[i] = 0.f;
+    for (int p = 0; p < n; ++p) {
+        const half* row = kv + (size_t) p * DF_KV;
+        const uint4* cp = reinterpret_cast<const uint4*>(row + l * 16);
+        const uint4 cr = __ldg(cp);              // 8 halves... 16 halves = two uint4
+        const uint4 cr2 = __ldg(cp + 1);
+        const half2* ch = reinterpret_cast<const half2*>(&cr);
+        const half2* ch2 = reinterpret_cast<const half2*>(&cr2);
+        float sc = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __half22float2(ch[i]);
+            sc += qa[2 * i] * f.x + qa[2 * i + 1] * f.y;
+            const float2 g = __half22float2(ch2[i]);
+            sc += qa[8 + 2 * i] * g.x + qa[9 + 2 * i] * g.y;
+        }
+        sc += qrp[0] * __half2float(row[DF_KVL + 2 * l]) + qrp[1] * __half2float(row[DF_KVL + 2 * l + 1]);
+        sc = wsum_d(sc);
+        const float mn = fmaxf(m, sc);
+        const float corr = __expf(m - mn), e = __expf(sc - mn);
+        ls = ls * corr + e;
+        const float one = corr;
+        const half2* vh = reinterpret_cast<const half2*>(&cr);
+        const half2* vh2 = reinterpret_cast<const half2*>(&cr2);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __half22float2(vh[i]);
+            o[2 * i] = o[2 * i] * one + e * f.x;
+            o[2 * i + 1] = o[2 * i + 1] * one + e * f.y;
+            const float2 g = __half22float2(vh2[i]);
+            o[8 + 2 * i] = o[8 + 2 * i] * one + e * g.x;
+            o[9 + 2 * i] = o[9 + 2 * i] * one + e * g.y;
+        }
+        m = mn;
+    }
+    // v_head = W_v[h] (128x512) @ (o / ls)
+    const float inv = 1.f / ls;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) o[i] *= inv;
+    // the 512 accumulated values live lane-strided; W_v rows need all 512 -> exchange through shared
+    __shared__ float so[4][DF_KVL];
+    float* so_w = so[w];
+    for (int i = 0; i < 16; ++i) so_w[l * 16 + i] = o[i];
+    __syncwarp();
+    const float* ov = so_w;
+    for (int d = 0; d < DF_V; d += 32) {
+        const int dd = d + l;
+        if (dd < DF_V) {
+            const uint16_t* wr = vb + (size_t) (h * DF_V + dd) * DF_KVL;
+            float acc = 0.f;
+            for (int k = 0; k < DF_KVL; ++k) acc += ov[k] * __uint_as_float((unsigned) wr[k] << 16);
+            out[(size_t) r * (H * DF_V) + h * DF_V + dd] = acc;
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------ unit check
 inline int cmd_dfunit(const Args& a) {
     // small random data through the three kernels above, compared with host arithmetic
@@ -314,6 +411,8 @@ inline int cmd_dfunit(const Args& a) {
     auto rnd = [&] { s = s * 1103515245u + 12345u; return ((int) (s >> 9) % 2001 - 1000) / 1000.f; };
     auto tob = [&](float f) { unsigned u = *(unsigned*) &f; return (uint16_t) (u >> 16); };
     auto bf = [&](uint16_t u) { const unsigned t = (unsigned) u << 16; float f; memcpy(&f, &t, 4); return f; };
+    auto h16 = [&](float f) { __half h = __float2half_rn(f); uint16_t u; memcpy(&u, &h, 2); return u; };
+    auto hf = [&](uint16_t u) { __half h; memcpy(&h, &u, 2); return __half2float(h); };
     for (auto& x : w) x = tob(rnd());
     std::vector<float> x((size_t) R * in);
     for (auto& v : x) v = rnd();
@@ -411,6 +510,67 @@ inline int cmd_dfunit(const Args& a) {
     CK(cudaFree(dw)); CK(cudaFree(dx)); CK(cudaFree(dy));
     CK(cudaFree(dnw)); CK(cudaFree(dup)); CK(cudaFree(ddn)); CK(cudaFree(dnx)); CK(cudaFree(dny));
     CK(cudaFree(dh)); CK(cudaFree(ddy)); CK(cudaFree(db)); CK(cudaFree(dout));
+
+    // absorbed block attention against a tiny cache: R rows, H heads, n keys
+    {
+        const int H = 2, n = 3, RR = 2;
+        std::vector<uint16_t> kvh((size_t) n * DF_KV);   // f16 bits, as the cache stores them
+        for (auto& v : kvh) v = h16(0.2f * rnd());
+        std::vector<float> qnh((size_t) RR * H * DF_NOPE), qrh((size_t) RR * H * DF_ROPE);
+        for (auto& v : qnh) v = rnd();
+        for (auto& v : qrh) v = rnd();
+        std::vector<uint16_t> ktv((size_t) H * DF_KVL * DF_NOPE), vbv((size_t) H * DF_V * DF_KVL);
+        for (auto& v : ktv) v = tob(0.1f * rnd());
+        for (auto& v : vbv) v = tob(0.1f * rnd());
+        half *dkv = nullptr; float *dqn = nullptr, *dqr = nullptr, *dout = nullptr;
+        uint16_t *dkb = nullptr, *dvb = nullptr; int* dpos = nullptr;
+        CK(cudaMalloc(&dkv, kvh.size() * 2)); CK(cudaMalloc(&dqn, qnh.size() * 4)); CK(cudaMalloc(&dqr, qrh.size() * 4));
+        CK(cudaMalloc(&dkb, ktv.size() * 2)); CK(cudaMalloc(&dvb, vbv.size() * 2));
+        CK(cudaMalloc(&dout, (size_t) RR * H * DF_V * 4)); CK(cudaMalloc(&dpos, 4));
+        CK(cudaMemcpy(dkv, kvh.data(), kvh.size() * 2, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dqn, qnh.data(), qnh.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dqr, qrh.data(), qrh.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dkb, ktv.data(), ktv.size() * 2, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dvb, vbv.data(), vbv.size() * 2, cudaMemcpyHostToDevice));
+        const int npos = n - 1; CK(cudaMemcpy(dpos, &npos, 4, cudaMemcpyHostToDevice));
+        k_df_attn<<<(RR * H + 3) / 4, 128>>>(dkv, dpos, dqn, dqr, dkb, dvb, dout, RR, H);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> outv((size_t) RR * H * DF_V);
+        CK(cudaMemcpy(outv.data(), dout, outv.size() * 4, cudaMemcpyDeviceToHost));
+        double worst = 0;
+        for (int r = 0; r < RR; ++r)
+            for (int h = 0; h < H; ++h) {
+                // host: q_abs, scores over 0..n-1, softmax, o, then W_v
+                std::vector<double> qa(DF_KVL);
+                for (int d = 0; d < DF_KVL; ++d) {
+                    double a = 0;
+                    for (int k = 0; k < DF_NOPE; ++k)
+                        a += (double) qnh[((size_t) r * H + h) * DF_NOPE + k] * bf(ktv[((size_t) h * DF_KVL + d) * DF_NOPE + k]);
+                    qa[(size_t) d] = a;
+                }
+                std::vector<double> sc((size_t) n), o(DF_KVL, 0.0);
+                for (int p = 0; p < n; ++p) {
+                    double a = 0;
+                    for (int d = 0; d < DF_KVL; ++d) a += qa[(size_t) d] * hf(kvh[(size_t) p * DF_KV + d]);
+                    for (int d = 0; d < DF_ROPE; ++d) a += (double) qrh[((size_t) r * H + h) * DF_ROPE + d] * hf(kvh[(size_t) p * DF_KV + DF_KVL + d]);
+                    sc[(size_t) p] = a;
+                }
+                double mx = -1e30, sum = 0;
+                for (int p = 0; p < n; ++p) mx = std::max(mx, sc[(size_t) p]);
+                for (int p = 0; p < n; ++p) { sc[(size_t) p] = exp(sc[(size_t) p] - mx); sum += sc[(size_t) p]; }
+                for (int p = 0; p < n; ++p) { const double pr = sc[(size_t) p] / sum; for (int d = 0; d < DF_KVL; ++d) o[(size_t) d] += pr * hf(kvh[(size_t) p * DF_KV + d]); }
+                for (int d = 0; d < DF_V; ++d) {
+                    double a = 0;
+                    for (int k = 0; k < DF_KVL; ++k) a += o[(size_t) k] * bf(vbv[(size_t) (h * DF_V + d) * DF_KVL + k]);
+                    const double got = outv[((size_t) r * H + h) * DF_V + d];
+                    worst = std::max(worst, std::fabs(got - a) / (1.0 + std::fabs(a)));
+                }
+            }
+        printf("dfunit attn: worst relative %.3e (R %d, H %d, n %d)\n", worst, RR, H, n);
+        ok = ok && worst < 2e-3;
+        CK(cudaFree(dkv)); CK(cudaFree(dqn)); CK(cudaFree(dqr)); CK(cudaFree(dout));
+        CK(cudaFree(dkb)); CK(cudaFree(dvb)); CK(cudaFree(dpos));
+    }
     printf("dfunit: %s\n", ok ? "all checks passed" : "FAILED");
     return ok ? 0 : 1;
 }

@@ -727,6 +727,17 @@ inline void df_encoder_cache(const DfDev& d, half* const* cache, int N, int pos0
     }
 }
 
+
+// Block input: the raw embedding rows of [anchor, MASK x7], no norm (the layer's input_layernorm follows). The
+// FP8 file's token_embd is BF16 [E][VOCAB] like output.weight, so a row gather is all it takes.
+__global__ void __launch_bounds__(256) k_df_embed_bf(const uint16_t* __restrict__ emb, int E, const int* __restrict__ toks,
+                                                     int T, float* __restrict__ x) {
+    const int t = blockIdx.x, i = threadIdx.x;
+    if (t >= T) return;
+    const uint16_t* row = emb + (size_t) toks[t] * E;
+    for (int d = i; d < E; d += 256) x[(size_t) t * E + d] = __uint_as_float((unsigned) row[d] << 16);
+}
+
 // ------------------------------------------------------------------------------------------ block forward
 // One block of R = 8 positions through the five layers. Buffer roles are fixed (see df_block); every layer follows
 // the pre_post GigaChat layout with DFlash2's local convolution around the attention and the FFN:
@@ -1200,6 +1211,26 @@ inline int cmd_dfunit(const Args& a) {
         printf("dfunit head: worst relative %.3e (V %d, E %d, softcap 30)\n", worst, V, E);
         ok = ok && worst < 1e-6;
         CK(cudaFree(dwh)); CK(cudaFree(dhv)); CK(cudaFree(dlg));
+    }
+    {   // block input: a raw BF16 embedding gather (three tokens)
+        const int TT = 3, E = 32, V = 16;
+        std::vector<uint16_t> emb((size_t) V * E);
+        for (auto& v : emb) v = tob(0.3f * rnd());
+        const int toks[3] = {5, 0, 11};
+        uint16_t* demb = nullptr; int* dtok = nullptr; float* dxe = nullptr;
+        CK(cudaMalloc(&demb, emb.size() * 2)); CK(cudaMalloc(&dtok, TT * 4)); CK(cudaMalloc(&dxe, (size_t) TT * E * 4));
+        CK(cudaMemcpy(demb, emb.data(), emb.size() * 2, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dtok, toks, TT * 4, cudaMemcpyHostToDevice));
+        k_df_embed_bf<<<TT, 256>>>(demb, E, dtok, TT, dxe);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> xe((size_t) TT * E);
+        CK(cudaMemcpy(xe.data(), dxe, xe.size() * 4, cudaMemcpyDeviceToHost));
+        double worst = 0;
+        for (int t = 0; t < TT; ++t)
+            for (int d = 0; d < E; ++d) worst = std::max(worst, std::fabs((double) xe[(size_t) t * E + d] - bf(emb[(size_t) toks[t] * E + d])));
+        printf("dfunit embed: worst abs %.3e (3 tokens, E %d)\n", worst, E);
+        ok = ok && worst < 1e-6;
+        CK(cudaFree(demb)); CK(cudaFree(dtok)); CK(cudaFree(dxe));
     }
     printf("dfunit: %s\n", ok ? "all checks passed" : "FAILED");
     return ok ? 0 : 1;

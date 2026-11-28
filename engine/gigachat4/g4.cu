@@ -100,6 +100,15 @@ __global__ void k_sel_pick(const int* all, const int* pos, int T, int* out) {
 
 __global__ void k_advance(int* pos) { *pos += 1; }
 
+// one tapped residual row of the DFlash2 encoder: dst[pos * stride + 0..C) = x[0..C) at the current device position
+__global__ void k_df_tap_row(const float* __restrict__ x, float* __restrict__ dst, const int* __restrict__ pos,
+                             int stride, int C, int maxpos) {
+    const int p = *pos;
+    if (p < 0 || p >= maxpos) return;
+    for (int d = threadIdx.x + blockIdx.x * blockDim.x; d < C; d += blockDim.x * gridDim.x)
+        dst[(size_t) p * stride + d] = x[d];
+}
+
 struct Engine {
     Model m;
     Scr s{};
@@ -303,15 +312,23 @@ struct Engine {
         CK(cudaGetLastError());
     }
 
-    // DFlash2 tap: the drafter's encoder is fed the target's residual stream after five layers
-    // (config target_layer_ids = 1/8/15/22/29). Inert unless a drafter turns it on.
+    // DFlash2 tap: the drafter's encoder is fed the target's residual stream at five layers. The config's
+    // target_layer_ids = 1/8/15/22/29 are llama.cpp's "layer inputs" (res->t_layer_inp[il] = inpL, the residual
+    // *before* layer il), so layer 1's input is what layer 0 leaves behind: tap 0/7/14/21/28. Inert unless a
+    // drafter turns it on.
     bool df_tap = false;
-    float* df_taps = nullptr;                 // [5][E]
+    float* df_taps = nullptr;                 // [5][E]: the five rows of the last position
+    float* df_taps_all = nullptr;             // [maxpos][5][E]: every position, indexed by s.pos
+    int df_tap_maxpos = 0;
     void df_tap_layer(int il, const float* x) {
-        static const int kLayer[5] = {1, 8, 15, 22, 29};
-        if (!df_tap || !df_taps) return;
-        for (int i = 0; i < 5; ++i)
-            if (kLayer[i] == il) CK(cudaMemcpyAsync(df_taps + (size_t) i * E, x, E * 4, cudaMemcpyDeviceToDevice, st));
+        static const int kLayer[5] = {0, 7, 14, 21, 28};
+        if (!df_tap) return;
+        for (int i = 0; i < 5; ++i) {
+            if (kLayer[i] != il) continue;
+            if (df_taps) CK(cudaMemcpyAsync(df_taps + (size_t) i * E, x, E * 4, cudaMemcpyDeviceToDevice, st));
+            if (df_taps_all)
+                k_df_tap_row<<<6, 256, 0, st>>>(x, df_taps_all + (size_t) i * E, s.pos, 5 * E, (int) E, df_tap_maxpos);
+        }
     }
 
     // one token: s.tok at s.pos -> s.logits, s.pred; pos += 1 (feed: tok = pred)

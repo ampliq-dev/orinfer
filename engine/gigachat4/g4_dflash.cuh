@@ -813,7 +813,7 @@ inline int cmd_dfblock(const Args& a) {
     if (!map_dflash(f, L, err)) { fprintf(stderr, "dfblock: %s\n", err.c_str()); return 1; }
     DfDev d;
     df_upload(f, L, path.c_str(), d);
-    const int R = 8, E = (int) L.E, maxpos = 128;
+    const int R = 8, E = (int) L.E, maxpos = 4096;
     DfBuf b{};
     b.R = R;
     auto alloc = [&](size_t n) { float* p = (float*) df_dev_alloc(n * 4); CK(cudaMemset(p, 0, n * 4)); return p; };
@@ -901,8 +901,10 @@ inline int cmd_dfblock(const Args& a) {
         printf("  pfg::dense on the same weight: %.2f ms (%.0f GB/s)\n", t_pfg, 42.0 / (t_pfg * 1e-3) / 1e3);
     }
     // With --model the whole chain runs on real weights: the block's eight rows come from the target's embedding
-    // table, the head is the target's, and the selector's codebooks are the drafter's. The cache is still synthetic
-    // (the tap that fills it needs a decode), so the drafts are meaningless - this only proves the wiring.
+    // table, the head is the target's, and the selector's codebooks are the drafter's. With --prompt (or
+    // --prompt-file / --tokens) the target first runs over the prompt with the tap on, so the drafter's cache holds
+    // the prompt's features and the drafts are real; without it the cache stays synthetic (the drafts then only
+    // prove the wiring).
     if (a.has("model")) {
         const std::string model = a.str("model", DEF_MODEL);
         if (!g4fe::init(model.c_str())) return 1;
@@ -910,8 +912,66 @@ inline int cmd_dfblock(const Args& a) {
         eng.init(model.c_str(), 4096);
         eng.capture_all();
         const int VOCAB = 128256, MASK = 128016;
+        int anchor = (int) a.num("anchor", 9906);
+        int pos0 = (int) a.num("pos", 0);
+        std::vector<int> pids;
+        if (a.has("tokens")) {
+            auto tv = read_file(a.str("tokens"));
+            const int* tp = (const int*) tv.data();
+            pids.assign(tp, tp + tv.size() / 4);
+        } else if (a.has("prompt") || a.has("prompt-file")) {
+            std::string text = a.str("prompt");
+            if (a.has("prompt-file")) { auto v = read_file(a.str("prompt-file")); text.assign(v.begin(), v.end()); }
+            if (!a.has("raw")) text = g4fe::chat_prompt(text, a.str("system"), a.has("think"));
+            pids = g4fe::tokenize(text, true);
+        }
+        if (!pids.empty()) {
+            const int N = (int) pids.size();
+            if (N + R + 8 > maxpos || N + 8 >= eng.max_ctx) {
+                fprintf(stderr, "dfblock: a prompt of %d tokens does not fit (maxpos %d, ctx %d)\n", N, maxpos, eng.max_ctx);
+                return 1;
+            }
+            // run the prompt through the target with the tap on: the five hiddens of every position land in
+            // df_taps_all[pos][5][E] (device-side, no per-token copy)
+            eng.reset();
+            eng.df_tap = true;
+            eng.df_taps_all = (float*) df_dev_alloc((size_t) maxpos * 5 * E * 4);
+            eng.df_tap_maxpos = maxpos;
+            cudaEvent_t pt0, pt1; CK(cudaEventCreate(&pt0)); CK(cudaEventCreate(&pt1));
+            CK(cudaEventRecord(pt0, eng.st));
+            for (int i = 0; i < N; ++i) {
+                CK(cudaMemcpyAsync(eng.s.tok, &pids[(size_t) i], 4, cudaMemcpyHostToDevice, eng.st));
+                eng.enqueue_token(0, false);
+            }
+            CK(cudaEventRecord(pt1, eng.st));
+            CK(cudaEventSynchronize(pt1));
+            float pms = 0; CK(cudaEventElapsedTime(&pms, pt0, pt1));
+            // The encoder input is hidden_norm(fc @ concat(the five hiddens)) per position; the fused 2560-wide row
+            // is what each layer's kv_a takes, so fc + hidden_norm run before df_encoder_cache (fc is five K = 2560
+            // blocks because pfg::dense has no K = 12800).
+            half* x5h = (half*) df_dev_alloc((size_t) N * 5 * E * 2);
+            float* acc = (float*) df_dev_alloc((size_t) N * E * 4);
+            float* tmp = (float*) df_dev_alloc((size_t) N * E * 4);
+            float* fused = (float*) df_dev_alloc((size_t) N * E * 4);
+            half* fh = (half*) df_dev_alloc((size_t) 2048 * E * 2);
+            float* kva = (float*) df_dev_alloc((size_t) 2048 * 576 * 4);
+            float* cn = (float*) df_dev_alloc((size_t) 2048 * 512 * 4);
+            k_df_f2h<<<128, 256>>>(eng.df_taps_all, x5h, N * 5 * E);
+            df_encoder_norm(d, N, x5h, acc, tmp, fused);
+            for (auto& c : cache) CK(cudaMemset(c, 0, (size_t) maxpos * DF_KV * 2));   // drop the synthetic rows
+            df_encoder_cache(d, cache.data(), N, 0, fused, 2048, fh, kva, cn, eng.m.rope_freq, mla::mla_rope_mode(),
+                             powf(1e5f, -2.f / 64.f));
+            CK(cudaDeviceSynchronize());
+            eng.df_tap = false;
+            pos0 = N - 1;
+            anchor = pids.back();
+            printf("  prompt: %d tokens, target %.2f ms/token (%.1f t/s), cache 0..%d filled, anchor %d\n",
+                   N, pms / N, 1000.f * N / pms, N - 1, anchor);
+        }
+        const int lastpos = pos0 + R - 1;
+        CK(cudaMemcpy(d_last, &lastpos, 4, cudaMemcpyHostToDevice));
         std::vector<int> ids((size_t) R, MASK);
-        ids[0] = (int) a.num("anchor", 9906);
+        ids[0] = anchor;
         int* d_ids = nullptr;
         CK(cudaMalloc(&d_ids, (size_t) R * 4));
         CK(cudaMemcpy(d_ids, ids.data(), R * 4, cudaMemcpyHostToDevice));
@@ -921,19 +981,25 @@ inline int cmd_dfblock(const Args& a) {
             return 1;
         }
         k_df_embed_bf<<<R, 256>>>((const uint16_t*) eng.m.tok_embd.p[0], (int) E, d_ids, R, b.x);
-        CK(cudaDeviceSynchronize());
-        const int pos0 = (int) a.num("pos", 0);
+        // the selector's gate is the block's *input* embedding (res->t_embd in the reference), so keep a copy before
+        // the block turns b.x into the final residual
+        float* x0emb = (float*) df_dev_alloc((size_t) R * E * 4);
+        CK(cudaMemcpy(x0emb, b.x, (size_t) R * E * 4, cudaMemcpyDeviceToDevice));
         df_block(d, b, cache.data(), pos0, d_last, eng.m.rope_freq, mla::mla_rope_mode(), powf(1e5f, -2.f / 64.f));
         float* lg = (float*) df_dev_alloc((size_t) R * VOCAB * 4);
         for (int r = 0; r < R; ++r) k_df_head<<<VOCAB, 256>>>((const uint16_t*) eng.m.head.p[0], VOCAB, (int) E, b.h + (size_t) r * E, lg + (size_t) r * VOCAB, 30.f);
         float* gate = (float*) df_dev_alloc((size_t) R * 256 * 4);
         half* eh = (half*) df_dev_alloc((size_t) R * E * 2);
-        df_selector_gate(d, b.h, R, gate, eh);
+        df_selector_gate(d, x0emb, R, gate, eh);
         CK(cudaDeviceSynchronize());
+        const int K = (int) a.num("topk", 16);
         std::vector<int> drafts; double sc = 0;
-        if (df_drafts(lg, VOCAB, gate, 256, d.sel_prev, d.sel_next, R, 4, ids[0], drafts, sc)) {
-            printf("  chain on real weights (anchor %d, empty cache): score %.3f, drafts", ids[0], sc);
+        if (df_drafts(lg, VOCAB, gate, 256, d.sel_prev, d.sel_next, R, K, ids[0], drafts, sc)) {
+            printf("  chain on real weights (anchor %d, %s, top-%d): score %.3f, drafts", ids[0],
+                   pids.empty() ? "empty cache" : "prompt cache", K, sc);
             for (int i = 1; i < R; ++i) printf(" %d", drafts[(size_t) i]);
+            printf("\n  drafts as text:");
+            for (int i = 1; i < R; ++i) printf(" %s", g4fe::piece(drafts[(size_t) i]).c_str());
             printf("\n");
         } else {
             printf("  chain on real weights: df_drafts refused\n");

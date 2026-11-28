@@ -17,6 +17,7 @@
 // continuation, greedy and sampled, both conventions, and the cost of a step).
 #pragma once
 #include <cmath>
+#include <functional>
 #include <numeric>
 #include <random>
 #include <cuda_fp8.h>
@@ -997,8 +998,8 @@ struct SpecCfg {
 // Cost of a plain step, a draft step (MTP with head) and a verify call of R rows, in ms, by depth (measured with
 // `g4 vbench` on each file under an exclusive hold; linear interpolation, flat beyond the last column). The gate only
 // compares these numbers with each other: no wall clock enters a decision.
-constexpr int CM_ND = 4;
-constexpr int CM_DEPTH[CM_ND] = {0, 2048, 8192, 32768};
+constexpr int CM_ND = 5;
+constexpr int CM_DEPTH[CM_ND] = {0, 2048, 8192, 32768, 262144};
 struct CostModel {
     const char* name;
     double plain[CM_ND], draft[CM_ND];
@@ -1006,6 +1007,9 @@ struct CostModel {
     // sampling at T > 0 (GPU candidate step + host draw, gpu_sample.cuh): one row (a plain step or a draft), and the
     // verify rows of a round (one launch for all rows, then the host distributions of the rows consulted)
     double samp1 = 0, sampv = 0;
+    // the one-time MTP cache fill over the prompt (first draft of a request), ms per prompt position: it grows
+    // linearly with the prompt and is paid once, so the gate has to amortise it over the generation
+    double catchup = 0;
     static double at(const double* y, int pos) {
         if (pos <= CM_DEPTH[0]) return y[0];
         for (int i = 1; i < CM_ND; ++i)
@@ -1022,15 +1026,18 @@ struct Gate {
     const CostModel* cm = nullptr;
     double n[VR_MAX] = {}, acc[VR_MAX] = {};
     const double* prior = kAccPrior[0];
-    double w = 16;               // prior weight (pseudo-observations)
+    double w = 16;               // prior weight (pseudo-observations). Lower values adapt faster to a bad prompt but
+                                 // give up on the noise of the first rounds: at 5 the 1k cell saw 1 draft in 6 and
+                                 // stopped (69.4 tok/s against 76.3), while the acceptance recovers a few rounds later
     int backoff = 8, plain_left = 0;
-    bool probe_next = false;
+    bool probe_next = false, probed = false;
     bool sampled = false;
+    bool off = false;            // the request cannot repay the one-time window fill: no drafts at all
     void reset(const g4fe::SamplerCfg& sc) {
         sampled = sc.temp > 0.f;
         for (int i = 0; i < VR_MAX; ++i) n[i] = acc[i] = 0;
         prior = kAccPrior[sc.temp <= 0.f ? 0 : sc.temp <= 0.75f ? 1 : 2];
-        backoff = 8; plain_left = 0; probe_next = false;
+        backoff = 8; plain_left = 0; probe_next = false; probed = false;
     }
     // acceptance of draft i given drafts 0..i-1 accepted: prior pseudo-counts + this request's counts. The prior of a
     // deeper draft follows the request's own first-draft rate (deeper drafts are only observed once they are drafted,
@@ -1041,12 +1048,45 @@ struct Gate {
         const double p = std::min(0.98, (i < 3 ? prior[i] : prior[2]) * a(0) / p0);
         return (p * w + acc[i]) / (w + n[i]);
     }
+    // Request-level decision, made before the first draft: the MTP window fill costs catchup*pos once, and a request
+    // of maxn tokens can only repay it if the drafting itself is worth more than that over the whole generation.
+    // Deterministic: cost tables, the prior and the generation length only (no wall clock).
+    void begin(int pos, int maxn) {
+        off = false;
+        if (!cm || maxn <= 1) { off = true; return; }
+        const double s1 = sampled ? cm->samp1 : 0.0, sv = sampled ? cm->sampv : 0.0;
+        const double plain = CostModel::at(cm->plain, pos) + s1;
+        double best = 1.0 / plain, cost = 0, ek = 0;
+        double pr = 1, e = 1;
+        for (int k = 1; k <= 3; ++k) {
+            pr *= a(k - 1); e += pr;
+            const double c = k * (CostModel::at(cm->draft, pos) + s1) + CostModel::at(cm->ver[k + 1], pos) + sv;
+            if (e / c > best) { best = e / c; cost = c; ek = e; }
+        }
+        if (cost == 0) { off = true; return; }                           // no width beats a plain step per round
+        const double plain_total = maxn * plain;
+        const double spec_total = cm->catchup * pos + (maxn / ek) * cost;
+        off = spec_total > 0.98 * plain_total;                            // a tie loses (the 5 % margin of pick)
+    }
     // drafts for the next round at position pos (0 = plain step)
     int pick(int pos, int kmax) {
+        if (off) return 0;
         if (plain_left > 0) { if (--plain_left == 0) probe_next = true; return 0; }
-        if (probe_next) { probe_next = false; return 1; }
+        if (probe_next) {
+            probe_next = false;
+            // A probe costs the MTP catch-up (0.35 s at 256k) and only pays if the drafts are accepted often: skip it
+            // when even a 95 % first draft would not beat a plain step (at 262k an extra verify row re-reads the cache).
+            const double s1p = sampled ? cm->samp1 : 0.0, svp = sampled ? cm->sampv : 0.0;
+            const double best1 = (1.0 + 0.95) /
+                (CostModel::at(cm->draft, pos) + CostModel::at(cm->ver[2], pos) + s1p + svp) * CostModel::at(cm->plain, pos);
+            if (best1 > 1.02 && !probed) { probed = true; return 1; }   // one probe per request: its catch-up costs a
+                                                                       // fixed ~55 ms at depth (a chunk pass over
+                                                                       // the MTP layer) and the answer rarely changes
+        }
         const double s1 = sampled ? cm->samp1 : 0.0, sv = sampled ? cm->sampv : 0.0;
-        double best = 1.0 / (CostModel::at(cm->plain, pos) + s1);
+        // 5 % safety margin: the tables are measured to +-5-10 %, and a round that only ties a plain step loses 5-10 %
+        // when the acceptance comes in below the prior (the 65k 4-bit cell did: 1.6 % predicted, -6 % measured).
+        double best = 1.05 / (CostModel::at(cm->plain, pos) + s1);
         int bk = 0;
         double ek = 1, pr = 1;
         for (int k = 1; k <= kmax; ++k) {
@@ -1212,11 +1252,13 @@ struct Spec {
         rng.seed(c.sc.seed ^ 0x9E3779B97F4A7C15ull);
         gate.reset(c.sc);
         gate.cm = cm;
+        gate.begin((int) ses.fed.size(), maxn);
         std::vector<float> lg(VOCAB), ml(VOCAB);
         if (!G.n) G.init(VOCAB, VR_MAX);
         const bool gs = gsamp::usable(c.sc, VOCAB);   // sampling on the GPU (same stream as the host sampler)
         std::vector<SDist> qd(VR_MAX);
         int n_emit = 0;
+        bool catchup_printed = false;
         while (n_emit < maxn) {
             const int P = (int) ses.fed.size();
             const int room = ses.ctx() - P;                  // positions left
@@ -1239,6 +1281,10 @@ struct Spec {
             // ---- draft
             const auto t0 = clk::now();
             sync_mtp(y);
+            if (!catchup_printed) {   // the one-time MTP window fill: the gate has to amortise it over the request
+                catchup_printed = true;
+                fprintf(stderr, "first-draft catch-up: %.1f ms at pos %d\n", ms_since(t0), P);
+            }
             std::vector<int> d(k);
             if (greedy) {
                 for (int i = 0; i < k; ++i) {
@@ -1478,6 +1524,13 @@ static void ensure_clocks() {
     if (v != 2201600) fprintf(stderr, "warning: scaling_min_freq %ld (jetson_clocks not active)\n", v);
 }
 // cost of a verify call of each width against a plain step, at the depth of the prompt (--tokens F --n0 D)
+__global__ void k_fill_rand(half* p, long n, unsigned seed) {
+    unsigned s = seed ^ (blockIdx.x * 2654435761u) ^ threadIdx.x;
+    for (long i = (long) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) {
+        s = s * 1103515245u + 12345u;
+        p[i] = __float2half_rn(((int) (s >> 16) % 2000 - 1000) / 500.f);
+    }
+}
 static int cmd_vbench(const Args& a) {
     if (a.has("mtp")) g_mtp = true;
     apply_rope_flag(a);
@@ -1547,9 +1600,20 @@ static int cmd_vbench(const Args& a) {
     if (depths.empty()) depths.push_back(-1);
     std::unique_ptr<Mtp> M;
     if (e.mtp) { M.reset(new Mtp(e)); M->capture(); }
+    const bool fast = a.has("fast-depths");   // timing only: set pos, leave the cache rows uninitialised (same kernel work)
     for (long dep : depths) {
         if (dep >= 0) {
             ses.reset();
+            if (fast) {
+                ses.prefill(std::vector<int>(ids.begin(), ids.begin() + 1), false, false);
+                const int dp = (int) dep;
+                CK(cudaMemcpy(e.s.pos, &dp, 4, cudaMemcpyHostToDevice));
+                // random index keys: all-zero ones make the top-2048 selection see max_ctx equal scores and take a
+                // pathological path (at 1M a step took minutes), which is not what a real cache looks like
+                for (auto& st : e.mst)
+                    if (st.ik) k_fill_rand<<<512, 256>>>(st.ik, (long) std::min<long>(dep + 1, st.max_ctx) * IDX_D, 0x9e3779b9u);
+                CK(cudaDeviceSynchronize());
+            } else
             ses.prefill(std::vector<int>(ids.begin(), ids.begin() + std::min<size_t>(ids.size(), (size_t) std::max(1L, dep))), false, false);
             V.set_tokens(t.data(), VR_MAX);
             CK(cudaMemcpy(e.s.tok, &t[0], 4, cudaMemcpyHostToDevice));
@@ -1616,6 +1680,10 @@ static int cmd_sgen(const Args& a) {
         std::string text(v.begin(), v.end());
         const bool raw = fn.find(".raw") != std::string::npos, think = fn.find(".think") != std::string::npos;
         const std::vector<int> ids = g4fe::tokenize(raw ? text : g4fe::chat_prompt(text, "", think), true);
+        if ((int) ids.size() + 8 >= e.max_ctx) {   // the prompt path writes past the cache otherwise
+            fprintf(stderr, "sgen: prompt %zu tokens does not fit ctx %d\n", ids.size(), e.max_ctx);
+            return 1;
+        }
         auto is_stop = [](int t) { return t == 128001 || g4fe::is_eog(t); };
         // plain
         std::vector<int> A;

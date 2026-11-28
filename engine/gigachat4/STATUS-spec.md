@@ -226,7 +226,7 @@ sampled, seed 11; greedy off == auto text on every task, same-seed auto runs ide
    owner's call).
 2. GPU sampling for T > 0 (host sampler costs ~0.85 ms per token on 4-bit: 61.8 greedy vs 58.7-60.3 sampled).
 3. A statistical test of the lossless rule (chi-square of sampled first tokens, plain vs speculative, many seeds).
-4. Chunked MTP prompt catch-up (lazy, 8 pairs per pass: ~2-3 s at 30k [I]); block drafter (dflash_draft) later.
+4. Chunked MTP prompt catch-up (lazy, 8 pairs per pass: ~2-3 s at 30k [I]).
 5. Port to g4-decode: the head-mode graph cache in g4.cu and the serve wiring (`head_k_for`) live only on g4-spec.
 
 
@@ -401,3 +401,29 @@ Mismatches 0 (greedy off == auto, same-seed auto runs identical); GPU sampler ch
    0.25-0.3 bar needs fewer bytes per extra row (owner's decision, see the bound above).
 2. Port to g4-decode: the head-mode graph cache in g4.cu and the serve wiring (`head_k_for`) live only on g4-spec.
 3. Full-model distribution check on the FP8 file (done on Q4_K_M; the rule is file-independent).
+
+## Gate: the one-time MTP catch-up is amortised over the request (2026-11-28)
+
+The first draft of a request fills the MTP cache over the prompt through the chunk path: measured **14.7 / 55.9 /
+235.1 ms at 1 567 / 7 430 / 32 951 prompt positions** (~7 us per position on the 4-bit file, ~4.5 on FP8, i.e. ~1.8 s
+at 256k). It is paid once, and the old gate ignored it: it decided per round and started drafting, so a short
+generation at a long prompt paid the fill and could not repay it (the 65k 4-bit and 256k FP8 cells of the server
+table). The gate now makes a request-level decision before the first draft (`Gate::begin(P, maxn)`): with the prior
+acceptance it picks the best width k, then stays fully plain when
+
+    catchup(P) + maxn / E[k] * cost[k]  >  0.98 * maxn * plain(P)
+
+Deterministic: cost tables, the prior and the generation length only. Checks: at 51 641 prompt tokens / 128 tokens the
+gate now runs 127 plain steps (57.7 tok/s against 58.1 plain, was drafting at 57.8); at 1k on `en_code` it stays on and
+gives **61.76 -> 70.99 tok/s (+15 %), acceptance 0.880, 2.10 tokens/round, greedy text identical**; at 8k / 256 tokens
+the best width stays k = 1 and the predicted +3 % is kept.
+
+### FP8 256k: the server step is ~30 ms, and the spec loss was the catch-up too (2026-11-29)
+
+The 256k FP8 cell of REPORT-2026-11-28 said vbench does not reproduce the server step (31.5 against 55.9 ms).
+Measured through the server on the FP8 bundle with a real 219 311-token prefill (one request, cache_prompt): plain
+128 tokens at **32.99 tok/s = 30.3 ms/step**, so the vbench row (31.47) is right and 55.9 ms was never this engine's
+step. The cell's spec loss had the same cause as the others: the old gate drafted, paid the one-time MTP fill over
+the prompt (draft 1 930 ms over 51 rounds = 37.8 ms/round against the 3.9 ms table row; acceptance 0.872, 2.47
+tokens/round, verify 48.4 ms/round) and finished at **28.43 tok/s**. With the request-level amortisation (f1db904)
+the same request runs 127 plain steps, 0 drafts, at **32.8 tok/s: +15 %**.

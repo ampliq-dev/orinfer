@@ -169,3 +169,26 @@ placement, mask semantics), and that is settled by the acceptance rate on real t
 50-70 % per position the conventions are right, if the acceptance is near zero one of them is wrong and the
 candidates are, in order, the conv side order, the position of the two post-norms, and whether the block's position 0
 is the anchor token or the anchor's successor.
+
+### Recipe for the remaining wiring (exact calls, next session)
+
+1. **Model in `dfblock`.** Follow `cmd_vbench`: `Engine e; e.init(model, ctx); e.capture_all();` then use
+   `e.m.tok_embd` (a `WQ`) and `e.m.head` (`WQ`, BF16 on the FP8 file), `e.m.rope_freq` (the 32x8 FP64 table), and
+   `e.s` (a `Scr`) for the embedding launches. The drafter's own arena is `DfDev` (`df_upload`).
+2. **Block input.** For the eight ids `[anchor, MASK x7]` (`mask_token_id = 128016`) get the *raw* embeddings:
+   `k_embed` also applies a norm, so either use it and undo, or gather the embedding rows directly (the Q4_K/Q8_0
+   path in `k_embed` shows the layout; one row per token into `b.x`).
+3. **Head.** `k_df_head<<<VOCAB, 256>>>(e.m.head.p[0] as uint16_t*, VOCAB, E, b.h, b.lg, 30.f)` after `df_block`
+   (one call per block row, or extend the kernel to R rows).
+4. **Tap and encoder.** Allocate `eng.df_taps = (float*)df_dev_alloc(5*E*4)`, set `eng.df_tap = true`; after a
+   decode step the five rows are in `df_taps`; run `df_encoder_cache(d, cache, 1, pos, tap_rows, ...)` — note the
+   tap is [5][E] (five rows of one position), so the encoder's feature vector is the *concatenation* of the five,
+   which is exactly the `fc` input (5 x 2560). For prefill, collect five copies of the chunk rows instead and call
+   `df_encoder_cache` with N = chunk size.
+5. **Selector.** With the block logits `[8][VOCAB]` on the host: the top-16 per position, then `df_selector_ref`
+   with the two codebooks (copy the 16 chosen rows of `prev`/`next` per position from the device) and the gate
+   `W_sel_hidden @ embd_of_position` (a 2560 -> 256 GEMM, `k_df_gemm_t`). The path's positions 1..7 are the drafts.
+6. **Spec integration.** `g4_spec.cuh` has `Mtp` as the drafter; add `Dflash` with the same `step()` shape and let
+   `SpecCfg` choose. The verify path does not change (proposals only), so greedy identity is a text comparison.
+7. **Measurement.** `spec_check.py` for the lossless checks, then acceptance per position and tok/s at 1k/8k/65k/256k
+   against the MTP head; the block's 13 ms per round is the floor.

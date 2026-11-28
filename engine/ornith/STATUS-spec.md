@@ -447,3 +447,35 @@ request at the same prompt: 0.30 s).
    decode's float epilogue unchanged); bytes floor of an extra row ~0.22 of a step [I].
 2. Statistical check on the FP8 file at full model level (done on Q4_K_M only; the rule is file-independent and the
    verify rows are byte-identical to decode on both files).
+
+## Stage 5: depth (2026-11-28) [M]
+
+Three changes, one per loss at long context (`REPORT-2026-11-28.md` has the full picture; engine commits 1845184,
+54e41da, 7b7d4c4, bundles `7b7d4c4-{q4,fp8}`).
+
+### Attention v3
+`k_att3` (default, `--att 3`): 4 query heads per warp (113 registers, 4 blocks/SM against 2), the four warps of a
+block walk the same positions so the block reads a whole 1 KB position (K and V of both KV heads) at once, two rows
+prefetched per warp, partials straight into Scratch2, branchy accumulator rescale. Decode at 30k 20.77 -> 18.5 ms
+(48.3 -> 54.0 tok/s), the attention part 6.69 -> 4.54 ms = 92 -> 135 GB/s (the read pattern itself does 175,
+`bench/kvbench.cu`). Logits are bit-identical to v2 (8 rows, max |d| 0.0), so the FP64 checks carry over.
+
+### MTP window
+The drafter's cache keeps the last 16,384 pairs, rope re-based to the window (only differences matter); the window
+is recomputed when it stops covering the pairs or the generation outgrows MTP_ALLOC (16k + 8k). First-draft catch-up
+7 s -> 0.35 s at 65k and 41 s -> 0.35 s at 256k. Greedy text is unchanged (`tools/catchup.py` compares the ids).
+
+### Gate
+Cost tables to 65,536 / 262,144 (vbench / mtpbench): an extra verify row at 262k costs 0.52 (Q4) / 0.59 (FP8) of a
+plain step, so speculation turns itself off there. 5 % safety margin on the plain step (a predicted tie loses 5-10 %
+when acceptance comes in low: the 65k Q4 cell predicted +1.6 %, measured -6 %), and the post-backoff probe runs only
+when a 95 % first draft would win more than 2 % (it costs the catch-up: 0.35 s at 262k).
+
+| server, 256 tokens, T=0 | 1,024 | 8,192 | 65,536 | 256,000 |
+|---|---|---|---|---|
+| Q4_K_M off / auto | 70.5 / 76.3 | 65.3 / 66.3 | 41.7 / gate off | 19.3 / gate off |
+| FP8 off / auto | 38.5 / 52.0 | 37.1 / 47.7 | 27.6 / 25.9 | 15.4 / 16.2 |
+
+Next: tensor cores in the attention (FA2 with `mma.m16n8k16`): 253 SASS instructions per position for 4 heads at
+~1.25 IPC is what keeps the kernel at 135 of the 175 GB/s the pattern allows, and only tensor cores make a verify
+row cheap enough for speculation to pay at 262k.

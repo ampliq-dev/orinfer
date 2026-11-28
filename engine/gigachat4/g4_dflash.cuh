@@ -216,6 +216,10 @@ inline bool map_dflash(const File& f, Layout& L, std::string& err) {
 // DFlash2 needs a handful of shapes the target's kernels are not specialised for (1536/512 norms, a dense 5-layer
 // block of 8 rows, the two-tap conv), so the drafter gets its own small set. All weights stay BF16 in one arena.
 __device__ __forceinline__ float bf2f_d(uint16_t u) { return __uint_as_float((unsigned) u << 16); }
+__device__ __forceinline__ void bf2f_pair(unsigned w, float& a, float& b) {
+    a = __uint_as_float(w << 16);
+    b = __uint_as_float(w & 0xFFFF0000u);
+}
 
 // y[R][out] = x[R][in] * W[out][in]^T, one block per output row (R <= 8). The x rows (<= 8 x 8192 floats) stay in
 // L1/L2 while the weight row is read once.
@@ -374,7 +378,17 @@ __global__ void __launch_bounds__(128) k_df_attn(const half* __restrict__ kv, co
         const int d = l * 16 + i;
         const uint16_t* wr = kt + ((size_t) h * DF_KVL + d) * DF_NOPE;   // [h][k][d] transposed k-half
         float acc = 0.f;
-        for (int k = 0; k < DF_NOPE; ++k) acc += qnh[k] * __uint_as_float((unsigned) wr[k] << 16);
+        for (int k = 0; k + 7 < DF_NOPE; k += 8) {
+            const uint4 v4 = __ldg(reinterpret_cast<const uint4*>(wr + k));
+            const unsigned words[4] = {v4.x, v4.y, v4.z, v4.w};   // BF16 pairs, not f16
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float a, b;
+                bf2f_pair(words[j], a, b);
+                acc = fmaf(qnh[k + 2 * j], a, acc);
+                acc = fmaf(qnh[k + 2 * j + 1], b, acc);
+            }
+        }
         qa[i] = acc;
     }
     float qrp[2] = {qrh[l * 2], qrh[l * 2 + 1]};
@@ -431,7 +445,17 @@ __global__ void __launch_bounds__(128) k_df_attn(const half* __restrict__ kv, co
         if (dd < DF_V) {
             const uint16_t* wr = vb + (size_t) (h * DF_V + dd) * DF_KVL;
             float acc = 0.f;
-            for (int k = 0; k < DF_KVL; ++k) acc += ov[k] * __uint_as_float((unsigned) wr[k] << 16);
+            for (int k = 0; k + 7 < DF_KVL; k += 8) {
+                const uint4 v4 = __ldg(reinterpret_cast<const uint4*>(wr + k));
+                const unsigned words[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float a, b;
+                    bf2f_pair(words[j], a, b);
+                    acc = fmaf(ov[k + 2 * j], a, acc);
+                    acc = fmaf(ov[k + 2 * j + 1], b, acc);
+                }
+            }
             out[(size_t) r * (H * DF_V) + h * DF_V + dd] = acc;
         }
     }

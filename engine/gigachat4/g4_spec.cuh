@@ -1800,6 +1800,7 @@ static int spec_main(const std::string& c, const Args& a) {
     if (c == "sgen") return cmd_sgen(a);
     if (c == "dfcheck") return df::cmd_dfcheck(a);
     if (c == "dfsel") return df::cmd_dfsel(a);
+    if (c == "dfunit") return df::cmd_dfunit(a);
     return -1;
 }
 

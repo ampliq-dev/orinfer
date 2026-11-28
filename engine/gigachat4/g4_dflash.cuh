@@ -211,6 +211,210 @@ inline bool map_dflash(const File& f, Layout& L, std::string& err) {
 }
 
 
+
+// ------------------------------------------------------------------------------------------ kernels
+// DFlash2 needs a handful of shapes the target's kernels are not specialised for (1536/512 norms, a dense 5-layer
+// block of 8 rows, the two-tap conv), so the drafter gets its own small set. All weights stay BF16 in one arena.
+__device__ __forceinline__ float bf2f_d(uint16_t u) { return __uint_as_float((unsigned) u << 16); }
+
+// y[R][out] = x[R][in] * W[out][in]^T, one block per output row (R <= 8). The x rows (<= 8 x 8192 floats) stay in
+// L1/L2 while the weight row is read once.
+__global__ void __launch_bounds__(256) k_df_gemm(const uint16_t* __restrict__ W, int out, int in,
+                                                 const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy, int R) {
+    const int r = blockIdx.x, t = threadIdx.x;
+    const uint16_t* wr = W + (size_t) r * in;
+    float acc[8];
+#pragma unroll
+    for (int rr = 0; rr < 8; ++rr) acc[rr] = 0.f;
+    for (int i = t; i < in; i += 256) {
+        const float wv = bf2f_d(wr[i]);
+        for (int rr = 0; rr < R; ++rr) acc[rr] += wv * x[(size_t) rr * ldx + i];
+    }
+    __shared__ float sh[8][8];
+#pragma unroll
+    for (int rr = 0; rr < 8; ++rr)
+#pragma unroll
+        for (int o = 16; o; o >>= 1) acc[rr] += __shfl_xor_sync(0xffffffffu, acc[rr], o);
+    if ((t & 31) == 0)
+#pragma unroll
+        for (int rr = 0; rr < 8; ++rr) sh[rr][t >> 5] = acc[rr];
+    __syncthreads();
+    if (t < R) {
+        float a = 0.f;
+        for (int w = 0; w < 8; ++w) a += sh[t][w];
+        y[(size_t) t * ldy + r] = a;
+    }
+}
+
+// GatedNorm ("pre_post" GigaChat norm with a rank-16 gate): y = 2 * (x*rs*w) * sigmoid(down * silu(up * (x*rs*w))),
+// one block per row. C = 2560 / 1536 / 512 in the drafter.
+template <int C>
+__global__ void __launch_bounds__(256) k_df_gn(const float* __restrict__ x, int ldx, GNW g, float* __restrict__ y, int ldy) {
+    const int t = threadIdx.x;
+    const float* xr = x + (size_t) blockIdx.x * ldx;
+    float* yr = y + (size_t) blockIdx.x * ldy;
+    float p[17];
+#pragma unroll
+    for (int j = 0; j < 17; ++j) p[j] = 0.f;
+    for (int i = t; i < C; i += 256) {
+        const float v = xr[i], wv = g.w[i] * v;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) p[r] += bf2f_d(g.up[r * C + i]) * wv;
+        p[16] += v * v;
+    }
+    __shared__ float sh[8][17];
+    __shared__ float u[16];
+#pragma unroll
+    for (int j = 0; j < 17; ++j) {
+#pragma unroll
+        for (int o = 16; o; o >>= 1) p[j] += __shfl_xor_sync(0xffffffffu, p[j], o);
+    }
+    if ((t & 31) == 0)
+        for (int j = 0; j < 17; ++j) sh[t >> 5][j] = p[j];
+    __syncthreads();
+    __shared__ float tot[17];
+    if (t < 17) { float a = 0.f; for (int w = 0; w < 8; ++w) a += sh[w][t]; tot[t] = a; }
+    __syncthreads();
+    const float rs = rsqrtf(tot[16] / (float) C + EPS);
+    if (t < 16) { const float z = rs * tot[t]; u[t] = z / (1.f + expf(-z)); }
+    __syncthreads();
+    for (int i = t; i < C; i += 256) {
+        float gd = 0.f;
+        for (int r = 0; r < 16; ++r) gd += bf2f_d(g.down[i * 16 + r]) * u[r];
+        yr[i] = 2.f * (xr[i] * rs * g.w[i]) * (1.f / (1.f + expf(-gd)));
+    }
+}
+
+// DFlash2 two-tap local convolution over the block positions (DFLASH2.md "The local convolution"):
+//   dyn[t][g + G*(tap + K*side)], base[side][tap][c] at c + C*(tap + K*side)
+//   out[t][c] = sum_tap (base[..] + dyn[t][g(c)..]) * h[t - tap][c], tap 1 of position 0 = zeros
+__global__ void __launch_bounds__(256) k_df_conv(const float* __restrict__ h, int ldh, const float* __restrict__ dyn,
+                                                 int G, int K, int side, const float* __restrict__ base, int C,
+                                                 float* __restrict__ out, int ldo, int R) {
+    const int t = blockIdx.x, i = threadIdx.x;
+    for (int c = i; c < C; c += 256) {
+        float acc = 0.f;
+        for (int tap = 0; tap < K; ++tap) {
+            const int src = t - tap;
+            const float v = src >= 0 ? h[(size_t) src * ldh + c] : 0.f;
+            const int grp = c / (C / G);
+            const float w = dyn[(size_t) t * (2 * K * G) + grp + G * (tap + K * side)] + base[c + C * (tap + K * side)];
+            acc += w * v;
+        }
+        out[(size_t) t * ldo + c] = acc;
+    }
+}
+
+// ------------------------------------------------------------------------------------------ unit check
+inline int cmd_dfunit(const Args& a) {
+    // small random data through the three kernels above, compared with host arithmetic
+    const int R = 4, in = 64, out = 48, C = 512;
+    std::vector<uint16_t> w((size_t) out * in);
+    unsigned s = 7;
+    auto rnd = [&] { s = s * 1103515245u + 12345u; return ((int) (s >> 9) % 2001 - 1000) / 1000.f; };
+    auto tob = [&](float f) { unsigned u = *(unsigned*) &f; return (uint16_t) (u >> 16); };
+    auto bf = [&](uint16_t u) { const unsigned t = (unsigned) u << 16; float f; memcpy(&f, &t, 4); return f; };
+    for (auto& x : w) x = tob(rnd());
+    std::vector<float> x((size_t) R * in);
+    for (auto& v : x) v = rnd();
+    uint16_t *dw = nullptr; float *dx = nullptr, *dy = nullptr;
+    CK(cudaMalloc(&dw, w.size() * 2)); CK(cudaMalloc(&dx, x.size() * 4)); CK(cudaMalloc(&dy, (size_t) R * out * 4));
+    CK(cudaMemcpy(dw, w.data(), w.size() * 2, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
+    k_df_gemm<<<out, 256>>>(dw, out, in, dx, in, dy, out, R);
+    CK(cudaDeviceSynchronize());
+    std::vector<float> y((size_t) R * out);
+    CK(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
+    double worst = 0;
+    for (int rr = 0; rr < R; ++rr)
+        for (int r = 0; r < out; ++r) {
+            double ref = 0;
+            for (int i = 0; i < in; ++i) ref += (double) bf(w[(size_t) r * in + i]) * x[(size_t) rr * in + i];
+            const double got = y[(size_t) rr * out + r];
+            worst = std::max(worst, std::fabs(got - ref) / (1.0 + std::fabs(ref)));
+        }
+    printf("dfunit gemm: worst relative %.3e (R %d, %dx%d)\n", worst, R, out, in);
+    bool ok = worst < 1e-5;
+    // GatedNorm with C = 512
+    std::vector<float> nw(C), xu((size_t) R * C), yu((size_t) R * C);
+    std::vector<uint16_t> up(16 * C), dn(C * 16);
+    for (auto& v : nw) v = 0.5f + rnd();
+    for (auto& v : xu) v = rnd();
+    for (auto& v : up) v = tob(0.1f * rnd());
+    for (auto& v : dn) v = tob(0.1f * rnd());
+    GNW g{};
+    float *dnw = nullptr, *dnx = nullptr, *dny = nullptr;
+    uint16_t *dup = nullptr, *ddn = nullptr;
+    CK(cudaMalloc(&dnw, C * 4)); CK(cudaMalloc(&dup, up.size() * 2)); CK(cudaMalloc(&ddn, dn.size() * 2));
+    CK(cudaMalloc(&dnx, xu.size() * 4)); CK(cudaMalloc(&dny, yu.size() * 4));
+    CK(cudaMemcpy(dnw, nw.data(), C * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dup, up.data(), up.size() * 2, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(ddn, dn.data(), dn.size() * 2, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dnx, xu.data(), xu.size() * 4, cudaMemcpyHostToDevice));
+    g.w = dnw; g.up = dup; g.down = ddn; g.d = C;
+    k_df_gn<512><<<R, 256>>>(dnx, C, g, dny, C);
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(yu.data(), dny, yu.size() * 4, cudaMemcpyDeviceToHost));
+    worst = 0;
+    for (int rr = 0; rr < R; ++rr) {
+        double ss = 0;
+        for (int i = 0; i < C; ++i) ss += (double) xu[(size_t) rr * C + i] * xu[(size_t) rr * C + i];
+        const double rs = 1.0 / sqrt(ss / C + 1e-6);
+        for (int i = 0; i < C; ++i) {
+            double pj[16];
+            for (int r = 0; r < 16; ++r) {
+                double a = 0;
+                for (int k = 0; k < C; ++k) a += (double) bf(up[(size_t) r * C + k]) * (nw[(size_t) k] * xu[(size_t) rr * C + k]);
+                pj[r] = a;
+            }
+            double gd = 0;
+            for (int r = 0; r < 16; ++r) {
+                const double z = rs * pj[r];
+                gd += (double) bf(dn[(size_t) i * 16 + r]) * (z / (1.0 + exp(-z)));
+            }
+            const double ref = 2.0 * (xu[(size_t) rr * C + i] * rs * nw[(size_t) i]) / (1.0 + exp(-gd));
+            worst = std::max(worst, std::fabs((double) yu[(size_t) rr * C + i] - ref) / (1.0 + std::fabs(ref)));
+        }
+    }
+    printf("dfunit gatenorm: worst relative %.3e (C %d)\n", worst, C);
+    ok = ok && worst < 2e-4;   // bf16 gate weights: ~1e-3 of the gate, the output stays well inside this
+    // conv
+    const int K = 2, G = 4, CC = 32, RR = 4, side = 1;
+    std::vector<float> hh((size_t) RR * CC), dd((size_t) RR * 2 * K * G), bb((size_t) 2 * K * CC), oo((size_t) RR * CC);
+    for (auto& v : hh) v = rnd();
+    for (auto& v : dd) v = 0.5f + 0.1f * rnd();
+    for (auto& v : bb) v = 0.1f * rnd();
+    float *dh = nullptr, *ddy = nullptr, *db = nullptr, *dout = nullptr;
+    CK(cudaMalloc(&dh, hh.size() * 4)); CK(cudaMalloc(&ddy, dd.size() * 4)); CK(cudaMalloc(&db, bb.size() * 4));
+    CK(cudaMalloc(&dout, oo.size() * 4));
+    CK(cudaMemcpy(dh, hh.data(), hh.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(ddy, dd.data(), dd.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(db, bb.data(), bb.size() * 4, cudaMemcpyHostToDevice));
+    k_df_conv<<<RR, 256>>>(dh, CC, ddy, G, K, side, db, CC, dout, CC, RR);
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(oo.data(), dout, oo.size() * 4, cudaMemcpyDeviceToHost));
+    worst = 0;
+    const int gsz = CC / G;
+    for (int t = 0; t < RR; ++t)
+        for (int c = 0; c < CC; ++c) {
+            double ref = 0;
+            for (int tap = 0; tap < K; ++tap) {
+                const int src = t - tap;
+                if (src < 0) continue;
+                const double wv = dd[(size_t) t * (2 * K * G) + (c / gsz) + G * (tap + K * side)] + bb[c + CC * (tap + K * side)];
+                ref += wv * hh[(size_t) src * CC + c];
+            }
+            worst = std::max(worst, std::fabs((double) oo[(size_t) t * CC + c] - ref) / (1.0 + std::fabs(ref)));
+        }
+    printf("dfunit conv: worst relative %.3e (C %d, G %d, K %d, side %d)\n", worst, CC, G, K, side);
+    ok = ok && worst < 1e-6;
+    CK(cudaFree(dw)); CK(cudaFree(dx)); CK(cudaFree(dy));
+    CK(cudaFree(dnw)); CK(cudaFree(dup)); CK(cudaFree(ddn)); CK(cudaFree(dnx)); CK(cudaFree(dny));
+    CK(cudaFree(dh)); CK(cudaFree(ddy)); CK(cudaFree(db)); CK(cudaFree(dout));
+    printf("dfunit: %s\n", ok ? "all checks passed" : "FAILED");
+    return ok ? 0 : 1;
+}
+
 // ------------------------------------------------------------------------------------------ selector (reference)
 // The selector walk of DFLASH2.md as host code: top-K candidates per position by logit, the pairwise score
 //     score(t,c) = unary(t,c) + <successor[c], gate(t) * predecessor[p]>

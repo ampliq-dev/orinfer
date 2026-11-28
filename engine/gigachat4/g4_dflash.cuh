@@ -1094,6 +1094,33 @@ inline int cmd_dfunit(const Args& a) {
         }
         CK(cudaFree(dqb)); CK(cudaFree(dqn)); CK(cudaFree(dqr));
     }
+
+    // head: logits = W (V x E) @ h with the softcap 30 (tanh(x/30)*30), checked on a small synthetic table
+    {
+        const int V = 64, E = 32;
+        std::vector<uint16_t> wh((size_t) V * E);
+        for (auto& v : wh) v = tob(0.2f * rnd());
+        std::vector<float> hv(E);
+        for (auto& v : hv) v = rnd();
+        uint16_t* dwh = nullptr; float *dhv = nullptr, *dlg = nullptr;
+        CK(cudaMalloc(&dwh, wh.size() * 2)); CK(cudaMalloc(&dhv, E * 4)); CK(cudaMalloc(&dlg, V * 4));
+        CK(cudaMemcpy(dwh, wh.data(), wh.size() * 2, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dhv, hv.data(), E * 4, cudaMemcpyHostToDevice));
+        k_df_head<<<V, 256>>>(dwh, V, E, dhv, dlg, 30.f);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> lg((size_t) V);
+        CK(cudaMemcpy(lg.data(), dlg, V * 4, cudaMemcpyDeviceToHost));
+        double worst = 0;
+        for (int r = 0; r < V; ++r) {
+            double a = 0;
+            for (int i = 0; i < E; ++i) a += (double) bf(wh[(size_t) r * E + i]) * hv[(size_t) i];
+            const double ref = 30.0 * std::tanh(a / 30.0);
+            worst = std::max(worst, std::fabs((double) lg[(size_t) r] - ref) / (1.0 + std::fabs(ref)));
+        }
+        printf("dfunit head: worst relative %.3e (V %d, E %d, softcap 30)\n", worst, V, E);
+        ok = ok && worst < 1e-6;
+        CK(cudaFree(dwh)); CK(cudaFree(dhv)); CK(cudaFree(dlg));
+    }
     printf("dfunit: %s\n", ok ? "all checks passed" : "FAILED");
     return ok ? 0 : 1;
 }

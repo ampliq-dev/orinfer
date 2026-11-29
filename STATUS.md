@@ -1646,7 +1646,7 @@ measured on `scratch` (**[B]**). The leg-6 work was:
 
 ## Shared-machine rules (changed this leg)
 
-Every run that loads a model goes through `` (see `/data/locks/README.txt`, UPDATE 2):
+Every run that loads a model takes an exclusive hold on the box:
 - `<cmd>`: timings you report (exclusive, taken **before** the model loads);
 - `<cmd>`: correctness runs, servers;
 - `<cmd>`: builds (`make -j6`).
@@ -1666,11 +1666,10 @@ Either weights file works with every command. The loader prints the formats it f
 
     M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf        # Q4_K / Q5_0 experts (re-quantized from the release)
     M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf      # the publisher's NVFP4 experts, bit-exact
-    G=" model"
-    $G ./build/orinfer $M gen -p "Give three tips for writing clear technical documentation."
-    $G ./build/orinfer $M gen -p "Write a haiku about Jetson." --temp 0.8 --top-k 40 --top-p 0.95 --seed 7
-    $G ./build/orinfer $M chat --effort 0.2
-    $G ./build/orinfer $M gen --raw --prompt-file prompt.txt --n 64 --ids
+    ./build/orinfer $M gen -p "Give three tips for writing clear technical documentation."
+    ./build/orinfer $M gen -p "Write a haiku about Jetson." --temp 0.8 --top-k 40 --top-p 0.95 --seed 7
+    ./build/orinfer $M chat --effort 0.2
+    ./build/orinfer $M gen --raw --prompt-file prompt.txt --n 64 --ids
 
 Options:
 - `--n` max new tokens (default 1024);

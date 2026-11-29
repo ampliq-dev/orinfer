@@ -1,7 +1,7 @@
 // fp8test.cu — unit tests and standalone benchmarks of fp8.cuh on single tensors of the publisher's safetensors.
 //   fp8test acc   DIR        accuracy vs FP64 of the same dequantized weights, token independence, GEMM tile dequant
 //   fp8test bench [filter]   bandwidth per kernel and shape (synthetic weights, rotating copies > L2)
-// No model slot needed (largest tensor: the 0.66 GB head); run with GPU_RUN_GB=3 (only meaningful with a lock wrapper).
+// No model slot needed (largest tensor: the 0.66 GB head); run it directly; the largest tensor is the 0.66 GB head.
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdlib>

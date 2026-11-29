@@ -115,7 +115,7 @@ bounded image-embedding cache. `serve/README.md` documents the API and the confi
 
 ## Data root
 
-All commands and configs assume the data root **`/data`** (`/data/models`, `/data/locks`, ...). On a box where the
+All commands and configs assume the data root **`/data`** (`/data/models`, ...). On a box where the
 models live elsewhere, symlink it once:
 
 ```bash

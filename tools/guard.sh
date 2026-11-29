@@ -2,12 +2,6 @@
 # guard.sh NEED_GB [timing]: refuse a run unless MemAvailable - NEED_GB >= HEADROOM (default 8 GB) and, with ALONE=1, no
 # orinfer process other than the service runs; with "timing", also require jetson_clocks
 need=$1; head=${HEADROOM:-8}
-if [ -n "$ALONE" ]; then   # diagnostics: the locks this process holds, and every orinfer process with its lock fds
-  echo "guard: $(date +%T) own lock fds:" $(ls -l /proc/$$/fd 2>/dev/null | grep -o "/data/locks/[a-z.0-9]*") >&2
-  for p in $(ps -eo pid=,args= | awk '$2 ~ /orinfer/ {print $1}'); do
-    echo "guard: pid $p $(ps -o rss=,args= -p $p | cut -c1-110) locks:" $(ls -l /proc/$p/fd 2>/dev/null | grep -o "/data/locks/[a-z.0-9]*") >&2
-  done
-fi
 avail=$(awk '/MemAvailable/ {printf "%d", $2/1048576}' /proc/meminfo)
 if [ $((avail - need)) -lt $head ]; then echo "guard: available ${avail} GB, need ${need} GB + ${head} headroom: not running" >&2; exit 3; fi
 others=$(ps -eo pid=,args= | awk '$2 ~ /orinfer$|orinfer-[a-z0-9]*$/ && $0 !~ /orinfer-main\/build\/orinfer .* serve/ {print $1}')

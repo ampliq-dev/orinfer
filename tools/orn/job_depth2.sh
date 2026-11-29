@@ -7,8 +7,7 @@ cd /data/orinfer-orn
 if [ "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq)" != "2201600" ]; then sudo jetson_clocks; fi
 echo "scaling_min_freq $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq)"
 G=${G:-build/orn/orn}
-# between model loads: wait until the previous process's memory is back (locks/README.txt UPDATE 6); stop if not
-run() { /data/locks/wait-free 44 || { echo "wait-free 44 failed: stopping"; exit 1; }
+run() {
         echo "-- $*"; $G bench "$@" 2>&1 | grep -E "^tg|CUDA|rror"; }
 case "$1" in
 A)

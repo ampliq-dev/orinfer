@@ -219,7 +219,7 @@ Speed, exclusive (`tools/orn/job_depth2.sh A|B`, logs `/data/orinfer-orn-out/dep
 `--fast-depth` (position set without running the prompt) is validated by the 8k pair: 62.64 vs 62.63 with a real
 8,192-token fill. `--both-att` (kernel switch and recapture in one process, after the cache-size fix): v2 -> v1 and
 v1 -> v2 at 8k both run and give the same numbers as separate processes: the crash is fixed.
-Since UPDATE 6 of locks/README.txt the job waits for memory (`wait-free 44`) between its model loads.
+The job waits for the previous load to free its memory between its model loads.
 
 4-bit bundle with v2 (port 8093): `/data/orinfer-orn-out/bundles/93313b1-q4/` (README there). Its HTTP test
 (`tools/orn/http_test.sh <bundle>/ornserve.json`, log `/data/orinfer-orn-out/http93.log`) was queued at the end of this

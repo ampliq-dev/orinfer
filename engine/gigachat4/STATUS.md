@@ -78,7 +78,7 @@ Next (in this order):
    use the adjusted values: add the adjustment to lo / hi in `k_hs_screen`, or fall back to `set_head_mode(0)`.
    Requests for all-row logits (`run --logits`, scoring, logprobs) keep head_mode 0. Prompt-end checkpoints store
    logits: those must come from the full head (the chunk path's head is full; the token-path prompt uses the decode
-   graph). Then `g4 gen` timing, the 4-bit regression (`reg4.sh`, add `wait-free` between its four loads first) and a
+   graph). Then `g4 gen` timing, the 4-bit regression (`reg4.sh`, wait for the previous load to free memory between its four loads first) and a
    bundle check on port 8097.
 2. Step 3: output projections (79 us, 133 GB/s in the graph vs 65 us standalone): port the warp-per-tile stream of
    `engine/ornith/orn_f8k.cuh` (ornith-decode 678359c, `ws::stream`) to SC_BLK (per k-unit fresh accumulator,
@@ -263,7 +263,7 @@ Not done / half-done:
   37 + 35s byte-identical; S2 chunks 35 / 301 / 733 / 37+301s / 13+97s vs 1,100: 0 values differ; pfcheck chunk vs
   token path: greedy identical 3 of 4 (S2 differs at step 28 of 32, token-path top-2 gap 0.13, not a near-tie; end
   logits KLD 4.0e-8 - 1.5e-5). The box reset during the following ckcheck; `q8/q3.sh` (ckcheck, then the HTTP smoke of
-  bundle 5ccdfea-q8 on 8097, `wait-free` around the server) is queued. Bundle `bundles/5ccdfea-q8` (port 8098) is frozen
+  bundle 5ccdfea-q8 on 8097, an exclusive hold around the server) is queued. Bundle `bundles/5ccdfea-q8` (port 8098) is frozen
   (same binary as c6dc7bd) but has no README and no smoke result yet: not usable until q3 passes.
 - Q8_0 decode kernel choice, measured (`build/g4/q8test`, `fp8/q8test1.log`): f32 activations on the tensor cores
   (`q8f.cuh`) rel 0.7-1.3e-7 vs FP64 at 133-154 GB/s; the q8_1 dp4a matvec rel 8.3e-3 - 1.2e-2 at 152-175 GB/s.
@@ -272,8 +272,8 @@ Not done / half-done:
   top-1 98.57 %, NLL +0.67 %, l_out rel 7.7e-3 (L0) - 6.1e-2 (L31), routing sets equal 3,858 / 4,340.
 - Step 6 (exclusive speed, three runs, nsys budget): done for the native file, see the afternoon section below. `g4pf bench --tg N --tgreps K` now runs the decode
   benchmark in the same process as the prefill benchmark (one model load); `/data/orinfer-g4a-out/bench6.sh MODEL TAG`
-  = that process, `wait-free`, the nsys budget (42 GB for FP8, 44 for Q8_0; one file per bench call; only after
-  q3 is done, never two of my model jobs queued). Since the 12:04 reset: `wait-free` between any two model loads.
+  = that process, an exclusive hold, the nsys budget (42 GB for FP8, 44 for Q8_0; one file per bench call; only after
+  q3 is done, never two of my model jobs queued). Since the 12:04 reset: wait for the previous load to free its memory between any two model loads.
 
 
 

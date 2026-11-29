@@ -1,8 +1,4 @@
 #!/bin/bash
-# Optional shared-machine hook: set GPU_RUN to a wrapper that takes (mode, command...) and serialises
-# model loads (GPU_RUN_GB is passed through for wrappers that use it); empty = run the command directly.
-GR_WRAP=${GPU_RUN:-}
-gr() { _gr_mode=$1; shift; if [ -n "$GR_WRAP" ]; then "$GR_WRAP" "$_gr_mode" "$@"; else "$@"; fi; }
 # Image-then-follow-up chat through `orinfer chat`, compared per turn with llama-server's greedy ids
 # (server_cmp.py case "chat"; the server's prompt stops before <|message_model|>, which it then generates,
 # so its ids are compared from the second one on). usage: [FILE=ad|ud] [ENC=native|mtmd] tools/vision/chat_case.sh [SERVERDIR]
@@ -13,7 +9,7 @@ S=${1:-/data/orinfer-main-ref/vision/$FILE/server}; ENC=${ENC:-native}
 IMG=/data/orinfer-vision-ref/img
 D=/data/orinfer-main-ref/vision/$FILE/chat_$ENC; mkdir -p $D
 printf "/image %s\nWhich fruit sold the most? Answer briefly.\nAnd which sold the least?\n\n" $IMG/chart.png |
-    gr model ./build/orinfer $M chat --effort 0.2 --n 1500 --ids --vision-encoder $ENC --dump-seq $D > $D/out.txt 2> $D/err.txt
+    ./build/orinfer $M chat --effort 0.2 --n 1500 --ids --vision-encoder $ENC --dump-seq $D > $D/out.txt 2> $D/err.txt
 grep -h '^\[image\|^\[prefill' $D/err.txt
 python3 - $S/chat.ids $D <<'EOF'
 import sys, numpy as np

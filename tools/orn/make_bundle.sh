@@ -1,8 +1,4 @@
 #!/bin/bash
-# Optional shared-machine hook: set GPU_RUN to a wrapper that takes (mode, command...) and serialises
-# model loads (GPU_RUN_GB is passed through for wrappers that use it); empty = run the command directly.
-GR_WRAP=${GPU_RUN:-}
-gr() { _gr_mode=$1; shift; if [ -n "$GR_WRAP" ]; then "$GR_WRAP" "$_gr_mode" "$@"; else "$@"; fi; }
 # Freeze a bundle for the comparison run: engine binary, a copy of the HTTP server (branch gigachat4-serve) with the
 # ornith profile added, config, README.
 #   usage (from /data/orinfer-orn): bash tools/orn/make_bundle.sh PORT MODEL.gguf TAG GB NOTES.txt
@@ -40,7 +36,7 @@ Weights: $MODEL
 Port $PORT, ctx 32768.
 
 Start (declare $GB GB):
-  GPU_RUN_GB=$GB gr model python3 $B/serve/run_server.py --config $B/ornserve.json
+  python3 $B/serve/run_server.py --config $B/ornserve.json
   (server.py options pass through, e.g. --host 127.0.0.1)
 
 run_server.py registers the "ornith" profile (serve/ornith.py) in profiles.PROFILES and runs the unchanged

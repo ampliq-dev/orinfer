@@ -12,16 +12,15 @@ FILE=${FILE:-ad}  # ad = Inkling-2-Mini-AD-Q4_K.gguf, ud = Inkling-2-Mini-UD-IQ4
 [ "$FILE" = ud ] && M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf || M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf
 MP=/data/models/mmproj-Inkling-2-Mini-Q8_0.gguf
 OUT=${OUT:-/data/orinfer-main-ref/vision/$FILE/verify}; D=$OUT/$NAME; X=$D/e2e_$ENC; mkdir -p $D $X
-G=" model"
 P="<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
 IA=(); for i in "$@"; do P+="<|message_user|><__media__><|end_message|>"; IA+=(--image "$i"); done
 P+="<|message_user|><|content_text|>$Q<|end_message|><|message_model|>"
 printf "%s" "$P" > $D/prompt.txt
 if [ -z "$SKIP_REF" ]; then
-    $G tools/vref/vref $M $MP $D --prompt-file $D/prompt.txt "${IA[@]}" --gen $NGEN > $D/vref.log 2>&1
-    $G ./build/orinfer $M run --tokens $D/seq.i32 --emb $D/emb.f32 --prefill 2048 --gen $NGEN --logits $D/hook_logits.f32 > $D/hook.txt 2>&1
+    tools/vref/vref $M $MP $D --prompt-file $D/prompt.txt "${IA[@]}" --gen $NGEN > $D/vref.log 2>&1
+    ./build/orinfer $M run --tokens $D/seq.i32 --emb $D/emb.f32 --prefill 2048 --gen $NGEN --logits $D/hook_logits.f32 > $D/hook.txt 2>&1
 fi
-$G ./build/orinfer $M gen "${IA[@]}" -p "$Q" --n $NGEN --ids --vision-encoder $ENC --dump-seq $X > $X/out.txt 2> $X/err.txt
+./build/orinfer $M gen "${IA[@]}" -p "$Q" --n $NGEN --ids --vision-encoder $ENC --dump-seq $X > $X/out.txt 2> $X/err.txt
 echo "== $NAME ($ENC): $(grep -h '^\[image' $X/err.txt | tr '\n' ' ')"
 echo "hook: $(python3 tools/vision/cmp_gen.py $D $D/hook.txt $D/hook_logits.f32)"
 python3 - "$D" "$X" <<'EOF'

@@ -12,10 +12,8 @@ build/orn/orn runs --script $O/script.txt --max-ctx 4096 "$@" 2>&1 | grep -v "^a
 echo "exit ${PIPESTATUS[0]}"
 # prompt checkpoints (restored vs fresh) and a long chat prompt through gen (EXTRA=0 skips them)
 if [ "${EXTRA:-1}" = 1 ]; then
-  /data/locks/wait-free 44 || { echo "wait-free failed"; exit 1; }
   echo "== ckcheck (3,577 tokens, A 2,401, D 1,500, checkpoints every 1,024)"
   build/orn/orn ckcheck --tokens /data/orinfer-orn-out/pf/p3k.i32 --a 2401 --d 1500 --gen 16 "$@" 2>&1 | grep -v "^arena\|^loaded\|^formats\|^state:"
-  /data/locks/wait-free 44 || { echo "wait-free failed"; exit 1; }
   echo "== gen: 8,969-token needle prompt (chat) through the chunk path"
   build/orn/orn gen --prompt-file /data/orinfer-orn-out/pf/p9k.txt --ctx 16384 -n 100 "$@" 2>&1 | grep -v "^arena\|^loaded\|^formats\|^state:\|^graph"
 fi

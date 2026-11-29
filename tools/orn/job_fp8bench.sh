@@ -1,6 +1,6 @@
 #!/bin/bash
 # Decode + chunked prefill timings on one model load (exclusive):
-#   GPU_RUN_GB=<GB> /data/locks/gpu-run bench bash tools/orn/job_fp8bench.sh MODEL.gguf
+#   bash tools/orn/job_fp8bench.sh MODEL.gguf
 # tg128 at depth 0 (3 runs in one process: the first after the graph warm-up), then pp256 / 1024 / 2048 at depth 0 and
 # pp512 at 8,192 / 32,768 (fast depth).
 cd /data/orinfer-orn

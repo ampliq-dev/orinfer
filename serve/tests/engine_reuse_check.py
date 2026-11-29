@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prefix-reuse correctness against cold runs, on the real engine (Jetson, loads the model).
 
-    /data/locks/gpu-run model /data/venv/bin/python serve/tests/engine_reuse_check.py [--long] [--file ud|ad]
+    /data/venv/bin/python serve/tests/engine_reuse_check.py [--long] [--file ud|ad]
 
 For every reuse path the engine has (prompt checkpoint with the SWA window still in the ring, prompt
 checkpoint with the SWA window restored from its snapshot (--long: needs the ring to wrap past the checkpoint window), live-state

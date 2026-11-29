@@ -1,5 +1,5 @@
 #!/bin/bash
-# start a GigaChat4 bundle server, run bench_client, stop the server (under gpu-run, the bundle's declared size)
+# start a GigaChat4 bundle server, run bench_client, stop the server (the bundle's declared size)
 B=$1; PORT=$2
 python3 $B/serve/server.py --config $B/g4serve.json > $B/bench_server_stdout.log 2>&1 &
 SP=$!

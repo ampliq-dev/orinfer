@@ -1,7 +1,7 @@
 #!/bin/bash
 # Stage 3, 400 tokens of English prose (the llama.cpp README, = the first 400 rows of llama.cpp's s2 dump) against
 # the FP64 reference (ref400, rope f64): routing forced to FP64's, free, and forced with f32 output projections.
-# Run under: GPU_RUN_GB=24 /data/locks/gpu-run model bash tools/orn/job_400.sh [engine flags]  (outputs: t400_<flags>)
+# Run under: bash tools/orn/job_400.sh [engine flags]  (outputs: t400_<flags>)
 set -u
 cd /data/orinfer-orn
 B=build/orn/orn

@@ -233,7 +233,7 @@ chat 1,134 tok/s, S2 1,100 392 tok/s (first prompt of the process); token path 3
 ### State at the stop (2026-11-27, c6dc7bd + this STATUS)
 
 Bundles:
-- **c6dc7bd-fp8** (`/data/orinfer-g4a-out/bundles/c6dc7bd-fp8/`, port 8096, GPU_RUN_GB=43, ctx 32768): native FP8
+- **c6dc7bd-fp8** (`/data/orinfer-g4a-out/bundles/c6dc7bd-fp8/`, port 8096, 43 GB, ctx 32768): native FP8
   with the chunk path. Its binary gives logits byte-identical to the verified builds (decode = 12e2d08 binary, chunk =
   `fp8/cv1` build; `fp8/b2.log`). HTTP smoke passed: 2,878-token prompt at 646 tok/s (first prompt, includes the
   shift scan), decode 30.9 tok/s (shared GPU), VmHWM 39.49 GB. README.txt still needs writing (copy 20e043a-fp8's,
@@ -272,7 +272,7 @@ Not done / half-done:
   top-1 98.57 %, NLL +0.67 %, l_out rel 7.7e-3 (L0) - 6.1e-2 (L31), routing sets equal 3,858 / 4,340.
 - Step 6 (exclusive speed, three runs, nsys budget): done for the native file, see the afternoon section below. `g4pf bench --tg N --tgreps K` now runs the decode
   benchmark in the same process as the prefill benchmark (one model load); `/data/orinfer-g4a-out/bench6.sh MODEL TAG`
-  = that process, `wait-free`, the nsys budget (GPU_RUN_GB 42 for FP8, 44 for Q8_0; one file per bench call; only after
+  = that process, `wait-free`, the nsys budget (42 GB for FP8, 44 for Q8_0; one file per bench call; only after
   q3 is done, never two of my model jobs queued). Since the 12:04 reset: `wait-free` between any two model loads.
 
 
@@ -624,7 +624,7 @@ Bug found by the GatedNorm test: the BF16 relayout worked in 32-value groups per
 
 ## How to run (from `/data/orinfer-g4a`)
 
-Build: `GPU_RUN_GB=3 /data/locks/gpu-run build make -f engine/gigachat4/Makefile -j3 all gdn full`.
+Build: `make -f engine/gigachat4/Makefile -j3 all gdn full`.
 
 | Binary | Attention |
 |---|---|
@@ -632,7 +632,7 @@ Build: `GPU_RUN_GB=3 /data/locks/gpu-run build make -f engine/gigachat4/Makefile
 | `build/g4/g4_gdn` | real GDN, MLA stubbed |
 | `build/g4/g4_full` | both blocks real: **the one to use** |
 
-Commands (the full model needs a slot: `GPU_RUN_GB=26 /data/locks/gpu-run model ...`):
+Commands (the full model needs a slot: `...`):
 - `g4_full gen -p "text" [--think] [--system S] [--raw] [-n N] [--temp T --top-k K --top-p P --min-p M --seed S] [--ctx C] [--rope hf32|f64|ggml32]`
   runs the chat template and streams the answer.
 - `g4_full MODEL.gguf serve --ctx 32768` is the JSON-lines engine for the HTTP server. The ops are generate /
@@ -645,11 +645,11 @@ Commands (the full model needs a slot: `GPU_RUN_GB=26 /data/locks/gpu-run model 
   `g4_full ckcheck --tokens f.i32 --a NA --d ND [--ckpt-every N]`: prompt-path and checkpoint checks (g4_check.cuh).
 - `g4_full run --tokens f.i32 [--n N] [--gen K] [--dump DIR] [--force DIR] [--ref DIR] [--logits F] [--pred F] [--eager] [--max-ctx C] [--rope ...]`
   is the verification driver.
-- `g4_full bench --tg N` times decode (`tools/g4/bench.sh` under `gpu-run bench`). `tools/g4/prof_dec.sh` gives the
+- `g4_full bench --tg N` times decode (`tools/g4/bench.sh` with an exclusive GPU). `tools/g4/prof_dec.sh` gives the
   nsys budget.
 - `g4 deqcheck --out F` (with `tools/g4/deq_hash.py` on the gguf-py side), `g4 bytes`, and `g4 tok --text T [--chat]`
   need no weights.
-- Unit tests, one layer, no model slot: `GPU_RUN_GB=3 gpu-run build build/g4/g4test layer --il N --ref /data/orinfer-gref-out/unit/s1`.
+- Unit tests, one layer, no model slot: `build/g4/g4test layer --il N --ref /data/orinfer-gref-out/unit/s1`.
 
 `run` and `bench` still feed every position through the decode graph (verification of the decode path).
 

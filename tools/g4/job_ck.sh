@@ -1,6 +1,6 @@
 #!/bin/bash
 # Prompt checkpoints through Session: restored runs vs fresh runs (bit-identical). Run under:
-#   GPU_RUN_GB=26 /data/locks/gpu-run model bash tools/g4/job_ck.sh
+#   bash tools/g4/job_ck.sh
 set -u
 cd /data/orinfer-g4a
 G=${G4:-build/g4/g4_full}

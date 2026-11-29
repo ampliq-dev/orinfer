@@ -1,5 +1,5 @@
 #!/bin/bash
-# chunk-path correctness on one weights file (run on the Jetson from the repo root; model runs take gpu-run model slots):
+# chunk-path correctness on one weights file (run on the Jetson from the repo root; model runs take slots):
 #   FILE=ad|ud tools/pf_check.sh [s1|s2|s5|vision ...]   (default: all)
 # s1: S1 forced routing in one chunk, per-visit vs llama.cpp and FP64, logits vs llama.cpp
 # s2: 1,100 tokens in chunks of 512 vs llama.cpp; s5: 3,000 tokens in chunks of 512 vs llama.cpp
@@ -10,7 +10,7 @@ FILE=${FILE:-ad}
 if [ "$FILE" = ud ]; then M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf; R=/data/orinfer-scratch-ref/ud
 else M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf; R=/data/orinfer-ref; fi
 O=${O:-/data/orinfer-prefill-ref/check/$FILE}; mkdir -p $O
-B=${BIN:-./build/orinfer}; G="/data/locks/gpu-run model"
+B=${BIN:-./build/orinfer}; G=" model"
 WHAT=${*:-s1 s2 s5 vision}
 for w in $WHAT; do case $w in
 s1) $G $B $M run --tokens $R/s1/tokens.i32 --force $R/s1 --prefill 16 --dump $O/s1pf --logits $O/s1pf/logits.f32 > $O/s1pf.log 2>&1

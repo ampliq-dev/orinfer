@@ -1,6 +1,6 @@
 #!/bin/bash
-# run_check.sh — the differential checks for one model, logged; meant to run under gpu-run mem:
-#   GPU_RUN_GB=3 /data/locks/gpu-run mem tools/tok/run_check.sh <name> <gguf> <ll|g4> [fuzz-seconds] [seed]
+# run_check.sh — the differential checks for one model, logged; meant to run it directly:
+#   tools/tok/run_check.sh <name> <gguf> <ll|g4> [fuzz-seconds] [seed]
 # Writes $OUTDIR/<name>.{vocab,corpus,specials,fuzz}.log and mismatch dumps under $OUTDIR/<name>.mm/; touches
 # $OUTDIR/<name>.done at the end.
 set -u

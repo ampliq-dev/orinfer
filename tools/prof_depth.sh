@@ -1,6 +1,6 @@
 #!/bin/bash
 # nsys budget of a plain step, verify calls and the draft graph at depth (fill_depth beyond 4096 positions)
-#   /data/locks/gpu-run bench tools/prof_depth.sh {ad|ud} DEPTHS tag [binary]     e.g. ud 32768,131072 base
+#   tools/prof_depth.sh {ad|ud} DEPTHS tag [binary]     e.g. ud 32768,131072 base
 # output: /data/orinfer-deep-ref/prof/<tag>.{log,budget.txt}
 cd "$(dirname "$0")/.."   # the repo this script belongs to
 [ "$1" = "ud" ] && M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf || M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf

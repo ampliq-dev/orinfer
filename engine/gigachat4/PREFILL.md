@@ -52,7 +52,7 @@ What the integrator must do:
 | `tools/g4/g4pf.cu`, `Makefile.pf` | test / bench binary (`vs`, `chunks`, `gdnab`, `run`, `bench`) |
 | `tools/g4/pf_job_*.sh` | the jobs whose numbers are quoted here |
 
-Build: `GPU_RUN_GB=4 gpu-run build make -f tools/g4/Makefile.pf -j2` → `build/g4/g4pf`.
+Build: `make -f tools/g4/Makefile.pf -j2` → `build/g4/g4pf`.
 
 ## Design
 
@@ -168,7 +168,7 @@ How to read the decode-path comparison:
 
 ## Speed [M]
 
-Exclusive `gpu-run bench` (`tools/g4/pf_bench.sh`), jetson_clocks, eager launches (no CUDA graphs), one chunk of
+Exclusive `bench` (`tools/g4/pf_bench.sh`), jetson_clocks, eager launches (no CUDA graphs), one chunk of
 N tokens after D positions (D filled untimed), median of 2–3 runs. Text = `text.i32` (15,120 tokens of
 `orinfer-giga-ref/text.txt`, repeated for the depth fills); random = uniform ids 1000..120000.
 

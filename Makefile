@@ -1,4 +1,4 @@
-# build on the Jetson: /data/locks/gpu-run build make -j6
+# build on the Jetson: make -j6
 # Layout (docs/core-layout.md): engine/core = model-independent, engine/inkling = the Inkling-2-Mini module,
 # engine/main.cu = the architecture seam. TOKENIZER selects the core::Tokenizer backend (engine/core/tokenizer.h):
 # native = engine/tok (default, no llama.cpp), llama = libllama of /data/llama.cpp (tests, reference).

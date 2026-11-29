@@ -1,5 +1,5 @@
 # Ornith-1.5 decode module (standalone until the shared core lands).
-# From the repo root:  make -f engine/ornith/Makefile -j3     (under gpu-run build)
+# From the repo root:  make -f engine/ornith/Makefile -j3     (under build)
 NVCC = /usr/local/cuda/bin/nvcc
 NVFLAGS = -O3 -arch=sm_87 -std=c++17 -lineinfo -Xcudafe --diag_suppress=177
 CXXFLAGS = -O2 -std=c++17

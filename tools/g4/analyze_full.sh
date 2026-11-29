@@ -1,5 +1,5 @@
 #!/bin/bash
-# Comparisons for the outputs of job_full.sh (CPU only, a few GB: run under gpu-run mem)
+# Comparisons for the outputs of job_full.sh (CPU only, a few GB: run it directly)
 set -u
 P=/data/venv/bin/python3; C=/data/orinfer-g4a/tools/g4/cmp_dump.py
 O=/data/orinfer-g4a-out/full; U=/data/orinfer-gref-out/unit/s1; R=/data/orinfer-gref-out/s1; L=/data/orinfer-giga-ref

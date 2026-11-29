@@ -1,7 +1,7 @@
 #!/bin/bash
 # MTP block alone vs llama.cpp's MTP dumps (s1, zero-row convention) and the FP64 reference (cmp/s1_mtp, zero row,
 # trunk routing forced to llama.cpp's). Small process (blk.40 + globals): run under
-#   GPU_RUN_GB=3 /data/locks/gpu-run build bash tools/orn/job_mtpcheck.sh [MODEL]
+#   bash tools/orn/job_mtpcheck.sh [MODEL]
 set -u
 cd /data/orinfer-orns
 B=build/orn/orn

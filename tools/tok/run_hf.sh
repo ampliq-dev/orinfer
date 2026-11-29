@@ -1,6 +1,6 @@
 #!/bin/bash
 # run_hf.sh — llama.cpp (native dump; "inkpub" = native with publisher_split, shown in the "llama.cpp" column) vs the publisher's tokenizer.json (and tiktoken for Inkling) on the corpus.
-#   GPU_RUN_GB=2 /data/locks/gpu-run mem tools/tok/run_hf.sh
+#   tools/tok/run_hf.sh
 set -u
 B=${B:-/data/orinfer-tok-out/build}
 R=${R:-/data/orinfer-tok-out/results}

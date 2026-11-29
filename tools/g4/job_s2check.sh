@@ -1,6 +1,6 @@
 #!/bin/bash
 # Prompt path with the chunk path at any depth (prefill stage 2), full pipeline and HTTP.
-# Run under: GPU_RUN_GB=27 /data/locks/gpu-run model bash tools/g4/job_s2check.sh BINARY
+# Run under: bash tools/g4/job_s2check.sh BINARY
 set -u
 cd /data/orinfer-g4a
 G=${1:-build/g4/g4_full}

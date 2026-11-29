@@ -1,5 +1,5 @@
 # GigaChat4 decode module (standalone until the shared core lands).
-# From the repo root:  make -f engine/gigachat4/Makefile -j4     (under gpu-run build)
+# From the repo root:  make -f engine/gigachat4/Makefile -j4     (under build)
 NVCC = /usr/local/cuda/bin/nvcc
 NVFLAGS = -O3 -arch=sm_87 -std=c++17 -lineinfo -Xcudafe --diag_suppress=177
 B = build/g4

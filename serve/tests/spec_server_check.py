@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Speculative decoding through the real HTTP server (loads the model): auto vs off, both APIs.
 
-    /data/locks/gpu-run model /data/venv/bin/python serve/tests/spec_server_check.py [--weights ud|ad]
+    /data/venv/bin/python serve/tests/spec_server_check.py [--weights ud|ad]
 
 Starts server + engine on 127.0.0.1:18082 and checks, at temperature 0, that "speculation": "auto" and "off" return
 identical text (and identical usage / finish) for: a plain prompt; a multi-turn chat that reuses the prefix (prompt

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Chunk-split independence and restored-vs-cold identity with any chunk start (alignment 1).
-# Run under: GPU_RUN_GB=26 /data/locks/gpu-run model bash tools/g4/job_split.sh BINARY
+# Run under: bash tools/g4/job_split.sh BINARY
 set -u
 cd /data/orinfer-g4a
 G=$(readlink -f ${1:-build/g4/g4_full}); R=/data/orinfer-giga-ref

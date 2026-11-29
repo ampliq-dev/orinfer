@@ -1,4 +1,4 @@
-# GigaChat4 chunk path test/bench binary. From the repo root (under gpu-run build):
+# GigaChat4 chunk path test/bench binary. From the repo root:
 #   make -f tools/g4/Makefile.pf -j2
 # Reuses the module's objects (g4_model.o, g4_front.o) from engine/gigachat4/Makefile.
 NVCC = /usr/local/cuda/bin/nvcc

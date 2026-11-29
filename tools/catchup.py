@@ -3,7 +3,7 @@
 repeated) is prefilled with "speculation": "off" and 16 generated tokens; then the same prompt again (reused from the
 end-of-prompt checkpoint) with 16 tokens under "off" and under "k1" (the first round must first fill the MTP cache over
 the whole prompt). catch-up ~= decode_s(k1) - decode_s(off) + (time saved by speculation on 16 tokens, small).
-Usage: catchup.py OUT.json TEXT_FILE N -- ENGINE ARGV...   (run under gpu-run model; engine with --ctx >= N + 64)"""
+Usage: catchup.py OUT.json TEXT_FILE N -- ENGINE ARGV...   (run with the model loaded; engine with --ctx >= N + 64)"""
 import json, subprocess, sys, time
 
 

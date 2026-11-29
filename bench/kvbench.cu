@@ -1,6 +1,6 @@
 // kvbench — DRAM ceiling of the Ornith decode attention read patterns (sm_87, this box).
 //   build: /usr/local/cuda/bin/nvcc -O3 -arch=sm_87 -std=c++17 bench/kvbench.cu -o build/kvbench
-//   run:   GPU_RUN_GB=4 gpu-run build build/kvbench [N positions]
+//   run:   build/kvbench [N positions]
 // Patterns over the real layout st.k / st.v: [pos][KV head][256] f16 (1 KB per position per array, K and V separate).
 //   A  v2 k_att2: 128 blocks (64 splits x 2 KV heads), warp w of a block takes every 4th position of its split (4 KB
 //      stride), one warp per KV head, 8 query heads per warp.

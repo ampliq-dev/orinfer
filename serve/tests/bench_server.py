@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Server-path speed: decode tok/s and time to first token for short text and image requests (real engine).
 
-    /data/locks/gpu-run bench /data/venv/bin/python serve/tests/bench_server.py [--weights ud|ad]
+    /data/venv/bin/python serve/tests/bench_server.py [--weights ud|ad]
 
 Starts server + engine on 127.0.0.1:18082 from serve/orinfer.json (logs to .scratch/), then sends streaming
 requests over HTTP and measures TTFT in the client (request sent -> first streamed token) and decode speed

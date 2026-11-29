@@ -1,7 +1,7 @@
 #!/bin/bash
 # One model-slot job: S5 selections with routing forced, a 30k-token
 # prompt with 400 generated tokens through gen, cancel during a long prefill through HTTP (port 8093).
-# Run under: GPU_RUN_GB=27 /data/locks/gpu-run model bash tools/g4/job_depth.sh BINARY
+# Run under: bash tools/g4/job_depth.sh BINARY
 set -u
 cd /data/orinfer-g4a
 G=$(readlink -f ${1:-build/g4/g4_full})

@@ -142,7 +142,7 @@ What the server needs for a permanent integration: `profiles.get()` must import 
 ### 6. Speed
 
 llama.cpp baseline (ornith branch, `/data/orinfer-ornith-ref/bench/`): tg128 46.35 tok/s at depth 0, 44.46 at 8k,
-39.42 at 32k. Engine [M] (`tools/orn/job_bench.sh` under `gpu-run bench`, log `/data/orinfer-orn-out/job_bench.log`): **tg128 at
+39.42 at 32k. Engine [M] (`tools/orn/job_bench.sh` with an exclusive GPU, log `/data/orinfer-orn-out/job_bench.log`): **tg128 at
 depth 0: 70.06 / 71.18 / 71.20 tok/s (14.0–14.3 ms)** = 1.53x llama.cpp; design estimate 68–71 (DESIGN §1.3).
 (gen/serve showed ~31 tok/s while another model process shared the GPU.)
 
@@ -261,7 +261,7 @@ them.
 
 ### 7a'. Native FP8 speed [M]
 
-Exclusive (`gpu-run bench`, jetson_clocks), `tools/orn/job_fp8bench.sh` (logs `nat/bench1.log`, `nat/bench2.log`),
+Exclusive (`bench`, jetson_clocks), `tools/orn/job_fp8bench.sh` (logs `nat/bench1.log`, `nat/bench2.log`),
 nsys budget inside the token graph (`tools/orn/prof_dec.sh`, `/data/orinfer-orn-out/prof/nat_*.budget.txt`).
 Bytes per token (`orn bytes`): 4,495 MB (4-bit file: 1,934 MB).
 

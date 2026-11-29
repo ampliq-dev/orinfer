@@ -1,5 +1,5 @@
 #!/bin/bash
-# Chunk-path timings. Run under: GPU_RUN_GB=27 gpu-run bench bash <this> <set>   (each set stays within ~5 minutes)
+# Chunk-path timings. Run under: bash <this> <set>   (each set stays within ~5 minutes)
 # sets: d0r (depth 0, random), d0t (depth 0, text), d8k (depth 8192, random + text), d32r, d32t (depth 32768)
 set -u
 cd /data/orinfer-g4p

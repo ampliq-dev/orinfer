@@ -1,6 +1,6 @@
 #!/bin/bash
 # Prompt path in the full pipeline (Session): token path vs chunk path on graded sequences and real chat prompts.
-# Run under: GPU_RUN_GB=26 /data/locks/gpu-run model bash tools/g4/job_pf.sh [extra pfcheck args]
+# Run under: bash tools/g4/job_pf.sh [extra pfcheck args]
 set -u
 cd /data/orinfer-g4a
 G=${G4:-build/g4/g4_full}

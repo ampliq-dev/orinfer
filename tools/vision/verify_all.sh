@@ -1,7 +1,7 @@
 #!/bin/bash
 # All vision verification cases of the vision branch for one weights file (run on the Jetson from the repo root):
 #   FILE=ad|ud [ENC=native|mtmd] tools/vision/verify_all.sh
-# Writes to /data/orinfer-main-ref/vision/$FILE/; each model-loading run takes a gpu-run model slot itself.
+# Writes to /data/orinfer-main-ref/vision/$FILE/; each model-loading run takes a slot itself.
 set -e
 I=/data/orinfer-vision-ref/img
 tools/vision/verify.sh shapes 64 "Describe this image in detail." $I/shapes.png

@@ -1,6 +1,6 @@
 #!/bin/bash
 # speculative vs plain decode speed at one depth through the server (serve/tests/bench_deep.py), one exclusive hold:
-#   /data/locks/gpu-run bench tools/deep_e2e.sh {ud|ad} TOKENS TAG [extra bench_deep args]   (logs: $OUT, default /data/orinfer-deep-ref)
+#   tools/deep_e2e.sh {ud|ad} TOKENS TAG [extra bench_deep args]   (logs: $OUT, default /data/orinfer-deep-ref)
 # memory: model ~16 GB + 52 KB per context position (engine 32 KB + DFlash2 drafter 20 KB; DSpark as drafter: 12 KB) + ~2 GB
 cd "$(dirname "$0")/.."
 W=$1; D=$2; TAG=$3; shift 3

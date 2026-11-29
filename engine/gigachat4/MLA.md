@@ -9,7 +9,7 @@ Files:
 
 Contract: `engine/gigachat4/iface.h` on branch `g4-decode`, merged unchanged at d5f5108 (FP64 `rope_freq`).
 
-Tags: **[M]** measured on the Orin (MAXN, `jetson_clocks`, exclusive `gpu-run bench` for timings); **[I]** inferred.
+Tags: **[M]** measured on the Orin (MAXN, `jetson_clocks`, an exclusive GPU for timings); **[I]** inferred.
 
 ## Interface as delivered
 

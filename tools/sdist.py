@@ -8,7 +8,7 @@ a+b >= 10, the rest pooled into one cell), Wilson-Hilferty p-value; also the tot
 marginal. Pass: p > ALPHA for every (prompt, temperature).
 
 Usage: sdist.py OUT.json --prompts "text1|text2" --temps 0.5,1.0 --seeds N --len L --k K [--extra JSON] -- ENGINE ARGV...
-(run under gpu-run model; the engine is started once and quit at the end)"""
+(run with the model loaded; the engine is started once and quit at the end)"""
 import json, math, subprocess, sys, time
 
 ALPHA = 1e-3

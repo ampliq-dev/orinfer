@@ -1,6 +1,6 @@
 #!/bin/bash
 # vtest (verify rows bit-identical to decode steps) on both files at shallow and deep positions, under a model slot:
-#   /data/locks/gpu-run model tools/vtest_deep.sh [binary] > log
+#   tools/vtest_deep.sh [binary] > log
 cd "$(dirname "$0")/.."
 B=${1:-./build/orinfer}; T=/data/orinfer-ref/s3/tokens.i32
 for F in UD-IQ4_XS AD-Q4_K; do

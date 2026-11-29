@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end check of the API server against the REAL engine (Jetson; loads the model, ~18 GB).
 
-    /data/locks/gpu-run model /data/venv/bin/python serve/tests/e2e_real.py
+    /data/venv/bin/python serve/tests/e2e_real.py
 
 Starts server + engine on 127.0.0.1:18081 (serve/orinfer.json with host/port/log overridden), then:
 chat completion, streamed chat, multi-turn chat with prefix reuse (reasoning dropped and reasoning kept),

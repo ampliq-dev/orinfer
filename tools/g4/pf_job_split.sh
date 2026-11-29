@@ -1,6 +1,6 @@
 #!/bin/bash
 # Chunk-split identity with odd / prime chunk lengths and odd starting positions, at depth 0 and beyond 2,048, plus
-# FP64 (routing forced) for an aligned and a misaligned split. Run under: GPU_RUN_GB=26 gpu-run model bash <this> [OLD]
+# FP64 (routing forced) for an aligned and a misaligned split. Run under: bash <this> [OLD]
 #   OLD = a second binary (e.g. the b37ca51 build) to reproduce the alignment defect first.
 set -u
 cd /data/orinfer-g4p

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Timings for the vision work. Takes no lock itself: run each part as ONE exclusive batch, from the repo root:
-#   /data/locks/gpu-run bench tools/vision/bench_vision.sh vision         (~4 min)
-#   /data/locks/gpu-run bench tools/vision/bench_vision.sh text [BASE]    (BASE: pre-vision build, A/B)
+#   tools/vision/bench_vision.sh vision         (~4 min)
+#   tools/vision/bench_vision.sh text [BASE]    (BASE: pre-vision build, A/B)
 FILE=${FILE:-ad}  # ad = Inkling-2-Mini-AD-Q4_K.gguf, ud = Inkling-2-Mini-UD-IQ4_XS.gguf
 [ "$FILE" = ud ] && M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf || M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf
 I=/data/orinfer-vision-ref/img

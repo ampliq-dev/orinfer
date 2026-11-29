@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Images through the engine's serve mode, on the real engine (Jetson, loads the model):
 
-    /data/locks/gpu-run model /data/venv/bin/python serve/tests/engine_vision_check.py [--file ud|ad]
+    /data/venv/bin/python serve/tests/engine_vision_check.py [--file ud|ad]
 
 1. layout parity: the server's rendering (chat.py template + prompt_segments + engine tokenize) of a vision
    verification case equals the prompt the vision CLI built for it (tools/vision/verify.sh, e2e_native/turn0.seq.i32);

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Full-model runs with the real GDN block (MLA stubbed from the FP64 mla_gated): S1 forced/free, 140-token set.
-# Run under: GPU_RUN_GB=26 gpu-run model <this>
+# Run under: <this>
 set -u
 G=/data/orinfer-g4a/build/g4/g4_gdn
 O=/data/orinfer-g4a-out/runs

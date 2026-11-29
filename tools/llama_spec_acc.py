@@ -3,7 +3,7 @@
 greedy, fixed draft length. Reports per prompt the mean accepted length per verify step (incl. the bonus token) and
 the acceptance rate per draft position, from the server's own per-request log lines.
 
-  gpu-run model tools/llama_spec_acc.py --draft DFLASH2|DSPARK [--nmax 7,3] [--prompts code,essay,facts,@edit,...]
+  tools/llama_spec_acc.py --draft DFLASH2|DSPARK [--nmax 7,3] [--prompts code,essay,facts,@edit,...]
                                          [--n 256] [--temp 0] [--model ud|ad] [--port 8092] [--out FILE.json]
 Prompts as in `orinfer M seval` (chat turn, thinking effort 0.0); @name = tools/spec_tasks/name.txt.
 """

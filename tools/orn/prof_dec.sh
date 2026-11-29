@@ -1,5 +1,5 @@
 #!/bin/bash
-# nsys per-kernel decode budget:  GPU_RUN_GB=25 /data/locks/gpu-run bench tools/orn/prof_dec.sh TAG [orn bench args]
+# nsys per-kernel decode budget:  tools/orn/prof_dec.sh TAG [orn bench args]
 if [ "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq)" != "2201600" ]; then sudo jetson_clocks; fi
 T=$1; shift
 P=/data/orinfer-orn-out/prof/$T; mkdir -p /data/orinfer-orn-out/prof

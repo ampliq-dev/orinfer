@@ -1,6 +1,6 @@
 #!/bin/bash
 # Native tokenizer in g4 vs the libllama build (OLD binary): ids for chat prompts, long texts, edge cases.
-# Run under: GPU_RUN_GB=2 /data/locks/gpu-run mem bash tools/g4/tok_cmp.sh OLD NEW
+# Run under: bash tools/g4/tok_cmp.sh OLD NEW
 set -u
 OLD=$1; NEW=$2
 R=/data/orinfer-giga-ref; P=/data/orinfer-g4a-out/pf; T=$(mktemp -d)

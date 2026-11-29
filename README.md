@@ -23,9 +23,9 @@ export DATA=/data
 export MODELS=$DATA/models
 
 # 2. build (pick the engines you need)
-make -j6                                             # Inkling  -> build/orinfer
-make -f engine/gigachat4/Makefile -j6 all full       # GigaChat -> build/g4/g4_full
-make -f engine/ornith/Makefile     -j6 all           # Ornith   -> build/orn/orn
+make -j12                                             # Inkling  -> build/orinfer
+make -f engine/gigachat4/Makefile -j12 all full       # GigaChat -> build/g4/g4_full
+make -f engine/ornith/Makefile     -j12 all           # Ornith   -> build/orn/orn
 
 # 3. run a greedy generation
 ./build/orinfer        $MODELS/Inkling-2-Mini-UD-IQ4_XS.gguf gen -p "Write a haiku about the sea."
@@ -40,9 +40,9 @@ GigaChat4 Q4 needs ~28 GB, its FP8 file ~44 GB, Ornith Q4 ~24 GB, FP8 ~41 GB, In
 
 | Model | Module | Weights (under `$MODELS`) | Declare | Build | Binary |
 |---|---|---|---|---|---|
-| Inkling-2-Mini (26.4B MoE, 5.4B active) | `engine/core/` + `engine/inkling/` | `Inkling-2-Mini-UD-IQ4_XS.gguf` (default), `Inkling-2-Mini-AD-Q4_K.gguf` | 21 GB | `make -j6` | `build/orinfer` |
-| GigaChat4-37B-A4B (MoE, MLA + GDN) | `engine/gigachat4/` | `gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf`, `gigachat4-fp8-gguf/GigaChat4-37B-A4B-FP8-native.gguf` | 28 / 44 GB | `make -f engine/gigachat4/Makefile -j6 all full` | `build/g4/g4_full` |
-| Ornith-1.5-35B-A3B (MoE) | `engine/ornith/` | `ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf`, `ornith-1.5-35b-a3b-fp8-gguf/Ornith-1.5-35B-A3B-FP8-native.gguf` | 24 / 41 GB | `make -f engine/ornith/Makefile -j6 all` | `build/orn/orn` |
+| Inkling-2-Mini (26.4B MoE, 5.4B active) | `engine/core/` + `engine/inkling/` | `Inkling-2-Mini-UD-IQ4_XS.gguf` (default), `Inkling-2-Mini-AD-Q4_K.gguf` | 21 GB | `make -j12` | `build/orinfer` |
+| GigaChat4-37B-A4B (MoE, MLA + GDN) | `engine/gigachat4/` | `gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf`, `gigachat4-fp8-gguf/GigaChat4-37B-A4B-FP8-native.gguf` | 28 / 44 GB | `make -f engine/gigachat4/Makefile -j12 all full` | `build/g4/g4_full` |
+| Ornith-1.5-35B-A3B (MoE) | `engine/ornith/` | `ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf`, `ornith-1.5-35b-a3b-fp8-gguf/Ornith-1.5-35B-A3B-FP8-native.gguf` | 24 / 41 GB | `make -f engine/ornith/Makefile -j12 all` | `build/orn/orn` |
 
 Images for Inkling also need `mmproj-Inkling-2-Mini-Q8_0.gguf` next to the model (picked up automatically).
 The engine tokenizes with its own native tokenizer (`engine/tok/`; `make TOKENIZER=llama` uses libllama instead) and

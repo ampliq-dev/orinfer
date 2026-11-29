@@ -1,6 +1,6 @@
 #!/bin/bash
 # Batched timings for one weights file; run the whole script under ONE exclusive hold:
-#   /data/locks/gpu-run bench tools/bench_all.sh {ad|ud} {dec|pp|rows} [binary]
+#   tools/bench_all.sh {ad|ud} {dec|pp|rows} [binary]
 # dec: tg128 at depth 0 and 8192;  pp: pp39/256/1024/2048 and pp256 @ 8192;  rows: few-row calls of 1/2/4/8 rows.
 cd "$(dirname "$0")/.."   # the repo this script belongs to
 [ "$1" = "ud" ] && M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf || M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf

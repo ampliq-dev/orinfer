@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Speculative decoding in the resident engine, at the protocol level (token ids), on the real engine (loads the model).
 
-    /data/locks/gpu-run model /data/venv/bin/python serve/tests/spec_engine_check.py [--file ud|ad] [--long]
+    /data/venv/bin/python serve/tests/spec_engine_check.py [--file ud|ad] [--long]
 
 Every case runs the same request sequence once with "speculation": "off" and once with "auto" (a reset in between,
 so both start from the same state) and compares, at temperature 0:

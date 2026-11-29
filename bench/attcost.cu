@@ -2,7 +2,7 @@
 // off, and the same loop with the output accumulation (P.V) on tensor cores. Same layout and launch as k_att3:
 // 64 blocks x 128 (4 warps), warp w = KV head w/2 + query heads (w%2)*4.
 //   build: /usr/local/cuda/bin/nvcc -O3 -arch=sm_87 -std=c++17 bench/attcost.cu -o build/attcost
-//   run:   GPU_RUN_GB=4 gpu-run build build/attcost [N positions] [iters]
+//   run:   build/attcost [N positions] [iters]
 // MODE: 0 loads only | 1 + score dots | 2 + online softmax (exp, rescale) | 3 full (output accumulation + write)
 //
 // kAtt4<STAGE>: the same loop with the output accumulation (P.V) on tensor cores, and its pieces measured separately.

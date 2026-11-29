@@ -1,6 +1,6 @@
 #!/bin/bash
 # Start the orinfer HTTP server (branch gigachat4-serve) with the g4 engine, run a few OpenAI-style requests, stop it.
-# Run under: GPU_RUN_GB=27 /data/locks/gpu-run model bash <this>
+# Run under: bash <this>
 set -u
 CFG=/data/orinfer-g4a-out/serve/g4serve.json
 PORT=8091

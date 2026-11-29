@@ -1,6 +1,6 @@
 #!/bin/bash
 # Full-model batch with attention stubs: dequantization hashes, then S1 (24 tokens) forced and free-running
-# against the FP64 unit dumps, and the 140-token FP64 set. Run under: GPU_RUN_GB=26 gpu-run model <this>
+# against the FP64 unit dumps, and the 140-token FP64 set. Run under: <this>
 set -u
 G=/data/orinfer-g4a/build/g4/g4
 O=/data/orinfer-g4a-out

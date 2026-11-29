@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Time to first token on turns 2+ of a growing chat: prefix reuse vs a cold prefill (real engine).
 
-    /data/locks/gpu-run bench /data/venv/bin/python serve/tests/bench_ttft.py [--turns 6] [--chunk-tokens 700]
+    /data/venv/bin/python serve/tests/bench_ttft.py [--turns 6] [--chunk-tokens 700]
 
 Each user turn carries ~700 tokens of document text plus a question; the assistant's answer (greedy,
 effort "low", <= 400 tokens) goes back into the history without its reasoning, the way most clients send it.

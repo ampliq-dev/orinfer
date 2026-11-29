@@ -1,6 +1,6 @@
 #!/bin/bash
 # gate cost table of one weights file at the CM_DEPTH columns (real prefill up to 32,768, fill_depth beyond):
-#   /data/locks/gpu-run bench tools/scal_deep.sh {ud|ad} [binary]  -> $OUT/scal_<file>$TAG.txt (OUT default /data/orinfer-deep-ref)
+#   tools/scal_deep.sh {ud|ad} [binary]  -> $OUT/scal_<file>$TAG.txt (OUT default /data/orinfer-deep-ref)
 #   DEPTHS=d1,d2,... (default: all CM_DEPTH columns, i.e. a 131,072-position context), SCAL_ARGS="--drafter2 none" etc.
 cd "$(dirname "$0")/.."
 [ "$1" = "ud" ] && M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf || M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf

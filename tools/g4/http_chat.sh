@@ -1,6 +1,6 @@
 #!/bin/bash
 # Start the HTTP server with the g4 engine, run tools/g4/http_chat.py, stop it.
-# Run under: GPU_RUN_GB=27 /data/locks/gpu-run model bash <this> [config]
+# Run under: bash <this> [config]
 set -u
 CFG=${1:-/data/orinfer-g4a-out/serve/g4serve.json}
 PORT=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"port\"])" $CFG)

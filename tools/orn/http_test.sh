@@ -1,7 +1,7 @@
 #!/bin/bash
 # Start the orinfer HTTP server (branch gigachat4-serve, unchanged) with the ornith profile and the orn engine, run
 # a few OpenAI-style requests (en / ru, reasoning on and off, streaming, multi-turn, a tool call), stop it.
-# Run under: GPU_RUN_GB=25 /data/locks/gpu-run model bash tools/orn/http_test.sh [CONFIG.json]
+# Run under: bash tools/orn/http_test.sh [CONFIG.json]
 # CONFIG: the development config (port 8094) by default, or a bundle's ornserve.json (its run_server.py is used).
 # Never on a port another run is using (8092 is the comparison run's).
 set -u

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Server-path speed with speculation off / auto (real engine, under the exclusive lock).
 
-    /data/locks/gpu-run bench /data/venv/bin/python serve/tests/bench_spec_server.py --weights ud --part eval|ttft|depth
+    /data/venv/bin/python serve/tests/bench_spec_server.py --weights ud --part eval|ttft|depth
 
   eval   the spec branch's eval prompts (code / essay / facts, 256 tokens, cold prompts) x {off, auto} x
          {greedy, T=1 top-k 0 top-p 1 (seeds 1-3), server defaults T=1 top-k 40 top-p 0.95 (seeds 1-3)}, sent through

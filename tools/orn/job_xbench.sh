@@ -1,6 +1,6 @@
 #!/bin/bash
 # multi-row expert path at unit level: xbench on recorded routing. Run under
-#   GPU_RUN_GB=6 /data/locks/gpu-run bench bash tools/orn/job_xbench.sh LAYERS [MODEL]
+#   bash tools/orn/job_xbench.sh LAYERS [MODEL]
 cd /data/orinfer-orns
 [ "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq)" = 2201600 ] || sudo jetson_clocks
 D=/data/orinfer-orns-out/routes

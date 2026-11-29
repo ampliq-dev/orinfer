@@ -1,5 +1,5 @@
 #!/bin/bash
-# nsys budget of verify calls (run under: /data/locks/gpu-run bench tools/prof_vrows.sh {ad|ud} R tag [binary])
+# nsys budget of verify calls (run under: tools/prof_vrows.sh {ad|ud} R tag [binary])
 cd "$(dirname "$0")/.."   # the repo this script belongs to
 [ "$1" = "ud" ] && M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf || M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf
 R=$2; P=/data/orinfer-main-ref/prof/$3; B=${4:-./build/orinfer}

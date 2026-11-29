@@ -129,7 +129,7 @@ The real data itself contains near-1 decays: g reaches −0.0000 in every layer,
 
 ## Speed [M]
 
-Command: `g4_gdn_test bench`, under `gpu-run bench`, MAXN, `jetson_clocks` (CPU min freq 2201600). There are 24
+Command: `g4_gdn_test bench`, with an exclusive GPU, MAXN, `jetson_clocks` (CPU min freq 2201600). There are 24
 layer states of 2 MiB each, every call works on its own state, and the 24 calls are captured in one graph. The
 48 MiB of state is twelve times the 4 MiB L2, so every state read misses.
 
@@ -230,8 +230,7 @@ python bench/g4_gdn_ref.py unit  /data/orinfer-gref-out/s1      OUT/u140    # 14
 python bench/g4_gdn_ref.py drift /data/orinfer-gref-out/s1 OUT/u140 {real|slow|long} <layer> <N>
 nvcc -O3 -arch=sm_87 -std=c++17 -Iengine bench/g4_gdn_test.cu -o build/g4_gdn_test
 build/g4_gdn_test unit OUT/u24 ; build/g4_gdn_test unit OUT/u140 ; build/g4_gdn_test replay OUT/u140
-build/g4_gdn_test drift OUT/u140 long ; build/g4_gdn_test bench      # bench under gpu-run bench
-```
+build/g4_gdn_test drift OUT/u140 long ; build/g4_gdn_test bench      # bench under ```
 
 `-DGDN_PROF` records per-block phase timestamps, printed by `g4_gdn_test prof`. Those timings are only
 meaningful when no other GPU job runs.

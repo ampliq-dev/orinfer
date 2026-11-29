@@ -1,5 +1,5 @@
 #!/bin/bash
-# nsys prefill budgets (run under: /data/locks/gpu-run bench tools/prof_pp.sh {ad|ud} tag [rand|text] [sizes] [binary])
+# nsys prefill budgets (run under: tools/prof_pp.sh {ad|ud} tag [rand|text] [sizes] [binary])
 # one nsys capture per chunk size (bench --pp N --chunk N --reps 1); tools/pp_budget.py reads the last prefill call
 cd "$(dirname "$0")/.."
 [ "$1" = "ud" ] && M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf || M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf

@@ -1,6 +1,6 @@
 #!/bin/bash
 # 4-bit regression: forced FP64 logits (S1 140), free decode logits (S1 140), greedy gen en / ru (chunk prompt path,
-# device greedy). Usage (from the repo root): GPU_RUN_GB=26 gpu-run model bash tools/g4/reg4.sh BIN OUTDIR [MODEL]
+# device greedy). Usage (from the repo root): bash tools/g4/reg4.sh BIN OUTDIR [MODEL]
 set -u
 B=$1; O=$2; M=${3:-/data/models/gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf}
 mkdir -p $O

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Decode timings at depth 0 / 8k / 30k with both attention kernels, in two exclusive holds of < 5 minutes:
-#   GPU_RUN_GB=24 /data/locks/gpu-run bench bash tools/orn/job_depth2.sh A     (depth 0 x3, 8k real fill vs fast)
-#   GPU_RUN_GB=24 /data/locks/gpu-run bench bash tools/orn/job_depth2.sh B     (30k fast, kernel switch in one process)
+#   bash tools/orn/job_depth2.sh A     (depth 0 x3, 8k real fill vs fast)
+#   bash tools/orn/job_depth2.sh B     (30k fast, kernel switch in one process)
 # --fast-depth sets the position without running the prompt (same kernel work per token; see orn.cu cmd_bench).
 cd /data/orinfer-orn
 if [ "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq)" != "2201600" ]; then sudo jetson_clocks; fi

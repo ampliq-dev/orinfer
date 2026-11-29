@@ -1,5 +1,5 @@
 #!/bin/bash
-# gate A/B under ONE exclusive hold: /data/locks/gpu-run bench tools/spec_gate.sh {ud|ad} "ENV1;ENV2;..." [configs] [modes]
+# gate A/B under ONE exclusive hold: tools/spec_gate.sh {ud|ad} "ENV1;ENV2;..." [configs] [modes]
 cd "$(dirname "$0")/.."   # the repo this script belongs to
 [ "$1" = "ud" ] && M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf || M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf
 IFS=";" read -ra SETS <<< "$2"

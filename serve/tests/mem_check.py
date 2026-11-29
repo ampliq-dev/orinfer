@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Resident engine memory, old vs new binary: MemAvailable drop and engine RSS once loaded (and after an image request).
-    gpu-run model venv/python serve/tests/mem_check.py BIN [BIN...]   (ctx 32768, the server's engine arguments)"""
+    venv/python serve/tests/mem_check.py BIN [BIN...]   (ctx 32768, the server's engine arguments)"""
 import base64, hashlib, os, sys, time, uuid
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))

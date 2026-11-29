@@ -35,7 +35,7 @@ orinfer-off       # stop; the engine exits and its ~18 GB are freed
 The scripts live in `/home/user/tools/`; call them by full path if that directory is not on `PATH`.
 The unit is `/etc/systemd/system/orinfer.service`. It runs as user `orin` and restarts on failure.
 It is installed but **not enabled at boot**. The model needs ~18 GB, and other jobs share this GPU.
-The service does not take part in the box's `gpu-run` lock protocol, since the user starts it deliberately.
+The service does not take part in the box's lock protocol, since the user starts it deliberately.
 Run `orinfer-off` before benchmarking on this box.
 Autostart at boot is one command:
 
@@ -311,7 +311,7 @@ Only `min_p` with temperature > 0 and the debug dump fall back to plain decoding
 
 ### Speed
 
-Measured under `gpu-run bench` (MAXN + jetson_clocks) through the HTTP server (`serve/tests/bench_spec_server.py`,
+Measured with an exclusive GPU (MAXN + jetson_clocks) through the HTTP server (`serve/tests/bench_spec_server.py`,
 streaming requests on localhost). Decode speed is the server's `predicted_per_second` (fed tokens / decode time).
 "off" is plain decoding through the same engine object, i.e. what the server did before, now with the GPU sampler.
 
@@ -470,12 +470,12 @@ prefilled.
 | `serve/tests/test_server.py` | 36 API tests against the mock engine (6 for images, 4 for speculation: the field, option checks, exact usage with stop sequences while tokens arrive in bursts, streaming in bursts) |
 | `serve/tests/spec_engine_check.py` | speculation in the engine, protocol level: auto vs off on every reuse path, mid-round endings, cancel, images, penalties / bias, seeded runs; the state left behind compared bit for bit |
 | `serve/tests/spec_server_check.py` | speculation through the HTTP server: auto vs off identity for the request kinds above, regenerate / checkpoint drafter state, seeded runs, cancel, streaming |
-| `serve/tests/bench_spec_server.py` | server-path speed with speculation off / auto: eval prompts, TTFT, depth (under `gpu-run bench`) |
+| `serve/tests/bench_spec_server.py` | server-path speed with speculation off / auto: eval prompts, TTFT, depth (with an exclusive GPU) |
 | `serve/tests/cancel_latency.py` | engine-level cancel latency (cancel op to done event) |
 | `serve/tests/engine_vision_check.py` | images on the real engine: layout and greedy parity with the vision CLI, image prefix reuse vs cold, cached vs fresh embeddings, image across a chunk boundary |
 | `serve/tests/e2e_real.py` | end-to-end checks against the real engine |
 | `serve/tests/e2e_lan.py`, `serve/tests/webui_test.py` | live LAN checks incl. images and error paths; the web chat driven in headless Firefox (geckodriver) |
-| `serve/tests/bench_server.py` | server-path decode speed and TTFT (text, images), under `gpu-run bench` |
+| `serve/tests/bench_server.py` | server-path decode speed and TTFT (text, images), with an exclusive GPU |
 | `serve/tests/engine_reuse_check.py` | prefix-reuse correctness vs cold runs |
 | `serve/tests/bench_ttft.py` | time to first token, reused vs cold |
 | `serve/tests/check_template.py`, `serve/tools/lltmpl.cpp` | template check against llama.cpp |
@@ -485,10 +485,10 @@ Tests:
 ```bash
 python3 serve/tests/test_server.py                                         # mock engine, anywhere (~20 s)
 /data/venv/bin/python serve/tests/check_template.py                     # needs build/lltmpl, see the header
-/data/locks/gpu-run model /data/venv/bin/python serve/tests/e2e_real.py
-/data/locks/gpu-run model /data/venv/bin/python serve/tests/engine_reuse_check.py --long [--file ud|ad]
-/data/locks/gpu-run model /data/venv/bin/python serve/tests/engine_vision_check.py [--file ud|ad]   # after tools/vision/verify_all.sh
-/data/locks/gpu-run bench /data/venv/bin/python serve/tests/bench_ttft.py
+/data/venv/bin/python serve/tests/e2e_real.py
+/data/venv/bin/python serve/tests/engine_reuse_check.py --long [--file ud|ad]
+/data/venv/bin/python serve/tests/engine_vision_check.py [--file ud|ad]   # after tools/vision/verify_all.sh
+/data/venv/bin/python serve/tests/bench_ttft.py
 ```
 
 ## Engine protocol (`orinfer <model> serve`)

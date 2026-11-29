@@ -1,6 +1,6 @@
 #!/bin/bash
 # Chunk-path verification runs in one model load:
-#   GPU_RUN_GB=24 /data/locks/gpu-run model bash tools/orn/job_pf.sh [SCRIPT] [OUTDIR] [--model M ...]
+#   bash tools/orn/job_pf.sh [SCRIPT] [OUTDIR] [--model M ...]
 # SCRIPT lines use S1 / R1 / T4 / R4 / P3 / O placeholders (tools/orn/pf_s1.txt).
 set -u
 cd /data/orinfer-orn

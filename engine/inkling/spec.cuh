@@ -664,7 +664,7 @@ struct SpecCfg {
 // R rows at the context depths CM_DEPTH (linear in between and, from the last two columns, beyond the last: past the
 // 1,024-position sliding window every cost grows linearly with the full-attention cache; the costs are not linear in
 // depth below it). Fixed per weights file (measured with
-// `orinfer M scal` under gpu-run bench, MAXN + jetson_clocks), so that the gate's decisions are a function of the
+// `orinfer M scal` with an exclusive GPU, MAXN + jetson_clocks), so that the gate's decisions are a function of the
 // token history, the drafter's confidences and the acceptance outcomes only: two runs (or two server starts) with the
 // same seed give the same text. Unknown files use the costs `calibrate()` measures (fixed for the process).
 constexpr int CM_ND = 11;
@@ -1383,7 +1383,7 @@ static const char* drafter2_arg(int argc, char** argv) {
     if (!p) return access(kDrafter2, R_OK) == 0 ? kDrafter2 : nullptr;
     return strcmp(p, "none") ? p : nullptr;
 }
-// scal: the gate's cost table for this weights file (paste the printed line into spec_costs.inc). Under gpu-run bench.
+// scal: the gate's cost table for this weights file (paste the printed line into spec_costs.inc). Under bench.
 //   orinfer M scal [--text tokens.i32] [--depths D1,D2,...]   (default: the CM_DEPTH columns)
 int scal_main(const char* model, int argc, char** argv) {
     std::vector<int> depths;

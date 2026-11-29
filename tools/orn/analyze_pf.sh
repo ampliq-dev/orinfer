@@ -1,5 +1,5 @@
 #!/bin/bash
-# Analysis of job_pf.sh (CPU):  GPU_RUN_GB=4 /data/locks/gpu-run mem bash tools/orn/analyze_pf.sh [OUTDIR] > OUTDIR/analyze.txt
+# Analysis of job_pf.sh (CPU):  bash tools/orn/analyze_pf.sh [OUTDIR] > OUTDIR/analyze.txt
 cd /data/orinfer-orn
 P="/data/venv/bin/python -I"
 C=tools/orn/cmp_dump.py; X=tools/orn/cmp_tail.py

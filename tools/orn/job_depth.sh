@@ -1,6 +1,6 @@
 #!/bin/bash
 # Depth sanity (model slot, not exclusive): decode speed at ~30k with both attention kernels, and needle answers
-# after ~8k- and ~30k-token prompts.   GPU_RUN_GB=24 /data/locks/gpu-run model bash tools/orn/job_depth.sh
+# after ~8k- and ~30k-token prompts.   bash tools/orn/job_depth.sh
 cd /data/orinfer-orn
 B=build/orn/orn; O=/data/orinfer-orn-out/depth; mkdir -p $O
 F="^arena\|^loaded\|^formats\|^state\|^graph"

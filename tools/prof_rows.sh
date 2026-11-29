@@ -1,5 +1,5 @@
 #!/bin/bash
-# nsys budget of few-row calls (run under: /data/locks/gpu-run bench tools/prof_rows.sh {ad|ud} R tag [binary] [extra bench args])
+# nsys budget of few-row calls (run under: tools/prof_rows.sh {ad|ud} R tag [binary] [extra bench args])
 cd "$(dirname "$0")/.."   # the repo this script belongs to
 [ "$1" = "ud" ] && M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf || M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf
 R=$2; P=/data/orinfer-main-ref/prof/$3; B=${4:-./build/orinfer}; shift 4

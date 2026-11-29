@@ -1,6 +1,6 @@
 #!/bin/bash
 # Gate cost tables: vbench (plain step, verify + commit for R = 1..4) and mtpbench (draft entry, head q4:65536) at the
-# table's depths. Under: GPU_RUN_GB=<model> /data/locks/gpu-run bench bash tools/orn/job_costs.sh MODEL TAG [vbench args]
+# table's depths. Under: bash tools/orn/job_costs.sh MODEL TAG [vbench args]
 cd /data/orinfer-orns
 [ "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq)" = 2201600 ] || sudo jetson_clocks
 M=$1; T=$2; shift 2

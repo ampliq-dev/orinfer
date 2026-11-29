@@ -1,6 +1,6 @@
 #!/bin/bash
 # Offline MTP acceptance (orn mtpeval) on the task prompts. Run under
-#   GPU_RUN_GB=24 /data/locks/gpu-run model bash tools/orn/job_mtpeval.sh TAG [mtpeval options]
+#   bash tools/orn/job_mtpeval.sh TAG [mtpeval options]
 set -u
 cd /data/orinfer-orns
 T=$1; shift

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Cancel latency at the engine protocol level: time from the cancel op to the done event, and tokens after it.
-    gpu-run model venv/python serve/tests/cancel_latency.py BIN [spec_mode]"""
+    venv/python serve/tests/cancel_latency.py BIN [spec_mode]"""
 import os, sys, time, uuid
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))

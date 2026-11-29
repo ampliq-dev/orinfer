@@ -1,5 +1,5 @@
 #!/bin/bash
-# Stage-2 correctness (real selection beyond 2,048 positions). Run under: GPU_RUN_GB=28 gpu-run model bash <this> [what]
+# Stage-2 correctness (real selection beyond 2,048 positions). Run under: bash <this> [what]
 set -u
 cd /data/orinfer-g4p
 G=${G4PF:-build/g4/g4pf}

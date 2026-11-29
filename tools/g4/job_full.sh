@@ -1,5 +1,5 @@
 #!/bin/bash
-# Full-model verification with both real attention blocks. Run under: GPU_RUN_GB=26 gpu-run model bash <this>
+# Full-model verification with both real attention blocks. Run under: bash <this>
 set -u
 G=/data/orinfer-g4a/build/g4/g4_full
 O=/data/orinfer-g4a-out/full

@@ -291,7 +291,7 @@ Ornith: ornith-decode e7e8458, STATUS section 11 (Q4_K_M - FP8 = +0.0039 +- 0.00
 ## Next (old, state 2026-11-27 ~20:30)
 
 State: items 1-3 done (bundles 27ba464-q4 / -fp8, Stage 4). New bundle: commit, `bash tools/orn/make_spec_bundle.sh PORT
-MODEL TAG GB`, `/data/orinfer-orns-out/bundles/run_bench.sh B PORT` under gpu-run model, `write_readme.sh B PORT GB DESC`.
+MODEL TAG GB`, `/data/orinfer-orns-out/bundles/run_bench.sh B PORT` with the model loaded, `write_readme.sh B PORT GB DESC`.
 1. Item 4 (4-bit verify rows, both models): not started. Ornith 4-bit: verify 1.07 / 1.49 / 1.87 / 2.35x; the expert
    union kernels cost ~R x one decode call (instruction-bound, `xbench`). Lens first: `cuobjdump --dump-resource-usage`
    of `k_vr_gu` / `k_vr_dn` (registers, stack), resident blocks; then per-row offset sums of Q4_K (exact ints) and int8
@@ -305,21 +305,21 @@ MODEL TAG GB`, `/data/orinfer-orns-out/bundles/run_bench.sh B PORT` under gpu-ru
 
 ## Next (old, state at the stop, 2026-11-27 ~16:45)
 
-Binary: `make -f engine/ornith/Makefile -j3 B=build/orn2 build/orn2/orn` under `GPU_RUN_GB=4 gpu-run build`, then copy
+Binary: `make -f engine/ornith/Makefile -j3 B=build/orn2 build/orn2/orn` under the build slot, then copy
 to `build/orn/orn` (jobs run `build/orn/orn`). `ornith-decode` merged through 4ced972 (cd06aab).
 
 Half-done, in order:
 1. **FP8 verify pass: run, identical, too slow (see above).** Port the g4_vfx.cuh design, then vtest + vbench again.
    (Old text:) Code: `orn_vr8.cuh` (`vr_enqueue_f8`, `vr8::k_mv_f8_nt`, `k_out_nt`, `k_gu_nt`,
    `k_dn_nt`, `k_mv_bf16_nt`), dispatched from `vr_enqueue` when the experts are F8. Run first (one hold, ~40 GB, alone):
-   `GPU_RUN_GB=41 /data/locks/gpu-run bench build/orn/orn vtest --model /data/models/ornith-1.5-35b-a3b-fp8-gguf/Ornith-1.5-35B-A3B-FP8-native.gguf --tokens /data/orinfer-orns-out/vocab/gen.i32 --depths 0,700 --widths 1,2,3,4 --bench 0,8192 --reps 10`
+   `build/orn/orn vtest --model /data/models/ornith-1.5-35b-a3b-fp8-gguf/Ornith-1.5-35B-A3B-FP8-native.gguf --tokens /data/orinfer-orns-out/vocab/gen.i32 --depths 0,700 --widths 1,2,3,4 --bench 0,8192 --reps 10`
    (jetson_clocks check first). Expect identity against the warp-streaming decode kernels (they are bit-identical to
    the block kernels used here by their author's construction; if a case fails, compare per layer with `--f8-block` /
    `ORN_F8_BLOCK=1` decode). Plain step reference: 28.5 ms. Resource usage: `k_gu_nt` STACK 304 (F8W arrays in local
    memory), `k_dn_nt` 144 — check whether that costs time.
 2. **4-bit expert path**: `k_vr_gu` spilled (64 regs, STACK 56-104 vs decode 0); fixed in source (one weight tile live
    at a time), build was finishing at the stop — check `cuobjdump --dump-resource-usage build/orn/orn | c++filt` for
-   `k_vr_gu<mv::FQ4K` STACK 0, rerun `vtest` (4-bit, `--depths 0,700 --widths 1,2,3,4 --bench 256,8192`, GPU_RUN_GB=24
+   `k_vr_gu<mv::FQ4K` STACK 0, rerun `vtest` (4-bit, `--depths 0,700 --widths 1,2,3,4 --bench 256,8192`, 24 GB
    under bench) and compare with 1.17 / 1.47 / 1.87 / 2.33x. Then in order (coordinator): one-row overhead (target R=1
    = plain + commit; the other model's worker gets 1.07x; union build `k_vr_union` + per-row norm/router/attention
    launches), activation-only sums of the Q4_K min term once per row (exact ints), int8 tensor-core partial sums with
@@ -328,7 +328,7 @@ Half-done, in order:
 3. **Draft head**: soft-count ranking done (`/data/orinfer-orns-out/vocab/soft.f32` = [VOCAB] softmax mass then
    [VOCAB] sampled counts, 32 held-out prompts, T=1). Not yet: build a rank file from it (ids by mass, desc) and check
    held-out coverage like `vocab_rank.sh`; then `mtpeval --dh-rank RANK --dh-list "full;q4:all;q5:all;q8:all;q6k:65536;q4:65536;q4:32768" --temps 0,1 -n 256`
-   (4-bit, GPU_RUN_GB=24) and `mtpbench --dh q4 --dh-n N` for cost (both files; FP8 head is BF16: q4/q5/q8 copies cut
+   (4-bit, 24 GB) and `mtpbench --dh q4 --dh-n N` for cost (both files; FP8 head is BF16: q4/q5/q8 copies cut
    the 5.7 ms head read). Pick by expected tok/s with the vbench costs.
 4. Loop / gate / server (stages 3-4): not started.
 

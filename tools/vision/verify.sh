@@ -4,7 +4,7 @@
 # 1. vref (llama.cpp + libmtmd): image embeddings, the mixed prompt, greedy continuation + logits;
 # 2. engine on vref's embeddings (the embedding-input hook alone): greedy + logits vs 1.;
 # 3. engine end to end with encoder ENC (default native): prompt layout and embeddings vs 1., greedy vs 1.
-# SKIP_REF=1 reuses 1. and 2. from an earlier run. Every model-loading run goes through gpu-run model.
+# SKIP_REF=1 reuses 1. and 2. from an earlier run. Every model-loading run goes through model.
 set -e
 NAME=$1; NGEN=$2; Q=$3; shift 3
 ENC=${ENC:-native}
@@ -12,7 +12,7 @@ FILE=${FILE:-ad}  # ad = Inkling-2-Mini-AD-Q4_K.gguf, ud = Inkling-2-Mini-UD-IQ4
 [ "$FILE" = ud ] && M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf || M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf
 MP=/data/models/mmproj-Inkling-2-Mini-Q8_0.gguf
 OUT=${OUT:-/data/orinfer-main-ref/vision/$FILE/verify}; D=$OUT/$NAME; X=$D/e2e_$ENC; mkdir -p $D $X
-G="/data/locks/gpu-run model"
+G=" model"
 P="<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
 IA=(); for i in "$@"; do P+="<|message_user|><__media__><|end_message|>"; IA+=(--image "$i"); done
 P+="<|message_user|><|content_text|>$Q<|end_message|><|message_model|>"

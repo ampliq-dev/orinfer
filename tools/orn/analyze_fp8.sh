@@ -1,6 +1,6 @@
 #!/bin/bash
 # Analysis of an FP8-class bring-up hold (job_pf.sh with tools/orn/pf_fp8.txt), CPU:
-#   R1=<FP64 s1 dir> R4=<FP64 400 dir> GPU_RUN_GB=4 /data/locks/gpu-run mem bash tools/orn/analyze_fp8.sh OUTDIR GGUF_HASHES
+#   R1=<FP64 s1 dir> R4=<FP64 400 dir> bash tools/orn/analyze_fp8.sh OUTDIR GGUF_HASHES
 cd /data/orinfer-orn
 P="/data/venv/bin/python -I"
 C=tools/orn/cmp_dump.py; X=tools/orn/cmp_tail.py

@@ -160,7 +160,7 @@ $(B)/tok/%.o: engine/tok/%.cpp engine/tok/tok.h engine/tok/pretok.h engine/tok/u
 | `hf_compare.py` | llama.cpp (via the native dump) vs the publisher's `tokenizer.json` (HF `tokenizers` 0.23.3) and, for Inkling, tiktoken 0.14.0 with the original `tiktoken/tokenizer.model` |
 | `chat_check.py` | drop-in: chat prompts of both servers / the CLI, native ids vs the stable front ends' |
 | `tokbench` | load time, memory, throughput, concurrency |
-| `run_check.sh`, `run_fuzz.sh`, `run_hf.sh` | vocab + corpus + specials (+ fuzz) for one model / one fuzz run / the HF comparison, logged; run under `gpu-run mem` |
+| `run_check.sh`, `run_fuzz.sh`, `run_hf.sh` | vocab + corpus + specials (+ fuzz) for one model / one fuzz run / the HF comparison, logged; run under the CPU-only path |
 | `case_probe.py` | Inkling: llama.cpp vs HF / tiktoken on words that change letter case |
 | `gguf_vocab_variant.py` | tensor-less copy of a GGUF's metadata with keys replaced (another pre-tokenizer over a real vocabulary) |
 
@@ -169,8 +169,8 @@ Reproduce (on the Jetson, from the worktree):
 ```bash
 tools/tok/build.sh
 python3 -I tools/tok/make_corpus.py /data/orinfer-tok-out/corpus/corpus.bin --seed 1 --extra <more text files>
-GPU_RUN_GB=1 /data/locks/gpu-run mem tools/tok/run_check.sh ink  /data/models/Inkling-2-Mini-AD-Q4_K.gguf ll 1800 1
-GPU_RUN_GB=1 /data/locks/gpu-run mem tools/tok/run_check.sh giga /data/models/gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf g4 1800 2
+tools/tok/run_check.sh ink  /data/models/Inkling-2-Mini-AD-Q4_K.gguf ll 1800 1
+tools/tok/run_check.sh giga /data/models/gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf g4 1800 2
 /data/venv/bin/python -B -I tools/tok/chat_check.py
 ```
 
@@ -276,4 +276,4 @@ with the original `tiktoken/tokenizer.model` for Inkling), both with and without
 | concurrency: 8 threads, tokenize + detokenize + stream, 292 records each | 0 differences | 0 differences | 0 differences |
 
 A 100k-token prompt costs ~35 ms of CPU before prefill (llama.cpp: ~0.3 s); short chat segments cost microseconds.
-Timings were taken under `gpu-run mem` while other jobs ran (fuzzers on other cores); best of 3.
+Timings were taken under the CPU-only path while other jobs ran (fuzzers on other cores); best of 3.

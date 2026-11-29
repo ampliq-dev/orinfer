@@ -1,7 +1,7 @@
 #!/bin/bash
 # Stage 3, short sequence: dequantization hashes of the whole arena, the 23-token s1 prompt with routing forced to the
 # FP64 reference's and to llama.cpp's (decode-step dumps), free-running, and determinism (graph x2, eager).
-# Run under: GPU_RUN_GB=24 /data/locks/gpu-run model bash tools/orn/job_s1.sh [engine flags, e.g. --att 1]
+# Run under: bash tools/orn/job_s1.sh [engine flags, e.g. --att 1]
 # With flags: outputs in s1_<flags without spaces and dashes>, no deqcheck.
 set -u
 cd /data/orinfer-orn

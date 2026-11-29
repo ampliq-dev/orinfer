@@ -62,7 +62,7 @@ static std::vector<char> read_file(const std::string& p, bool must = true) {
     return v;
 }
 static bool exists(const std::string& p) { struct stat st; return stat(p.c_str(), &st) == 0; }
-// VmHWM / VmRSS of this process (the memory declaration for gpu-run)
+// VmHWM / VmRSS of this process (the memory declaration for a lock wrapper)
 static void print_mem(const char* when) {
     FILE* f = fopen("/proc/self/status", "r");
     if (!f) return;

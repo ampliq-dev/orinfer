@@ -1,5 +1,5 @@
 #!/bin/bash
-# Stage-1 correctness of the chunk path (shallow contexts). Run under: GPU_RUN_GB=28 gpu-run model bash <this> [what]
+# Stage-1 correctness of the chunk path (shallow contexts). Run under: bash <this> [what]
 set -u
 cd /data/orinfer-g4p
 G=${G4PF:-build/g4/g4pf}

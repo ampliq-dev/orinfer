@@ -134,8 +134,7 @@ Proof of no change [M] (logs `/data/orinfer-core-ref/g0/` and `sass2*.txt`, obje
   - Bench (exclusive): UD tg128 37.73, @8192 34.34, pp39 / 256 / 1024 / 2048 = 266.2 / 686.0 / 997.5 / 1060.0, pp256 @
     8192 657.1; AD tg128 36.52, @8192 33.34 (merge binary: UD 37.77 / 34.36 / 266.3 / 685.7 / 998.5 / 1058.8 / 657.3).
 - Still owed (queued twice, never admitted while the comparison run held memory; stopped so nothing starts
-  unattended): the 32k prose point on the restructured build (`OUT=/data/orinfer-core-ref/g0 gpu-run bench
-  tools/deep_e2e.sh ud 32768 ud_32k_prose --tasks prose`; the merge binary gave 37.45 / 35.26 tok/s, and the kernels
+  unattended): the 32k prose point on the restructured build (`OUT=/data/orinfer-core-ref/g0   tools/deep_e2e.sh ud 32768 ud_32k_prose --tasks prose`; the merge binary gave 37.45 / 35.26 tok/s, and the kernels
   and gate are proven identical) and the rewritten smoke test of the frozen bundle
   (`/data/orinfer-core-ref/bundle_smoke.sh`, logs outside the bundle; the comparison worker has been running the
   bundle since 02:00, which exercises the same path). `build/orinfer` is now the restructured native-tokenizer build.
@@ -264,7 +263,7 @@ Code changes (all behind the existing interfaces):
   full-attention K/V rows and the drafter's context rows replicated up to the depth and the position set there
   (the SWA, conv and feature rings hold real rows). Attention reads the same bytes as at a real depth; at 32k the
   filled timings under nsys are within 0.1-2.6 % of the cost table's real-prefill ones [M].
-- `tools/prof_depth.sh {ud|ad} D1,D2 tag [binary]` (under `gpu-run bench`): nsys + per-phase kernel budget
+- `tools/prof_depth.sh {ud|ad} D1,D2 tag [binary]` (with an exclusive GPU): nsys + per-phase kernel budget
   (`tools/prof_depth.py`), output `/data/orinfer-deep-ref/prof/<tag>.budget.txt`.
 - `orinfer M scal --fill 4096 --depths ...`: cost-table columns beyond the fill depth the same way.
 
@@ -371,7 +370,7 @@ Code changes (all behind the existing interfaces):
   from 2.19 / 3.08 / 3.99 to 1.32 / 1.86 / 2.49, at 131,072 from ~2.3 / ~3.1 / ~4.0 (nsys) to 1.20 / 1.66 / 2.26;
   the draft's from 1.08 to 0.24 (32k) and 0.17 (128k). Shallow columns unchanged within 0.1 %.
 - **Speculative vs plain through the server at depth** (`tools/deep_e2e.sh`, `serve/tests/bench_deep.py`: own server
-  on port 18093, `gpu-run bench`, jetson_clocks, ctx = prompt + 2,048, 2 prompt checkpoints; prompt = the warehouse
+  on port 18093, `bench`, jetson_clocks, ctx = prompt + 2,048, 2 prompt checkpoints; prompt = the warehouse
   log of `ctx/gen_doc.py` (five needles) + a task; every request after the first restores the prompt checkpoint, so
   off and auto decode from the same state; 320 new tokens, reasoning effort 0.2; T=1 = temperature 1, top-k 0, top-p
   1, seeds 1-3, mean and worst seed pair; 0 service requests during any run) [M], UD, decode tok/s:
@@ -557,7 +556,7 @@ carry over; the final-binary runs are marked t7.
 
 ### Speed [M]
 
-- **Engine benchmarks** (`gpu-run bench tools/bench_all.sh`, t4 / t6). Unchanged against main within noise:
+- **Engine benchmarks** (`tools/bench_all.sh`, t4 / t6). Unchanged against main within noise:
 
 | | UD now | UD main | AD now | AD main |
 |---|---|---|---|---|
@@ -667,7 +666,7 @@ carry over; the final-binary runs are marked t7.
    always passes the absolute start position.
 3. **`Pre` struct.** Scratch's `dpos` / `pos0()` plus vision's `emb`.
 4. **`tools/check.sh`.**
-   - Scratch's version (FILE=ud, `gpu-run model`) is kept.
+   - Scratch's version (FILE=ud, the model-loaded slot) is kept.
    - Vision's overridable output dir is folded in. The default output moved to `/data/orinfer-main-ref/{ad,ud}`,
      so runs on `main` do not overwrite scratch's outputs.
    - The reference dirs are unchanged.
@@ -768,7 +767,7 @@ Commands: `tools/check.sh`, `FILE=ud tools/check.sh`, `FILE=ad tools/s5.sh`, `FI
 
 ### Speed on `main` vs scratch [M]
 
-Measured with `gpu-run bench tools/bench_all.sh {ud|ad} {dec|pp}`, MAXN + jetson_clocks, random token ids. The
+Measured with `tools/bench_all.sh {ud|ad} {dec|pp}`, MAXN + jetson_clocks, random token ids. The
 scratch reference numbers were taken by the owner the same day.
 
 | Test | UD main | UD scratch | AD main | AD scratch |
@@ -786,7 +785,7 @@ image ids costs nothing measurable.
 
 ### Server path speed [M]
 
-Command: `gpu-run bench serve/tests/bench_server.py --weights {ud|ad}`. It starts server and engine in-process
+Command: `serve/tests/bench_server.py --weights {ud|ad}`. It starts server and engine in-process
 and sends streaming HTTP requests on localhost.
 - TTFT is client-side: request sent → first streamed token. It includes the server's JSON handling and, for
   images, the base64 transfer.
@@ -862,7 +861,7 @@ answers are token-identical (47 and 51 tokens) on both files.** The UD llama-ser
 
 These were run from the local machine against `http://192.168.0.84:8080`, on the final code, with the service
 started by `orinfer-on` and stopped by `orinfer-off`. The whole service lifetime was held inside one
-`gpu-run model` slot. **16/16 pass**:
+the model-loaded slot slot. **16/16 pass**:
 
 | Test | Result |
 |---|---|
@@ -975,7 +974,7 @@ Draft graph: 6.9 ms (dp4a) -> 4.2 ms (tensor cores) at k = 7 [measured]. Accepta
 The gate's decisions are a function of the token history, the drafter's confidences, the acceptance outcomes and a
 fixed cost table only. No measured time enters a decision, so a seeded request gives the same text on every run and
 every server start (checked: `seval --reps`, `stest` part 3; see "Reproducibility").
-- Cost table per weights file (`engine/spec_costs.h`, made by `orinfer M scal` under `gpu-run bench`): plain step,
+- Cost table per weights file (`engine/spec_costs.h`, made by `orinfer M scal` with an exclusive GPU): plain step,
   draft graph (+ injection of one position) and verify of R = 1..8 rows at depths 0 / 256 / 512 / 1k / 2k / 4k / 8k,
   linear in between (costs are not linear in depth: they rise fastest up to the 1,024-position sliding window). The
   file is found by basename (`Spec(eng, drafter, ctx, model_path)`); an unknown file gets the UD table scaled to what
@@ -1017,7 +1016,7 @@ decision consumes different random numbers, so the text differs too:
   41.56 vs 43.04 tok/s.
 - deterministic gate: every repetition identical in tokens and decisions (below).
 
-#### Results, deterministic gate (eval prompts, 256 new tokens, effort 0.0, `gpu-run bench`) [measured]
+#### Results, deterministic gate (eval prompts, 256 new tokens, effort 0.0, `bench`) [measured]
 
 `tools/spec_bench.sh {ud|ad} greedy off,auto,autow 2 1` (2 repetitions, same seed) and `... t1 off,auto,autow 1 3`
 (seeds 1, 2, 3: three different texts per cell at T=1). tok/s mean [min .. max]; `autow` = the old wall-clock gate
@@ -1212,11 +1211,11 @@ Started 2026-11-26 from `main` 1bfd432. Tags: **[M]** measured on this box on th
 Profiles, sweeps and scratch files: `/data/orinfer-prefill-ref/` (`prof/`, `sweep_*.log`, `text.i32` = the
 16,397 ids of `orinfer-ref/text.ids` as int32; `text.ids` is a whitespace text file, `read_i32` cannot read it).
 
-## How to measure (all new tools, all under `gpu-run`)
+## How to measure (all new tools)
 
-    /data/locks/gpu-run bench tools/prof_pp.sh ud TAG [rand|text] ["39 256 1024 2048"]   # nsys, one capture per size
+    tools/prof_pp.sh ud TAG [rand|text] ["39 256 1024 2048"]   # nsys, one capture per size
     python3 tools/pp_budget.py /data/orinfer-prefill-ref/prof/TAG_ud_text_256.sqlite 256 [--kernels]  # (after nsys export)
-    /data/locks/gpu-run bench tools/pp_sweep.sh ud 39,256,1024,2048 "ENV=a;ENV=b"   # one process per setting, rand + text
+    tools/pp_sweep.sh ud 39,256,1024,2048 "ENV=a;ENV=b"   # one process per setting, rand + text
     tools/pf_bitcmp.sh {ud|ad} build_base/orinfer build/orinfer   # chunk-path logits bit-identity (S1 forced, S2 700 in 300s)
     ORINFER_PF_EAGER=1 ORINFER_PF_STATS=1 orinfer M bench --pp N --chunk N     # distinct experts per visit (diagnostic)
 
@@ -1570,7 +1569,7 @@ greedy text then departs from llama-server's sooner (table above), always at nea
 
 ### Speed [M] (exclusive lock, MAXN)
 
-`tools/vision/bench_vision.sh` (one `gpu-run bench` batch per part; logs `bench_vision.log`, `bench_text.log`).
+`tools/vision/bench_vision.sh` (one `bench` batch per part; logs `bench_vision.log`, `bench_text.log`).
 
 **Encode** (3 reps, warm; GPU, synchronous, incl. upload/download):
 
@@ -1607,7 +1606,7 @@ S2 (1,100 tokens, chunks of 512): KLD 1.251e-3, top-1 99.00 %, NLL +0.155 %, gre
 - Native attention is a straightforward FA2 (64 × 64 tiles, 4 warps); not profiled for its share of the
   2.04 s. The FP64 check stops at 992 tokens (numpy memory); at 4,032 only the llama.cpp comparison exists.
 - `--raw` does not take images; no WebP (stb_image has none; llama.cpp needs ffmpeg for it).
-- ~~`tools/check.sh` calls bare `flock`~~: on `main` it uses `gpu-run model` (scratch's version).
+- ~~`tools/check.sh` calls bare `flock`~~: on `main` it uses the model-loaded slot (scratch's version).
 
 ### For the serve merge
 
@@ -1647,27 +1646,27 @@ measured on `scratch` (**[B]**). The leg-6 work was:
 
 ## Shared-machine rules (changed this leg)
 
-Every run that loads a model goes through `/data/locks/gpu-run` (see `/data/locks/README.txt`, UPDATE 2):
-- `gpu-run bench <cmd>`: timings you report (exclusive, taken **before** the model loads);
-- `gpu-run model <cmd>`: correctness runs, servers;
-- `gpu-run build <cmd>`: builds (`make -j6`).
+Every run that loads a model goes through `` (see `/data/locks/README.txt`, UPDATE 2):
+- `<cmd>`: timings you report (exclusive, taken **before** the model loads);
+- `<cmd>`: correctness runs, servers;
+- `<cmd>`: builds (`make -j6`).
 
 **Do not use `bench --lock`** (it loads, then waits for the lock with 16 GB resident). Batch timings into one
-script under a single `gpu-run bench`:
+script under a single `bench`:
 
-    /data/locks/gpu-run bench tools/bench_all.sh {ad|ud} {dec|pp|rows} [binary]
+    tools/bench_all.sh {ad|ud} {dec|pp|rows} [binary]
 
-`tools/check.sh` already uses `gpu-run model`.
+`tools/check.sh` already uses the model-loaded slot.
 
 ## How to run it by hand
 
-Build on the Jetson: `cd /data/orinfer-scratch && /data/locks/gpu-run build make -j6`.
+Build on the Jetson: `cd /data/orinfer-scratch && make -j6`.
 `build/orinfer` links libllama from `/data/llama.cpp/build/bin` for the tokenizer only.
 Either weights file works with every command. The loader prints the formats it found.
 
     M=/data/models/Inkling-2-Mini-AD-Q4_K.gguf        # Q4_K / Q5_0 experts (re-quantized from the release)
     M=/data/models/Inkling-2-Mini-UD-IQ4_XS.gguf      # the publisher's NVFP4 experts, bit-exact
-    G="/data/locks/gpu-run model"
+    G=" model"
     $G ./build/orinfer $M gen -p "Give three tips for writing clear technical documentation."
     $G ./build/orinfer $M gen -p "Write a haiku about Jetson." --temp 0.8 --top-k 40 --top-p 0.95 --seed 7
     $G ./build/orinfer $M chat --effort 0.2
@@ -1703,7 +1702,7 @@ Environment switches for A/B tests:
 | `engine/prefill.cuh` | Chunk path: f16 tensor-core GEMMs over any format (`GW` → `deq32`), attention, glue. Position comes from `*P.dpos` (= `s.pos`); `k_advance` moves it at the end of a chunk. Few-row kernels `k_q8rows` + `k_rows<F,K,RPW,NW,NR>`. |
 | `engine/orinfer.cu` | Engine, decode graph, chunk graphs (`run_chunk`, cache keyed by (T, logit rows), ≤ 48 graphs), `rows_call(R)`, `prefill()`, CLI, benches. |
 | `tools/check.sh` | Correctness regression. `FILE=ud` selects the UD file and its references; `BIN=` selects the binary. |
-| `tools/bench_all.sh`, `tools/prof_dec.sh` | Batched timings and nsys decode budget. Run them under one `gpu-run bench`. |
+| `tools/bench_all.sh`, `tools/prof_dec.sh` | Batched timings and nsys decode budget. Run them under one `bench`. |
 | `tools/bytes_per_token.py` | Decode weight bytes per token from the GGUF types. |
 | `tools/ref/inkling2_ref.py` | FP64 reference. It now applies the per-expert `ffn_*_exps.scale` tensors (gguf-py dequantizes NVFP4 / Q5_K / Q6_K / IQ4 itself). |
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 # 4-bit regression of a new binary G against the logits of the previous one (s1 prompt, graph mode), per attention
-# kernel:  G=build/orn-dev/orn GPU_RUN_GB=24 gpu-run model bash tools/orn/job_regress.sh
+# kernel:  G=build/orn-dev/orn bash tools/orn/job_regress.sh
 cd /data/orinfer-orn
 G=${G:-build/orn/orn}; O=/data/orinfer-orn-out/regress; mkdir -p $O
 TK=/data/orinfer-ornith-ref/dumps/s1.i32

@@ -16,9 +16,9 @@ orinfer — движок вывода на C++/CUDA с нуля для трёх 
 export DATA=/data            # корень данных; модели — в $DATA/models
 export MODELS=$DATA/models
 
-make -j6                                            # Inkling  -> build/orinfer
-make -f engine/gigachat4/Makefile -j6 all full      # GigaChat -> build/g4/g4_full
-make -f engine/ornith/Makefile     -j6 all          # Ornith   -> build/orn/orn
+make -j12                                            # Inkling  -> build/orinfer
+make -f engine/gigachat4/Makefile -j12 all full      # GigaChat -> build/g4/g4_full
+make -f engine/ornith/Makefile     -j12 all          # Ornith   -> build/orn/orn
 
 ./build/g4/g4_full $MODELS/gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf gen --raw -p "def fact(n):" -n 128
 ./build/orn/orn    $MODELS/ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf gen -p "Explain attention."
@@ -31,9 +31,9 @@ Ornith Q4 ~24 ГБ, FP8 ~41 ГБ; Inkling ~21 ГБ.
 
 | Модель | Модуль | Веса (в `$MODELS`) | Сборка | Бинарник |
 |---|---|---|---|---|
-| Inkling-2-Mini | `engine/core/` + `engine/inkling/` | `Inkling-2-Mini-UD-IQ4_XS.gguf` (по умолчанию), `...AD-Q4_K.gguf` | `make -j6` | `build/orinfer` |
-| GigaChat4-37B-A4B | `engine/gigachat4/` | `gigachat4/...Q4_K_M.gguf`, `gigachat4-fp8-gguf/...FP8-native.gguf` | `make -f engine/gigachat4/Makefile -j6 all full` | `build/g4/g4_full` |
-| Ornith-1.5-35B-A3B | `engine/ornith/` | `ornith-1.5-35b-a3b/...Q4_K_M.gguf`, `ornith-1.5-35b-a3b-fp8-gguf/...FP8-native.gguf` | `make -f engine/ornith/Makefile -j6 all` | `build/orn/orn` |
+| Inkling-2-Mini | `engine/core/` + `engine/inkling/` | `Inkling-2-Mini-UD-IQ4_XS.gguf` (по умолчанию), `...AD-Q4_K.gguf` | `make -j12` | `build/orinfer` |
+| GigaChat4-37B-A4B | `engine/gigachat4/` | `gigachat4/...Q4_K_M.gguf`, `gigachat4-fp8-gguf/...FP8-native.gguf` | `make -f engine/gigachat4/Makefile -j12 all full` | `build/g4/g4_full` |
+| Ornith-1.5-35B-A3B | `engine/ornith/` | `ornith-1.5-35b-a3b/...Q4_K_M.gguf`, `ornith-1.5-35b-a3b-fp8-gguf/...FP8-native.gguf` | `make -f engine/ornith/Makefile -j12 all` | `build/orn/orn` |
 
 ## Спека
 

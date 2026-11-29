@@ -1,5 +1,5 @@
 #!/bin/bash
-# nsys budget of one chunk: GPU_RUN_GB=27 gpu-run bench bash tools/g4/pf_prof.sh TAG [g4pf bench args, e.g. --pp 2048 --text F]
+# nsys budget of one chunk: bash tools/g4/pf_prof.sh TAG [g4pf bench args, e.g. --pp 2048 --text F]
 # (one warm-up chunk is not profiled out: use --warm 0 --reps 1 so the profile holds exactly one chunk)
 set -u
 cd /data/orinfer-g4p

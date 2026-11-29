@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Decode speed at deep contexts, speculation off vs auto, through the server (real engine, own port).
 
-    /data/locks/gpu-run bench /data/venv/bin/python serve/tests/bench_deep.py --weights ud --tokens 8192,32768 \
+    /data/venv/bin/python serve/tests/bench_deep.py --weights ud --tokens 8192,32768 \
         --tasks needle,prose --samples greedy,t1 [--ctx 140000] [--engine build/orinfer] [--out FILE]
 
 The prompt is a synthetic warehouse log (`ctx/gen_doc.py`: lines of ~33 tokens, five secret-code needles) of about

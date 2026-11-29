@@ -1,5 +1,5 @@
 #!/bin/bash
-# Analysis of job_depth.sh (CPU only): GPU_RUN_GB=14 /data/locks/gpu-run mem bash tools/g4/ana_depth.sh
+# Analysis of job_depth.sh (CPU only): bash tools/g4/ana_depth.sh
 P=/data/venv/bin/python3; C=/data/orinfer-g4a/tools/g4/cmp_dump.py; O=/data/orinfer-g4a-out; F=$O/full; D=$O/depth
 U=/data/orinfer-gref-out/unit/s1; R=/data/orinfer-gref-out/s2_512; T=/data/orinfer-giga-ref/s2/tokens.i32; L=/data/orinfer-giga-ref
 cd $F

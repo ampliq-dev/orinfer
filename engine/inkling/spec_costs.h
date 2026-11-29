@@ -1,7 +1,7 @@
 // Gate cost tables (spec.cuh, CostModel), ms at the depths CM_DEPTH = 0, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768,
 // 65536, 131072 (linear in between and, from the last two columns, beyond):
 // {file, plain step, draft graph + 1-position injection, {{0}, verify R = 1, ..., verify R = 8}}.
-// Made by `orinfer M scal --text tokens.i32 --fill 32768` under gpu-run bench (MAXN + jetson_clocks); no include guard on
+// Made by `orinfer M scal --text tokens.i32 --fill 32768` under (MAXN + jetson_clocks); no include guard on
 // purpose (included inside the kCostTables initializer). The first entry is the fallback shape for files without a table.
 // 2026-11-26 (branch deep: shared-read verify attention k_vr_attn_x, tensor-core drafter attention k_ds_fa), real-text
 // tokens (orinfer-ref/s3), verify = mean over 6 token windows of the best of 5, monotone in depth. Columns up to 32768

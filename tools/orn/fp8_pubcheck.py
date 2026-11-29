@@ -19,7 +19,7 @@ stacked expert-major, shared_expert_gate [1, E] -> [E].
                                 llama.cpp's Q8_0 file it is the requantization error.
   options: --procs N (default 4), --only REGEX
 
-Memory: chunks of 4M values per process (< 1 GB each). Run under gpu-run mem.
+Memory: chunks of 4M values per process (< 1 GB each). Run under mem.
 """
 import glob
 import json

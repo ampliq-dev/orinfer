@@ -1,6 +1,6 @@
 #!/bin/bash
 # Stage 4/5: gen (English and Russian, reasoning off and on) and the JSON-lines serve protocol.
-# Run under: GPU_RUN_GB=24 /data/locks/gpu-run model bash tools/orn/job_gen.sh
+# Run under: bash tools/orn/job_gen.sh
 set -u
 cd /data/orinfer-orn
 B=build/orn/orn

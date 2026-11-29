@@ -1,5 +1,5 @@
 #!/bin/bash
-# Decode timing under an exclusive hold:  GPU_RUN_GB=24 /data/locks/gpu-run bench tools/orn/bench.sh [N] [extra orn args]
+# Decode timing under an exclusive hold:  tools/orn/bench.sh [N] [extra orn args]
 set -u
 N=${1:-128}; shift || true
 if [ "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq)" != "2201600" ]; then sudo jetson_clocks; fi

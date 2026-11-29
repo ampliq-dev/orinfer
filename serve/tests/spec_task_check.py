@@ -4,7 +4,7 @@
 image followed by a document the model is asked to quote (lookup drafting next to image rows) and a second turn that
 repeats the first answer's text (lookup over the conversation). Reports the lookup share of the rounds.
 
-    /data/locks/gpu-run model /data/venv/bin/python serve/tests/spec_task_check.py [--weights ud|ad] [--engine BIN]
+    /data/venv/bin/python serve/tests/spec_task_check.py [--weights ud|ad] [--engine BIN]
 
 Starts its own server + engine on 127.0.0.1:18083 (logs under .scratch/). Writes .scratch/spec_task_<weights>.json.
 """

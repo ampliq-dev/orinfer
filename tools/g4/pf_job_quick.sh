@@ -1,6 +1,6 @@
 #!/bin/bash
 # Regression after a speed change: FP64 forced logits, S2 forced vs decode, chunk-size identity (S5, crosses 2048).
-# Run under: GPU_RUN_GB=26 gpu-run model bash <this>
+# Run under: bash <this>
 set -u
 cd /data/orinfer-g4p
 G=${G4PF:-build/g4/g4pf}

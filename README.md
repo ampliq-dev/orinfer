@@ -107,7 +107,7 @@ same weights; on Ornith the llama.cpp text diverges from ours at token 3–8.
 One model resident behind an OpenAI/Anthropic-compatible API plus a web chat (`serve/`):
 
 ```bash
-GPU_RUN_GB=24 gpu-run model python3 serve/server.py --config serve/orinfer.json    # port 8080, Inkling by default
+python3 serve/server.py --config serve/orinfer.json      # port 8080, Inkling by default
 ```
 
 The server supports per-request `"speculation": "auto" | "off"`, image input (`data:` URLs), prefix reuse and a
@@ -124,12 +124,11 @@ sudo ln -s /path/to/models-root /data   # example
 
 The `DATA` and `MODELS` variables in the commands above are conveniences only; the binaries take paths as arguments.
 
-## Shared machine
+## Reproducing the numbers
 
-If the box is shared, every run that loads a model goes through the lock wrapper: `gpu-run bench CMD` (timings you
-will report), `gpu-run model CMD` (anything else), `gpu-run build CMD` (builds, `make -j6`). Add
-`GPU_RUN_GB=<GB>` before the wrapper to declare memory; it waits until that much is free. A box used by one person
-needs none of this.
+All measurements were taken on an otherwise idle box with `jetson_clocks` and an exclusive GPU. If your machine runs
+other jobs, serialize the model loads yourself (a `flock` around the command is enough); otherwise memory pressure
+and the timings will differ.
 
 ## Layout
 

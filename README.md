@@ -9,7 +9,7 @@ Measured against llama.cpp on the same machine, same GGUF files (256 generated t
 
 | Model | Decode, tok/s (ours / llama.cpp) | Prefill, tok/s (ours / llama.cpp) |
 |---|---|---|
-| Inkling-2-Mini, UD-IQ4_XS | 37.7 / 18.5 (2.0×) | 920 / — |
+| Inkling-2-Mini, UD-IQ4_XS | 42.1 / 22.8 +spec (37.5 / 18.5 plain) | 920 / — |
 | GigaChat4-37B-A4B, Q4_K_M | 66.2 / 41.2 at 1k → 50.0 / 33.2 at 256k | 1 194 / 663 at 1k → 339 / 153 at 256k |
 | Ornith-1.5-35B-A3B, Q4_K_M | 76.3 / 58.6 at 1k → 19.3 / 19.2 at 256k | 1 435 / 821 at 1k → 501 / 473 at 256k |
 
@@ -30,8 +30,8 @@ make -f engine/ornith/Makefile     -j12 all            # Ornith   -> build/orn/o
 
 # 3. run a greedy generation
 ./build/orinfer        $MODELS/Inkling-2-Mini-UD-IQ4_XS.gguf gen -p "Write a haiku about the sea."
-./build/g4/g4_full     $MODELS/gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf gen --raw -p "def fact(n):" -n 128
-./build/orn/orn        $MODELS/ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf gen -p "Explain attention."
+./build/g4/g4_full     gen --model $MODELS/gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf --raw -p "def fact(n):" -n 128
+./build/orn/orn        gen --model $MODELS/ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf -p "Explain attention."
 ```
 
 Each binary takes `MODEL.gguf` as its first argument. Memory: declare more than the weights need (see the table);
@@ -59,8 +59,8 @@ construction (greedy: bit-identical; sampled: the same distribution). Drafters:
   path; the gate amortises that one-time fill over the request, so short generations at long prompts stay plain).
 
 ```bash
-./build/g4/g4_full MODEL.gguf gen --raw -p "..." -n 128 --spec auto   # default; --spec off to compare
-./build/orn/orn MODEL.gguf gen -p "..." --spec off
+./build/g4/g4_full  gen --model MODEL.gguf --raw -p "..." -n 128 --spec auto   # default; --spec off to compare
+./build/orn/orn     gen --model MODEL.gguf -p "..." --spec off
 ```
 
 `--spec-stats` (Inkling) and the HTTP `timings.speculation` field show rounds, tokens per round and acceptance.

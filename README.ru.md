@@ -21,11 +21,11 @@ make -f engine/inkling/Makefile    -j12               # Inkling  -> build/orinfe
 make -f engine/gigachat4/Makefile  -j12 all full      # GigaChat -> build/g4/g4_full
 make -f engine/ornith/Makefile     -j12 all           # Ornith   -> build/orn/orn
 
-./build/g4/g4_full $MODELS/gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf gen --raw -p "def fact(n):" -n 128
-./build/orn/orn    $MODELS/ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf gen -p "Explain attention."
+./build/g4/g4_full gen --model $MODELS/gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf --raw -p "def fact(n):" -n 128
+./build/orn/orn     gen --model $MODELS/ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf -p "Explain attention."
 ```
 
-Первый аргумент каждого бинарника — путь к GGUF-модели. Память: GigaChat4 Q4 ~28 ГБ, FP8 ~44 ГБ;
+У `orinfer` первый аргумент — путь к GGUF-модели; у `g4`/`orn` первым идёт режим (`gen`), а модель задаётся `--model`. Память: GigaChat4 Q4 ~28 ГБ, FP8 ~44 ГБ;
 Ornith Q4 ~24 ГБ, FP8 ~41 ГБ; Inkling ~21 ГБ.
 
 ## Модели и сборка

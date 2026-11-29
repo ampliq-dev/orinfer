@@ -9,7 +9,7 @@ Measured against llama.cpp on the same machine, same GGUF files (256 generated t
 
 | Model | Decode, tok/s (ours / llama.cpp) | Prefill, tok/s (ours / llama.cpp) |
 |---|---|---|
-| Inkling-2-Mini, UD-IQ4_XS | 42.1 / 22.8 +spec (37.5 / 18.5 plain) | 920 / — |
+| Inkling-2-Mini, UD-IQ4_XS | 43.0 / 17.5 +spec (35.9 / 17.7 plain) | 666 / 171 |
 | GigaChat4-37B-A4B, Q4_K_M | 66.2 / 41.2 at 1k → 50.0 / 33.2 at 256k | 1 194 / 663 at 1k → 339 / 153 at 256k |
 | Ornith-1.5-35B-A3B, Q4_K_M | 76.3 / 58.6 at 1k → 19.3 / 19.2 at 256k | 1 435 / 821 at 1k → 501 / 473 at 256k |
 
@@ -87,6 +87,9 @@ Decode, 256 tokens, temperature 0. `+spec` = speculative decoding. `llama` = lla
 | | 8 192 | 38.0 | **53.3** | 22.3 | 35.4 | 1.70× |
 | | 65 536 | 36.9 | **40.1** | 21.1 | 22.4 | 1.75× |
 | | 256 000 | **33.7** | 33.7² | 17.9 | 26.5 | 1.88× |
+| Inkling UD-IQ4_XS | 1 024 | 35.9 | **43.0** | 17.7 | 17.5 | 2.03× |
+| | 8 192 | 34.2 | **42.1** | 16.7 | 16.5 | 2.05× |
+| | 65 536 | 25.0 | **31.9** | 11.7 | 11.5 | 2.14× |
 
 Prefill (prompt processing), tok/s:
 
@@ -96,9 +99,12 @@ Prefill (prompt processing), tok/s:
 | Ornith FP8 | **1 465** / 811 (1.81×) | **1 404** / 867 (1.62×) | **1 009** / 741 (1.36×) | **505** / 475 (1.06×) |
 | GigaChat4 Q4 | **1 194** / 663 (1.80×) | **944** / 590 (1.60×) | **657** / 353 (1.86×) | **339** / 153 (2.22×) |
 | GigaChat4 FP8 | **1 223** / 649 (1.88×) | **966** / 584 (1.65×) | **666** / 356 (1.87×) | **342** / 157 (2.18×) |
+| Inkling UD-IQ4_XS | **666** / 171 (3.9×) | **657** / 120 (5.5×) | **470** / 39 (12.1×) | — |
 
 ¹ Ornith's llama.cpp +spec figure at 65k/256k was measured on degenerate, repeating output: the drafter then predicts the next token almost perfectly (our own acceptance on that text is 87.5%), so the number inflates to 63 while the text loops. On prose the 65k acceptance is 21–67% and each drafted row costs 0.52–0.59 of a plain step, so speculation is a loss and our gate keeps the request plain (41.9 = plain decode).
 ² GigaChat4 Q4 at 65k and FP8 at 256k: speculation is a loss there, so the gate keeps the request plain.
+
+Inkling at depth is detailed in [docs/inkling-bench.md](docs/inkling-bench.md).
 
 Caveats: the GigaChat4 FP8 runs use the publisher's native FP8 weights, llama.cpp its Q8_0 conversion — not the
 same weights; on Ornith the llama.cpp text diverges from ours at token 3–8.

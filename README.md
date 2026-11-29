@@ -97,7 +97,7 @@ Prefill (prompt processing), tok/s:
 | GigaChat4 Q4 | **1 194** / 663 (1.80×) | **944** / 590 (1.60×) | **657** / 353 (1.86×) | **339** / 153 (2.22×) |
 | GigaChat4 FP8 | **1 223** / 649 (1.88×) | **966** / 584 (1.65×) | **666** / 356 (1.87×) | **342** / 157 (2.18×) |
 
-¹ Ornith's llama.cpp column at 65k/256k was taken on degenerate, repeating text — not comparable.
+¹ Ornith's llama.cpp +spec figure at 65k/256k was measured on degenerate, repeating output: the drafter then predicts the next token almost perfectly (our own acceptance on that text is 87.5%), so the number inflates to 63 while the text loops. On prose the 65k acceptance is 21–67% and each drafted row costs 0.52–0.59 of a plain step, so speculation is a loss and our gate keeps the request plain (41.9 = plain decode).
 ² GigaChat4 Q4 at 65k and FP8 at 256k: speculation is a loss there, so the gate keeps the request plain.
 
 Caveats: the GigaChat4 FP8 runs use the publisher's native FP8 weights, llama.cpp its Q8_0 conversion — not the

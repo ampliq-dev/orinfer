@@ -22,10 +22,11 @@ The full four-depth tables are below. Everything was measured on this box with `
 export DATA=/data
 export MODELS=$DATA/models
 
-# 2. build (pick the engines you need)
-make -j12                                             # Inkling  -> build/orinfer
-make -f engine/gigachat4/Makefile -j12 all full       # GigaChat -> build/g4/g4_full
-make -f engine/ornith/Makefile     -j12 all           # Ornith   -> build/orn/orn
+# 2. build: everything, or one module at a time
+make -j12                                              # all three modules
+make -f engine/inkling/Makefile    -j12                # Inkling  -> build/orinfer
+make -f engine/gigachat4/Makefile  -j12 all full       # GigaChat -> build/g4/g4_full
+make -f engine/ornith/Makefile     -j12 all            # Ornith   -> build/orn/orn
 
 # 3. run a greedy generation
 ./build/orinfer        $MODELS/Inkling-2-Mini-UD-IQ4_XS.gguf gen -p "Write a haiku about the sea."
@@ -40,7 +41,7 @@ GigaChat4 Q4 needs ~28 GB, its FP8 file ~44 GB, Ornith Q4 ~24 GB, FP8 ~41 GB, In
 
 | Model | Module | Weights (under `$MODELS`) | Declare | Build | Binary |
 |---|---|---|---|---|---|
-| Inkling-2-Mini (26.4B MoE, 5.4B active) | `engine/core/` + `engine/inkling/` | `Inkling-2-Mini-UD-IQ4_XS.gguf` (default), `Inkling-2-Mini-AD-Q4_K.gguf` | 21 GB | `make -j12` | `build/orinfer` |
+| Inkling-2-Mini (26.4B MoE, 5.4B active) | `engine/core/` + `engine/inkling/` | `Inkling-2-Mini-UD-IQ4_XS.gguf` (default), `Inkling-2-Mini-AD-Q4_K.gguf` | 21 GB | `make -f engine/inkling/Makefile -j12` | `build/orinfer` |
 | GigaChat4-37B-A4B (MoE, MLA + GDN) | `engine/gigachat4/` | `gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf`, `gigachat4-fp8-gguf/GigaChat4-37B-A4B-FP8-native.gguf` | 28 / 44 GB | `make -f engine/gigachat4/Makefile -j12 all full` | `build/g4/g4_full` |
 | Ornith-1.5-35B-A3B (MoE) | `engine/ornith/` | `ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf`, `ornith-1.5-35b-a3b-fp8-gguf/Ornith-1.5-35B-A3B-FP8-native.gguf` | 24 / 41 GB | `make -f engine/ornith/Makefile -j12 all` | `build/orn/orn` |
 
@@ -115,7 +116,7 @@ bounded image-embedding cache. `serve/README.md` documents the API and the confi
 
 ## Data root
 
-All commands and configs assume the data root **`/data`** (`/data/models`, ...). On a box where the
+All commands and configs assume the data root **`/data`** (`/data/models`, `/data/locks`, ...). On a box where the
 models live elsewhere, symlink it once:
 
 ```bash

@@ -1646,21 +1646,18 @@ measured on `scratch` (**[B]**). The leg-6 work was:
 
 ## Shared-machine rules (changed this leg)
 
-Every run that loads a model takes an exclusive hold on the box:
-- `<cmd>`: timings you report (exclusive, taken **before** the model loads);
-- `<cmd>`: correctness runs, servers;
-- `<cmd>`: builds (`make -j6`).
+Every run that loads a model takes an exclusive hold on the box (one model at a time):
+- timings you report: run them on an otherwise idle machine with `jetson_clocks`, taken **before** the model loads;
+- correctness runs and servers: the same rule, one process per model;
+- builds: `make -j12`; do not build while a timing run is active.
 
-**Do not use `bench --lock`** (it loads, then waits for the lock with 16 GB resident). Batch timings into one
-script under a single `bench`:
+Batch timings into one script instead of many short runs:
 
     tools/bench_all.sh {ad|ud} {dec|pp|rows} [binary]
 
-`tools/check.sh` already uses the model-loaded slot.
-
 ## How to run it by hand
 
-Build on the Jetson: `cd /data/orinfer-scratch && make -j6`.
+Build on the Jetson: `make -j12` (all three modules) or `make -f engine/inkling/Makefile -j12` (Inkling only).
 `build/orinfer` links libllama from `/data/llama.cpp/build/bin` for the tokenizer only.
 Either weights file works with every command. The loader prints the formats it found.
 

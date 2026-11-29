@@ -79,3 +79,6 @@ $(B)/spectest: engine/spectest.cpp engine/spec_sample.h | $(B)
 
 $(B)/gstest: engine/gstest.cu engine/gpu_sample.cuh engine/spec_sample.h | $(B)
 	$(NVCC) $(NVFLAGS) $< -o $@
+
+clean:
+	rm -rf $(B)

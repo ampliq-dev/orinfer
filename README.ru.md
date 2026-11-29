@@ -52,6 +52,24 @@ Ornith Q4 ~24 ГБ, FP8 ~41 ГБ; Inkling ~21 ГБ.
 Замеры сняты на простое, с `jetson_clocks` и эксклюзивным GPU. Если на машине идут другие задачи —
 сериализуй загрузки моделей сам (достаточно `flock` вокруг команды).
 
+## Скриншоты тестов
+
+Три локальные модели через DeepSeek Harness (headless, полный доступ к машине, по одному прогону). Каждая
+написала одностраничную «Browser OS» (таскбар, часы, меню Start, заметки с localStorage, калькулятор, Paint,
+перетаскиваемые окна) и низкополигональную сцену галопирующей лошади на three.js.
+
+**Browser OS** — в Paint нарисованы «LocalLama» и сердечко:
+
+| Inkling-2-Mini | GigaChat4 | Ornith-1.5 |
+|---|---|---|
+| <img src="docs/bench/browser-os/inkling-2-mini.png" width="420"> | <img src="docs/bench/browser-os/gigachat4.png" width="420"> | <img src="docs/bench/browser-os/ornith.png" width="420"> |
+
+**Лошадь** — three.js, низкополигональная, бесшовный цикл, тени, орбитальная камера:
+
+| Inkling-2-Mini | GigaChat4 | Ornith-1.5 |
+|---|---|---|
+| <img src="docs/bench/horse/inkling-2-mini.png" width="420"> | <img src="docs/bench/horse/gigachat4.png" width="420"> | <img src="docs/bench/horse/ornith.png" width="420"> |
+
 ## Документация
 
 - `README.md` — полная английская версия (модели, сборка, сервер, таблицы замеров, оговорки).

@@ -103,6 +103,26 @@ Prefill (prompt processing), tok/s:
 Caveats: the GigaChat4 FP8 runs use the publisher's native FP8 weights, llama.cpp its Q8_0 conversion — not the
 same weights; on Ornith the llama.cpp text diverges from ours at token 3–8.
 
+## Model benchmark screenshots
+
+Three local models driven through DeepSeek Harness in headless mode with full machine access (one run each).
+Each wrote a single-file "Browser OS" (taskbar, clock, Start menu, Notes with localStorage, Calculator, Paint,
+draggable windows) and a low-poly galloping-horse three.js scene.
+
+**Browser OS** — each app with its Paint window drawing "LocalLama" and a heart:
+
+| Inkling-2-Mini | GigaChat4 | Ornith-1.5 |
+|---|---|---|
+| <img src="docs/bench/browser-os/inkling-2-mini.png" width="420"> | <img src="docs/bench/browser-os/gigachat4.png" width="420"> | <img src="docs/bench/browser-os/ornith.png" width="420"> |
+
+**Galloping horse** — low-poly three.js scene with a seamless loop, shadows and orbit controls:
+
+| Inkling-2-Mini | GigaChat4 | Ornith-1.5 |
+|---|---|---|
+| <img src="docs/bench/horse/inkling-2-mini.png" width="420"> | <img src="docs/bench/horse/gigachat4.png" width="420"> | <img src="docs/bench/horse/ornith.png" width="420"> |
+
+The harness, prompts and checkers live outside this repository (on the Orin: \`/data/tests\`, \`~/.dsh/profiles\`).
+
 ## Server
 
 One model resident behind an OpenAI/Anthropic-compatible API plus a web chat (`serve/`):

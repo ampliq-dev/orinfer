@@ -44,7 +44,7 @@ __device__ __forceinline__ void scores(const float* __restrict__ iq, const float
         q[h][0] = v.x; q[h][1] = v.y; q[h][2] = v.z; q[h][3] = v.w;
     }
     for (int b = w; b < nvis; b += SEL_W) {
-        const float4 k = __ldg(reinterpret_cast<const float4*>(ikp + (size_t) b * IDX_D) + l);
+        const float4 k = mv::ldg_side(reinterpret_cast<const float4*>(ikp + (size_t) b * IDX_D) + l);
         float s = 0.f;
 #pragma unroll
         for (int h = 0; h < IDX_H; ++h) {
@@ -74,7 +74,7 @@ __device__ __forceinline__ void scores8(const float* __restrict__ iq, const floa
         float4 k[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j)
-            k[j] = b0 + j < nvis ? __ldg(reinterpret_cast<const float4*>(ikp + (size_t) (b0 + j) * IDX_D) + l) : make_float4(0.f, 0.f, 0.f, 0.f);
+            k[j] = b0 + j < nvis ? mv::ldg_side(reinterpret_cast<const float4*>(ikp + (size_t) (b0 + j) * IDX_D) + l) : make_float4(0.f, 0.f, 0.f, 0.f);
         float s = 0.f;
 #pragma unroll
         for (int h = 0; h < IDX_H; ++h) {

@@ -167,8 +167,8 @@ __global__ void __launch_bounds__(NT) k_att(AttState st, const int* pos_p, const
     float m = -INFINITY, lsum = 0.f, o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (int p = p0; p < p1; ++p) {
         const size_t row = ((size_t) p * ATT_KV + j) * ATT_D + l * 8;
-        const uint4 kr = __ldg(reinterpret_cast<const uint4*>(st.k + row));
-        const uint4 vr = __ldg(reinterpret_cast<const uint4*>(st.v + row));
+        const uint4 kr = mv::ldg_side(reinterpret_cast<const uint4*>(st.k + row));
+        const uint4 vr = mv::ldg_side(reinterpret_cast<const uint4*>(st.v + row));
         const half2* kh = reinterpret_cast<const half2*>(&kr);
         float d = 0.f;
 #pragma unroll
@@ -294,15 +294,15 @@ __global__ void __launch_bounds__(NT2, 3) k_att2(AttState st, const int* pos_p, 
     // chunk again (its result is discarded): p < p1 always holds for the first one.
     const int last = p1 - 1;
     const int pA = min(p0 + w + NW2, last);
-    uint4 kr = __ldg(reinterpret_cast<const uint4*>(st.k + ((size_t) (p0 + w) * ATT_KV + j) * ATT_D + l * 8));
-    uint4 vr = __ldg(reinterpret_cast<const uint4*>(st.v + ((size_t) (p0 + w) * ATT_KV + j) * ATT_D + l * 8));
-    uint4 jr = __ldg(reinterpret_cast<const uint4*>(st.k + ((size_t) pA * ATT_KV + j) * ATT_D + l * 8));
-    uint4 jv = __ldg(reinterpret_cast<const uint4*>(st.v + ((size_t) pA * ATT_KV + j) * ATT_D + l * 8));
+    uint4 kr = mv::ldg_side(reinterpret_cast<const uint4*>(st.k + ((size_t) (p0 + w) * ATT_KV + j) * ATT_D + l * 8));
+    uint4 vr = mv::ldg_side(reinterpret_cast<const uint4*>(st.v + ((size_t) (p0 + w) * ATT_KV + j) * ATT_D + l * 8));
+    uint4 jr = mv::ldg_side(reinterpret_cast<const uint4*>(st.k + ((size_t) pA * ATT_KV + j) * ATT_D + l * 8));
+    uint4 jv = mv::ldg_side(reinterpret_cast<const uint4*>(st.v + ((size_t) pA * ATT_KV + j) * ATT_D + l * 8));
     for (int p = p0 + w; p < p1; p += NW2) {
         const int pn = min(p + NW2, last);
         const size_t row = ((size_t) pn * ATT_KV + j) * ATT_D + l * 8;
-        const uint4 nk = __ldg(reinterpret_cast<const uint4*>(st.k + row));
-        const uint4 nv = __ldg(reinterpret_cast<const uint4*>(st.v + row));
+        const uint4 nk = mv::ldg_side(reinterpret_cast<const uint4*>(st.k + row));
+        const uint4 nv = mv::ldg_side(reinterpret_cast<const uint4*>(st.v + row));
         float sc8[ATT_G];
         kv_dots(q, kr, sc8);
         float v[8];
@@ -423,15 +423,15 @@ __global__ void __launch_bounds__(NT3) k_att3(AttState st, const int* pos_p, con
     }
     if (p0 < p1) {   // two rows in flight; the tail re-reads the last row (its result is discarded)
         const int last = p1 - 1, pA = min(p0 + 1, last);
-        uint4 kr = __ldg(reinterpret_cast<const uint4*>(st.k + ((size_t) P(p0) * ATT_KV + j) * ATT_D + l * 8));
-        uint4 vr = __ldg(reinterpret_cast<const uint4*>(st.v + ((size_t) P(p0) * ATT_KV + j) * ATT_D + l * 8));
-        uint4 jr = __ldg(reinterpret_cast<const uint4*>(st.k + ((size_t) P(pA) * ATT_KV + j) * ATT_D + l * 8));
-        uint4 jv = __ldg(reinterpret_cast<const uint4*>(st.v + ((size_t) P(pA) * ATT_KV + j) * ATT_D + l * 8));
+        uint4 kr = mv::ldg_side(reinterpret_cast<const uint4*>(st.k + ((size_t) P(p0) * ATT_KV + j) * ATT_D + l * 8));
+        uint4 vr = mv::ldg_side(reinterpret_cast<const uint4*>(st.v + ((size_t) P(p0) * ATT_KV + j) * ATT_D + l * 8));
+        uint4 jr = mv::ldg_side(reinterpret_cast<const uint4*>(st.k + ((size_t) P(pA) * ATT_KV + j) * ATT_D + l * 8));
+        uint4 jv = mv::ldg_side(reinterpret_cast<const uint4*>(st.v + ((size_t) P(pA) * ATT_KV + j) * ATT_D + l * 8));
         for (int p = p0; p < p1; ++p) {
             const int pn = min(p + 2, last);
             const size_t row = ((size_t) P(pn) * ATT_KV + j) * ATT_D + l * 8;
-            const uint4 nk = __ldg(reinterpret_cast<const uint4*>(st.k + row));
-            const uint4 nv = __ldg(reinterpret_cast<const uint4*>(st.v + row));
+            const uint4 nk = mv::ldg_side(reinterpret_cast<const uint4*>(st.k + row));
+            const uint4 nv = mv::ldg_side(reinterpret_cast<const uint4*>(st.v + row));
             float sc4[4];
             kv_dots4(q, kr, sc4);
             float v[8];

@@ -14,6 +14,7 @@
 #pragma once
 #include <cuda_fp16.h>
 #include <cstdint>
+#include <cstring>
 
 namespace mv {
 
@@ -37,6 +38,39 @@ __device__ __forceinline__ int4 ldg_stream(const int4* p) {
 }
 #endif
 
+// side loads of a weight stream (scales, high bits, block metadata): read once per token like the codes. With
+// MV_SIDE_EVICT_FIRST they take the codes' policy (no L1 allocation, evict-first in L2) instead of a plain __ldg, so
+// they do not leave normal-priority lines in L2 that slow the following weight streams.
+template <class T>
+__device__ __forceinline__ T ldg_side(const T* p) {
+#ifdef MV_SIDE_EVICT_FIRST
+    static_assert(sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8 || sizeof(T) == 16, "load size");
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    T r;
+    if constexpr (sizeof(T) == 2) {
+        unsigned short v;
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(v) : "l"(p), "l"(pol));
+        memcpy(&r, &v, 2);
+    } else if constexpr (sizeof(T) == 4) {
+        unsigned v;
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(v) : "l"(p), "l"(pol));
+        memcpy(&r, &v, 4);
+    } else if constexpr (sizeof(T) == 8) {
+        uint2 v;
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;" : "=r"(v.x), "=r"(v.y) : "l"(p), "l"(pol));
+        memcpy(&r, &v, 8);
+    } else {
+        uint4 v;
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(pol));
+        memcpy(&r, &v, 16);
+    }
+    return r;
+#else
+    return __ldg(p);
+#endif
+}
+
 // q8_1 activation view
 template <int K>
 struct Act {
@@ -54,7 +88,7 @@ struct FQ8 {
     __host__ __device__ static FQ8 mk(const void* a, const void* b, const void*, const void*) { return {(const int8_t*) a, (const half*) b}; }
     __device__ __forceinline__ void load(long row, int kc, R& r) const {
         r.c = ldg_stream(reinterpret_cast<const int4*>(codes + row * K) + kc);
-        r.s = __ldg(scales + row * (K / 32) + (kc >> 1));
+        r.s = ldg_side(scales + row * (K / 32) + (kc >> 1));
     }
     __device__ __forceinline__ float dot(const R& r, Act<K> a, int kc) const {
         const int4 x = reinterpret_cast<const int4*>(a.qs)[kc];
@@ -79,7 +113,7 @@ struct FQ4K {
     __host__ __device__ static FQ4K mk(const void* a, const void* b, const void*, const void*) { return {(const uint8_t*) a, (const uint8_t*) b}; }
     __device__ __forceinline__ void load(long row, int kc, R& r) const {
         r.c = ldg_stream(reinterpret_cast<const int4*>(qs + row * (K / 2)) + kc);
-        r.m = __ldg(reinterpret_cast<const int4*>(meta + row * NSB * 16) + (kc >> 3));
+        r.m = ldg_side(reinterpret_cast<const int4*>(meta + row * NSB * 16) + (kc >> 3));
     }
     __device__ __forceinline__ float dot(const R& r, Act<K> a, int kc) const {
         const int sb = kc >> 3, g = (kc & 7) >> 1, h = kc & 1;
@@ -127,8 +161,8 @@ struct FQ50 {
     __host__ __device__ static FQ50 mk(const void* a, const void* b, const void* c, const void*) { return {(const uint8_t*) a, (const uint32_t*) b, (const half*) c}; }
     __device__ __forceinline__ void load(long row, int kc, R& r) const {
         r.c = ldg_stream(reinterpret_cast<const int4*>(qs + row * (K / 2)) + kc);
-        r.h = __ldg(qh + row * CPR + kc);
-        r.d = __ldg(d + row * CPR + kc);
+        r.h = ldg_side(qh + row * CPR + kc);
+        r.d = ldg_side(d + row * CPR + kc);
     }
     __device__ __forceinline__ float dot(const R& r, Act<K> a, int kc) const {
         const int4* ap = reinterpret_cast<const int4*>(a.qs + kc * 32);
@@ -239,7 +273,7 @@ struct FNV4 {
     template <bool S = true>
     __device__ __forceinline__ void load(long row, int kc, R& r) const {
         r.c = ldw<S>(reinterpret_cast<const int4*>(qs + row * (K / 2)) + kc);
-        r.s = __ldg(reinterpret_cast<const unsigned short*>(sc + row * (K / 16)) + kc);
+        r.s = ldg_side(reinterpret_cast<const unsigned short*>(sc + row * (K / 16)) + kc);
     }
     __device__ __forceinline__ float dot(const R& r, Act<K> a, int kc) const {
         const int4* ap = reinterpret_cast<const int4*>(a.qs + kc * 32);
@@ -278,7 +312,7 @@ struct FIQ4NL {
     template <bool S = true>
     __device__ __forceinline__ void load(long row, int kc, R& r) const {
         r.c = ldw<S>(reinterpret_cast<const int4*>(qs + row * (K / 2)) + kc);
-        r.d = __ldg(d + row * CPR + kc);
+        r.d = ldg_side(d + row * CPR + kc);
     }
     __device__ __forceinline__ float dot(const R& r, Act<K> a, int kc) const {
         const int4* ap = reinterpret_cast<const int4*>(a.qs + kc * 32);
@@ -306,7 +340,7 @@ struct FIQ4XS {
     template <bool S = true>
     __device__ __forceinline__ void load(long row, int kc, R& r) const {
         r.c = ldw<S>(reinterpret_cast<const int4*>(qs + row * (K / 2)) + kc);
-        r.m = __ldg(reinterpret_cast<const uint2*>(meta + row * (K / 256) * 8) + (kc >> 3));
+        r.m = ldg_side(reinterpret_cast<const uint2*>(meta + row * (K / 256) * 8) + (kc >> 3));
     }
     static __device__ __forceinline__ float scale(const R& r, int kc) {
         const int ib = kc & 7;
@@ -340,8 +374,8 @@ struct FQ5K {
     template <bool S = true>
     __device__ __forceinline__ void load(long row, int kc, R& r) const {
         r.c = ldw<S>(reinterpret_cast<const int4*>(qs + row * (K / 2)) + kc);
-        r.h = __ldg(qh + row * CPR + kc);
-        r.m = __ldg(reinterpret_cast<const int4*>(meta + row * (K / 256) * 16) + (kc >> 3));
+        r.h = ldg_side(qh + row * CPR + kc);
+        r.m = ldg_side(reinterpret_cast<const int4*>(meta + row * (K / 256) * 16) + (kc >> 3));
     }
     // 6-bit scale and min of sub-block j (get_scale_min_k4) from the 12 scale bytes in m.y, m.z, m.w
     static __device__ __forceinline__ void scmin(const R& r, int kc, float& d, float& mn) {
@@ -398,9 +432,9 @@ struct FQ6K {
     template <bool S = true>
     __device__ __forceinline__ void load(long row, int kc, R& r) const {
         r.c = ldw<S>(reinterpret_cast<const int4*>(ql + row * (K / 2)) + kc);
-        r.h = __ldg(reinterpret_cast<const uint2*>(qh + row * (K / 4)) + kc);
-        r.s = __ldg(reinterpret_cast<const unsigned short*>(sc + row * (K / 16)) + kc);
-        r.d = __ldg(d + row * (K / 256) + (kc >> 3));
+        r.h = ldg_side(reinterpret_cast<const uint2*>(qh + row * (K / 4)) + kc);
+        r.s = ldg_side(reinterpret_cast<const unsigned short*>(sc + row * (K / 16)) + kc);
+        r.d = ldg_side(d + row * (K / 256) + (kc >> 3));
     }
     static __device__ __forceinline__ void codes(const R& r, int i, int& v0, int& v1) {  // int8 values 4i.. and 16+4i..
         const unsigned w = (i == 0 ? r.c.x : i == 1 ? r.c.y : i == 2 ? r.c.z : r.c.w);

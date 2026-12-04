@@ -36,6 +36,7 @@ namespace qw { using namespace dec; }
 #include <thread>
 #include <cstring>
 #include <map>
+#include <functional>
 #include <random>
 #include <string>
 #include <vector>
@@ -672,6 +673,8 @@ static int cmd_run(const Args& a) {
     if (a.has("dump")) e.D = &dmp;
     e.reset();
     FILE* lf = a.has("logits") ? fopen(a.str("logits").c_str(), "wb") : nullptr;
+    FILE* hf = a.has("headin") ? fopen(a.str("headin").c_str(), "wb") : nullptr;   // the head's q8_1 input per token
+    std::vector<int8_t> hin(ACT_E);
     std::vector<float> lg(VOCAB);
     std::vector<int> preds;
     auto t0 = std::chrono::steady_clock::now();
@@ -697,12 +700,15 @@ static int cmd_run(const Args& a) {
         e.step_tok(tok);
         CK(cudaMemcpyAsync(&next, e.s.pred, 4, cudaMemcpyDeviceToHost, e.st));
         if (lf) CK(cudaMemcpyAsync(lg.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+        if (hf) CK(cudaMemcpyAsync(hin.data(), e.s.actE, ACT_E, cudaMemcpyDeviceToHost, e.st));
         CK(cudaStreamSynchronize(e.st));
         if (lf) fwrite(lg.data(), 4, VOCAB, lf);
+        if (hf) fwrite(hin.data(), 1, ACT_E, hf);
         preds.push_back(next);
     }
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (lf) fclose(lf);
+    if (hf) fclose(hf);
     printf("%d tokens in %.2f s (%s); ple gather %.3f ms/token\n", T + G, dt, eager ? "eager" : "graph", 1e3 * e.ple.gather_s / std::max(1L, e.ple.gathered));
     printf("pred tail:");
     for (int t = std::max(0, T + G - 12); t < T + G; ++t) printf(" %d", preds[t]);
@@ -889,6 +895,44 @@ static int cmd_bench(const Args& a) {
     float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
     printf("tg%d @ depth %d: %.2f tok/s (%.3f ms/token, host loop); graph alone %.3f ms; ple gather %.3f ms/token\n", tg, depth, tg / dt,
            1e3 * dt / tg, ms / 16, 1e3 * (e.ple.gather_s - gather0) / tg);
+    if (a.has("replay")) {   // diagnostic: groups of the step's kernels replayed alone (real weights), us per launch
+        auto rep = [&](const char* nm, const std::function<void()>& f) {
+            cudaGraph_t g; cudaGraphExec_t ex;
+            CK(cudaStreamBeginCapture(e.st, cudaStreamCaptureModeThreadLocal)); f(); CK(cudaStreamEndCapture(e.st, &g));
+            CK(cudaGraphInstantiate(&ex, g, 0));
+            float best = 1e9;
+            for (int r = 0; r < 6; ++r) {
+                CK(cudaEventRecord(e0, e.st)); CK(cudaGraphLaunch(ex, e.st)); CK(cudaEventRecord(e1, e.st)); CK(cudaEventSynchronize(e1));
+                float t; CK(cudaEventElapsedTime(&t, e0, e1)); if (r) best = std::min(best, t);
+            }
+            printf("replay %-10s %8.1f us per layer\n", nm, best * 1e3 / NL);
+            CK(cudaGraphExecDestroy(ex)); CK(cudaGraphDestroy(g));
+        };
+        Scr& s = e.s;
+        rep("out_comb", [&] { for (int il = 0; il < NL; ++il) with_fmt_s<GDN_VD>(e.m.L[il].out, [&](auto f) { using F = decltype(f); constexpr int RPW = mv::rpw_for(F::CPR);
+            k_out_comb<F, GDN_VD, OC_NW, 1><<<E / (OC_NW * RPW), OC_NW * 32, 0, e.st>>>(f, s.actV, s.lo + HC_LR, s.m, s.X, s.parts); }); });
+        auto seg = [&](int il) { const Layer& L = e.m.L[il]; SegP P{}; P.nseg = L.nproj; P.a = s.actE; P.y = s.proj; int nb = 0;
+            for (int k = 0; k < L.nproj; ++k) { P.blk0[k] = nb; P.row0[k] = L.proj[k].row0; P.w[k] = L.proj[k].w; nb += seg_blocks(L.proj[k].w); }
+            P.blk0[L.nproj] = nb; k_mv_seg<1><<<nb, SEG_NW * 32, 0, e.st>>>(P); };
+        auto oc = [&](int il) { with_fmt_s<GDN_VD>(e.m.L[il].out, [&](auto f) { using F = decltype(f); constexpr int RPW = mv::rpw_for(F::CPR);
+            k_out_comb<F, GDN_VD, OC_NW, 1><<<E / (OC_NW * RPW), OC_NW * 32, 0, e.st>>>(f, s.actV, s.lo + HC_LR, s.m, s.X, s.parts); }); };
+        auto hcn = [&](int il) { k_hc_norm<<<dim3(HCD / NT_N, 1), NT_N, 0, e.st>>>(s.X, s.parts, 512, e.m.L[il].hca.norm, s.xn, s.actN); };
+        auto hcd = [&](int il) { with_fmt_s<HCD>(e.m.L[il].hca.di, [&](auto f) { using F = decltype(f); k_hc_di<F, HC_DI, 4, 1><<<hc_di_blocks<F, HC_DI>(), 128, 0, e.st>>>(f, s.actN, s.lo); }); };
+        auto hcm = [&](int il) { const HcW& h = e.m.L[il].hca; k_hc_mix_f1<1><<<E / 32, 128, 0, e.st>>>((const int8_t*) h.up.p[0], (const half*) h.up.p[1], s.lo, s.xn, s.actE, s.xnf); };
+        if (const char* rp = getenv("Q4_REPLAY")) {   // a sequence of kernel letters per layer: n d m s o
+            rep(rp, [&] { for (int il = 0; il < NL; ++il) for (const char* c = rp; *c; ++c) {
+                if (*c == 'n') hcn(il); else if (*c == 'd') hcd(il); else if (*c == 'm') hcm(il); else if (*c == 's') seg(il); else if (*c == 'o') oc(il); } });
+        }
+        rep("seg", [&] { for (int il = 0; il < NL; ++il) seg(il); });
+        rep("seg+oc", [&] { for (int il = 0; il < NL; ++il) { seg(il); oc(il); } });
+        rep("hc_di", [&] { for (int il = 0; il < NL; ++il) with_fmt_s<HCD>(e.m.L[il].hca.di, [&](auto f) { using F = decltype(f);
+            k_hc_di<F, HC_DI, 4, 1><<<hc_di_blocks<F, HC_DI>(), 128, 0, e.st>>>(f, s.actN, s.lo); }); });
+        rep("hc_mix", [&] { for (int il = 0; il < NL; ++il) { const HcW& h = e.m.L[il].hca;
+            k_hc_mix_f1<1><<<E / 32, 128, 0, e.st>>>((const int8_t*) h.up.p[0], (const half*) h.up.p[1], s.lo, s.xn, s.actE, s.xnf); } });
+        rep("ffn_dn", [&] { for (int il = 0; il < NL; ++il) { const Layer& L = e.m.L[il]; with_fmt_e<FF>(L.down, [&](auto d) { with_fmt_s<FF>(L.sh_down, [&](auto ds) {
+            using F = decltype(d); using FS = decltype(ds); constexpr int RPW = mv::rpw_for(F::CPR);
+            k_ffn_dn<F, FS, 8, 1><<<E / (8 * RPW), 256, 0, e.st>>>(d, ds, s.actD, s.ids, s.wts, s.lo + HC_LR, s.m, s.X, s.parts); }); }); } });
+    }
     if (a.has("verify")) {   // verify passes (rows at the current position, nothing committed) + a full restore
         e.capture_verify();
         for (int R = 2; R <= RMAX; ++R) {

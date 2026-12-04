@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B module. From the repo root:  make -f engine/qwen4/Makefile -j6   (under gpu-run build)
 NVCC = /usr/local/cuda/bin/nvcc
-NVFLAGS = -O3 -arch=sm_87 -std=c++17 -lineinfo -Xcudafe --diag_suppress=177
+NVFLAGS = -O3 -arch=sm_87 -std=c++17 -lineinfo -Xcudafe --diag_suppress=177 -DMV_SIDE_EVICT_FIRST
 CXXFLAGS = -O2 -std=c++17
 B = build/q4
 D = engine/qwen4

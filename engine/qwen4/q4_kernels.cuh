@@ -185,8 +185,8 @@ __global__ void __launch_bounds__(128) k_hc_mix_f1(const int8_t* __restrict__ co
 #pragma unroll
     for (int r = 0; r < 32; ++r) {
         const long row = (long) warp * E + i0 + r;
-        c[r] = __ldg(reinterpret_cast<const int2*>(codes + row * HC_LR) + lane);
-        d[r] = __ldg(scales + row * (HC_LR / 32) + (lane >> 2));
+        c[r] = mv::ldg_side(reinterpret_cast<const int2*>(codes + row * HC_LR) + lane);
+        d[r] = mv::ldg_side(scales + row * (HC_LR / 32) + (lane >> 2));
     }
     __syncthreads();
 #pragma unroll 1
@@ -231,8 +231,8 @@ __global__ void __launch_bounds__(128) k_hc_mix_f(const int8_t* __restrict__ cod
 #pragma unroll
     for (int r = 0; r < 32; ++r) {
         const long row = (long) warp * E + i0 + r;
-        c[r] = __ldg(reinterpret_cast<const int2*>(codes + row * HC_LR) + lane);
-        d[r] = __ldg(scales + row * (HC_LR / 32) + (lane >> 2));
+        c[r] = mv::ldg_side(reinterpret_cast<const int2*>(codes + row * HC_LR) + lane);
+        d[r] = mv::ldg_side(scales + row * (HC_LR / 32) + (lane >> 2));
     }
     __syncthreads();
     float zz[R][8];
@@ -459,7 +459,7 @@ __global__ void __launch_bounds__(RT_NW * 32) k_router(Scr s, const uint16_t* __
         constexpr int IT = E / 8 / 32;
         uint4 wv[IT];
 #pragma unroll
-        for (int k = 0; k < IT; ++k) wv[k] = __ldg(w + lane + 32 * k);
+        for (int k = 0; k < IT; ++k) wv[k] = mv::ldg_side(w + lane + 32 * k);
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             float a = 0.f;

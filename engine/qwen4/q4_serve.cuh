@@ -433,7 +433,7 @@ struct Server {
     }
 };
 
-// q4 serve --model M [--ctx N (32768, <= 65536)] [--spec none|off|auto] [--dh-rank F [--dh-n 65536]] [--ple F]
+// q4 serve --model M [--ctx N (32768, <= 262144)] [--spec none|off|auto] [--dh-rank F [--dh-n 65536]] [--ple F]
 //          [--mmproj F [--image-max-tokens N (0 = 4096)] [--image-cache-mb N (512)] [--image-max-mpix N (50)]]
 static int cmd_serve(const Args& a) {
     const int proto = dup(1);   // the protocol owns stdout: everything else goes to stderr

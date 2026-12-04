@@ -638,7 +638,7 @@ inline void layer(const Ctx& c, Buf& B, int il, int T, const PleIO& pio, cudaStr
             static bool attr = false;
             if (!attr) { CK(cudaFuncSetAttribute(qsa::k_sel_rows, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) qsa::sel_smem(qsa::MAX_SEL_CTX))); attr = true; }
             k_pf_iq<<<dim3(T, IDX_H), IDX_D, 0, s>>>(L.att, B.iproj, c.ast[il].rpt, c.pos, B.iq);
-            qsa::k_sel_rows<<<T, qsa::SEL_T, qsa::sel_smem(c.ast[il].max_ctx), s>>>(B.iq, c.ast[il].ikp, c.pos, SEL_WPR, B.bits);
+            qsa::k_sel_rows<<<T, qsa::SEL_T, qsa::sel_smem(c.ast[il].max_ctx), s>>>(B.iq, c.ast[il].ikp, c.pos, SEL_WPR, B.bits, qsa::ovf(), qsa::ovf_stride());
             CK(cudaGetLastError());
         }
         pfatt::attn_chunk(L.att, c.ast[il], B.proj, ldp, T, c.pos, c.rpos, B.Q, B.vh, vf, s, sel ? B.bits : nullptr, SEL_WPR);

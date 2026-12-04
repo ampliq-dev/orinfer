@@ -4,22 +4,36 @@
 //   score_b = sum_h relu(iq_h . ikp_b) (the 1 / sqrt(128) factor does not change the order and is left out);
 //   nvis <= IDX_TOPB: every block (dense causal); else the IDX_TOPB highest scores, ties -> lower block first;
 //   plus the tail positions [4 nvis, p].
-// One block of SEL_T threads per selecting row; scores in dynamic shared memory (nvis floats, so max_ctx <= 4 x the
-// shared-memory limit / 4 B). Selection = exact radix select of the IDX_TOPB-th largest score (scores are >= 0, so
+// One block of SEL_T threads per selecting row; scores in dynamic shared memory up to SMEM_SC blocks (positions up to
+// 131,072), the blocks beyond that in a per-row global slot (ovf(), allocated by the engine when max_ctx needs it; it
+// stays in L2 for one row). Selection = exact radix select of the IDX_TOPB-th largest score (scores are >= 0, so
 // their bit patterns order like the values), then one ordered pass that takes every block above the threshold and
 // the first `need` blocks equal to it.
 #pragma once
 #include "q4_cfg.h"
 
+#include <algorithm>
+
 namespace qw {
 namespace qsa {
 
 constexpr int SEL_T = 1024, SEL_W = SEL_T / 32;
-inline size_t sel_smem(int max_ctx) { return (size_t) (max_ctx / KPOOL) * 4; }
-constexpr int MAX_SEL_CTX = 65536;   // 64 KB of scores
+constexpr int MAX_SEL_CTX = 262144;  // positions (cache size limit of the engine)
+constexpr int SMEM_SC = 32768;       // scores kept in shared memory (128 KB)
+inline size_t sel_smem(int max_ctx) { return (size_t) std::min(max_ctx / KPOOL, SMEM_SC) * 4; }
+// global overflow slots: row slot r at ovf() + r * ovf_stride() (floats), rows of a chunk up to PF_TMAX
+inline float*& ovf() { static float* p = nullptr; return p; }
+inline size_t& ovf_stride() { static size_t n = 0; return n; }
+inline size_t ovf_floats(int max_ctx) { return max_ctx / KPOOL > SMEM_SC ? (size_t) (max_ctx / KPOOL - SMEM_SC) : 0; }
+
+// score of block i: shared memory below SMEM_SC, the row's global slot above
+struct Sc {
+    float* sh; float* g;
+    __device__ __forceinline__ float& operator[](int i) const { return i < SMEM_SC ? sh[i] : g[i - SMEM_SC]; }
+};
 
 // scores of blocks [0, nvis) for the normed + roped indexer query iq [IDX_H][IDX_D] -> sc (shared). Warp per block.
-__device__ __forceinline__ void scores(const float* __restrict__ iq, const float* __restrict__ ikp, int nvis, float* sc) {
+__device__ __forceinline__ void scores(const float* __restrict__ iq, const float* __restrict__ ikp, int nvis, const Sc& sc) {
     const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
     float q[IDX_H][4];
 #pragma unroll
@@ -42,7 +56,7 @@ __device__ __forceinline__ void scores(const float* __restrict__ iq, const float
 }
 
 // threshold bits of the K-th largest of sc[0, n) and the number of entries strictly above it
-__device__ __forceinline__ void kth(const float* sc, int n, int K, unsigned& thr, int& above) {
+__device__ __forceinline__ void kth(const Sc& sc, int n, int K, unsigned& thr, int& above) {
     __shared__ int hist[256];
     __shared__ unsigned s_pref;
     __shared__ int s_k;
@@ -74,7 +88,7 @@ __device__ __forceinline__ void kth(const float* sc, int n, int K, unsigned& thr
 // ordered pass over blocks [0, n): calls take(b, rank) for every selected block, rank = its index among the selected
 // ones (ascending block order). Every thread must call it.
 template <class Take>
-__device__ __forceinline__ void select_pass(const float* sc, int n, unsigned thr, int need, Take take) {
+__device__ __forceinline__ void select_pass(const Sc& sc, int n, unsigned thr, int need, Take take) {
     __shared__ int wt[SEL_W], ws[SEL_W];
     __shared__ int base_t, base_s;
     if (threadIdx.x == 0) { base_t = 0; base_s = 0; }
@@ -109,8 +123,10 @@ __device__ __forceinline__ void select_pass(const float* sc, int n, unsigned thr
 }
 
 // token path: the position list of the token at *pos_p -> list[0, *nsel); *nsel = -1 when the row is dense
-__global__ void __launch_bounds__(SEL_T) k_sel_tok(const float* __restrict__ iq, const float* __restrict__ ikp, const int* pos_p, int* list, int* nsel) {
-    extern __shared__ float sc[];
+__global__ void __launch_bounds__(SEL_T) k_sel_tok(const float* __restrict__ iq, const float* __restrict__ ikp, const int* pos_p, int* list, int* nsel,
+                                                   float* ovf) {
+    extern __shared__ float sh[];
+    const Sc sc{sh, ovf};
     const int p = *pos_p, nvis = (p + 1) / KPOOL;
     if (nvis <= IDX_TOPB) { if (threadIdx.x == 0) *nsel = -1; return; }
     scores(iq, ikp, nvis, sc);
@@ -128,9 +144,11 @@ __global__ void __launch_bounds__(SEL_T) k_sel_tok(const float* __restrict__ iq,
 
 // chunk path: rows t of the chunk (position pos0 + t) -> bitmap rows bits[t][wpr] over blocks (only rows that select;
 // the attention kernel treats rows with nvis <= IDX_TOPB as dense and never reads their bitmap). iq [T][IDX_H][IDX_D].
-__global__ void __launch_bounds__(SEL_T) k_sel_rows(const float* __restrict__ iq, const float* __restrict__ ikp, const int* pos0_p, int wpr, unsigned* bits) {
-    extern __shared__ float sc[];
+__global__ void __launch_bounds__(SEL_T) k_sel_rows(const float* __restrict__ iq, const float* __restrict__ ikp, const int* pos0_p, int wpr, unsigned* bits,
+                                                    float* ovf, size_t ovf_stride) {
+    extern __shared__ float sh[];
     const int t = blockIdx.x, p = *pos0_p + t, nvis = (p + 1) / KPOOL;
+    const Sc sc{sh, ovf ? ovf + (size_t) t * ovf_stride : nullptr};
     if (nvis <= IDX_TOPB) return;
     unsigned* row = bits + (size_t) t * wpr;
     for (int i = threadIdx.x; i < wpr; i += SEL_T) row[i] = 0u;

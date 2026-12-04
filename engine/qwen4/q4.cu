@@ -151,7 +151,7 @@ struct Engine {
 
     void init(const char* path, int max_ctx_, const std::string& ple_path = "") {
         max_ctx = (max_ctx_ + KPOOL - 1) / KPOOL * KPOOL;
-        if (max_ctx > qsa::MAX_SEL_CTX) { fprintf(stderr, "max_ctx %d > %d (QSA selection keeps the scores of a row in shared memory)\n", max_ctx, qsa::MAX_SEL_CTX); exit(1); }
+        if (max_ctx > qsa::MAX_SEL_CTX) { fprintf(stderr, "max_ctx %d > %d (engine context limit)\n", max_ctx, qsa::MAX_SEL_CTX); exit(1); }
         load_model(path, m, load_mask, true);
         const std::string p2 = ple_path.empty() ? split2_of(path) : ple_path;
         if (p2.empty() || !exists(p2)) { fprintf(stderr, "PLE table file not found (%s); give --ple\n", p2.c_str()); exit(1); }
@@ -172,6 +172,10 @@ struct Engine {
             }
         }
         rpt = dalloc<int4>((size_t) max_ctx + 64);
+        if (qsa::ovf_floats(max_ctx) && !qsa::ovf()) {   // QSA scores beyond the shared-memory part, one slot per chunk row
+            qsa::ovf_stride() = qsa::ovf_floats(max_ctx);
+            qsa::ovf() = dalloc<float>((size_t) pf::PF_TMAX * qsa::ovf_stride());
+        }
         CK(cudaHostAlloc(&rp_pin, (size_t) pf::PF_TMAX * sizeof(int4), cudaHostAllocDefault));
         CK(cudaHostAlloc(&rpos_pin, sizeof(int), cudaHostAllocDefault));
         d_emb = dalloc<float>((size_t) pf::PF_TMAX * E);

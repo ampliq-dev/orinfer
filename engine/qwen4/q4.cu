@@ -129,7 +129,10 @@ struct Engine {
     GdnState gst[NL + 1];
     AttState ast[NL + 1];
     void *gdn_scr = nullptr, *att_scr = nullptr;
-    uint8_t* snap[NL + 1] = {};       // GDN state (S | conv) before verify rows 1 .. RMAX - 1, per GDN layer
+    GdnState* gdn_layers[NL] = {};    // the GDN layers (commit after a verify pass)
+    int n_gdn = 0;
+    int* d_commit = nullptr;          // device: rows to commit
+    int* commit_pin = nullptr;        // pinned staging of the same
     float* iq = nullptr;
     uint8_t* ple_host = nullptr;      // pinned rows of the current token ([PLE_NH][72])
     uint8_t* ple_chunk = nullptr;     // pinned rows of a prefill chunk ([PF_TMAX][PLE_NH][72])
@@ -195,7 +198,9 @@ struct Engine {
             }
         }
         for (int il = 0; il < NL; ++il)
-            if (gst[il].S) { snap[il] = dalloc<uint8_t>((size_t) (RMAX - 1) * (GDN_S_BYTES + GDN_CONV_BYTES)); state += (RMAX - 1) * (GDN_S_BYTES + GDN_CONV_BYTES); }
+            if (gst[il].S) { gst[il].spec = dalloc<uint8_t>(gdn_spec_bytes(RMAX)); state += gdn_spec_bytes(RMAX); gdn_layers[n_gdn++] = &gst[il]; }
+        d_commit = dalloc<int>(1);
+        CK(cudaHostAlloc(&commit_pin, 64, cudaHostAllocDefault));
         if (gdn_scratch_bytes()) gdn_scr = dalloc<uint8_t>(gdn_scratch_bytes());
         att_scr = dalloc<uint8_t>(attn_scratch_bytes());
         if (nl_state > NL) {
@@ -270,15 +275,13 @@ struct Engine {
             if (inject) k_hc_di<F, HC_DI, 4, R><<<hc_di_blocks<F, HC_DI>(), 128, 0, st>>>(f, s.actN, s.lo);
             else k_hc_di<F, HC_LR, 4, R><<<hc_di_blocks<F, HC_LR>(), 128, 0, st>>>(f, s.actN, s.lo);
         });
-        if (h.up.fmt == F_Q8_0) k_hc_mix_f<R><<<E / 32, 128, 0, st>>>((const int8_t*) h.up.p[0], (const half*) h.up.p[1], s.lo, s.xn, s.actE, s.xnf);
+        if (h.up.fmt == F_Q8_0) {
+            if (R == 1) k_hc_mix_f1<1><<<E / 32, 128, 0, st>>>((const int8_t*) h.up.p[0], (const half*) h.up.p[1], s.lo, s.xn, s.actE, s.xnf);
+            else k_hc_mix_f<R><<<E / 32, 128, 0, st>>>((const int8_t*) h.up.p[0], (const half*) h.up.p[1], s.lo, s.xn, s.actE, s.xnf);
+        }
         else if (R == 1) with_fmt_s<HC_LR>(h.up, [&](auto f) { k_hc_mix<decltype(f)><<<E / 32, 128, 0, st>>>(f, s.lo, s.xn, s.actE, s.xnf); });   // MTP block (Q5_K)
         else { fprintf(stderr, "hc up projection: Q8_0 expected for verify rows\n"); exit(1); }
         CK(cudaGetLastError());
-    }
-    void snapshot(int il, int r) {   // GDN state of layer il -> slot r - 1 (state before row r)
-        uint8_t* d = snap[il] + (size_t) (r - 1) * (GDN_S_BYTES + GDN_CONV_BYTES);
-        CK(cudaMemcpyAsync(d, gst[il].S, GDN_S_BYTES, cudaMemcpyDeviceToDevice, st));
-        CK(cudaMemcpyAsync(d + GDN_S_BYTES, gst[il].conv, GDN_CONV_BYTES, cudaMemcpyDeviceToDevice, st));
     }
 
     // one layer for the R rows of s (np: partials per stream of the residual producer, updated)
@@ -306,11 +309,11 @@ struct Engine {
         }
         CK(cudaGetLastError());
         if (!L.attn) {
-            for (int r = 0; r < R; ++r) {
-                if (r) snapshot(il, r);
-                const Scr q = row(r);
-                GdnIO io; io.pos = q.pos; io.proj = q.proj; io.out_q8 = q.actV; io.out_f32 = q.vf; io.scratch = gdn_scr; io.layer = il;
+            if (R == 1) {
+                GdnIO io; io.pos = s.pos; io.proj = s.proj; io.out_q8 = s.actV; io.out_f32 = s.vf; io.scratch = gdn_scr; io.layer = il;
                 gdn_enqueue(L.gdn, gst[il], io, st);
+            } else {   // verify rows: S and the conv ring stay; the row records go to the stash (commit() replays them)
+                gdn_enqueue_spec(L.gdn, gst[il], RMAX, s.proj, S_PROJ, R, s.pos, s.actV, s.vf, st);
             }
         } else {
             k_mv_bf16<E, 8, R><<<IDX_PROJ / 8, 256, 0, st>>>((const uint16_t*) L.idx.p[0], IDX_PROJ, s.xnf, s.iproj, E, IDX_PROJ);
@@ -333,7 +336,7 @@ struct Engine {
         dump("attn_out", il, s.m, E);
         hc_mix<R>(L.hcf, np, true);
         dump("ffn_in", il, s.xnf, E);
-        for (int r = 0; r < R; ++r) k_router<<<RT_BLOCKS, RT_NW * 32, 0, st>>>(row(r), L.router, L.sh_gate_inp, il);
+        k_router<R><<<RT_BLOCKS, RT_NW * 32, 0, st>>>(s, L.router, L.sh_gate_inp, il);
         CK(cudaGetLastError());
         if (D) { dump("router_logits", il, s.logit_r, NEXP); D->puti("topk", il, s.ids, TOPK, st); dump("topk_w", il, s.wts, NSLOT); }
         with_fmt_e<E>(L.gate, [&](auto g) {
@@ -341,7 +344,8 @@ struct Engine {
                 using F = decltype(g); using FS = decltype(gs);
                 const F u = F::mk(L.up.p[0], L.up.p[1], L.up.p[2], L.up.p[3]);
                 const FS us = FS::mk(L.sh_up.p[0], L.sh_up.p[1], L.sh_up.p[2], L.sh_up.p[3]);
-                k_ffn_gu<F, FS, R><<<dim3(FF / 32, NSLOT, R), GU_NW * 32, 0, st>>>(g, u, gs, us, s.actE, s.ids, s.actD);
+                if (R == 1) k_ffn_gu1<F, FS, 1><<<dim3(FF / 32, NSLOT, 1), GU_NW * 32, 0, st>>>(g, u, gs, us, s.actE, s.ids, s.actD);
+                else k_ffn_gu<F, FS, R><<<dim3(FF / 32, R * TOPK + 1), GU_NW * 32, 0, st>>>(g, u, gs, us, s.actE, s.ids, s.actD);
             });
         });
         CK(cudaGetLastError());
@@ -360,7 +364,7 @@ struct Engine {
 
     // R tokens s.tok[0..R) at positions *s.pos + r (their PLE rows in ple_host rows r) -> logits / pred of every row.
     // R = 1 is the plain step (pos += 1; feed: tok = pred); R > 1 is a verify pass: positions stay, the GDN states run
-    // through all R rows with snapshots before rows 1.. (commit() keeps the accepted prefix).
+    // through all R rows without changing S (gdn_enqueue_spec; commit() replays the accepted prefix).
     template <int R>
     void enqueue_rows(int feed, bool head = true) {
         if (R > 1) k_rows_pos<<<1, 32, 0, st>>>(s.pos, s.rpos, R);
@@ -384,15 +388,12 @@ struct Engine {
         k_head_r<mv::FQ6K<E>, R><<<(VOCAB + rows_per_block - 1) / rows_per_block, HEAD_NW * 32, 0, st>>>(f, s.actE, s.logits);
         CK(cudaGetLastError());
     }
-    // after a verify pass of R rows: keep the first n (1 <= n <= R): GDN states of the accepted prefix, pos += n
+    // after a verify pass of R rows: keep the first n (1 <= n <= R): the GDN layers replay the accepted rows' records
+    // into their states (one launch for all layers; same per-row arithmetic as a plain step), pos += n
     void commit(int n, int R) {
-        if (n < R)
-            for (int il = 0; il < NL; ++il)
-                if (gst[il].S) {
-                    const uint8_t* src = snap[il] + (size_t) (n - 1) * (GDN_S_BYTES + GDN_CONV_BYTES);
-                    CK(cudaMemcpyAsync(gst[il].S, src, GDN_S_BYTES, cudaMemcpyDeviceToDevice, st));
-                    CK(cudaMemcpyAsync(gst[il].conv, src + GDN_S_BYTES, GDN_CONV_BYTES, cudaMemcpyDeviceToDevice, st));
-                }
+        *commit_pin = n;
+        CK(cudaMemcpyAsync(d_commit, commit_pin, 4, cudaMemcpyHostToDevice, st));
+        gdn_commit(gdn_layers, n_gdn, RMAX, d_commit, st);
         pf::k_pos_add<<<1, 1, 0, st>>>(s.pos, s.rpos, n);
         CK(cudaGetLastError());
         seq.resize(seq.size() - (R - n));
@@ -896,11 +897,11 @@ static int cmd_bench(const Args& a) {
             CK(cudaEventSynchronize(e1));
             float vm = 0; CK(cudaEventElapsedTime(&vm, e0, e1));
             CK(cudaEventRecord(e0, e.st));
-            for (int i = 0; i < 8; ++i) { e.seq.resize(e.seq.size() + R); e.commit(1, R); }
+            for (int i = 0; i < 8; ++i) { e.seq.resize(e.seq.size() + R); e.commit(R, R); }
             CK(cudaEventRecord(e1, e.st));
             CK(cudaEventSynchronize(e1));
             float cm = 0; CK(cudaEventElapsedTime(&cm, e0, e1));
-            printf("verify R=%d: %.3f ms (%.2fx plain), restore of a rejected tail %.3f ms\n", R, vm / 8, vm / 8 / (ms / 16), cm / 8);
+            printf("verify R=%d: %.3f ms + commit %.3f ms = %.3f ms (%.2fx plain)\n", R, vm / 8, cm / 8, (vm + cm) / 8, (vm + cm) / 8 / (ms / 16));
         }
     }
     print_mem("bench end");

@@ -59,7 +59,7 @@ struct Spec {
     Engine& e;
     Sampler smp;
     int mode = -1;               // -1 auto (gate), 0..DMAX fixed
-    double t_plain = 0, t_ver[RMAX + 1] = {}, t_draft = 0, t_catch = 0, t_restore = 0;   // ms
+    double t_plain = 0, t_ver[RMAX + 1] = {}, t_draft = 0, t_catch = 0, t_commit = 0;   // ms
     double acc[DMAX + 1] = {0, 0.75, 0.6, 0.5};   // running conditional acceptance per chain position
     long rounds = 0, drafted = 0, accepted = 0, plain_steps = 0, emitted = 0;
     float* hl = nullptr;         // pinned [RMAX][VOCAB] logits rows (sampled mode)
@@ -87,11 +87,11 @@ struct Spec {
         t_ver[1] = t_plain;
         t_draft = time_ms(6, [&] { CK(cudaGraphLaunch(e.g_mdraft, e.st)); });
         t_catch = time_ms(6, [&] { CK(cudaGraphLaunch(e.g_mcatch, e.st)); });
-        t_restore = time_ms(3, [&] { e.seq.resize(e.seq.size() + 2); e.commit(1, 2); });
+        t_commit = time_ms(3, [&] { CK(cudaGraphLaunch(e.vgraph[2], e.st)); e.seq.resize(e.seq.size() + 2); e.commit(2, 2); }) - t_ver[2];
         e.reset();
         printf("spec costs (ms): plain %.2f, verify R=2..%d", t_plain, RMAX);
         for (int R = 2; R <= RMAX; ++R) printf(" %.2f", t_ver[R]);
-        printf(", draft %.2f, catch-up %.2f, restore %.2f\n", t_draft, t_catch, t_restore);
+        printf(", draft %.2f, catch-up %.2f, commit %.2f\n", t_draft, t_catch, t_commit);
     }
     int choose() const {
         if (mode >= 0) return mode;
@@ -100,7 +100,7 @@ struct Spec {
         double pr = 1, en = 1;
         for (int D = 1; D <= DMAX; ++D) {
             pr *= acc[D]; en += pr;
-            const double tm = D * t_draft + t_ver[D + 1] + (en - 1) * t_catch + (1 - pr) * t_restore;
+            const double tm = D * t_draft + t_ver[D + 1] + t_commit + (en - 1) * t_catch;
             if (en / tm > best) { best = en / tm; bd = D; }
         }
         return bd;

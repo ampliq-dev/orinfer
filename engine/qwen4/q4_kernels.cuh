@@ -167,8 +167,13 @@ template <class F, int ROWS> constexpr int hc_di_blocks() { constexpr int RPW = 
 // Q8_0 W_up with f32 activations: the q8_1 rounding of silu(lo) (K = 256, 8 groups) alone moves the mixed vector by
 // ~1 % against the FP64 reference (measured, layer 0), so this matvec keeps silu(lo) in f32. Same grid / outputs as
 // k_hc_mix. Lane l holds codes [8l, 8l + 8) of each of the warp's 32 rows (scale group l / 4).
-template <int R = 1>
-__global__ void __launch_bounds__(128) k_hc_mix_f(const int8_t* __restrict__ codes, const half* __restrict__ scales, const float* __restrict__ lo,
+// int8 code -> exact f32 without a conversion instruction: byte j of w ^ 0x80808080 placed under the exponent of 2^23
+// (0x4B0000xx = 2^23 + code + 128), minus 2^23 + 128. Same value as (float) (int8_t) byte j.
+__device__ __forceinline__ float s8f(unsigned wx, int j) {
+    return __fsub_rn(__uint_as_float(__byte_perm(wx, 0x4B000000u, 0x7540u | (unsigned) j)), 8388736.f);
+}
+template <int R = 1>  // the R = 1 (plain step) path: faster than the grouped version at one row
+__global__ void __launch_bounds__(128) k_hc_mix_f1(const int8_t* __restrict__ codes, const half* __restrict__ scales, const float* __restrict__ lo,
                                                   const float* __restrict__ xn, int8_t* actE, float* xnf) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int i0 = blockIdx.x * 32;
@@ -204,6 +209,86 @@ __global__ void __launch_bounds__(128) k_hc_mix_f(const int8_t* __restrict__ cod
         }
         v[q][warp][lane] = xn[q * S_X + warp * E + i0 + lane] * sigm(gv);
     }
+    __syncthreads();
+    if (warp < R) {
+        const int q = warp;
+        const float mx = (((v[q][0][lane] + v[q][1][lane]) + v[q][2][lane]) + v[q][3][lane]) * (1.f / HC);
+        xnf[q * E + i0 + lane] = mx;
+        q8_group(actE + q * S_ACTE, E, blockIdx.x, mx);
+    }
+}
+
+template <int R = 1>
+__global__ void __launch_bounds__(128) k_hc_mix_f(const int8_t* __restrict__ codes, const half* __restrict__ scales, const float* __restrict__ lo,
+                                                  const float* __restrict__ xn, int8_t* actE, float* xnf) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int i0 = blockIdx.x * 32;
+    __shared__ float z[R][HC_LR];
+    __shared__ float v[R][HC][32];
+    for (int k = threadIdx.x; k < R * HC_LR; k += 128) z[k / HC_LR][k % HC_LR] = silu(lo[(k / HC_LR) * S_LO + k % HC_LR]);
+    int2 c[32];
+    half d[32];
+#pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        const long row = (long) warp * E + i0 + r;
+        c[r] = __ldg(reinterpret_cast<const int2*>(codes + row * HC_LR) + lane);
+        d[r] = __ldg(scales + row * (HC_LR / 32) + (lane >> 2));
+    }
+    __syncthreads();
+    float zz[R][8];
+#pragma unroll
+    for (int q = 0; q < R; ++q)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) zz[q][j] = z[q][lane * 8 + j];
+    float gv[R];
+    // rows in groups of 8: per row the 8 codes are converted once and multiplied into every row q's chain (same FMA
+    // order as before), then each q's 8 partials are reduced at once: offsets 16, 8, 4 "transposed" (a lane keeps the
+    // rows whose bit matches its lane bit and adds the partner's partial of the same row), then 2, 1 as a butterfly.
+    // That is warp_sum's pairing at every level (IEEE addition commutes), so lane l of group l / 8 ends with
+    // warp_sum of row l, bit for bit.
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        float pv[R][8];
+#pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+            const int r = 8 * g + rr;
+            const unsigned w0 = (unsigned) c[r].x ^ 0x80808080u, w1 = (unsigned) c[r].y ^ 0x80808080u;
+            float f[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { f[j] = s8f(w0, j); f[4 + j] = s8f(w1, j); }
+            const float dd = __half2float(d[r]);
+#pragma unroll
+            for (int q = 0; q < R; ++q) {
+                float a = 0.f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    a = fmaf(f[j], zz[q][j], a);
+                    a = fmaf(f[4 + j], zz[q][4 + j], a);
+                }
+                pv[q][rr] = __fmul_rn(a, dd);
+            }
+        }
+#pragma unroll
+        for (int q = 0; q < R; ++q) {
+            float* p = pv[q];
+#pragma unroll
+            for (int o = 16, n = 4; o >= 4; o >>= 1, n >>= 1) {
+                const bool up = (lane & o) != 0;
+#pragma unroll
+                for (int i = 0; i < n; ++i) {
+                    const float send = up ? p[i] : p[i + n];
+                    const float keep = up ? p[i + n] : p[i];
+                    p[i] = __fadd_rn(keep, __shfl_xor_sync(0xffffffffu, send, o));
+                }
+            }
+            p[0] = __fadd_rn(p[0], __shfl_xor_sync(0xffffffffu, p[0], 2));
+            p[0] = __fadd_rn(p[0], __shfl_xor_sync(0xffffffffu, p[0], 1));
+            const float t = __shfl_sync(0xffffffffu, p[0], 4 * (lane & 7));
+            if ((lane >> 3) == g) gv[q] = t;
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < R; ++q) v[q][warp][lane] = xn[q * S_X + warp * E + i0 + lane] * sigm(gv[q]);
     __syncthreads();
     if (warp < R) {
         const int q = warp;
@@ -273,15 +358,19 @@ __global__ void __launch_bounds__(NW * 32) k_out_comb(F f, const int8_t* a, cons
     const int row0 = (blockIdx.x * NW + warp) * RPW;
     mv::Tile<F, RPW> t;
     mv::tile_load<F, K, RPW>(f, row0, t);
-#pragma unroll 1
+    // all rows' dots first (their activation reads overlap), then the combines
+    float v[R];
+#pragma unroll
     for (int r = 0; r < R; ++r) {
         float out[RPW];
         mv::tile_dot<F, K, RPW>(f, t, mv::Act<K>{a + r * S_ACTV}, out);
-        float v = 0.f;
+        v[r] = 0.f;
 #pragma unroll
-        for (int i = 0; i < RPW; ++i) if (lane == i) v = out[i];
-        combine_rows<NW>(v, lane < RPW, row0 + lane, m + r * E, X + r * S_X, inj + r * S_LO, parts + r * S_PARTS);
+        for (int i = 0; i < RPW; ++i) if (lane == i) v[r] = out[i];
     }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+        combine_rows<NW>(v[r], lane < RPW, row0 + lane, m + r * E, X + r * S_X, inj + r * S_LO, parts + r * S_PARTS);
 }
 
 // ------------------------------------------------------------------------------------------ projections
@@ -360,6 +449,8 @@ __global__ void __launch_bounds__(NW * 32) k_mv_bf16(const uint16_t* __restrict_
 // activation xnf; one warp per row. The last block picks the top 8 by logit (ties: lower id), weights = softmax over
 // the 8 picked logits, slot 8 = sigmoid(gate logit). Forced ids (by position) replace the choice.
 constexpr int RT_NW = 8, RT_ROWS = NEXP + 1, RT_BLOCKS = (RT_ROWS + RT_NW - 1) / RT_NW;
+// R rows: each warp's weight row is loaded once for all rows; the last block's warp r picks row r's experts
+template <int R = 1>
 __global__ void __launch_bounds__(RT_NW * 32) k_router(Scr s, const uint16_t* __restrict__ W, const float* __restrict__ shg, int il) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * RT_NW + warp;
@@ -369,37 +460,44 @@ __global__ void __launch_bounds__(RT_NW * 32) k_router(Scr s, const uint16_t* __
         uint4 wv[IT];
 #pragma unroll
         for (int k = 0; k < IT; ++k) wv[k] = __ldg(w + lane + 32 * k);
-        float a = 0.f;
 #pragma unroll
-        for (int k = 0; k < IT; ++k) {
-            const float4* xp = reinterpret_cast<const float4*>(s.xnf + (lane + 32 * k) * 8);
-            const float4 x0 = xp[0], x1 = xp[1];
-            const uint32_t u[4] = {wv[k].x, wv[k].y, wv[k].z, wv[k].w};
-            a += __uint_as_float(u[0] << 16) * x0.x + __uint_as_float(u[0] & 0xFFFF0000u) * x0.y +
-                 __uint_as_float(u[1] << 16) * x0.z + __uint_as_float(u[1] & 0xFFFF0000u) * x0.w +
-                 __uint_as_float(u[2] << 16) * x1.x + __uint_as_float(u[2] & 0xFFFF0000u) * x1.y +
-                 __uint_as_float(u[3] << 16) * x1.z + __uint_as_float(u[3] & 0xFFFF0000u) * x1.w;
+        for (int r = 0; r < R; ++r) {
+            float a = 0.f;
+#pragma unroll
+            for (int k = 0; k < IT; ++k) {
+                const float4* xp = reinterpret_cast<const float4*>(s.xnf + r * E + (lane + 32 * k) * 8);
+                const float4 x0 = xp[0], x1 = xp[1];
+                const uint32_t u[4] = {wv[k].x, wv[k].y, wv[k].z, wv[k].w};
+                a += __uint_as_float(u[0] << 16) * x0.x + __uint_as_float(u[0] & 0xFFFF0000u) * x0.y +
+                     __uint_as_float(u[1] << 16) * x0.z + __uint_as_float(u[1] & 0xFFFF0000u) * x0.w +
+                     __uint_as_float(u[2] << 16) * x1.x + __uint_as_float(u[2] & 0xFFFF0000u) * x1.y +
+                     __uint_as_float(u[3] << 16) * x1.z + __uint_as_float(u[3] & 0xFFFF0000u) * x1.w;
+            }
+            a = warp_sum(a);
+            if (lane == 0) s.logit_r[r * (NEXP + 1) + row] = a;
         }
-        a = warp_sum(a);
-        if (lane == 0) s.logit_r[row] = a;
     } else if (row == NEXP) {
-        float a = 0.f;
+#pragma unroll 1
+        for (int r = 0; r < R; ++r) {
+            float a = 0.f;
 #pragma unroll
-        for (int k = 0; k < E / 4 / 32; ++k) {
-            const float4 g = __ldg(reinterpret_cast<const float4*>(shg) + lane + 32 * k);
-            const float4 x = reinterpret_cast<const float4*>(s.xnf)[lane + 32 * k];
-            a += g.x * x.x + g.y * x.y + g.z * x.z + g.w * x.w;
+            for (int k = 0; k < E / 4 / 32; ++k) {
+                const float4 g = __ldg(reinterpret_cast<const float4*>(shg) + lane + 32 * k);
+                const float4 x = reinterpret_cast<const float4*>(s.xnf + r * E)[lane + 32 * k];
+                a += g.x * x.x + g.y * x.y + g.z * x.z + g.w * x.w;
+            }
+            a = warp_sum(a);
+            if (lane == 0) s.logit_r[r * (NEXP + 1) + row] = a;
         }
-        a = warp_sum(a);
-        if (lane == 0) s.logit_r[row] = a;
     }
     __shared__ int last;
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) last = atomicAdd(s.ticket, 1) == (int) gridDim.x - 1;
     __syncthreads();
-    if (!last || warp) return;
+    if (!last || warp >= R) return;
     __threadfence();
+    if (warp) { s.logit_r += warp * (NEXP + 1); s.ids += warp * S_IDS; s.wts += warp * S_WTS; s.pos += warp; }
     constexpr int PL = NEXP / 32;
     float sel[PL];
 #pragma unroll
@@ -437,9 +535,37 @@ __global__ void __launch_bounds__(RT_NW * 32) k_router(Scr s, const uint16_t* __
 // gate/up of NSLOT slots (slot k < TOPK: routed expert ids[k] of the banks, format F; slot TOPK: the shared expert,
 // format FS), SwiGLU, q8_1 of the down input. Block: 16 warps x 2 rows = one q8_1 group of 32 down inputs.
 constexpr int GU_NW = 16;
-// rows: grid.z = R; routed slots per row (blockIdx.z), the shared expert's tiles once for all rows (z = 0)
+// Verify rows share experts: the distinct ids of the R rows' slots (in row-major first-occurrence order) are the
+// "units"; unit u is loaded once and multiplied with every row that routed to it. Thread t < R * TOPK of warp 0 owns
+// slot t; on return ue = id of unit u (or -1 past the last unit), uk[r] = row r's slot of that id (or -1).
+template <int R>
+__device__ __forceinline__ void expert_unit(const int* __restrict__ ids, int u, int* ue, int* uk) {
+    static_assert(R * TOPK <= 32, "one warp holds every slot");
+    const int lane = threadIdx.x & 31;
+    if (threadIdx.x < 32) {
+        const int n = R * TOPK;
+        const int id = lane < n ? ids[(lane / TOPK) * S_IDS + lane % TOPK] : -1;
+        bool first = lane < n;
+        for (int j = 0; j < n; ++j) {   // an earlier slot with the same id?
+            const int o = __shfl_sync(0xffffffffu, id, j);
+            if (j < lane && o == id) first = false;
+        }
+        const unsigned fm = __ballot_sync(0xffffffffu, first);
+        const unsigned hit = __ballot_sync(0xffffffffu, first && __popc(fm & ((1u << lane) - 1u)) == u);
+        int e = __shfl_sync(0xffffffffu, id, hit ? __ffs(hit) - 1 : 0);
+        if (!hit) e = -1;
+        if (lane < R) uk[lane] = -1;
+        __syncwarp();
+        if (lane < n && id == e && e >= 0) uk[lane / TOPK] = lane % TOPK;
+        if (lane == 0) *ue = e;
+    }
+    __syncthreads();
+}
+
+// grid (FF / 32, R * TOPK + 1): y < R * TOPK = unit (routed expert), y = R * TOPK the shared expert (all rows)
+// verify rows keep both tiles across the row loop: one block per SM so that they fit in registers
 template <class F, class FS, int R = 1>
-__global__ void __launch_bounds__(GU_NW * 32, 2) k_ffn_gu(F g, F u, FS gs, FS us, const int8_t* a, const int* ids, int8_t* actD) {
+__global__ void __launch_bounds__(GU_NW * 32, 2) k_ffn_gu1(F g, F u, FS gs, FS us, const int8_t* a, const int* ids, int8_t* actD) {
     constexpr int RPW = 2;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int slot = blockIdx.y;
@@ -475,55 +601,140 @@ __global__ void __launch_bounds__(GU_NW * 32, 2) k_ffn_gu(F g, F u, FS gs, FS us
     if (warp == 0) q8_group(actD + slot * ACT_D, FF, blockIdx.x, v[lane]);
 }
 
+template <class F, class FS, int R = 1>
+__global__ void __launch_bounds__(GU_NW * 32, R == 1 ? 2 : 1) k_ffn_gu(F g, F u, FS gs, FS us, const int8_t* a, const int* ids, int8_t* actD) {
+    constexpr int RPW = 2;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int slot = blockIdx.y;
+    __shared__ float v[R][32];
+    __shared__ int ue, uk[R];
+    float og[RPW], ou[RPW];
+    if (slot == R * TOPK) {
+        const long row0 = blockIdx.x * 32 + warp * RPW;
+        mv::Tile<FS, RPW> tg, tu;
+        mv::tile_load<FS, E, RPW>(gs, row0, tg);
+        mv::tile_load<FS, E, RPW>(us, row0, tu);
+#pragma unroll 1
+        for (int r = 0; r < R; ++r) {
+            mv::tile_dot<FS, E, RPW>(gs, tg, mv::Act<E>{a + r * S_ACTE}, og);
+            mv::tile_dot<FS, E, RPW>(us, tu, mv::Act<E>{a + r * S_ACTE}, ou);
+            if (lane < RPW) v[r][warp * RPW + lane] = silu(lane ? og[1] : og[0]) * (lane ? ou[1] : ou[0]);
+        }
+        __syncthreads();
+        if (warp < R) q8_group(actD + warp * S_ACTD + TOPK * ACT_D, FF, blockIdx.x, v[warp][lane]);
+        return;
+    }
+    expert_unit<R>(ids, slot, &ue, uk);
+    if (ue < 0) return;
+    const long row0 = (long) ue * FF + blockIdx.x * 32 + warp * RPW;
+    mv::Tile<F, RPW> tg, tu;
+    mv::tile_load<F, E, RPW>(g, row0, tg);
+    mv::tile_load<F, E, RPW>(u, row0, tu);
+#pragma unroll 1
+    for (int r = 0; r < R; ++r) {
+        if (uk[r] < 0) continue;
+        mv::tile_dot<F, E, RPW>(g, tg, mv::Act<E>{a + r * S_ACTE}, og);
+        mv::tile_dot<F, E, RPW>(u, tu, mv::Act<E>{a + r * S_ACTE}, ou);
+        if (lane < RPW) v[r][warp * RPW + lane] = silu(lane ? og[1] : og[0]) * (lane ? ou[1] : ou[0]);
+    }
+    __syncthreads();
+    if (warp < R && uk[warp] >= 0) q8_group(actD + warp * S_ACTD + uk[warp] * ACT_D, FF, blockIdx.x, v[warp][lane]);
+}
+
+#ifndef DN_NB
+#define DN_NB 2
+#endif
+#ifndef DN_MINB
+#define DN_MINB 4
+#endif
 // down of NSLOT slots summed in slot order, weighted by wts[slot] (slot 8: the shared expert's sigmoid gate) into
-// m[E]; combine into X; per-stream partials
-template <class F, class FS, int NW, int R = 1>
-__global__ void __launch_bounds__(NW * 32) k_ffn_dn(F d, FS ds, const int8_t* actD, const int* ids, const float* wts, const float* inj,
-                                                    float* __restrict__ m, float* __restrict__ X, float* parts) {
+// m[E]; combine into X; per-stream partials. R rows: the distinct experts of all rows' slots ("units") are loaded once,
+// eight tiles in flight per batch; each (row, slot) product is parked in shared memory, then every row sums its slots in
+// slot order exactly as the one-row kernel did.
+template <class F, class FS, int NW, int R = 1, int NB = DN_NB, int MINB = DN_MINB>
+__global__ void __launch_bounds__(NW * 32, MINB) k_ffn_dn(F d, FS ds, const int8_t* actD, const int* ids, const float* wts, const float* inj,
+                                                          float* __restrict__ m, float* __restrict__ X, float* parts) {
     constexpr int RPW = mv::rpw_for(F::CPR);
+    constexpr int NS = R * TOPK;
+    static_assert(NS <= 32, "one warp holds every slot");
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * NW + warp) * RPW;
     constexpr int RS = mv::rpw_for(FS::CPR);
     static_assert(RPW % RS == 0, "shared-expert rows per warp must divide the routed ones");
+    __shared__ int uid[NS], nu;
+    __shared__ signed char uk[NS][R];
+    __shared__ float res[NW][R][TOPK][RPW];
     mv::Tile<FS, RS> tsh[RPW / RS];   // the shared expert's tiles: loaded once for all rows
 #pragma unroll
     for (int k = 0; k < RPW / RS; ++k) mv::tile_load<FS, FF, RS>(ds, row0 + k * RS, tsh[k]);
-#pragma unroll 1
-    for (int rr = 0; rr < R; ++rr) {
-    const int8_t* actDr = actD + rr * S_ACTD;
-    const int* idr = ids + rr * S_IDS;
-    const float* wr = wts + rr * S_WTS;
-    float acc[RPW];
-#pragma unroll
-    for (int i = 0; i < RPW; ++i) acc[i] = 0.f;
-    // two slots in flight: the tile of slot sl + 1 is requested before slot sl is multiplied (same sums, same order)
-    mv::Tile<F, RPW> t0, t1;
-    mv::tile_load<F, FF, RPW>(d, (long) idr[0] * E + row0, t0);
-#pragma unroll
-    for (int sl = 0; sl < TOPK; ++sl) {
-        mv::Tile<F, RPW>& cur = (sl & 1) ? t1 : t0;
-        mv::Tile<F, RPW>& nxt = (sl & 1) ? t0 : t1;
-        if (sl + 1 < TOPK) mv::tile_load<F, FF, RPW>(d, (long) idr[sl + 1] * E + row0, nxt);
-        float out[RPW];
-        mv::tile_dot<F, FF, RPW>(d, cur, mv::Act<FF>{actDr + sl * ACT_D}, out);
-        const float wt = wr[sl];
-#pragma unroll
-        for (int i = 0; i < RPW; ++i) acc[i] += wt * out[i];
+    if (threadIdx.x < 32) {
+        const int id = lane < NS ? ids[(lane / TOPK) * S_IDS + lane % TOPK] : -1;
+        int fl = lane;   // first slot holding this id
+        for (int j = NS - 1; j >= 0; --j) {
+            const int o = __shfl_sync(0xffffffffu, id, j);
+            if (j < lane && o == id) fl = j;
+        }
+        const unsigned fm = __ballot_sync(0xffffffffu, lane < NS && fl == lane);
+        for (int i = lane; i < NS * R; i += 32) (&uk[0][0])[i] = -1;
+        __syncwarp();
+        if (lane < NS) {
+            const int un = __popc(fm & ((1u << fl) - 1u));
+            if (fl == lane) uid[un] = id;
+            uk[un][lane / TOPK] = (signed char) (lane % TOPK);
+        }
+        if (lane == 0) nu = __popc(fm);
     }
-    {   // shared expert (its own format: rows per warp may differ; RPW rows as RPW / RS tiles of RS rows)
-        const float wt = wr[TOPK];
+    __syncthreads();
+    const int U = nu;
+#pragma unroll 1
+    for (int b0 = 0; b0 < U; b0 += NB) {
+        mv::Tile<F, RPW> t[NB];
 #pragma unroll
-        for (int k = 0; k < RPW / RS; ++k) {
-            float out[RS];
-            mv::tile_dot<FS, FF, RS>(ds, tsh[k], mv::Act<FF>{actDr + TOPK * ACT_D}, out);
+        for (int j = 0; j < NB; ++j)
+            if (b0 + j < U) mv::tile_load<F, FF, RPW>(d, (long) uid[b0 + j] * E + row0, t[j]);
 #pragma unroll
-            for (int i = 0; i < RS; ++i) acc[k * RS + i] += wt * out[i];
+        for (int j = 0; j < NB; ++j) {
+            if (b0 + j >= U) break;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int k = uk[b0 + j][r];
+                if (k < 0) continue;
+                float out[RPW];
+                mv::tile_dot<F, FF, RPW>(d, t[j], mv::Act<FF>{actD + r * S_ACTD + k * ACT_D}, out);
+                if (lane == 0)
+#pragma unroll
+                    for (int i = 0; i < RPW; ++i) res[warp][r][k][i] = out[i];
+            }
         }
     }
-    float v = 0.f;
+    __syncwarp();
 #pragma unroll
-    for (int i = 0; i < RPW; ++i) if (lane == i) v = acc[i];
-    combine_rows<NW>(v, lane < RPW, row0 + lane, m + rr * E, X + rr * S_X, inj + rr * S_LO, parts + rr * S_PARTS);
+    for (int rr = 0; rr < R; ++rr) {
+        const int8_t* actDr = actD + rr * S_ACTD;
+        const float* wr = wts + rr * S_WTS;
+        float acc[RPW];
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) acc[i] = 0.f;
+#pragma unroll
+        for (int sl = 0; sl < TOPK; ++sl) {
+            const float wt = wr[sl];
+#pragma unroll
+            for (int i = 0; i < RPW; ++i) acc[i] += wt * res[warp][rr][sl][i];
+        }
+        {   // shared expert (its own format: rows per warp may differ; RPW rows as RPW / RS tiles of RS rows)
+            const float wt = wr[TOPK];
+#pragma unroll
+            for (int k = 0; k < RPW / RS; ++k) {
+                float out[RS];
+                mv::tile_dot<FS, FF, RS>(ds, tsh[k], mv::Act<FF>{actDr + TOPK * ACT_D}, out);
+#pragma unroll
+                for (int i = 0; i < RS; ++i) acc[k * RS + i] += wt * out[i];
+            }
+        }
+        float v = 0.f;
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) if (lane == i) v = acc[i];
+        combine_rows<NW>(v, lane < RPW, row0 + lane, m + rr * E, X + rr * S_X, inj + rr * S_LO, parts + rr * S_PARTS);
     }
 }
 

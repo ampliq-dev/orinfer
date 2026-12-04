@@ -39,6 +39,14 @@ vref: $(B)/vref
 $(B)/vref: tools/vref/vref.cpp | $(B)
 	g++ -O2 -std=c++17 -I$(LLREF)/include -I$(LLREF)/ggml/include -I$(LLREF)/tools/mtmd $< -o $@ -L$(LLREF)/build/bin -lmtmd -lllama -lggml -lggml-base -Wl,-rpath,$(LLREF)/build/bin
 
+# kernel micro-benchmark against the kernels of a committed revision: make -f engine/qwen4/Makefile kbench [OLDREV=rev]
+OLDREV ?= cb6f4f1
+kbench: $(B)/q4kbench
+$(B)/old_kernels.cuh: | $(B)
+	git show $(OLDREV):engine/qwen4/q4_kernels.cuh | sed -e '/#pragma once/d' -e 's/^namespace dec {/namespace dec_old {/' > $@
+$(B)/q4kbench: $(D)/q4kbench.cu $(HDR) $(B)/old_kernels.cuh | $(B)
+	$(NVCC) $(NVFLAGS) -I$(D) -I$(B) $< -o $@
+
 $(B):
 	mkdir -p $(B)
 

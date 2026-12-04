@@ -1023,7 +1023,7 @@ static int cmd_spec(const Args& a) {
         for (int p = 0; p < (int) toks.size();) { const int L = std::min((int) toks.size() - p, pf::PF_TMAX); e.prefill(toks.data() + p, L, true); p += L; }
         int x;
         if (temp <= 0.f) CK(cudaMemcpy(&x, e.s.pred, 4, cudaMemcpyDeviceToHost));
-        else { CK(cudaMemcpy(sp.hl, e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost)); sp.smp.dist(sp.hl, sp.dd); x = sp.smp.draw(sp.dd); }
+        else { CK(cudaDeviceSynchronize()); sp.smp.dists(e.s.logits, 1, e.st, sp.hl, &sp.dd); x = sp.smp.draw(sp.dd); }
         out.assign(1, x);
         auto t0 = std::chrono::steady_clock::now();
         while ((int) out.size() < N) sp.round(x, out);
@@ -1048,6 +1048,8 @@ static int cmd_spec(const Args& a) {
             printf("check: %s (%d / %d identical)%s\n", same == N ? "IDENTICAL" : "DIFFERENT", same, N, temp > 0.f ? " (sampled: equal only in distribution)" : "");
         }
     }
+    if (temp > 0.f) printf("sampler: %ld rows through the device pre-filter, %ld full-row fallbacks, %ld mismatches (checked: %s)\n",
+                           sp.smp.dev_rows, sp.smp.dev_fallback, sp.smp.dev_mismatch, sp.smp.dev_check ? "yes" : "no");
     if (a.has("show") && !a.has("tokens")) { std::string t; for (int v : (outv.empty() ? ref : outv)) t += qwfe::piece(v); printf("%s\n", t.c_str()); }
     return 0;
 }

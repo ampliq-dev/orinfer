@@ -14,6 +14,87 @@
 #pragma once
 // (included inside namespace qw by q4.cu; <random> comes from there)
 
+// Device candidate pre-filter for sampled decoding: per row the maximum logit, then every logit >= max - 30.5 T
+// (a superset of the host cut max - 30 T) compacted as (value, id) on the device; the host applies the exact cut to
+// those, so Sampler::dist sees the same candidate set as from the full row (order-free: it sorts by a total order).
+constexpr int SMP_NB = 128, SMP_CAP = 16384;
+struct SmpCand { float v; int i; };
+__global__ void __launch_bounds__(256) k_smp_max(const float* __restrict__ l, float* part) {
+    const float* x = l + (size_t) blockIdx.y * VOCAB;
+    constexpr int PER = (VOCAB + SMP_NB - 1) / SMP_NB;
+    const int i0 = blockIdx.x * PER, i1 = min(VOCAB, i0 + PER);
+    float m = -INFINITY;
+    for (int i = i0 + threadIdx.x; i < i1; i += 256) m = fmaxf(m, x[i]);
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
+    __shared__ float w[8];
+    if ((threadIdx.x & 31) == 0) w[threadIdx.x >> 5] = m;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int k = 1; k < 8; ++k) m = fmaxf(m, w[k]);
+        part[blockIdx.y * SMP_NB + blockIdx.x] = m;
+    }
+}
+// row max of the partials (every block of a row computes the same value the same way), the loose cut and the bin map
+constexpr int SMP_BINS = 1024;
+__device__ __forceinline__ float smp_rowmax(const float* __restrict__ part, int row) {
+    __shared__ float smx;
+    if (threadIdx.x < 32) {
+        float m = -INFINITY;
+        for (int k = threadIdx.x; k < SMP_NB; k += 32) m = fmaxf(m, part[row * SMP_NB + k]);
+        for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
+        if (threadIdx.x == 0) smx = m;
+    }
+    __syncthreads();
+    return smx;
+}
+__device__ __forceinline__ int smp_bin(float v, float thr, float mx) {   // monotone in v
+    if (!(mx > thr)) return SMP_BINS - 1;
+    const float f = (v - thr) * ((float) SMP_BINS / (mx - thr));
+    return min(SMP_BINS - 1, max(0, (int) f));
+}
+__global__ void __launch_bounds__(256) k_smp_hist(const float* __restrict__ l, const float* __restrict__ part, float temp, int* hist) {
+    const int row = blockIdx.y;
+    const float* x = l + (size_t) row * VOCAB;
+    __shared__ int h[SMP_BINS];
+    for (int k = threadIdx.x; k < SMP_BINS; k += 256) h[k] = 0;
+    const float mx = smp_rowmax(part, row), thr = mx - 30.5f * temp;
+    constexpr int PER = (VOCAB + SMP_NB - 1) / SMP_NB;
+    const int i0 = blockIdx.x * PER, i1 = min(VOCAB, i0 + PER);
+    for (int i = i0 + threadIdx.x; i < i1; i += 256) { const float v = x[i]; if (v >= thr) atomicAdd(&h[smp_bin(v, thr, mx)], 1); }
+    __syncthreads();
+    for (int k = threadIdx.x; k < SMP_BINS; k += 256) if (h[k]) atomicAdd(&hist[row * SMP_BINS + k], h[k]);
+}
+// candidates: v >= thr and bin(v) >= b*, b* = the highest bin with at least `keep` values at or above it (0 when the
+// cut holds fewer): every value in the host's top `keep` of the cut set is included (bin is monotone)
+__global__ void __launch_bounds__(256) k_smp_filt(const float* __restrict__ l, const float* __restrict__ part, float temp, int keep,
+                                                  const int* __restrict__ hist, int* cnt, SmpCand* cand) {
+    const int row = blockIdx.y, lane = threadIdx.x & 31;
+    const float* x = l + (size_t) row * VOCAB;
+    const float mx = smp_rowmax(part, row), thr = mx - 30.5f * temp;
+    __shared__ int sb;
+    if (threadIdx.x == 0) {
+        int c = 0, b = SMP_BINS - 1;
+        for (; b > 0; --b) { c += hist[row * SMP_BINS + b]; if (c >= keep) break; }
+        sb = b;
+    }
+    __syncthreads();
+    const int bs = sb;
+    constexpr int PER = (VOCAB + SMP_NB - 1) / SMP_NB;
+    const int i0 = blockIdx.x * PER, i1 = min(VOCAB, i0 + PER);
+    for (int b = i0; b < i1; b += 256) {
+        const int i = b + threadIdx.x;
+        const float v = i < i1 ? x[i] : -INFINITY;
+        const bool p = i < i1 && v >= thr && smp_bin(v, thr, mx) >= bs;
+        const unsigned mk = __ballot_sync(~0u, p);
+        if (!mk) continue;
+        int base = 0;
+        if (lane == 0) base = atomicAdd(cnt + row, __popc(mk));
+        base = __shfl_sync(~0u, base, 0);
+        const int pos = base + __popc(mk & ((1u << lane) - 1));
+        if (p && pos < SMP_CAP) cand[(size_t) row * SMP_CAP + pos] = SmpCand{v, i};
+    }
+}
+
 struct Sampler {
     float temp = 0.f, top_p = 1.f;
     int top_k = 0;
@@ -26,6 +107,18 @@ struct Sampler {
         buf.clear();
         const float cut = mx - 30.f * temp;   // exp(-30) relative: negligible
         for (int i = 0; i < VOCAB; ++i) if (l[i] >= cut) buf.push_back({l[i], i});
+        finish(mx, out);
+    }
+    // the same from the device candidates c[0..n) (a superset of the cut set, any order)
+    void dist_cand(const SmpCand* c, int n, std::vector<std::pair<float, int>>& out) {
+        float mx = -INFINITY;
+        for (int k = 0; k < n; ++k) mx = std::max(mx, c[k].v);
+        buf.clear();
+        const float cut = mx - 30.f * temp;
+        for (int k = 0; k < n; ++k) if (c[k].v >= cut) buf.push_back({c[k].v, c[k].i});
+        finish(mx, out);
+    }
+    void finish(float mx, std::vector<std::pair<float, int>>& out) {
         auto gt = [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); };
         const int keep = top_k > 0 ? top_k : 4096;   // without top-k: the 4096 largest (the rest is below exp(-30) or cut by top-p)
         if ((int) buf.size() > keep) { std::nth_element(buf.begin(), buf.begin() + keep, buf.end(), gt); buf.resize(keep); }
@@ -42,6 +135,46 @@ struct Sampler {
         double s2 = 0;
         for (auto& c : out) s2 += c.first;
         for (auto& c : out) c.first = (float) (c.first / s2);
+    }
+    // distributions of R device logits rows dl[R][VOCAB] through the device pre-filter; a row with more than SMP_CAP
+    // candidates falls back to the full row (copied to hl, pinned [R][VOCAB]). Q4_SMP_CHECK=1: every row also through
+    // the full-row path, the two lists compared byte for byte (counted in dev_mismatch).
+    float* d_part = nullptr; int* d_cnt = nullptr; int* d_hist = nullptr; SmpCand* d_cand = nullptr; int* h_cnt = nullptr; SmpCand* h_cand = nullptr;
+    long dev_rows = 0, dev_fallback = 0, dev_mismatch = 0;
+    const bool dev_check = getenv("Q4_SMP_CHECK") != nullptr;
+    std::vector<std::pair<float, int>> chk;
+    void dists(const float* dl, int R, cudaStream_t st, float* hl, std::vector<std::pair<float, int>>* outs) {
+        if (!d_part) {
+            CK(cudaMalloc(&d_part, (size_t) RMAX * SMP_NB * 4)); CK(cudaMalloc(&d_cnt, RMAX * 4)); CK(cudaMalloc(&d_hist, (size_t) RMAX * SMP_BINS * 4));
+            CK(cudaMalloc(&d_cand, (size_t) RMAX * SMP_CAP * sizeof(SmpCand)));
+            CK(cudaHostAlloc(&h_cnt, RMAX * 4, cudaHostAllocDefault));
+            CK(cudaHostAlloc(&h_cand, (size_t) RMAX * SMP_CAP * sizeof(SmpCand), cudaHostAllocDefault));
+        }
+        CK(cudaMemsetAsync(d_cnt, 0, R * 4, st));
+        k_smp_max<<<dim3(SMP_NB, R), 256, 0, st>>>(dl, d_part);
+        CK(cudaMemsetAsync(d_hist, 0, (size_t) R * SMP_BINS * 4, st));
+        k_smp_hist<<<dim3(SMP_NB, R), 256, 0, st>>>(dl, d_part, temp, d_hist);
+        k_smp_filt<<<dim3(SMP_NB, R), 256, 0, st>>>(dl, d_part, temp, top_k > 0 ? top_k : 4096, d_hist, d_cnt, d_cand);
+        CK(cudaGetLastError());
+        CK(cudaMemcpyAsync(h_cnt, d_cnt, R * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        int nmax = 0;
+        for (int r = 0; r < R; ++r) nmax = std::max(nmax, std::min(h_cnt[r], SMP_CAP));
+        for (int r = 0; r < R; ++r)
+            CK(cudaMemcpyAsync(h_cand + (size_t) r * SMP_CAP, d_cand + (size_t) r * SMP_CAP, (size_t) nmax * sizeof(SmpCand), cudaMemcpyDeviceToHost, st));
+        bool full = dev_check;
+        for (int r = 0; r < R; ++r) full |= h_cnt[r] > SMP_CAP;
+        if (full) CK(cudaMemcpyAsync(hl, dl, (size_t) R * VOCAB * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        for (int r = 0; r < R; ++r) {
+            ++dev_rows;
+            if (h_cnt[r] > SMP_CAP) { ++dev_fallback; dist(hl + (size_t) r * VOCAB, outs[r]); continue; }
+            dist_cand(h_cand + (size_t) r * SMP_CAP, h_cnt[r], outs[r]);
+            if (dev_check) {
+                dist(hl + (size_t) r * VOCAB, chk);
+                if (chk.size() != outs[r].size() || memcmp(chk.data(), outs[r].data(), chk.size() * sizeof(chk[0]))) ++dev_mismatch;
+            }
+        }
     }
     int draw(const std::vector<std::pair<float, int>>& d, int skip = -1) {
         double tot = 0;
@@ -63,7 +196,7 @@ struct Spec {
     double acc[DMAX + 1] = {0, 0.75, 0.6, 0.5};   // running conditional acceptance per chain position
     long rounds = 0, drafted = 0, accepted = 0, plain_steps = 0, emitted = 0;
     float* hl = nullptr;         // pinned [RMAX][VOCAB] logits rows (sampled mode)
-    std::vector<std::pair<float, int>> dd;
+    std::vector<std::pair<float, int>> dd, dr[RMAX];
     explicit Spec(Engine& en) : e(en) { CK(cudaHostAlloc(&hl, (size_t) RMAX * VOCAB * 4, cudaHostAllocDefault)); }
 
     template <class Fn> double time_ms(int n, Fn&& f) {
@@ -173,10 +306,8 @@ struct Spec {
                 CK(cudaMemcpyAsync(e.hprev, e.s.X, HCD * 4, cudaMemcpyDeviceToDevice, e.st));
                 CK(cudaStreamSynchronize(e.st));
             } else {
-                CK(cudaMemcpyAsync(hl, e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
                 CK(cudaMemcpyAsync(e.hprev, e.s.X, HCD * 4, cudaMemcpyDeviceToDevice, e.st));
-                CK(cudaStreamSynchronize(e.st));
-                smp.dist(hl, dd); y = smp.draw(dd);
+                smp.dists(e.s.logits, 1, e.st, hl, &dd); y = smp.draw(dd);
             }
             if (probe) observe(1, e.hpin[8] == y);
             out.push_back(y); ++emitted; x = y;
@@ -196,10 +327,9 @@ struct Spec {
             while (n <= D && d[n - 1] == y[n - 1]) { observe(n, true); ++n; }
             if (n <= D) observe(n, false);
         } else {
-            CK(cudaMemcpyAsync(hl, e.s.logits, (size_t) R * VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
-            CK(cudaStreamSynchronize(e.st));
+            smp.dists(e.s.logits, R, e.st, hl, dr);
             for (int i = 0; i < R; ++i) {
-                smp.dist(hl + (size_t) i * VOCAB, dd);
+                auto& dd = dr[i];
                 if (i == D) { y[i] = smp.draw(dd); break; }
                 float pd = 0;
                 for (auto& c : dd) if (c.second == d[i]) pd = c.first;

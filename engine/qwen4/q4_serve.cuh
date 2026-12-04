@@ -268,7 +268,7 @@ struct Server {
     int first_token(Sampler& smp) {
         int x;
         if (smp.temp <= 0.f) CK(cudaMemcpy(&x, e.s.pred, 4, cudaMemcpyDeviceToHost));
-        else { CK(cudaMemcpy(hl, e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost)); smp.dist(hl, dd); x = smp.draw(dd); }
+        else { CK(cudaDeviceSynchronize()); smp.dists(e.s.logits, 1, e.st, hl, &dd); x = smp.draw(dd); }
         return x;
     }
     void generate(const sj::Value& r) {
@@ -392,9 +392,7 @@ struct Server {
                     CK(cudaStreamSynchronize(e.st));
                     x = *(int*) hl;
                 } else {
-                    CK(cudaMemcpyAsync(hl, e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
-                    CK(cudaStreamSynchronize(e.st));
-                    smp.dist(hl, dd); x = smp.draw(dd);
+                    smp.dists(e.s.logits, 1, e.st, hl, &dd); x = smp.draw(dd);
                 }
                 go = handle(x);
             }

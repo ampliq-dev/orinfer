@@ -22,6 +22,7 @@ namespace qw { using namespace dec; }
 #include <cctype>
 #include <cstring>
 #include <map>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -142,7 +143,8 @@ struct Engine {
         { void* dp; CK(cudaHostGetDevicePointer(&dp, ple_chunk, 0)); ple_chunk_dev = (const uint8_t*) dp; }
         d_ptoks = dalloc<int>(pf::PF_TMAX);
         size_t state = 0;
-        for (int il = 0; il < NL; ++il) {
+        const int nl_state = (load_mask >> MTP_LAYER) & 1 ? NL + 1 : NL;
+        for (int il = 0; il < nl_state; ++il) {
             if (!m.L[il].attn) {
                 gst[il].S = dalloc<float>(GDN_S_BYTES / 4); gst[il].conv = dalloc<float>(GDN_CONV_BYTES / 4);
                 state += GDN_S_BYTES + GDN_CONV_BYTES;
@@ -157,7 +159,13 @@ struct Engine {
             if (gst[il].S) { snap[il] = dalloc<uint8_t>((size_t) (RMAX - 1) * (GDN_S_BYTES + GDN_CONV_BYTES)); state += (RMAX - 1) * (GDN_S_BYTES + GDN_CONV_BYTES); }
         if (gdn_scratch_bytes()) gdn_scr = dalloc<uint8_t>(gdn_scratch_bytes());
         att_scr = dalloc<uint8_t>(attn_scratch_bytes());
-        printf("state: %.1f MB (max_ctx %d)\n", state / 1e6, max_ctx);
+        if (nl_state > NL) {
+            mtp_on = true;
+            alloc_scr(sm);
+            hin = dalloc<float>(HCD); hprev = dalloc<float>(HCD); mact = dalloc<int8_t>(HC * ACT_2E);
+            CK(cudaHostAlloc(&hpin, 64 * sizeof(int), cudaHostAllocDefault));
+        }
+        printf("state: %.1f MB (max_ctx %d)%s\n", state / 1e6, max_ctx, mtp_on ? ", MTP block loaded" : "");
         check_formats();
         CK(cudaDeviceSynchronize());
     }
@@ -206,6 +214,7 @@ struct Engine {
         CK(cudaMemsetAsync(s.pring, 0, (size_t) PLE_RING * HCD * 4, st));
         CK(cudaMemsetAsync(s.pos, 0, 4, st));
         CK(cudaMemsetAsync(s.rpos, 0, 4, st));
+        if (hprev) CK(cudaMemsetAsync(hprev, 0, HCD * 4, st));
         CK(cudaStreamSynchronize(st));
         seq.clear();
     }
@@ -221,14 +230,92 @@ struct Engine {
             if (inject) k_hc_di<F, HC_DI, 4, R><<<hc_di_blocks<F, HC_DI>(), 128, 0, st>>>(f, s.actN, s.lo);
             else k_hc_di<F, HC_LR, 4, R><<<hc_di_blocks<F, HC_LR>(), 128, 0, st>>>(f, s.actN, s.lo);
         });
-        if (h.up.fmt != F_Q8_0) { fprintf(stderr, "hc up projection: Q8_0 expected\n"); exit(1); }
-        k_hc_mix_f<R><<<E / 32, 128, 0, st>>>((const int8_t*) h.up.p[0], (const half*) h.up.p[1], s.lo, s.xn, s.actE, s.xnf);
+        if (h.up.fmt == F_Q8_0) k_hc_mix_f<R><<<E / 32, 128, 0, st>>>((const int8_t*) h.up.p[0], (const half*) h.up.p[1], s.lo, s.xn, s.actE, s.xnf);
+        else if (R == 1) with_fmt_s<HC_LR>(h.up, [&](auto f) { k_hc_mix<decltype(f)><<<E / 32, 128, 0, st>>>(f, s.lo, s.xn, s.actE, s.xnf); });   // MTP block (Q5_K)
+        else { fprintf(stderr, "hc up projection: Q8_0 expected for verify rows\n"); exit(1); }
         CK(cudaGetLastError());
     }
     void snapshot(int il, int r) {   // GDN state of layer il -> slot r - 1 (state before row r)
         uint8_t* d = snap[il] + (size_t) (r - 1) * (GDN_S_BYTES + GDN_CONV_BYTES);
         CK(cudaMemcpyAsync(d, gst[il].S, GDN_S_BYTES, cudaMemcpyDeviceToDevice, st));
         CK(cudaMemcpyAsync(d + GDN_S_BYTES, gst[il].conv, GDN_CONV_BYTES, cudaMemcpyDeviceToDevice, st));
+    }
+
+    // one layer for the R rows of s (np: partials per stream of the residual producer, updated)
+    template <int R>
+    void layer_rows(int il, int& np) {
+        const Layer& L = m.L[il];
+        if (il == PLE_LAYER) {
+            for (int r = 0; r < R; ++r) k_ple_emb<<<1, 256, 0, st>>>(row(r).ple_rows, row(r).pemb);
+            k_mv_bf16<PLE_IN, 8, R><<<(HCD + E) / 8, 256, 0, st>>>((const uint16_t*) m.ple.kv.p[0], HCD + E, s.pemb, s.pkv, PLE_IN, HCD + E);
+            for (int r = 0; r < R; ++r) k_ple_mix<<<1, PLE_NT, 0, st>>>(row(r), m.ple);
+            CK(cudaGetLastError());
+            np = 1;
+            dump("ple_emb", -1, s.pemb, PLE_IN);
+            dump("ple_out", il, s.X, HCD);
+        }
+        dump("l_in", il, s.X, HCD);
+        hc_mix<R>(L.hca, np, true);
+        dump("attn_in", il, s.xnf, E);
+        {
+            SegP P{}; P.nseg = L.nproj; P.a = s.actE; P.y = s.proj;
+            int nb = 0;
+            for (int k = 0; k < L.nproj; ++k) { P.blk0[k] = nb; P.row0[k] = L.proj[k].row0; P.w[k] = L.proj[k].w; nb += seg_blocks(L.proj[k].w); }
+            P.blk0[L.nproj] = nb;
+            k_mv_seg<R><<<nb, SEG_NW * 32, 0, st>>>(P);
+        }
+        CK(cudaGetLastError());
+        if (!L.attn) {
+            for (int r = 0; r < R; ++r) {
+                if (r) snapshot(il, r);
+                const Scr q = row(r);
+                GdnIO io; io.pos = q.pos; io.proj = q.proj; io.out_q8 = q.actV; io.out_f32 = q.vf; io.scratch = gdn_scr; io.layer = il;
+                gdn_enqueue(L.gdn, gst[il], io, st);
+            }
+        } else {
+            k_mv_bf16<E, 8, R><<<IDX_PROJ / 8, 256, 0, st>>>((const uint16_t*) L.idx.p[0], IDX_PROJ, s.xnf, s.iproj, E, IDX_PROJ);
+            for (int r = 0; r < R; ++r) {
+                const Scr q = row(r);
+                AttIO io; io.pos = q.pos; io.rpos = q.rpos; io.proj = q.proj; io.iproj = q.iproj; io.iq = iq + r * IDX_H * IDX_D;
+                io.out_q8 = q.actV; io.out_f32 = q.vf; io.scratch = att_scr; io.layer = il;
+                attn_enqueue(L.att, ast[il], io, st);
+            }
+        }
+        CK(cudaGetLastError());
+        dump("mix_out", il, s.vf, GDN_VD);
+        with_fmt_s<GDN_VD>(L.out, [&](auto f) {
+            using F = decltype(f);
+            constexpr int RPW = mv::rpw_for(F::CPR);
+            np = E / (OC_NW * RPW);
+            k_out_comb<F, GDN_VD, OC_NW, R><<<np, OC_NW * 32, 0, st>>>(f, s.actV, s.lo + HC_LR, s.m, s.X, s.parts);
+        });
+        CK(cudaGetLastError());
+        dump("attn_out", il, s.m, E);
+        hc_mix<R>(L.hcf, np, true);
+        dump("ffn_in", il, s.xnf, E);
+        for (int r = 0; r < R; ++r) k_router<<<RT_BLOCKS, RT_NW * 32, 0, st>>>(row(r), L.router, L.sh_gate_inp, il);
+        CK(cudaGetLastError());
+        if (D) { dump("router_logits", il, s.logit_r, NEXP); D->puti("topk", il, s.ids, TOPK, st); dump("topk_w", il, s.wts, NSLOT); }
+        with_fmt_e<E>(L.gate, [&](auto g) {
+            with_fmt_s<E>(L.sh_gate, [&](auto gs) {
+                using F = decltype(g); using FS = decltype(gs);
+                const F u = F::mk(L.up.p[0], L.up.p[1], L.up.p[2], L.up.p[3]);
+                const FS us = FS::mk(L.sh_up.p[0], L.sh_up.p[1], L.sh_up.p[2], L.sh_up.p[3]);
+                k_ffn_gu<F, FS, R><<<dim3(FF / 32, NSLOT, R), GU_NW * 32, 0, st>>>(g, u, gs, us, s.actE, s.ids, s.actD);
+            });
+        });
+        CK(cudaGetLastError());
+        with_fmt_e<FF>(L.down, [&](auto d) {
+            with_fmt_s<FF>(L.sh_down, [&](auto ds) {
+                using F = decltype(d); using FS = decltype(ds);
+                constexpr int RPW = mv::rpw_for(F::CPR);
+                np = E / (8 * RPW);
+                k_ffn_dn<F, FS, 8, R><<<np, 256, 0, st>>>(d, ds, s.actD, s.ids, s.wts, s.lo + HC_LR, s.m, s.X, s.parts);
+            });
+        });
+        CK(cudaGetLastError());
+        dump("ffn_out", il, s.m, E);
+        dump("l_out", il, s.X, HCD);
     }
 
     // R tokens s.tok[0..R) at positions *s.pos + r (their PLE rows in ple_host rows r) -> logits / pred of every row.
@@ -241,80 +328,7 @@ struct Engine {
         CK(cudaGetLastError());
         dump("embd", -1, s.X, E);
         int np = N_B;
-        for (int il = 0; il < NL; ++il) {
-            const Layer& L = m.L[il];
-            if (il == PLE_LAYER) {
-                for (int r = 0; r < R; ++r) k_ple_emb<<<1, 256, 0, st>>>(row(r).ple_rows, row(r).pemb);
-                k_mv_bf16<PLE_IN, 8, R><<<(HCD + E) / 8, 256, 0, st>>>((const uint16_t*) m.ple.kv.p[0], HCD + E, s.pemb, s.pkv, PLE_IN, HCD + E);
-                for (int r = 0; r < R; ++r) k_ple_mix<<<1, PLE_NT, 0, st>>>(row(r), m.ple);
-                CK(cudaGetLastError());
-                np = 1;
-                dump("ple_emb", -1, s.pemb, PLE_IN);
-                dump("ple_out", il, s.X, HCD);
-            }
-            dump("l_in", il, s.X, HCD);
-            hc_mix<R>(L.hca, np, true);
-            dump("attn_in", il, s.xnf, E);
-            {
-                SegP P{}; P.nseg = L.nproj; P.a = s.actE; P.y = s.proj;
-                int nb = 0;
-                for (int k = 0; k < L.nproj; ++k) { P.blk0[k] = nb; P.row0[k] = L.proj[k].row0; P.w[k] = L.proj[k].w; nb += seg_blocks(L.proj[k].w); }
-                P.blk0[L.nproj] = nb;
-                k_mv_seg<R><<<nb, SEG_NW * 32, 0, st>>>(P);
-            }
-            CK(cudaGetLastError());
-            if (!L.attn) {
-                for (int r = 0; r < R; ++r) {
-                    if (r) snapshot(il, r);
-                    const Scr q = row(r);
-                    GdnIO io; io.pos = q.pos; io.proj = q.proj; io.out_q8 = q.actV; io.out_f32 = q.vf; io.scratch = gdn_scr; io.layer = il;
-                    gdn_enqueue(L.gdn, gst[il], io, st);
-                }
-            } else {
-                k_mv_bf16<E, 8, R><<<IDX_PROJ / 8, 256, 0, st>>>((const uint16_t*) L.idx.p[0], IDX_PROJ, s.xnf, s.iproj, E, IDX_PROJ);
-                for (int r = 0; r < R; ++r) {
-                    const Scr q = row(r);
-                    AttIO io; io.pos = q.pos; io.rpos = q.rpos; io.proj = q.proj; io.iproj = q.iproj; io.iq = iq + r * IDX_H * IDX_D;
-                    io.out_q8 = q.actV; io.out_f32 = q.vf; io.scratch = att_scr; io.layer = il;
-                    attn_enqueue(L.att, ast[il], io, st);
-                }
-            }
-            CK(cudaGetLastError());
-            dump("mix_out", il, s.vf, GDN_VD);
-            with_fmt_s<GDN_VD>(L.out, [&](auto f) {
-                using F = decltype(f);
-                constexpr int RPW = mv::rpw_for(F::CPR);
-                np = E / (OC_NW * RPW);
-                k_out_comb<F, GDN_VD, OC_NW, R><<<np, OC_NW * 32, 0, st>>>(f, s.actV, s.lo + HC_LR, s.m, s.X, s.parts);
-            });
-            CK(cudaGetLastError());
-            dump("attn_out", il, s.m, E);
-            hc_mix<R>(L.hcf, np, true);
-            dump("ffn_in", il, s.xnf, E);
-            for (int r = 0; r < R; ++r) k_router<<<RT_BLOCKS, RT_NW * 32, 0, st>>>(row(r), L.router, L.sh_gate_inp, il);
-            CK(cudaGetLastError());
-            if (D) { dump("router_logits", il, s.logit_r, NEXP); D->puti("topk", il, s.ids, TOPK, st); dump("topk_w", il, s.wts, NSLOT); }
-            with_fmt_e<E>(L.gate, [&](auto g) {
-                with_fmt_s<E>(L.sh_gate, [&](auto gs) {
-                    using F = decltype(g); using FS = decltype(gs);
-                    const F u = F::mk(L.up.p[0], L.up.p[1], L.up.p[2], L.up.p[3]);
-                    const FS us = FS::mk(L.sh_up.p[0], L.sh_up.p[1], L.sh_up.p[2], L.sh_up.p[3]);
-                    k_ffn_gu<F, FS, R><<<dim3(FF / 32, NSLOT, R), GU_NW * 32, 0, st>>>(g, u, gs, us, s.actE, s.ids, s.actD);
-                });
-            });
-            CK(cudaGetLastError());
-            with_fmt_e<FF>(L.down, [&](auto d) {
-                with_fmt_s<FF>(L.sh_down, [&](auto ds) {
-                    using F = decltype(d); using FS = decltype(ds);
-                    constexpr int RPW = mv::rpw_for(F::CPR);
-                    np = E / (8 * RPW);
-                    k_ffn_dn<F, FS, 8, R><<<np, 256, 0, st>>>(d, ds, s.actD, s.ids, s.wts, s.lo + HC_LR, s.m, s.X, s.parts);
-                });
-            });
-            CK(cudaGetLastError());
-            dump("ffn_out", il, s.m, E);
-            dump("l_out", il, s.X, HCD);
-        }
+        for (int il = 0; il < NL; ++il) layer_rows<R>(il, np);
         if (!head) { k_advance<<<1, 1, 0, st>>>(s.pos, s.rpos); CK(cudaGetLastError()); return; }
         enqueue_head<R>(np);
         for (int r = 0; r < R; ++r) k_argmax<<<AM_BLOCKS, 256, 0, st>>>(row(r), R == 1 ? feed : 0, R == 1 ? 1 : 0);
@@ -322,8 +336,8 @@ struct Engine {
     }
     void enqueue_token(int feed, bool head = true) { enqueue_rows<1>(feed, head); }
     template <int R = 1>
-    void enqueue_head(int np) {
-        hc_mix<R>(m.out_hc, np, false);
+    void enqueue_head(int np, const HcW* hc = nullptr) {
+        hc_mix<R>(hc ? *hc : m.out_hc, np, false);
         dump("result_norm", -1, s.xnf, E);
         auto f = mv::FQ6K<E>::mk(m.head.p[0], m.head.p[1], m.head.p[2], m.head.p[3]);
         const int rows_per_block = HEAD_NW * mv::rpw_for(E / 32);
@@ -364,6 +378,89 @@ struct Engine {
         CK(cudaGraphLaunch(vgraph[R], st));
     }
 
+    // ---- MTP drafter (blk.40). Entry at position q: (token y_q, trunk hidden H_{q-1} in hin) -> MTP row q (its KV /
+    // indexer rows), draft for position q + 1 (with head). sm holds the MTP rows' scratch, sm.pos the entry position.
+    bool mtp_on = false;
+    bool mtp_prompt = true;    // prompt chunks also fill the MTP rows
+    Scr sm{};
+    float* hin = nullptr;      // [HCD] hidden of the entry
+    float* hprev = nullptr;    // [HCD] trunk hidden of the last trunk position (after its step / verify row)
+    int8_t* mact = nullptr;    // [HC][ACT_2E]
+    int* hpin = nullptr;       // pinned host ints (positions, tokens)
+    cudaGraphExec_t g_mdraft = nullptr, g_mcatch = nullptr;
+    int dh_n = 0; WQ dh{}; int* dh_map = nullptr;   // draft head: Q6_K rows of the dh_n top-ranked tokens
+    void make_draft_head(const std::string& rank_file, int n) {
+        auto r = read_file(rank_file);
+        if ((long) r.size() != (long) VOCAB * 4 || n <= 0 || n > VOCAB) { fprintf(stderr, "draft head: bad rank file / size\n"); exit(1); }
+        dh_map = dalloc<int>(n);
+        CK(cudaMemcpy(dh_map, r.data(), (size_t) n * 4, cudaMemcpyHostToDevice));
+        dh = m.head;
+        const size_t sz[4] = {E / 2, E / 4, E / 16, E / 256 * 2};
+        for (int p = 0; p < 4; ++p) dh.p[p] = dalloc<uint8_t>((size_t) n * sz[p]);
+        dh.rows = n;
+        k_gather_q6k<<<n, 128>>>(m.head, dh, dh_map, n);
+        CK(cudaDeviceSynchronize());
+        dh_n = n;
+        printf("draft head: %d rows (%.1f MB)\n", n, n * 1680.0 / 1e6);
+    }
+    void mtp_enqueue(bool head) {
+        std::swap(s, sm);
+        k_mtp_in<<<1, 1024, 0, st>>>(s.tok, m.tok_embd, m.mtp_enorm, m.mtp_hnorm, hin, mact);
+        int np = 0;
+        with_fmt_s<2 * E>(m.mtp_eh, [&](auto f) {
+            using F = decltype(f);
+            constexpr int RPW = mv::rpw_for(F::CPR);
+            np = E / (4 * RPW);
+            k_mtp_eh<F, 4><<<np, 128, 0, st>>>(f, mact, s.X, s.parts);
+        });
+        CK(cudaGetLastError());
+        layer_rows<1>(MTP_LAYER, np);
+        if (head && dh_n) {   // draft head: the dh_n most frequent tokens
+            hc_mix<1>(m.mtp_hc, np, false);
+            auto f = mv::FQ6K<E>::mk(dh.p[0], dh.p[1], dh.p[2], dh.p[3]);
+            const int rpb = HEAD_NW * mv::rpw_for(E / 32);
+            k_head_r<mv::FQ6K<E>, 1><<<(dh_n + rpb - 1) / rpb, HEAD_NW * 32, 0, st>>>(f, s.actE, s.logits, dh_n);
+            k_argmax_map<<<1, 1024, 0, st>>>(s, dh_map, dh_n);
+        } else if (head) {
+            enqueue_head<1>(np, &m.mtp_hc);
+            k_argmax<<<AM_BLOCKS, 256, 0, st>>>(s, 1, 1);
+        } else k_advance<<<1, 1, 0, st>>>(s.pos, s.rpos);
+        CK(cudaGetLastError());
+        std::swap(s, sm);
+    }
+    void capture_mtp() {
+        if (!mtp_on) return;
+        for (int h = 0; h < 2; ++h) {
+            cudaGraph_t g;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            mtp_enqueue(h == 1);
+            CK(cudaStreamEndCapture(st, &g));
+            CK(cudaGraphInstantiate(h ? &g_mdraft : &g_mcatch, g, 0));
+            CK(cudaGraphDestroy(g));
+        }
+    }
+    // MTP row at position q: token y, hidden from src (device [HCD]); with head: the draft lands in sm.pred / sm.tok
+    void mtp_row(int q, int y, const float* src, bool head) {
+        hpin[0] = q; hpin[1] = y;
+        CK(cudaMemcpyAsync(sm.pos, hpin, 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(sm.rpos, hpin, 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(sm.tok, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+        if (src != hin) CK(cudaMemcpyAsync(hin, src, HCD * 4, cudaMemcpyDeviceToDevice, st));
+        CK(cudaGraphLaunch(head ? g_mdraft : g_mcatch, st));
+    }
+    // D chained drafts from the entry (y at position q, hidden hprev) -> d[0..D)
+    void mtp_draft(int q, int y, int D, int* d) {
+        mtp_row(q, y, hprev, true);
+        CK(cudaMemcpyAsync(hpin + 8, sm.pred, 4, cudaMemcpyDeviceToHost, st));
+        for (int k = 1; k < D; ++k) {
+            CK(cudaMemcpyAsync(hin, sm.X, HCD * 4, cudaMemcpyDeviceToDevice, st));
+            CK(cudaGraphLaunch(g_mdraft, st));
+            CK(cudaMemcpyAsync(hpin + 8 + k, sm.pred, 4, cudaMemcpyDeviceToHost, st));
+        }
+        CK(cudaStreamSynchronize(st));
+        for (int k = 0; k < D; ++k) d[k] = hpin[8 + k];
+    }
+
     // ---- chunk path (q4_prefill.cuh): T tokens appended to seq at the current position; state as T decode steps;
     // logits + pred of the last row if want_logits; pos += T. Rows beyond position 2050 attend
     // through the QSA selection (q4_qsa.cuh), as the token path does.
@@ -387,6 +484,14 @@ struct Engine {
             pf::k_last_parts<<<HCD / NT_N, NT_N, 0, st>>>(pf::buf().X + (size_t) (T - 1) * HCD, s.X, s.parts);
             enqueue_head<1>(N_B);
             k_argmax<<<AM_BLOCKS, 256, 0, st>>>(s, 0, 0);
+        }
+        if (mtp_on && mtp_prompt) {   // MTP rows of the chunk positions (entries from the trunk's final residual rows)
+            pf::Buf& B = pf::buf();
+            pf::k_mtp_in_rows<<<T, 1024, 0, st>>>(d_ptoks, m.tok_embd, m.mtp_enorm, m.mtp_hnorm, B.X, hprev, B.mtph);
+            CK(cudaMemcpyAsync(hprev, B.X + (size_t) (T - 1) * HCD, HCD * 4, cudaMemcpyDeviceToDevice, st));
+            pfg::dense(m.mtp_eh, 2 * E, B.mtph, 2 * E, T * HC, B.X, E, st);
+            pf::Ctx cm{pos0, &m, gst, ast, s.pos, s.rpos, nullptr};
+            pf::layer(cm, B, MTP_LAYER, T, pf::PleIO{ple_chunk_dev, s.pring}, st);
         }
         pf::k_pos_add<<<1, 1, 0, st>>>(s.pos, s.rpos, T);
         CK(cudaGetLastError());
@@ -428,6 +533,8 @@ struct Engine {
         else enqueue_token(0);
     }
 };
+
+#include "q4_spec.h"
 
 // ------------------------------------------------------------------------------------------ CLI
 struct Args {
@@ -706,6 +813,69 @@ static int cmd_vtest(const Args& a) {
     return fail != 0;
 }
 
+// speculative decoding run: prompt (-p text with the chat template, or --tokens FILE), -n tokens, --temp, --top-k,
+// --top-p, --seed, --mode auto|plain|1|2|3; --check: plain greedy run first, the speculative output must equal it
+static int cmd_spec(const Args& a) {
+    apply_flags(a);
+    const std::string model = a.str("model", DEF_MODEL);
+    std::vector<int> toks;
+    if (a.has("tokens")) toks = read_i32(a.str("tokens"));
+    else {
+        if (!qwfe::init(model.c_str())) { fprintf(stderr, "tokenizer init failed\n"); return 1; }
+        std::string text = a.str("p", "Write a Python function that checks whether a number is prime.");
+        if (!a.has("raw")) text = qwfe::chat_prompt(text, a.str("system"), !a.has("no-think"));
+        toks = qwfe::tokenize(text, true);
+    }
+    const int N = (int) a.num("n", 256);
+    Engine e;
+    e.load_mask = ALL_LAYERS;
+    e.init(model.c_str(), (int) a.num("max-ctx", (long) toks.size() + N + 64), a.str("ple"));
+    e.capture(0);
+    e.capture_verify();
+    if (a.has("dh-rank")) e.make_draft_head(a.str("dh-rank"), (int) a.num("dh-n", 32768));
+    e.capture_mtp();
+    Spec sp(e);
+    sp.calibrate();
+    const std::string md = a.str("mode", "auto");
+    const float temp = (float) atof(a.str("temp", "0").c_str());
+    auto run = [&](int mode, std::vector<int>& out) {
+        sp.mode = mode;
+        sp.smp.temp = temp; sp.smp.top_k = (int) a.num("top-k", 0); sp.smp.top_p = (float) atof(a.str("top-p", "1").c_str());
+        sp.smp.rng.seed((uint64_t) a.num("seed", 11));
+        sp.rounds = sp.drafted = sp.accepted = sp.plain_steps = sp.emitted = 0;
+        e.reset();
+        for (int p = 0; p < (int) toks.size();) { const int L = std::min((int) toks.size() - p, pf::PF_TMAX); e.prefill(toks.data() + p, L, true); p += L; }
+        int x;
+        if (temp <= 0.f) CK(cudaMemcpy(&x, e.s.pred, 4, cudaMemcpyDeviceToHost));
+        else { CK(cudaMemcpy(sp.hl, e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost)); sp.smp.dist(sp.hl, sp.dd); x = sp.smp.draw(sp.dd); }
+        out.assign(1, x);
+        auto t0 = std::chrono::steady_clock::now();
+        while ((int) out.size() < N) sp.round(x, out);
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        out.resize(N);
+        return (N - 1) / dt;
+    };
+    std::vector<int> ref, outv;
+    if (a.has("check") || md == "plain") {
+        const double tps = run(0, ref);
+        printf("plain: %.2f tok/s\n", tps);
+    }
+    if (md != "plain") {
+        const int mode = md == "auto" ? -1 : atoi(md.c_str());
+        const double tps = run(mode, outv);
+        printf("spec %s: %.2f tok/s; rounds %ld (plain %ld), drafted %ld, accepted %ld (%.1f %%), tokens/round %.2f; acc est %.2f %.2f %.2f\n",
+               md.c_str(), tps, sp.rounds, sp.plain_steps, sp.drafted, sp.accepted, 100.0 * sp.accepted / std::max(1L, sp.drafted),
+               (double) sp.emitted / std::max(1L, sp.rounds), sp.acc[1], sp.acc[2], sp.acc[3]);
+        if (a.has("check")) {
+            int same = 0;
+            while (same < N && ref[same] == outv[same]) ++same;
+            printf("check: %s (%d / %d identical)\n", same == N ? "IDENTICAL" : "DIFFERENT", same, N);
+        }
+    }
+    if (a.has("show") && !a.has("tokens")) { std::string t; for (int v : (outv.empty() ? ref : outv)) t += qwfe::piece(v); printf("%s\n", t.c_str()); }
+    return 0;
+}
+
 static int cmd_deqcheck(const Args& a) {
     Model m;
     load_model(a.str("model", DEF_MODEL).c_str(), m, ALL_LAYERS, true);
@@ -757,6 +927,7 @@ int main(int argc, char** argv) {
     if (cmd == "bench") return cmd_bench(a);
     if (cmd == "deqcheck") return cmd_deqcheck(a);
     if (cmd == "vtest") return cmd_vtest(a);
+    if (cmd == "spec") return cmd_spec(a);
     if (cmd == "bytes") return cmd_bytes(a);
     fprintf(stderr, "unknown command %s\n", cmd.c_str());
     return 1;

@@ -530,10 +530,10 @@ __global__ void __launch_bounds__(NW * 32) k_ffn_dn(F d, FS ds, const int8_t* ac
 // ------------------------------------------------------------------------------------------ head, argmax
 constexpr int HEAD_NW = 8;
 template <class F, int R>
-__global__ void __launch_bounds__(HEAD_NW * 32) k_head_r(F f, const int8_t* a, float* __restrict__ y) {
+__global__ void __launch_bounds__(HEAD_NW * 32) k_head_r(F f, const int8_t* a, float* __restrict__ y, int nrows = VOCAB) {
     constexpr int RPW = mv::rpw_for(F::CPR);
     const int row0 = (blockIdx.x * HEAD_NW + (threadIdx.x >> 5)) * RPW;
-    if (row0 >= VOCAB) return;
+    if (row0 >= nrows) return;
     mv::Tile<F, RPW> t;
     mv::tile_load<F, E, RPW>(f, row0, t);
     const int lane = threadIdx.x & 31;
@@ -543,7 +543,7 @@ __global__ void __launch_bounds__(HEAD_NW * 32) k_head_r(F f, const int8_t* a, f
         mv::tile_dot<F, E, RPW>(f, t, mv::Act<E>{a + r * S_ACTE}, out);
 #pragma unroll
         for (int i = 0; i < RPW; ++i)
-            if (lane == i && row0 + i < VOCAB) y[(size_t) r * VOCAB + row0 + i] = out[i];
+            if (lane == i && row0 + i < nrows) y[(size_t) r * VOCAB + row0 + i] = out[i];
     }
 }
 
@@ -702,5 +702,97 @@ __global__ void __launch_bounds__(PLE_NT) k_ple_mix(Scr s, PleW w) {
     if (t < HC) s.parts[t * PSTRIDE] = fin(t);
 }
 
+// ------------------------------------------------------------------------------------------ MTP block input
+// MTP entry (token y, trunk hidden H [HC][E]): cat_s = [rms(embd(y)) * enorm ; rms(H_s) * hnorm_s] (K = 2E) -> q8_1,
+// one activation per stream (act + s * ACT_2E); eh_proj then maps each to the stream's E-vector.
+constexpr int ACT_2E = q8_bytes(2 * E);
+__global__ void __launch_bounds__(1024) k_mtp_in(const int* tok, WQ emb, const float* __restrict__ enorm, const float* __restrict__ hnorm,
+                                                 const float* __restrict__ H, int8_t* act) {
+    const int t = threadIdx.x, w = t >> 5, l = t & 31;
+    __shared__ float red[1 + HC][32];
+    __shared__ float rs[1 + HC];
+    const long row = *tok;
+    float e[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = t + 1024 * j;
+        const long o = row * (E / 32) + i / 32;
+        const int li = i % 32;
+        const uint8_t q = ((const uint8_t*) emb.p[0])[o * 16 + (li & 15)];
+        e[j] = __fmul_rn(__half2float(((const half*) emb.p[1])[o]), (float) kIQ4NL[li < 16 ? (q & 0xF) : (q >> 4)]);
+    }
+    float h[HC][2];
+#pragma unroll
+    for (int st = 0; st < HC; ++st)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) h[st][j] = H[st * E + t + 1024 * j];
+    float v = warp_sum(e[0] * e[0] + e[1] * e[1]);
+    if (l == 0) red[0][w] = v;
+#pragma unroll
+    for (int st = 0; st < HC; ++st) { v = warp_sum(h[st][0] * h[st][0] + h[st][1] * h[st][1]); if (l == 0) red[1 + st][w] = v; }
+    __syncthreads();
+    if (t <= HC) { float a = 0.f; for (int k = 0; k < 32; ++k) a += red[t][k]; rs[t] = rsqrtf(a / (float) E + EPS); }
+    __syncthreads();
+    // q8 groups: stream st, group g of 2E / 32 = 128; the embedding half (groups 0..63) is the same for every stream
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = t + 1024 * j, g = i / 32;
+        const float en = e[j] * rs[0] * enorm[i];
+#pragma unroll
+        for (int st = 0; st < HC; ++st) {
+            q8_group(act + st * ACT_2E, 2 * E, g, en);
+            q8_group(act + st * ACT_2E, 2 * E, E / 32 + g, h[st][j] * rs[1 + st] * hnorm[st * E + i]);
+        }
+    }
+}
+// X_s = eh_proj cat_s (E rows, K = 2E) for the 4 streams (tile loaded once) + per-stream partials of X_s^2
+template <class F, int NW>
+__global__ void __launch_bounds__(NW * 32) k_mtp_eh(F f, const int8_t* act, float* __restrict__ X, float* parts) {
+    constexpr int RPW = mv::rpw_for(F::CPR);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * NW + warp) * RPW;
+    mv::Tile<F, RPW> t;
+    mv::tile_load<F, 2 * E, RPW>(f, row0, t);
+#pragma unroll 1
+    for (int st = 0; st < HC; ++st) {
+        float out[RPW];
+        mv::tile_dot<F, 2 * E, RPW>(f, t, mv::Act<2 * E>{act + st * ACT_2E}, out);
+        float v = 0.f;
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) if (lane == i) v = out[i];
+        if (lane < RPW) X[st * E + row0 + lane] = v;
+        const float b = block_sum<NW>(lane < RPW ? v * v : 0.f);
+        if (threadIdx.x == 0) parts[st * PSTRIDE + blockIdx.x] = b;
+    }
+}
+// ------------------------------------------------------------------------------------------ draft head
+// rows idx[i] of a Q6_K head (planes ql K/2, qh K/4, sc K/16, d K/256 halves per row) -> compact row i
+__global__ void k_gather_q6k(WQ src, WQ dst, const int* idx, int n) {
+    const int i = blockIdx.x;
+    if (i >= n) return;
+    const long r = idx[i];
+    const int sz[4] = {E / 2, E / 4, E / 16, E / 256 * 2};
+    for (int p = 0; p < 4; ++p)
+        for (int b = threadIdx.x; b < sz[p]; b += blockDim.x)
+            ((uint8_t*) dst.p[p])[(long) i * sz[p] + b] = ((const uint8_t*) src.p[p])[r * sz[p] + b];
+}
+// argmax over the n subset logits (ties: lower subset index) -> token map[i]; pred, tok (feed), pos += 1. One block.
+__global__ void __launch_bounds__(1024) k_argmax_map(Scr s, const int* map, int n) {
+    float bv = -INFINITY; int bi = 1 << 30;
+    for (int i = threadIdx.x; i < n; i += 1024) { const float v = s.logits[i]; if (v > bv) { bv = v; bi = i; } }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o); const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float sv[32]; __shared__ int si[32];
+    if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = bv; si[threadIdx.x >> 5] = bi; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < 32; ++w) if (sv[w] > bv || (sv[w] == bv && si[w] < bi)) { bv = sv[w]; bi = si[w]; }
+        const int id = map[bi];
+        *s.pred = id; *s.tok = id; *s.pos += 1; *s.rpos += 1;
+    }
+}
 }  // namespace dec
 }  // namespace qw

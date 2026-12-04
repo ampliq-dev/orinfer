@@ -56,6 +56,7 @@ struct Buf {
     float* pg;       // [T][HC] PLE gates
     float* iq;       // [T][IDX_H][IDX_D] normed + roped indexer queries (QSA rows)
     unsigned* bits;  // [T][SEL_WPR] QSA block bitmaps
+    half* mtph;      // [T][HC][2E] MTP entries (f16)
     size_t bytes = 0;
 };
 
@@ -509,6 +510,47 @@ __global__ void __launch_bounds__(dec::NT_N) k_last_parts(const float* x, float*
     if (threadIdx.x == 0) parts[(blockIdx.x / (E / dec::NT_N)) * dec::PSTRIDE + blockIdx.x % (E / dec::NT_N)] = p;
 }
 
+// MTP entries of the chunk rows: row t (position pos0 + t) pairs token toks[t] with the trunk hidden of position
+// pos0 + t - 1 (Xtr row t - 1, or hprev for t = 0): out[t][s] = [rms(embd) * enorm ; rms(H_s) * hnorm_s] (f16, 2E).
+// Grid T, 1024 threads (as dec::k_mtp_in).
+__global__ void __launch_bounds__(1024) k_mtp_in_rows(const int* toks, WQ emb, const float* __restrict__ enorm, const float* __restrict__ hnorm,
+                                                      const float* __restrict__ Xtr, const float* __restrict__ hprev, half* out) {
+    const int r = blockIdx.x, t = threadIdx.x, w = t >> 5, l = t & 31;
+    __shared__ float red[1 + HC][32];
+    __shared__ float rs[1 + HC];
+    const long row = toks[r];
+    const float* H = r == 0 ? hprev : Xtr + (size_t) (r - 1) * HCD;
+    float e[2], h[HC][2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = t + 1024 * j;
+        const long o = row * (E / 32) + i / 32;
+        const int li = i % 32;
+        const uint8_t q = ((const uint8_t*) emb.p[0])[o * 16 + (li & 15)];
+        e[j] = __fmul_rn(__half2float(((const half*) emb.p[1])[o]), (float) dec::kIQ4NL[li < 16 ? (q & 0xF) : (q >> 4)]);
+#pragma unroll
+        for (int st = 0; st < HC; ++st) h[st][j] = H[st * E + i];
+    }
+    float v = dec::warp_sum(e[0] * e[0] + e[1] * e[1]);
+    if (l == 0) red[0][w] = v;
+#pragma unroll
+    for (int st = 0; st < HC; ++st) { v = dec::warp_sum(h[st][0] * h[st][0] + h[st][1] * h[st][1]); if (l == 0) red[1 + st][w] = v; }
+    __syncthreads();
+    if (t <= HC) { float a = 0.f; for (int k = 0; k < 32; ++k) a += red[t][k]; rs[t] = rsqrtf(a / (float) E + EPS); }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = t + 1024 * j;
+        const half en = __float2half_rn(e[j] * rs[0] * enorm[i]);
+#pragma unroll
+        for (int st = 0; st < HC; ++st) {
+            half* o = out + ((size_t) r * HC + st) * 2 * E;
+            o[i] = en;
+            o[E + i] = __float2half_rn(h[st][j] * rs[1 + st] * hnorm[st * E + i]);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------- buffers
 template <class T_> static T_* pf_alloc(size_t n, size_t& acc) { T_* p; CK(cudaMalloc(&p, n * sizeof(T_))); acc += n * sizeof(T_); return p; }
 inline Buf& buf() {
@@ -532,6 +574,7 @@ inline Buf& buf() {
     b->pembh = pf_alloc<half>(T * PLE_IN, a); b->pkv = pf_alloc<float>(T * (HCD + E), a);
     b->pn = pf_alloc<float>(T * HCD, a); b->pg = pf_alloc<float>(T * HC, a);
     b->iq = pf_alloc<float>(T * IDX_H * IDX_D, a); b->bits = pf_alloc<unsigned>(T * SEL_WPR, a);
+    b->mtph = pf_alloc<half>(T * HC * 2 * E, a);
     CK(cudaDeviceSynchronize());
     fprintf(stderr, "q4 prefill: scratch %.1f MB for chunks of %d tokens\n", a / 1e6, PF_TMAX);
     return *b;

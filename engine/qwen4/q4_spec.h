@@ -114,8 +114,12 @@ struct Spec {
         const int D = choose();
         ++rounds;
         if (D == 0) {
+            // every 8th plain step also runs the draft head on the catch-up row: its guess for the next token is
+            // compared with the emitted one, so the acceptance estimate keeps moving while the gate says plain
+            const bool probe = mode < 0 && plain_steps % 8 == 0;
             ++plain_steps;
-            e.mtp_row(p, x, e.hprev, false);
+            e.mtp_row(p, x, e.hprev, probe);
+            if (probe) CK(cudaMemcpyAsync(e.hpin + 8, e.sm.pred, 4, cudaMemcpyDeviceToHost, e.st));
             e.step_tok(x);
             int y;
             if (smp.temp <= 0.f) {
@@ -128,6 +132,7 @@ struct Spec {
                 CK(cudaStreamSynchronize(e.st));
                 smp.dist(hl, dd); y = smp.draw(dd);
             }
+            if (probe) observe(1, e.hpin[8] == y);
             out.push_back(y); ++emitted; x = y;
             return;
         }

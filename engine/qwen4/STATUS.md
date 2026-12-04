@@ -10,8 +10,16 @@ Build: `make -f engine/qwen4/Makefile -j6` -> `build/q4/q4`.
   token into pinned memory read by the GPU), tokenizer (`qwen4` pre-tokenizer), chat front.
 - Decode, one token per call, one CUDA graph per token: hyper-connections (hc norm / W_di / W_up mix, combine),
   PLE at layer 1, GDN (sigmoid gate), attention with the indexer cache (raw + pooled keys), MoE, hc head.
-  Dense attention only (exact while a position sees <= 512 complete blocks, i.e. up to position 2050).
-- Chunk prefill (`q4_prefill.cuh`, tensor-core GEMMs, Q5_K tile added, K = 8192 / 256 compiled): same scope.
+- QSA block selection (`q4_qsa.cuh`): dense while a position sees <= 512 complete blocks (up to position 2050), then
+  per-head relu-sum block scores, radix k-th select, top 512 blocks + the open tail block; token and chunk paths.
+- Chunk prefill (`q4_prefill.cuh`, tensor-core GEMMs, Q5_K tile, K = 8192 / 256 compiled), selection bitmaps per row.
+- Verify rows (R = 1..4): weight-streaming kernels templated on R (tile loaded once, R dot products), GDN state
+  snapshots, `commit(n)` restores the rejected tail; one graph per R.
+- MTP (blk.40, Q5_K): draft rows chained through the MTP residual, catch-up rows for accepted positions, prompt rows
+  through the chunk path. Draft head: Q6_K output rows of the 65,536 best-ranked tokens (`--dh-rank`, Ornith ranking,
+  same vocabulary). Gate `q4_spec.h`: costs measured at start, EMA acceptance per chain position, D = argmax
+  E[tokens] / time; every 8th plain step probes the draft head so the estimate keeps moving. Sampling lossless
+  (point-mass drafts, accept with p(d), resample from the residual).
 
 ## Accuracy (24-token prompt, FP64 reference `tools/q4/qwen4_ref.py`)
 
@@ -35,6 +43,35 @@ Build: `make -f engine/qwen4/Makefile -j6` -> `build/q4/q4`.
 | 8192 | plain | 709 | 30.9 | |
 
 llama.cpp MTP output is not identical to its plain output (diverges after 12 / 71 tokens).
+
+## Engine speed (MAXN + jetson_clocks, exclusive GPU, `q4 bench` / `q4 spec`)
+
+| | value |
+|---|---|
+| decode tg (graph 21.7-21.9 ms, 3.06 GB of weights per token) | 45.3-45.6 t/s |
+| decode at depth 8192 | 42.5 t/s |
+| prefill pp1024 / pp2048 / pp8192 | 1155 / 1251 / 1153 t/s |
+| verify R = 2 / 3 / 4 | 31.0 / 38.8 / 46.7 ms (1.44x / 1.80x / 2.15x a step) |
+| MTP draft (65,536-row head / full head), catch-up, restore | 1.12 / 2.86, 0.46, 1.0 ms |
+| PLE gather (page cache warm) | 0.06-0.25 ms per token |
+
+Speculation, 1024-token prompt, 256 tokens (`spec --check`; greedy output byte-identical to plain):
+
+| T | plain t/s | auto t/s | acceptance |
+|---|---|---|---|
+| 0 | 44.1 | 52.2 | 74.7 % (D = 1 every round) |
+| 0.7 | 40.0-41.5 | 42.0-44.0 | 60-66 %, gate mixes plain and D = 1 |
+| 1.0 | 37.8-38.5 | 37.6-38.2 | 24-44 %, gate stays plain |
+
+Code prompt, greedy: plain 44.6, D = 1 full head 54.7 (92 %), 65,536-row head 57.3 (89 %), D = 2 53.2, D = 3 42.2.
+The kernels between the big matvecs run below the bandwidth ceiling (hc and combine ~122-132 GB/s, experts ~138 GB/s,
+nsys); graph gaps negligible.
+
+## Accuracy at 2600 positions (FP64 reference, prompt `l2600`)
+
+Token path, top-1 vs FP64: 1930 / 2051 rows (94.1 %) in the dense part, 538 / 549 (98.0 %) beyond position 2050 (QSA
+rows); every miss is inside the reference top-5, mostly at margins < 0.2. Chunk path (2048 + 552), last row: KL
+8.4e-5, same argmax. The 2600-token greedy continuation equals llama.cpp (16 / 16).
 
 ## Server (port 8105)
 
@@ -62,5 +99,6 @@ disconnect cancels the generation (engine reason cancel, next request served).
 
 ## Open
 
-QSA block selection beyond 2050 positions; speed (graph-only timing, fused hc kernels); the gate never leaves plain steps
-within a request once acceptance drops (it learns only from drafting rounds); vision.
+Vision (mmproj) not ported. Below-bandwidth small kernels (hc mix / combine) are the remaining decode headroom
+(~10 %); draft head ranking from the context; GPU sampling (host sampler costs ~1-2 t/s at T > 0).
+Not checked: context beyond 8192 positions, thinking-effort behaviour.

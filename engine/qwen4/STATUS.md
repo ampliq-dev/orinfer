@@ -76,7 +76,7 @@ rows); every miss is inside the reference top-5, mostly at margins < 0.2. Chunk 
 ## Server (port 8105)
 
 `q4 serve` (`q4_serve.cuh`): the JSON-lines engine protocol of the Ornith module (generate / tokenize / detokenize /
-status / reset / cancel / quit), `--ctx N` (<= 65536), `--spec none|off|auto`, `--dh-rank F` (draft head, 65,536 rows).
+status / reset / cancel / quit), `--ctx N` (<= 262144), `--spec none|off|auto`, `--dh-rank F` (draft head, 65,536 rows).
 Per request `speculation`: `off` = plain steps, `auto` = MTP rounds with the gate (prior restored per request); greedy
 output identical in both. Sampling: temperature / top_k / top_p / seed (host sampler); min_p, penalties, logit_bias
 ignored. A prompt that strictly extends the live sequence continues it, otherwise reset + chunk prefill (no checkpoints).
@@ -96,6 +96,32 @@ Speed (bundle 952c603-q4, ctx 32768, speed harness cells.py: token-id prompts, 2
 
 Checks over HTTP: English and Russian chat answers sensible; greedy auto == off (300 tokens, identical text); a client
 disconnect cancels the generation (engine reason cancel, next request served).
+
+## Long context (65,536 and 256,000 positions)
+
+Context limit 262,144 positions (`qsa::MAX_SEL_CTX`). The QSA selection keeps the block scores of a row in shared memory
+up to 32,768 blocks (131,072 positions) and the rest in a per-row global slot (`qsa::ovf()`, allocated only when
+`max_ctx` needs it: 126 KB per chunk row at 257,024, 258 MB); the chunk path's block bitmaps are sized for 262,144.
+Cache state grows ~28 KB per position (7.1 GB at 255,040). Up to 131,072 positions the arithmetic is unchanged.
+
+Planted fact ("the access code for the blue vault is 7319-KESTREL" at position 19,490 / 76,490 of a 65,000 / 255,000
+token prompt from the speed prompts, question at the end; `/data/orinfer-qwen4-out/depth`): greedy answer `7319-KESTREL`
+at both lengths (engine `run --prefill 2048`); llama.cpp (same file, ignore_eos) gives the same 8 answer tokens at both lengths (it then continues instead of <|im_end|>).
+
+Speed through the HTTP server (bundle 1e7c3a1, speed harness cells.py, Ornith speed prompts (same vocabulary), 256 tokens
+greedy, one run per cell):
+
+| prompt | ctx | engine | prefill t/s | decode off / plain | decode auto / MTP | peak GB |
+|---|---|---|---|---|---|---|
+| 65,536 | 66,560 | orinfer | 696 | 34.6 | 34.6 (69 %, 1.47 t/round) | 33.2 |
+| 65,536 | 66,560 | llama.cpp | 660 | 27.7 | 36.9 (n-max 1, 73 %) | 45.6 (VmHWM incl. file pages) |
+| 256,000 | 257,024 | orinfer | 301 | 21.1 | 21.5 (91 %, 1.91 t/round) | 38.0 |
+| 256,000 | 257,024 | llama.cpp | 589 | 21.3 | 32.0 (n-max 1, 100 %) | 46.2 |
+
+Findings: (1) `auto` gains nothing at depth: the gate's costs are calibrated at 64 positions while a verify row's QSA
+selection (k_sel_tok over every block) grows with depth. (2) Prefill at 256k is half of llama.cpp's; the chunk path
+selects per row with one block of threads (radix passes over up to 64k scores). (3) The 256k prompt repeats its source
+text after ~161k tokens (acceptance near 100 % for every drafter there).
 
 ## Vision (mmproj `mmproj-Qwen4-35B-A3B-BF16.gguf`, projector qwen3vl_merger)
 
@@ -129,4 +155,4 @@ disconnect cancels the generation (engine reason cancel, next request served).
 Vision: encoder outlier rows vs llama.cpp (f32 for the residual-sensitive parts untried); no video input.
 Below-bandwidth small kernels (hc mix / combine) are the remaining decode headroom
 (~10 %); draft head ranking from the context; GPU sampling (host sampler costs ~1-2 t/s at T > 0).
-Not checked: context beyond 8192 positions, thinking-effort behaviour.
+Open at depth: prefill at 256k (QSA selection of the chunk path), gate costs at depth. Not checked: thinking-effort behaviour.

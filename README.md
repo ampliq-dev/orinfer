@@ -12,7 +12,7 @@ Measured against llama.cpp on the same machine, same GGUF files (256 generated t
 | Inkling-2-Mini, UD-IQ4_XS | 43.0 / 17.5 +spec (35.9 / 17.7 plain) | 666 / 171 |
 | GigaChat4-37B-A4B, Q4_K_M | 66.2 / 41.2 at 1k → 50.0 / 33.2 at 256k | 1 194 / 663 at 1k → 339 / 153 at 256k |
 | Ornith-1.5-35B-A3B, Q4_K_M | 76.3 / 58.6 at 1k → 19.3 / 19.2 at 256k | 1 435 / 821 at 1k → 501 / 473 at 256k |
-| Qwen4-35B-A3B, UD-Q4_K_XL | 52.2 / 43.1 +spec (45.3–45.6 / 31.4 plain) at 1k → 42.5 / 30.9 plain at 8k | 1 155 / 663 at 1k → 1 153 / 709 at 8k |
+| Qwen4-35B-A3B, UD-Q4_K_XL | 52.2 / 43.1 +spec (45.3–45.6 / 31.4 plain) at 1k → 21.1 / 21.3 plain at 256k | 1 155 / 663 at 1k → 301 / 589 at 256k |
 
 The full four-depth tables are below. Everything was measured on this box with `jetson_clocks` and an exclusive GPU.
 
@@ -95,7 +95,9 @@ Decode, 256 tokens, temperature 0. `+spec` = speculative decoding. `llama` = lla
 | | 8 192 | 34.2 | **42.1** | 16.7 | 16.5 | 2.05× |
 | | 65 536 | 25.0 | **31.9** | 11.7 | 11.5 | 2.14× |
 | Qwen4 UD-Q4_K_XL | 1 024 | 45.3 | **52.2** | 31.4 | 43.1 | 1.44× |
-| | 8 192 | 42.5 | **47.1**³ | 30.9 | — | 1.38× |
+| | 8 192 | 42.5 | **47.1**³ | 30.9 | 45.4 | 1.38× |
+| | 65 536 | **34.6** | 34.6⁴ | 27.7 | 36.9 | 1.25× |
+| | 256 000 | 21.1 | **21.5**⁴ | 21.3 | 32.0⁴ | 0.99× |
 
 Prefill (prompt processing), tok/s:
 
@@ -106,11 +108,12 @@ Prefill (prompt processing), tok/s:
 | GigaChat4 Q4 | **1 194** / 663 (1.80×) | **944** / 590 (1.60×) | **657** / 353 (1.86×) | **339** / 153 (2.22×) |
 | GigaChat4 FP8 | **1 223** / 649 (1.88×) | **966** / 584 (1.65×) | **666** / 356 (1.87×) | **342** / 157 (2.18×) |
 | Inkling UD-IQ4_XS | **666** / 171 (3.9×) | **657** / 120 (5.5×) | **470** / 39 (12.1×) | — |
-| Qwen4 UD-Q4_K_XL | **1 155** / 663 (1.74×) | **1 153** / 709 (1.63×) | — | — |
+| Qwen4 UD-Q4_K_XL | **1 155** / 663 (1.74×) | **1 153** / 709 (1.63×) | **696** / 660 (1.05×) | 301 / **589** (0.51×)⁴ |
 
 ¹ Ornith's llama.cpp +spec figure at 65k/256k was measured on degenerate, repeating output: the drafter then predicts the next token almost perfectly (our own acceptance on that text is 87.5%), so the number inflates to 63 while the text loops. On prose the 65k acceptance is 21–67% and each drafted row costs 0.52–0.59 of a plain step, so speculation is a loss and our gate keeps the request plain (41.9 = plain decode).
 ² GigaChat4 Q4 at 65k and FP8 at 256k: speculation is a loss there, so the gate keeps the request plain.
-³ Qwen4 at 8k +spec: measured through the HTTP server (plain there: 43.1). Qwen4 was measured up to 8k only. llama.cpp's MTP text for Qwen4 is not identical to its own plain text; ours is.
+³ Qwen4 at 8k +spec: measured through the HTTP server (plain there: 43.1). Qwen4's llama.cpp +spec is MTP with n-max 1 (its best setting at 1k). llama.cpp's MTP text for Qwen4 is not identical to its own plain text (18/32 leading tokens at 65k); ours is.
+⁴ Qwen4 at 65k / 256k: through the HTTP server (bundle 1e7c3a1, `--ctx` 66 560 / 257 024, one run per cell; peak memory of the engine process 33.2 / 38.0 GB, llama-server VmHWM 45.6–46.2 GB including mapped file pages). Our `auto` gate still drafts at depth, but a verify pass costs more there (the QSA block selection runs once per row over all blocks), so it gains nothing: 34.6 at 69% acceptance at 65k. The 256k prompt repeats its source text after ~161k tokens, so every drafter accepts almost everything there (ours 91%, llama.cpp 100%) and the +spec figures at 256k are optimistic for prose. Our prefill at 256k is half of llama.cpp's: the chunk path's QSA selection (one block of threads per row, radix select over up to 64k block scores) dominates at that depth; decode is level. A planted fact at positions 19k and 76k of 65k / 255k prompts is recalled by both engines.
 
 Inkling at depth is detailed in [docs/inkling-bench.md](docs/inkling-bench.md).
 

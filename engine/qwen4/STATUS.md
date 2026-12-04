@@ -64,6 +64,9 @@ code 61.6/60.7/54.3 (plain 44.7/43.9/39.9). Before (cb6f4f1): 1024-token prompt,
 | 0.7 | 40.0-41.5 | 42.0-44.0 | 60-66 %, gate mixes plain and D = 1 |
 | 1.0 | 37.8-38.5 | 37.6-38.2 | 24-44 %, gate stays plain |
 
+Sampled decoding (ff3edd8): a device pre-filter (row max, histogram, candidates down to the bin of the k-th largest)
+replaces the 1 MB per row host copy and scan; candidate lists byte-identical to the host sampler (Q4_SMP_CHECK=1).
+prose T=0.7/1.0 plain 40.4/38.0 -> 43.3/43.3, auto 44.2/39.9 -> 47.9/45.4; code auto 60.7/54.3 -> 61.5/57.0.
 Code prompt, greedy: plain 44.6, D = 1 full head 54.7 (92 %), 65,536-row head 57.3 (89 %), D = 2 53.2, D = 3 42.2.
 The kernels between the big matvecs run below the bandwidth ceiling (hc and combine ~122-132 GB/s, experts ~138 GB/s,
 nsys); graph gaps negligible.

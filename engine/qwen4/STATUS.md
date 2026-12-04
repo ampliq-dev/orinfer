@@ -51,11 +51,12 @@ llama.cpp MTP output is not identical to its plain output (diverges after 12 / 7
 | decode tg (graph 21.7-21.9 ms, 3.06 GB of weights per token) | 45.3-45.6 t/s |
 | decode at depth 8192 | 42.5 t/s |
 | prefill pp1024 / pp2048 / pp8192 | 1155 / 1251 / 1153 t/s |
-| verify R = 2 / 3 / 4 | 31.0 / 38.8 / 46.7 ms (1.44x / 1.80x / 2.15x a step) |
-| MTP draft (65,536-row head / full head), catch-up, restore | 1.12 / 2.86, 0.46, 1.0 ms |
+| verify R = 2 / 3 / 4 (depth 1024) | 27.2 / 31.4 / 34.4 ms + commit 0.82 (1.29x / 1.47x / 1.61x a step; was 1.44x / 1.80x / 2.15x) |
+| MTP draft (65,536-row head / full head), catch-up, GDN commit | 0.82 / 2.86, 0.46, 0.8-0.9 ms |
 | PLE gather (page cache warm) | 0.06-0.25 ms per token |
 
-Speculation, 1024-token prompt, 256 tokens (`spec --check`; greedy output byte-identical to plain):
+Speculation after the cheaper verify rows (cf5839c, seed 7): prose T=0/0.7/1.0 auto 57.8/44.2/39.9 (plain 44.5/40.4/38.0),
+code 61.6/60.7/54.3 (plain 44.7/43.9/39.9). Before (cb6f4f1): 1024-token prompt, 256 tokens (`spec --check`; greedy output byte-identical to plain):
 
 | T | plain t/s | auto t/s | acceptance |
 |---|---|---|---|

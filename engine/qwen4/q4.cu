@@ -124,6 +124,7 @@ struct Engine {
 
     void init(const char* path, int max_ctx_, const std::string& ple_path = "") {
         max_ctx = (max_ctx_ + KPOOL - 1) / KPOOL * KPOOL;
+        if (max_ctx > qsa::MAX_SEL_CTX) { fprintf(stderr, "max_ctx %d > %d (QSA selection keeps the scores of a row in shared memory)\n", max_ctx, qsa::MAX_SEL_CTX); exit(1); }
         load_model(path, m, load_mask, true);
         const std::string p2 = ple_path.empty() ? split2_of(path) : ple_path;
         if (p2.empty() || !exists(p2)) { fprintf(stderr, "PLE table file not found (%s); give --ple\n", p2.c_str()); exit(1); }
@@ -291,16 +292,15 @@ struct Engine {
     }
 
     // ---- chunk path (q4_prefill.cuh): T tokens appended to seq at the current position; state as T decode steps;
-    // logits + pred of the last row if want_logits; pos += T. Dense attention only: every row p must have at most
-    // IDX_TOPB complete blocks before it ((p + 1) / 4 <= 512), beyond that the token path must be used.
-    static constexpr int DENSE_MAX = KPOOL * IDX_TOPB + KPOOL - 2;   // last position with dense attention (2050)
-    bool prefill_handles(int pos0, int T) const { return T >= 1 && T <= pf::PF_TMAX && pos0 >= 0 && pos0 + T <= max_ctx && pos0 + T - 1 <= DENSE_MAX; }
+    // logits + pred of the last row if want_logits; pos += T. Rows beyond position 2050 attend
+    // through the QSA selection (q4_qsa.cuh), as the token path does.
+    bool prefill_handles(int pos0, int T) const { return T >= 1 && T <= pf::PF_TMAX && pos0 >= 0 && pos0 + T <= max_ctx; }
     void prefill(const int* toks, int T, bool want_logits) {
         const int pos0 = (int) seq.size();
         seq.insert(seq.end(), toks, toks + T);
         ple.gather(seq.data(), pos0, T, ple_chunk);
         CK(cudaMemcpyAsync(d_ptoks, toks, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        pf::Ctx c{&m, gst, ast, s.pos, s.rpos, s.forced};
+        pf::Ctx c{pos0, &m, gst, ast, s.pos, s.rpos, s.forced};
         if (D) pf::dbg().dump = [this, pos0](const char* n, int il, const float* d, int T_, int len) {
             std::vector<float> h((size_t) T_ * len);
             CK(cudaMemcpy(h.data(), d, h.size() * 4, cudaMemcpyDeviceToHost));
@@ -499,7 +499,9 @@ static int cmd_gen(const Args& a) {
 }
 
 // decode timing: a deterministic token stream (greedy feed from a fixed start) after an optional depth of filler
+static int cmd_pp(const Args& a);
 static int cmd_bench(const Args& a) {
+    if (a.has("pp")) return cmd_pp(a);
     apply_flags(a);
     const int tg = (int) a.num("tg", 128), depth = (int) a.num("depth", 0);
     Engine e;
@@ -507,7 +509,11 @@ static int cmd_bench(const Args& a) {
     e.capture(0);
     e.reset();
     int next = 760;   // " the"
-    for (int i = 0; i < depth; ++i) e.step_tok(1000 + (i * 7919) % 100000);
+    {   // depth filler through the chunk path
+        std::vector<int> f(depth);
+        for (int i = 0; i < depth; ++i) f[i] = 1000 + (i * 7919) % 100000;
+        for (int p = 0; p < depth; p += pf::PF_TMAX) e.prefill(f.data() + p, std::min(depth - p, pf::PF_TMAX), false);
+    }
     CK(cudaStreamSynchronize(e.st));
     cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
     double gather0 = e.ple.gather_s;
@@ -527,6 +533,36 @@ static int cmd_bench(const Args& a) {
     printf("tg%d @ depth %d: %.2f tok/s (%.3f ms/token, host loop); graph alone %.3f ms; ple gather %.3f ms/token\n", tg, depth, tg / dt,
            1e3 * dt / tg, ms / 16, 1e3 * (e.ple.gather_s - gather0) / tg);
     print_mem("bench end");
+    return 0;
+}
+
+// prefill timing: --pp N tokens (deterministic ids) through the chunk path, chunks of --chunk (default PF_TMAX);
+// --reps R runs (the first one also warms the PLE pages and the GEMM attributes); prints the best.
+static int cmd_pp(const Args& a) {
+    apply_flags(a);
+    const int N = (int) a.num("pp", 1024), C = (int) a.num("chunk", pf::PF_TMAX), R = (int) a.num("reps", 3);
+    Engine e;
+    e.init(a.str("model", DEF_MODEL).c_str(), N + 64, a.str("ple"));
+    e.capture(0);
+    std::vector<int> toks(N);
+    for (int i = 0; i < N; ++i) toks[i] = 1000 + (int) ((i * 7919L) % 100000);
+    double best = 1e9;
+    for (int r = 0; r < R; ++r) {
+        e.reset();
+        CK(cudaDeviceSynchronize());
+        const double g0 = e.ple.gather_s;
+        auto t0 = std::chrono::steady_clock::now();
+        for (int p = 0; p < N;) {
+            const int L = std::min(N - p, C);
+            if (!e.prefill_handles(p, L)) { fprintf(stderr, "chunk %d at %d beyond the dense range\n", L, p); return 1; }
+            e.prefill(toks.data() + p, L, p + L == N);
+            p += L;
+        }
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        printf("pp%d (chunk %d) run %d: %.3f s = %.1f tok/s (ple gather %.1f ms)\n", N, C, r, dt, N / dt, 1e3 * (e.ple.gather_s - g0));
+        best = std::min(best, dt);
+    }
+    printf("pp%d best: %.1f tok/s\n", N, N / best);
     return 0;
 }
 

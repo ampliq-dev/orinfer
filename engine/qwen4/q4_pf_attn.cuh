@@ -115,6 +115,7 @@ struct AttP {
     const int* pos; int T;
     const float* proj; int ldp;          // gate at ATT_P_Q + h * 512 + 256
     half* out_h; float* out_f32;         // [T][4096]
+    const unsigned* bits; int wpr;       // QSA: per-row block bitmaps (rows with nvis > IDX_TOPB), or nullptr
 };
 __global__ void __launch_bounds__(AT, 1) k_pf_attn(AttP p) {
     extern __shared__ __align__(16) half asm_[];
@@ -151,6 +152,14 @@ __global__ void __launch_bounds__(AT, 1) k_pf_attn(AttP p) {
     const int pw = pos0 + t0 + min(tl0 + 1, nq - 1);  // last position of this warp's tokens
     const int prow[2] = {pos0 + t0 + tl0, pos0 + t0 + tl0 + 1};
     const bool rvalid[2] = {tl0 < nq, tl0 + 1 < nq};
+    // QSA: rows that select read their bitmap for keys in complete blocks (block < nvis); tail keys always pass
+    const unsigned* rbits[2] = {nullptr, nullptr};
+    int rnvis[2] = {0, 0};
+#pragma unroll
+    for (int hr = 0; hr < 2; ++hr) {
+        rnvis[hr] = (prow[hr] + 1) / KPOOL;
+        if (p.bits && rvalid[hr] && rnvis[hr] > IDX_TOPB) rbits[hr] = p.bits + (size_t) (t0 + tl0 + hr) * p.wpr;
+    }
     float o[ATT_D / 8][4], m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
 #pragma unroll
     for (int i = 0; i < ATT_D / 8; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
@@ -186,7 +195,9 @@ __global__ void __launch_bounds__(AT, 1) k_pf_attn(AttP p) {
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
                     const int hr = e >> 1, kp = j0 + nt * 8 + tig * 2 + (e & 1);
-                    const float v = rvalid[hr] && kp <= prow[hr] ? sc[nt][e] : -INFINITY;
+                    bool ok = rvalid[hr] && kp <= prow[hr];
+                    if (ok && rbits[hr]) { const int b = kp / KPOOL; ok = b >= rnvis[hr] || ((rbits[hr][b >> 5] >> (b & 31)) & 1u); }
+                    const float v = ok ? sc[nt][e] : -INFINITY;
                     sc[nt][e] = v;
                     mx[hr] = fmaxf(mx[hr], v);
                 }
@@ -260,12 +271,12 @@ __global__ void __launch_bounds__(AT, 1) k_pf_attn(AttP p) {
 
 // T rows at cache indices *pos .. (rope positions *rpos ..): K/V rows written to the cache, gated output rows.
 inline void attn_chunk(const AttW& w, AttState& st, const float* proj, int ldp, int T, const int* pos, const int* rpos, half* Q,
-                       half* out_h, float* out_f32, cudaStream_t s) {
+                       half* out_h, float* out_f32, cudaStream_t s, const unsigned* bits = nullptr, int wpr = 0) {
     static bool attr = false;
     if (!attr) { CK(cudaFuncSetAttribute(k_pf_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) AT_SMEM)); attr = true; }
     PreP pp{w, st, pos, rpos, proj, ldp, T, Q};
     k_pf_att_pre<<<dim3(T, ATT_H + ATT_KV), PT, 0, s>>>(pp);
-    AttP ap{Q, st.k, st.v, pos, T, proj, ldp, out_h, out_f32};
+    AttP ap{Q, st.k, st.v, pos, T, proj, ldp, out_h, out_f32, bits, wpr};
     k_pf_attn<<<dim3((T + BQ - 1) / BQ, ATT_KV), AT, AT_SMEM, s>>>(ap);
     CK(cudaGetLastError());
 }

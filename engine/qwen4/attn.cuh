@@ -21,6 +21,7 @@
 // publisher and llama.cpp use float32 products, ~1e-2 rad off in the fastest pairs at 262k).
 #pragma once
 #include "q4_cfg.h"
+#include "q4_qsa.cuh"
 
 namespace qw {
 namespace att {
@@ -35,6 +36,8 @@ struct __align__(16) Scratch {  // device scratch shared by all attention layers
     float pm[ATT_KV][NSPLIT][ATT_G];     // partial max
     float pl[ATT_KV][NSPLIT][ATT_G];     // partial sum of exp
     int ticket[ATT_KV];
+    int nsel;                            // QSA: number of positions in list, -1 = dense (all positions <= pos)
+    int list[IDX_TOPB * KPOOL + KPOOL];  // QSA: selected positions, ascending
 };
 
 __device__ __forceinline__ float wsum(float v) {
@@ -394,10 +397,13 @@ __device__ __forceinline__ void kv_dots4(const float (&q)[4][8], const uint4& kr
     for (int h = 0; h < 4; ++h) s[h] = __shfl_sync(0xffffffffu, e8, 8 * h);
 }
 
-__global__ void __launch_bounds__(NT3) k_att3(AttState st, const int* pos_p, const Scratch* sc, Scratch2* s2) {
+__global__ void __launch_bounds__(NT3) k_att3(AttState st, const int* pos_p, const Scratch* sc, Scratch2* s2, bool qsa) {
     const int s = blockIdx.x, w = threadIdx.x >> 5, l = threadIdx.x & 31;
     const int j = w >> 1, h0 = (w & 1) * 4;
-    const int n = *pos_p + 1;
+    const int ns = qsa ? sc->nsel : -1;
+    const int* lst = ns >= 0 ? sc->list : nullptr;   // QSA: index i -> position lst[i]
+    const int n = ns >= 0 ? ns : *pos_p + 1;
+    auto P = [&](int i) { return lst ? lst[i] : i; };
     const int per = (n + NS2 - 1) / NS2;
     const int p0 = s * per, p1 = min(n, p0 + per);
     float q[4][8];
@@ -416,13 +422,13 @@ __global__ void __launch_bounds__(NT3) k_att3(AttState st, const int* pos_p, con
     }
     if (p0 < p1) {   // two rows in flight; the tail re-reads the last row (its result is discarded)
         const int last = p1 - 1, pA = min(p0 + 1, last);
-        uint4 kr = __ldg(reinterpret_cast<const uint4*>(st.k + ((size_t) p0 * ATT_KV + j) * ATT_D + l * 8));
-        uint4 vr = __ldg(reinterpret_cast<const uint4*>(st.v + ((size_t) p0 * ATT_KV + j) * ATT_D + l * 8));
-        uint4 jr = __ldg(reinterpret_cast<const uint4*>(st.k + ((size_t) pA * ATT_KV + j) * ATT_D + l * 8));
-        uint4 jv = __ldg(reinterpret_cast<const uint4*>(st.v + ((size_t) pA * ATT_KV + j) * ATT_D + l * 8));
+        uint4 kr = __ldg(reinterpret_cast<const uint4*>(st.k + ((size_t) P(p0) * ATT_KV + j) * ATT_D + l * 8));
+        uint4 vr = __ldg(reinterpret_cast<const uint4*>(st.v + ((size_t) P(p0) * ATT_KV + j) * ATT_D + l * 8));
+        uint4 jr = __ldg(reinterpret_cast<const uint4*>(st.k + ((size_t) P(pA) * ATT_KV + j) * ATT_D + l * 8));
+        uint4 jv = __ldg(reinterpret_cast<const uint4*>(st.v + ((size_t) P(pA) * ATT_KV + j) * ATT_D + l * 8));
         for (int p = p0; p < p1; ++p) {
             const int pn = min(p + 2, last);
-            const size_t row = ((size_t) pn * ATT_KV + j) * ATT_D + l * 8;
+            const size_t row = ((size_t) P(pn) * ATT_KV + j) * ATT_D + l * 8;
             const uint4 nk = __ldg(reinterpret_cast<const uint4*>(st.k + row));
             const uint4 nv = __ldg(reinterpret_cast<const uint4*>(st.v + row));
             float sc4[4];
@@ -486,14 +492,19 @@ inline size_t attn_scratch_bytes() { return sizeof(att::Scratch) + sizeof(att::S
 
 inline void attn_enqueue(const AttW& w, AttState& st, const AttIO& io, cudaStream_t s) {
     att::Scratch* sc = (att::Scratch*) io.scratch;
-    if (io.iproj) att::k_idx_pre<<<IDX_H + 1, IDX_D, 0, s>>>(w, st, io.pos, io.rpos, io.iproj, io.iq);
+    if (io.iproj) {
+        att::k_idx_pre<<<IDX_H + 1, IDX_D, 0, s>>>(w, st, io.pos, io.rpos, io.iproj, io.iq);
+        static bool attr = false;
+        if (!attr) { CK(cudaFuncSetAttribute(qsa::k_sel_tok, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) qsa::sel_smem(qsa::MAX_SEL_CTX))); attr = true; }
+        qsa::k_sel_tok<<<1, qsa::SEL_T, qsa::sel_smem(st.max_ctx), s>>>(io.iq, st.ikp, io.pos, sc->list, &sc->nsel);
+    }
     att::k_att_pre<<<ATT_H + ATT_KV, att::NT, 0, s>>>(w, st, io.pos, io.rpos, io.proj, sc);
-    if (attn_version() == 1) {
+    if (attn_version() == 1) {   // versions 1 and 2: dense only (no QSA selection)
         att::k_att<<<dim3(att::NSPLIT, ATT_KV), att::NT, 0, s>>>(st, io.pos, io.proj, sc, io.out_q8, io.out_f32);
         return;
     }
     att::Scratch2* s2 = (att::Scratch2*) ((char*) io.scratch + sizeof(att::Scratch));
-    if (attn_version() == 3) att::k_att3<<<att::NS2, att::NT3, 0, s>>>(st, io.pos, sc, s2);
+    if (attn_version() == 3) att::k_att3<<<att::NS2, att::NT3, 0, s>>>(st, io.pos, sc, s2, io.iproj != nullptr);
     else att::k_att2<<<dim3(att::NS2, ATT_KV), att::NT2, 0, s>>>(st, io.pos, sc, s2);
     att::k_att_merge<<<ATT_H, ATT_D, 0, s>>>(s2, io.proj, io.out_q8, io.out_f32);
 }

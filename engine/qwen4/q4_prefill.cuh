@@ -4,8 +4,8 @@
 // Per layer, T rows (X [T][HC][E] f32 residual):
 //   hc mix:   k_pf_hc_norm (per row and stream RMSNorm -> xn f32 + f16) -> GEMM W_di (K = HCD) -> lo [T][HC_DI]
 //             -> k_pf_lo (silu(lo / HC) f16) -> GEMM W_up (K = HC_LR) -> gate [T][HCD] -> k_pf_mix -> ah (f16) / af (f32)
-//   mixer:    projection GEMMs from ah; GDN (q4_pf_gdn.cuh) or attention (q4_pf_attn.cuh; dense causal: every chunk
-//             row must have at most IDX_TOPB complete blocks before it, see prefill_handles) + indexer cache rows
+//   mixer:    projection GEMMs from ah; GDN (q4_pf_gdn.cuh) or attention (q4_pf_attn.cuh; rows that see more than
+//             IDX_TOPB complete blocks attend through a QSA bitmap from q4_qsa.cuh) + indexer cache rows
 //   combine:  output projection GEMM -> m; k_pf_comb: X_s += m * 2 sigmoid(lo[HC_LR + s] / HC)
 //   FFN:      hc mix, router / top-8 / grouping / expert GEMMs as Ornith, k_pf_comb<MOE> (slot-order combine)
 //   PLE (layer 1, before its hc mix): rows staged by the host -> f16 -> BF16 GEMM key | value -> k_pf_ple1 (gate,
@@ -54,11 +54,15 @@ struct Buf {
     float* pkv;      // [T][HCD + E] PLE key | value
     float* pn;       // [T][HCD] PLE normed gated values (conv input)
     float* pg;       // [T][HC] PLE gates
+    float* iq;       // [T][IDX_H][IDX_D] normed + roped indexer queries (QSA rows)
+    unsigned* bits;  // [T][SEL_WPR] QSA block bitmaps
     size_t bytes = 0;
 };
 
 // what one chunk acts on: the model and the state it updates
+constexpr int SEL_WPR = qsa::MAX_SEL_CTX / KPOOL / 32;
 struct Ctx {
+    int pos0 = 0;                     // host copy of *pos (decides whether the chunk needs the QSA selection)
     const Model* m;
     GdnState* gst; AttState* ast;
     int* pos; int* rpos;              // device scalars: cache index / rope position of the chunk's first row
@@ -294,6 +298,35 @@ __global__ void __launch_bounds__(IDX_D) k_pf_ikr(const float* iproj, int T, con
     const int t = blockIdx.x;
     ikr[(size_t) (*pos0p + t) * IDX_D + threadIdx.x] = iproj[(size_t) t * IDX_PROJ + IDX_H * IDX_D + threadIdx.x];
 }
+// indexer queries of the chunk rows: RMSNorm x iq_norm, RoPE at the row's rope position. Grid (T, IDX_H).
+__global__ void __launch_bounds__(IDX_D) k_pf_iq(AttW w, const float* iproj, const int* rpos0p, float* iq) {
+    const int t = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
+    __shared__ float red[IDX_D / 32];
+    __shared__ float y[IDX_D];
+    __shared__ float cs[ATT_ROT / 2][2];
+    const float raw = iproj[(size_t) t * IDX_PROJ + h * IDX_D + tid];
+    const float ss = dec::warp_sum(raw * raw);
+    if ((tid & 31) == 0) red[tid >> 5] = ss;
+    if (tid < ATT_ROT / 2) {
+        double an = (double) (*rpos0p + t) * w.inv_freq[tid];
+        an -= 6.283185307179586 * rint(an / 6.283185307179586);
+        double sn, c;
+        sincos(an, &sn, &c);
+        cs[tid][0] = (float) c; cs[tid][1] = (float) sn;
+    }
+    __syncthreads();
+    const float rs = rsqrtf(((red[0] + red[1]) + (red[2] + red[3])) / (float) IDX_D + EPS);
+    y[tid] = raw * rs * w.iq_norm[tid];
+    __syncthreads();
+    float v = y[tid];
+    if (tid < ATT_ROT) {
+        const int i = tid & (ATT_ROT / 2 - 1);
+        const float c = cs[i][0], sn = cs[i][1];
+        v = tid < ATT_ROT / 2 ? y[tid] * c - y[tid + ATT_ROT / 2] * sn : y[tid] * c + y[tid - ATT_ROT / 2] * sn;
+    }
+    iq[((size_t) t * IDX_H + h) * IDX_D + tid] = v;
+}
+
 __global__ void __launch_bounds__(IDX_D) k_pf_ikp(AttW w, AttState st, const int* pos0p, const int* rpos0p) {
     const int pos = *pos0p + blockIdx.x, tid = threadIdx.x;
     if ((pos & (KPOOL - 1)) != KPOOL - 1) return;
@@ -498,6 +531,7 @@ inline Buf& buf() {
     b->dout = pf_alloc<float>(T * TOPK * E, a);
     b->pembh = pf_alloc<half>(T * PLE_IN, a); b->pkv = pf_alloc<float>(T * (HCD + E), a);
     b->pn = pf_alloc<float>(T * HCD, a); b->pg = pf_alloc<float>(T * HC, a);
+    b->iq = pf_alloc<float>(T * IDX_H * IDX_D, a); b->bits = pf_alloc<unsigned>(T * SEL_WPR, a);
     CK(cudaDeviceSynchronize());
     fprintf(stderr, "q4 prefill: scratch %.1f MB for chunks of %d tokens\n", a / 1e6, PF_TMAX);
     return *b;
@@ -544,7 +578,15 @@ inline void layer(const Ctx& c, Buf& B, int il, int T, const PleIO& pio, cudaStr
         pfg::dense(L.idx, E, B.ah, E, T, B.iproj, IDX_PROJ, s);
         k_pf_ikr<<<T, IDX_D, 0, s>>>(B.iproj, T, c.pos, c.ast[il].ikr);
         k_pf_ikp<<<T, IDX_D, 0, s>>>(L.att, c.ast[il], c.pos, c.rpos);
-        pfatt::attn_chunk(L.att, c.ast[il], B.proj, ldp, T, c.pos, c.rpos, B.Q, B.vh, vf, s);
+        const bool sel = (c.pos0 + T) / KPOOL > IDX_TOPB;   // the last row sees more than IDX_TOPB blocks
+        if (sel) {
+            static bool attr = false;
+            if (!attr) { CK(cudaFuncSetAttribute(qsa::k_sel_rows, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) qsa::sel_smem(qsa::MAX_SEL_CTX))); attr = true; }
+            k_pf_iq<<<dim3(T, IDX_H), IDX_D, 0, s>>>(L.att, B.iproj, c.rpos, B.iq);
+            qsa::k_sel_rows<<<T, qsa::SEL_T, qsa::sel_smem(c.ast[il].max_ctx), s>>>(B.iq, c.ast[il].ikp, c.pos, SEL_WPR, B.bits);
+            CK(cudaGetLastError());
+        }
+        pfatt::attn_chunk(L.att, c.ast[il], B.proj, ldp, T, c.pos, c.rpos, B.Q, B.vh, vf, s, sel ? B.bits : nullptr, SEL_WPR);
     }
     dump("mix_out", B.vf, GDN_VD);
     pfg::dense(L.out, GDN_VD, B.vh, GDN_VD, T, B.m, E, s);

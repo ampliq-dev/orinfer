@@ -109,20 +109,30 @@ Planted fact ("the access code for the blue vault is 7319-KESTREL" at position 1
 token prompt from the speed prompts, question at the end; `/data/orinfer-qwen4-out/depth`): greedy answer `7319-KESTREL`
 at both lengths (engine `run --prefill 2048`); llama.cpp (same file, ignore_eos) gives the same 8 answer tokens at both lengths (it then continues instead of <|im_end|>).
 
-Speed through the HTTP server (bundle 1e7c3a1, speed harness cells.py, Ornith speed prompts (same vocabulary), 256 tokens
-greedy, one run per cell):
+Depth fixes (b601917, all outputs bit-identical: prompt + 32 decode logits at 8k and 65k equal to 1e7c3a1's):
+block scores with a transposed butterfly (same pair sums as warp_sum, 9 instead of 40 shuffles per head for 8 blocks);
+token-path scores over 64 CTAs (k_sc_tok) then one selecting CTA (k_sel_tok over the global scores); the chunk attention
+loads only the 32-key tiles some row of its 16 needs (selected blocks or tail) and a warp skips tiles neither of its rows
+needs (a fully masked tile leaves m, l, o exactly unchanged); the gate times the selection at 4k..256k at start
+(`QSA selection per attention row`: 0.037 ms at 4k, 0.111 at 64k, 0.372 at 251k) and adds it per attention row.
+Engine at 65k: graph 28.6 -> 23.2 ms, verify R=2 1.33x; prefill of a 65k prompt 95.3 -> 72.1 s.
+
+Speed through the HTTP server (speed harness cells.py, Ornith speed prompts (same vocabulary), 256 tokens greedy, one run
+per cell; orinfer bundle b601917, before: 1e7c3a1):
 
 | prompt | ctx | engine | prefill t/s | decode off / plain | decode auto / MTP | peak GB |
 |---|---|---|---|---|---|---|
-| 65,536 | 66,560 | orinfer | 696 | 34.6 | 34.6 (69 %, 1.47 t/round) | 33.2 |
+| 1,024 | 32,768 | orinfer | 1028 | 45.2 | 58.6 (69 %) | 26.7 |
+| 8,192 | 32,768 | orinfer | 1092 | 44.2 | 55.1 (65 %) | 28.8 |
+| 65,536 | 66,560 | orinfer | 918 (was 696) | 42.9 (was 34.6) | 53.5 (63 %, 1.85 t/round; was 34.6) | 33.4 |
 | 65,536 | 66,560 | llama.cpp | 660 | 27.7 | 36.9 (n-max 1, 73 %) | 45.6 (VmHWM incl. file pages) |
-| 256,000 | 257,024 | orinfer | 301 | 21.1 | 21.5 (91 %, 1.91 t/round) | 38.0 |
+| 256,000 | 257,024 | orinfer | 677 (was 301) | 38.7 (was 21.1) | 49.7 (89 %, 1.93 t/round; was 21.5) | 38.8 |
 | 256,000 | 257,024 | llama.cpp | 589 | 21.3 | 32.0 (n-max 1, 100 %) | 46.2 |
 
-Findings: (1) `auto` gains nothing at depth: the gate's costs are calibrated at 64 positions while a verify row's QSA
-selection (k_sel_tok over every block) grows with depth. (2) Prefill at 256k is half of llama.cpp's; the chunk path
-selects per row with one block of threads (radix passes over up to 64k scores). (3) The 256k prompt repeats its source
-text after ~161k tokens (acceptance near 100 % for every drafter there).
+The 256k prompt repeats its source text after ~161k tokens (acceptance near 100 % for every drafter there).
+Remaining at depth: the chunk attention still loads every 32-key tile that holds a selected block of any of its 16 rows
+(selections are scattered, so most tiles at 65k); gathering only the selected blocks would cut that further but changes
+the grouping of the online softmax (not bit-identical): not done.
 
 ## Vision (mmproj `mmproj-Qwen4-35B-A3B-BF16.gguf`, projector qwen3vl_merger)
 
@@ -156,4 +166,4 @@ text after ~161k tokens (acceptance near 100 % for every drafter there).
 Vision: encoder outlier rows vs llama.cpp (f32 for the residual-sensitive parts untried); no video input.
 Below-bandwidth small kernels (hc mix / combine) are the remaining decode headroom
 (~10 %); draft head ranking from the context; GPU sampling (host sampler costs ~1-2 t/s at T > 0).
-Open at depth: prefill at 256k (QSA selection of the chunk path), gate costs at depth. Not checked: thinking-effort behaviour.
+Open at depth: a gathered (not bit-identical) chunk attention. Not checked: thinking-effort behaviour.

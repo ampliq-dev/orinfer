@@ -36,7 +36,31 @@ Build: `make -f engine/qwen4/Makefile -j6` -> `build/q4/q4`.
 
 llama.cpp MTP output is not identical to its plain output (diverges after 12 / 71 tokens).
 
+## Server (port 8105)
+
+`q4 serve` (`q4_serve.cuh`): the JSON-lines engine protocol of the Ornith module (generate / tokenize / detokenize /
+status / reset / cancel / quit), `--ctx N` (<= 65536), `--spec none|off|auto`, `--dh-rank F` (draft head, 65,536 rows).
+Per request `speculation`: `off` = plain steps, `auto` = MTP rounds with the gate (prior restored per request); greedy
+output identical in both. Sampling: temperature / top_k / top_p / seed (host sampler); min_p, penalties, logit_bias
+ignored. A prompt that strictly extends the live sequence continues it, otherwise reset + chunk prefill (no checkpoints).
+HTTP: the gigachat4-serve server with the `qwen4` profile (`tools/q4/serve/`: qwen4.py, Qwen4.jinja, run_server.py,
+q4serve.json; reasoning efforts off / low / high / xhigh). Bundle: `bash tools/q4/make_bundle.sh` ->
+`/data/orinfer-qwen4-out/bundles/<rev>-q4/`; start `python3 BUNDLE/serve/run_server.py --config BUNDLE/q4serve.json`
+(model ~26-28 GB resident).
+
+Speed (bundle 952c603-q4, ctx 32768, speed harness cells.py: token-id prompts, 256 tokens greedy, ignore_eos, stream):
+
+| prompt | mode | ttft s | pp t/s | tg t/s |
+|---|---|---|---|---|
+| 1024 | off | 0.93-0.98 | 1046-1104 | 45.2-45.5 |
+| 1024 | auto | 0.96 | 1070 | 52.3-52.4 (acceptance ~75 %) |
+| 8192 | off | 7.57 | 1083 | 43.1 |
+| 8192 | auto | 7.59 | 1081 | 47.1 (acceptance ~70 %) |
+
+Checks over HTTP: English and Russian chat answers sensible; greedy auto == off (300 tokens, identical text); a client
+disconnect cancels the generation (engine reason cancel, next request served).
+
 ## Open
 
-QSA block selection beyond 2050 positions; speed (graph-only timing, fused hc kernels); MTP drafter and verify
-rows; server bundle; vision.
+QSA block selection beyond 2050 positions; speed (graph-only timing, fused hc kernels); the gate never leaves plain steps
+within a request once acceptance drops (it learns only from drafting rounds); vision.

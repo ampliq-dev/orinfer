@@ -118,7 +118,11 @@ struct AttState {
     float* ikr = nullptr;
     float* ikp = nullptr;
     int max_ctx = 0;
+    int4* rpt = nullptr;             // [max_ctx] M-RoPE position (t, h, w, -) of every cache index (shared by all layers)
 };
+// M-RoPE (llama.cpp IMROPE, sections 11 / 11 / 10 / 0 over the 32 rotated pairs): pair i takes the t, h or w component
+// by i % 3. Text positions have t = h = w (plain RoPE); image rows (t, t + y, t + x).
+__device__ __forceinline__ int mrope_pos(int4 p, int i) { const int s = i % 3; return s == 0 ? p.x : s == 1 ? p.y : p.z; }
 struct AttIO {
     const int* pos = nullptr;      // device: cache index of this token (its rows are written there)
     const int* rpos = nullptr;     // device: rope position (text: = pos)

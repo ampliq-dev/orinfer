@@ -128,6 +128,17 @@ __global__ void __launch_bounds__(RT) k_pf_embed(const int* toks, WQ emb, float*
     for (int st = 0; st < HC; ++st) store8f(X + ((size_t) t * HC + st) * E + i0, v);
 }
 
+// image positions: input embedding rows (f32, used raw, as llama.cpp's embd input) replace the token rows, every
+// stream. erow[t] = row of emb or -1 (a token row).
+__global__ void __launch_bounds__(RT) k_pf_embed_rows(const int* erow, const float* emb, float* X) {
+    const int t = blockIdx.x, i0 = threadIdx.x * 8, r = erow[t];
+    if (r < 0) return;
+    float v[8];
+    load8f(emb + (size_t) r * E + i0, v);
+#pragma unroll
+    for (int st = 0; st < HC; ++st) store8f(X + ((size_t) t * HC + st) * E + i0, v);
+}
+
 // per (row, stream) RMSNorm x w[s] -> xn (f32) and xnh (f16). Grid (T, HC).
 __global__ void __launch_bounds__(RT) k_pf_hc_norm(const float* X, const float* w, float* xn, half* xnh) {
     __shared__ float red[RT / 32];
@@ -299,8 +310,8 @@ __global__ void __launch_bounds__(IDX_D) k_pf_ikr(const float* iproj, int T, con
     const int t = blockIdx.x;
     ikr[(size_t) (*pos0p + t) * IDX_D + threadIdx.x] = iproj[(size_t) t * IDX_PROJ + IDX_H * IDX_D + threadIdx.x];
 }
-// indexer queries of the chunk rows: RMSNorm x iq_norm, RoPE at the row's rope position. Grid (T, IDX_H).
-__global__ void __launch_bounds__(IDX_D) k_pf_iq(AttW w, const float* iproj, const int* rpos0p, float* iq) {
+// indexer queries of the chunk rows: RMSNorm x iq_norm, RoPE at the row's (M-)RoPE position. Grid (T, IDX_H).
+__global__ void __launch_bounds__(IDX_D) k_pf_iq(AttW w, const float* iproj, const int4* rpt, const int* pos0p, float* iq) {
     const int t = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
     __shared__ float red[IDX_D / 32];
     __shared__ float y[IDX_D];
@@ -309,7 +320,7 @@ __global__ void __launch_bounds__(IDX_D) k_pf_iq(AttW w, const float* iproj, con
     const float ss = dec::warp_sum(raw * raw);
     if ((tid & 31) == 0) red[tid >> 5] = ss;
     if (tid < ATT_ROT / 2) {
-        double an = (double) (*rpos0p + t) * w.inv_freq[tid];
+        double an = (double) mrope_pos(rpt[*pos0p + t], tid) * w.inv_freq[tid];
         an -= 6.283185307179586 * rint(an / 6.283185307179586);
         double sn, c;
         sincos(an, &sn, &c);
@@ -328,10 +339,11 @@ __global__ void __launch_bounds__(IDX_D) k_pf_iq(AttW w, const float* iproj, con
     iq[((size_t) t * IDX_H + h) * IDX_D + tid] = v;
 }
 
-__global__ void __launch_bounds__(IDX_D) k_pf_ikp(AttW w, AttState st, const int* pos0p, const int* rpos0p) {
+__global__ void __launch_bounds__(IDX_D) k_pf_ikp(AttW w, AttState st, const int* pos0p) {
     const int pos = *pos0p + blockIdx.x, tid = threadIdx.x;
     if ((pos & (KPOOL - 1)) != KPOOL - 1) return;
-    const int p0 = pos - (KPOOL - 1), rp = *rpos0p + blockIdx.x - (KPOOL - 1);
+    const int p0 = pos - (KPOOL - 1);
+    const int4 rp = st.rpt[p0];   // position of the block's first member
     __shared__ float red[IDX_D / 32];
     __shared__ float y[IDX_D];
     __shared__ float cs[ATT_ROT / 2][2];
@@ -341,7 +353,7 @@ __global__ void __launch_bounds__(IDX_D) k_pf_ikp(AttW w, AttState st, const int
     const float ss = dec::warp_sum(raw * raw);
     if ((tid & 31) == 0) red[tid >> 5] = ss;
     if (tid < ATT_ROT / 2) {
-        double an = (double) rp * w.inv_freq[tid];
+        double an = (double) mrope_pos(rp, tid) * w.inv_freq[tid];
         an -= 6.283185307179586 * rint(an / 6.283185307179586);
         double sn, c;
         sincos(an, &sn, &c);
@@ -620,12 +632,12 @@ inline void layer(const Ctx& c, Buf& B, int il, int T, const PleIO& pio, cudaStr
     else {
         pfg::dense(L.idx, E, B.ah, E, T, B.iproj, IDX_PROJ, s);
         k_pf_ikr<<<T, IDX_D, 0, s>>>(B.iproj, T, c.pos, c.ast[il].ikr);
-        k_pf_ikp<<<T, IDX_D, 0, s>>>(L.att, c.ast[il], c.pos, c.rpos);
+        k_pf_ikp<<<T, IDX_D, 0, s>>>(L.att, c.ast[il], c.pos);
         const bool sel = (c.pos0 + T) / KPOOL > IDX_TOPB;   // the last row sees more than IDX_TOPB blocks
         if (sel) {
             static bool attr = false;
             if (!attr) { CK(cudaFuncSetAttribute(qsa::k_sel_rows, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) qsa::sel_smem(qsa::MAX_SEL_CTX))); attr = true; }
-            k_pf_iq<<<dim3(T, IDX_H), IDX_D, 0, s>>>(L.att, B.iproj, c.rpos, B.iq);
+            k_pf_iq<<<dim3(T, IDX_H), IDX_D, 0, s>>>(L.att, B.iproj, c.ast[il].rpt, c.pos, B.iq);
             qsa::k_sel_rows<<<T, qsa::SEL_T, qsa::sel_smem(c.ast[il].max_ctx), s>>>(B.iq, c.ast[il].ikp, c.pos, SEL_WPR, B.bits);
             CK(cudaGetLastError());
         }
@@ -671,11 +683,14 @@ inline void layer(const Ctx& c, Buf& B, int il, int T, const PleIO& pio, cudaStr
 }
 
 // embedding + all layers over T rows at positions *c.pos ..; B.X holds the residual rows afterwards. Positions are
-// not advanced (the caller does that after the head).
-inline void run(const Ctx& c, const int* d_toks, int T, const PleIO& pio, cudaStream_t s) {
+// not advanced (the caller does that after the head). d_erow / d_emb (optional): image rows. The rope positions of
+// the rows are read from the AttState table rpt (the caller fills rpt[pos0 .. pos0 + T) first).
+inline void run(const Ctx& c, const int* d_toks, int T, const PleIO& pio, cudaStream_t s, const int* d_erow = nullptr,
+                const float* d_emb = nullptr) {
     Buf& B = buf();
     const Model& M = *c.m;
     k_pf_embed<<<T, RT, 0, s>>>(d_toks, M.tok_embd, B.X);
+    if (d_erow) k_pf_embed_rows<<<T, RT, 0, s>>>(d_erow, d_emb, B.X);
     CK(cudaGetLastError());
     for (int il = 0; il < NL; ++il) layer(c, B, il, T, pio, s);
 }

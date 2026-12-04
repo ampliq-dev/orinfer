@@ -5,6 +5,7 @@
   "models": {
     "qwen4": {"profile": "qwen4", "path": "/data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
               "engine": "/data/orinfer-qwen4/build/q4/q4",
+              "mmproj": "/data/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf",
               "engine_args": ["--ctx", "32768", "--dh-rank", "/data/orinfer-qwen4-out/soft_rank.i32"], "speculation": "auto"}
   },
   "speculation": "auto",

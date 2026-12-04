@@ -2,7 +2,7 @@
 
 File: `/data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf` (unsloth UD-Q4_K_XL, two
 splits; split 2 holds only the PLE table `per_layer_token_embd.weight`, 11.5 GB IQ4_NL).
-Build: `make -f engine/qwen4/Makefile -j6` -> `build/q4/q4`.
+Build: `make -f engine/qwen4/Makefile -j6` -> `build/q4/q4` (STB = llama.cpp vendor/stb, default /data/ref-qwen4-llama/vendor/stb).
 
 ## Done
 
@@ -97,8 +97,36 @@ Speed (bundle 952c603-q4, ctx 32768, speed harness cells.py: token-id prompts, 2
 Checks over HTTP: English and Russian chat answers sensible; greedy auto == off (300 tokens, identical text); a client
 disconnect cancels the generation (engine reason cancel, next request served).
 
+## Vision (mmproj `mmproj-Qwen4-35B-A3B-BF16.gguf`, projector qwen3vl_merger)
+
+- `q4_vision_enc.cu`: the tower on the GPU (BF16 weights converted to f16, ~0.9 GB): patch 16 (two kernels summed),
+  learned 48 x 48 positions resized bilinearly (align corners), 27 ViT layers 1152 / 16 heads of 72 with 2D RoPE,
+  tanh GELU, post LN, 2 x 2 merge, projector 4608 -> 4608 -> 2048. Tensor-core GEMMs, flash attention for head 72.
+- `q4_vision.cpp`: stb_image decode, llama.cpp's size policy (aspect kept, 32-px grid, 8 .. 4096 tokens) and Pillow
+  bicubic resize; `q4_mm.h`: mixed prompt with M-RoPE positions (image row (x, y) at (p0, p0 + y, p0 + x), text after
+  the image at p0 + max(gx, gy)); the rope tables of attention / indexer / pooled keys read a per-position (t, h, w)
+  table, so text-only output is unchanged (greedy 200 tokens byte-identical to 952c603). PLE hashes image rows as
+  `<|image_pad|>`. llama.cpp differs for images over 512 tokens (rows at its ubatch boundaries get text n-gram
+  predecessors); the engine is sequential.
+- Server: `--mmproj F [--image-max-tokens N] [--image-cache-mb 512] [--image-max-mpix 50]`; image segments keyed by
+  content hash, so live prefix reuse covers images; embeddings cached (LRU), an image is encoded only when needed.
+  Profile `qwen4.py` flattens image parts like llama-server (`<|vision_start|>` image `<|vision_end|>`).
+- CLI: `q4 vision --mmproj F --image A [--image B ..] --out emb.f32` (tower only), `q4 vgen --mmproj F --image A -p Q`.
+- Encoder vs llama.cpp clip (`tools/vref --encode-only`, `tools/q4/vcmp.py`), 4 pictures: median row cosine
+  0.99997-0.99999, median row rel err 0.4-0.9 %; outlier rows (tokens with large activations) up to rel err 19-29 %
+  on synthetic pictures, 168 % on one row of the photo (rel RMS 7.9 %). Against an FP64 reference
+  (`tools/q4/vision_ref.py`, 320 x 224 crop of the photo) both are off on the same rows: engine rel RMS 6.9 %
+  (row cos min 0.968), llama.cpp 4.1 % (0.990); a 160 x 128 picture: engine vs llama.cpp 0.56 %, cos min 0.99993.
+- Tower time (ms, engine / llama.cpp clip): 640x320 (200 tokens) 69 / ~103; 480x352 (165) 58 / ~86; 640x480 (300)
+  102 / ~158; 992x608 (589) 218 / ~338. Token counts per image identical to llama-server (prompt_tokens equal).
+- Answers over HTTP (greedy, thinking off) on shapes / chart / newspaper photo / terminal screenshot: same content as
+  llama-server (shapes, colours and text; chart labels and values; the 1969 "MEN WALK ON MOON" front page; the quoted
+  compiler error). Prompt time incl. encode 400-900 ms vs llama-server 660-1480 ms; decode 51-57 t/s (auto) vs 31.
+  Second request with the same image: encode skipped (cache), spec off == auto text.
+
 ## Open
 
-Vision (mmproj) not ported. Below-bandwidth small kernels (hc mix / combine) are the remaining decode headroom
+Vision: encoder outlier rows vs llama.cpp (f32 for the residual-sensitive parts untried); no video input.
+Below-bandwidth small kernels (hc mix / combine) are the remaining decode headroom
 (~10 %); draft head ranking from the context; GPU sampling (host sampler costs ~1-2 t/s at T > 0).
 Not checked: context beyond 8192 positions, thinking-effort behaviour.

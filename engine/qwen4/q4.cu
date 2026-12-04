@@ -5,7 +5,9 @@
 //   q4 deqcheck --model M --out F          (dequantization hashes of every tensor, against tools/q4/deq_hash.py)
 //   q4 bytes --model M                     (weight bytes read per decoded token)
 //   q4 spec  --model M -p TEXT [--check]   (MTP speculative decoding, q4_spec.h)
-//   q4 serve --model M [--ctx N] [--spec none|off|auto] [--dh-rank F]   (JSON-lines engine protocol, q4_serve.cuh)
+//   q4 serve --model M [--ctx N] [--spec none|off|auto] [--dh-rank F] [--mmproj F]   (JSON-lines engine protocol, q4_serve.cuh)
+//   q4 vision --mmproj F --image P [--out F]   (vision tower only: grid, timing, embedding rows)
+//   q4 vgen --model M --mmproj F --image P -p TEXT [-n N]   (greedy answer about an image)
 // The PLE table is read from the second split next to the model (…-00002-of-00002.gguf) unless --ple F is given.
 #include "q4_kernels.cuh"
 #include "gdn.cuh"
@@ -13,6 +15,8 @@
 #include "q4_prefill.cuh"
 #include "q4_ple.h"
 #include "q4_front.h"
+#include "q4_mm.h"
+#include "q4_vision.h"
 #include "base/gguf.h"
 #include "../core/serve_json.h"
 
@@ -26,6 +30,8 @@ namespace qw { using namespace dec; }
 #include <cctype>
 #include <condition_variable>
 #include <deque>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <cstring>
@@ -133,7 +139,15 @@ struct Engine {
     Dumper* D = nullptr;
     cudaGraphExec_t graph = nullptr;  // full token (logits + argmax)
     uint64_t load_mask = TRUNK_LAYERS;
-    std::vector<int> seq;             // tokens of the sequence so far (PLE hashing)
+    std::vector<int> seq;             // tokens of the sequence so far (PLE hashing; image rows hold <|image_pad|>)
+    // M-RoPE: rpt[i] = (t, h, w) rope position of cache index i (device table of every attention layer); a text token at
+    // index i has rope position i + rdelta (images advance the rope position by max(grid) instead of their rows)
+    int4* rpt = nullptr;
+    int4* rp_pin = nullptr;           // pinned: rope positions of a prefill chunk
+    int* rpos_pin = nullptr;          // pinned: s.rpos after an image chunk
+    float* d_emb = nullptr;           // image embedding rows of a chunk [PF_TMAX][E]
+    int* d_erow = nullptr;            // per chunk row: row of d_emb or -1
+    int rdelta = 0;
 
     void init(const char* path, int max_ctx_, const std::string& ple_path = "") {
         max_ctx = (max_ctx_ + KPOOL - 1) / KPOOL * KPOOL;
@@ -150,6 +164,18 @@ struct Engine {
         CK(cudaHostAlloc(&ple_chunk, (size_t) pf::PF_TMAX * Ple::TOKB, cudaHostAllocMapped));
         { void* dp; CK(cudaHostGetDevicePointer(&dp, ple_chunk, 0)); ple_chunk_dev = (const uint8_t*) dp; }
         d_ptoks = dalloc<int>(pf::PF_TMAX);
+        {   // M-RoPE layout this engine implements (q4_cfg.h mrope_pos)
+            gguf::File g(path);
+            auto it = g.arr.find("qwen4exp.rope.dimension_sections");
+            if (it == g.arr.end() || it->second.size() != 4 || it->second[0] != 11 || it->second[1] != 11 || it->second[2] != 10 || it->second[3] != 0) {
+                fprintf(stderr, "unexpected qwen4exp.rope.dimension_sections (11, 11, 10, 0 expected)\n"); exit(1);
+            }
+        }
+        rpt = dalloc<int4>((size_t) max_ctx + 64);
+        CK(cudaHostAlloc(&rp_pin, (size_t) pf::PF_TMAX * sizeof(int4), cudaHostAllocDefault));
+        CK(cudaHostAlloc(&rpos_pin, sizeof(int), cudaHostAllocDefault));
+        d_emb = dalloc<float>((size_t) pf::PF_TMAX * E);
+        d_erow = dalloc<int>(pf::PF_TMAX);
         size_t state = 0;
         const int nl_state = (load_mask >> MTP_LAYER) & 1 ? NL + 1 : NL;
         for (int il = 0; il < nl_state; ++il) {
@@ -160,6 +186,7 @@ struct Engine {
                 ast[il].k = dalloc<half>((size_t) max_ctx * ATT_KV * ATT_D); ast[il].v = dalloc<half>((size_t) max_ctx * ATT_KV * ATT_D);
                 ast[il].ikr = dalloc<float>((size_t) max_ctx * IDX_D); ast[il].ikp = dalloc<float>((size_t) max_ctx / KPOOL * IDX_D);
                 ast[il].max_ctx = max_ctx;
+                ast[il].rpt = rpt;
                 state += (size_t) max_ctx * (ATT_KV * ATT_D * 2 * 2 + IDX_D * 4 + IDX_D);
             }
         }
@@ -225,6 +252,7 @@ struct Engine {
         if (hprev) CK(cudaMemsetAsync(hprev, 0, HCD * 4, st));
         CK(cudaStreamSynchronize(st));
         seq.clear();
+        rdelta = 0;
     }
 
     void dump(const char* n, int il, const float* d, int len) { if (D) D->put(n, il, d, len, st); }
@@ -449,9 +477,9 @@ struct Engine {
     }
     // MTP row at position q: token y, hidden from src (device [HCD]); with head: the draft lands in sm.pred / sm.tok
     void mtp_row(int q, int y, const float* src, bool head) {
-        hpin[0] = q; hpin[1] = y;
+        hpin[0] = q; hpin[1] = y; hpin[2] = q + rdelta;
         CK(cudaMemcpyAsync(sm.pos, hpin, 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(sm.rpos, hpin, 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(sm.rpos, hpin + 2, 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(sm.tok, hpin + 1, 4, cudaMemcpyHostToDevice, st));
         if (src != hin) CK(cudaMemcpyAsync(hin, src, HCD * 4, cudaMemcpyDeviceToDevice, st));
         CK(cudaGraphLaunch(head ? g_mdraft : g_mcatch, st));
@@ -473,11 +501,26 @@ struct Engine {
     // logits + pred of the last row if want_logits; pos += T. Rows beyond position 2050 attend
     // through the QSA selection (q4_qsa.cuh), as the token path does.
     bool prefill_handles(int pos0, int T) const { return T >= 1 && T <= pf::PF_TMAX && pos0 >= 0 && pos0 + T <= max_ctx; }
-    void prefill(const int* toks, int T, bool want_logits) {
+    // Image rows (mixed chunks): mm.erow[t] >= 0 takes embedding row mm.erow[t] of mm.emb (host [rows][E]) instead of
+    // the token embedding (toks[t] = <|image_pad|> there, for the PLE hash); mm.rp[t] is the row's (t, h, w) rope
+    // position; mm.rdelta_after = rope position of a text token at index pos0 + T minus pos0 + T.
+    struct MmChunk { const int* erow = nullptr; const float* emb = nullptr; const int4* rp = nullptr; int rdelta_after = 0; };
+    void prefill(const int* toks, int T, bool want_logits, const MmChunk* mm = nullptr) {
         const int pos0 = (int) seq.size();
         seq.insert(seq.end(), toks, toks + T);
         ple.gather(seq.data(), pos0, T, ple_chunk);
         CK(cudaMemcpyAsync(d_ptoks, toks, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        int nimg = 0;
+        for (int t = 0; t < T; ++t) {
+            if (mm && mm->rp) rp_pin[t] = mm->rp[t];
+            else { const int p = pos0 + t + rdelta; rp_pin[t] = make_int4(p, p, p, 0); }
+            if (mm && mm->erow && mm->erow[t] >= 0) nimg = std::max(nimg, mm->erow[t] + 1);
+        }
+        CK(cudaMemcpyAsync(rpt + pos0, rp_pin, (size_t) T * sizeof(int4), cudaMemcpyHostToDevice, st));
+        if (nimg) {
+            CK(cudaMemcpyAsync(d_erow, mm->erow, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d_emb, mm->emb, (size_t) nimg * E * 4, cudaMemcpyHostToDevice, st));
+        }
         pf::Ctx c{pos0, &m, gst, ast, s.pos, s.rpos, s.forced};
         if (D) pf::dbg().dump = [this, pos0](const char* n, int il, const float* d, int T_, int len) {
             std::vector<float> h((size_t) T_ * len);
@@ -486,7 +529,7 @@ struct Engine {
             if (e.second.empty()) { e.first = len; e.second.assign((size_t) D->T * len, 0.f); }
             memcpy(e.second.data() + (size_t) pos0 * len, h.data(), h.size() * 4);
         };
-        pf::run(c, d_ptoks, T, pf::PleIO{ple_chunk_dev, s.pring}, st);
+        pf::run(c, d_ptoks, T, pf::PleIO{ple_chunk_dev, s.pring}, st, nimg ? d_erow : nullptr, d_emb);
         pf::dbg().dump = nullptr;
         if (want_logits) {
             pf::k_last_parts<<<HCD / NT_N, NT_N, 0, st>>>(pf::buf().X + (size_t) (T - 1) * HCD, s.X, s.parts);
@@ -502,8 +545,29 @@ struct Engine {
             pf::layer(cm, B, MTP_LAYER, T, pf::PleIO{ple_chunk_dev, s.pring}, st);
         }
         pf::k_pos_add<<<1, 1, 0, st>>>(s.pos, s.rpos, T);
+        if (mm && mm->rp) {   // the rope position of the next text token
+            rdelta = mm->rdelta_after;
+            *rpos_pin = pos0 + T + rdelta;
+            CK(cudaMemcpyAsync(s.rpos, rpos_pin, 4, cudaMemcpyHostToDevice, st));
+        }
         CK(cudaGetLastError());
-        CK(cudaStreamSynchronize(st));   // ple_chunk / d_ptoks are reused by the next chunk
+        CK(cudaStreamSynchronize(st));   // ple_chunk / d_ptoks / rp_pin / the embedding rows are reused by the next chunk
+    }
+
+    // chunk [i, i + T) of a mixed prompt (the state holds S[0 .. i)): image rows staged contiguously
+    std::vector<int> mm_erow;
+    std::vector<float> mm_stage;
+    void prefill_seq(const q4mm::Seq& S, int i, int T, bool want_logits) {
+        mm_erow.assign(T, -1);
+        mm_stage.clear();
+        for (int t = 0; t < T; ++t) {
+            const float* r = S.rowp[i + t];
+            if (!r) continue;
+            mm_erow[t] = (int) (mm_stage.size() / E);
+            mm_stage.insert(mm_stage.end(), r, r + E);
+        }
+        MmChunk mc{mm_erow.data(), mm_stage.data(), S.rp.data() + i, S.rdelta_at(i + T)};
+        prefill(S.toks.data() + i, T, want_logits, &mc);
     }
 
     // host: the PLE rows of seq[i] -> pinned buffer (the next launch reads them)
@@ -683,6 +747,104 @@ static int cmd_gen(const Args& a) {
     const double pd = std::chrono::duration<double>(t1 - t0).count(), gd = std::chrono::duration<double>(t2 - t1).count();
     printf("%s\n", out.c_str());
     fprintf(stderr, "prompt %zu tokens %.2f s, %zu generated in %.2f s = %.2f tok/s\n", toks.size(), pd, gen.size(), gd, gen.size() / gd);
+    if (a.has("pred")) { FILE* o = fopen(a.str("pred").c_str(), "wb"); fwrite(gen.data(), 4, gen.size(), o); fclose(o); }
+    return 0;
+}
+
+// q4 vision --mmproj F --image P [--image P2 ...] [--out emb.f32] [--max-tokens N] [--reps R]
+// the tower alone (no language model): grid, timings, embedding rows of all images concatenated -> --out
+static int cmd_vision(const Args& a, const std::vector<std::string>& images) {
+    if (!q4vis::init(a.str("mmproj").c_str(), (int) a.num("max-tokens", 0))) return 1;
+    const int reps = (int) a.num("reps", 1);
+    std::vector<float> all;
+    for (const auto& p : images) {
+        q4vis::Image im; std::string err;
+        std::vector<double> ms;
+        for (int r = 0; r < reps; ++r) {
+            if (!q4vis::encode_file(p, im, &err)) { fprintf(stderr, "%s: %s\n", p.c_str(), err.c_str()); return 1; }
+            ms.push_back(im.encode_ms);
+        }
+        printf("%s: %dx%d -> %dx%d px, grid %d x %d = %d tokens (%d positions), prep %.1f ms, tower ms:", p.c_str(), im.src_w, im.src_h, im.w, im.h,
+               im.grid_x, im.grid_y, im.rows, im.n_pos(), im.prep_ms);
+        for (double m : ms) printf(" %.1f", m);
+        printf("\n");
+        all.insert(all.end(), im.emb.begin(), im.emb.end());
+    }
+    if (a.has("out")) { FILE* o = fopen(a.str("out").c_str(), "wb"); fwrite(all.data(), 4, all.size(), o); fclose(o); }
+    return 0;
+}
+
+// the user turn as llama-server renders an OpenAI message [image..., text] with --mmproj: the content is flattened
+// (no newline next to a media marker) and mtmd puts <|vision_start|> [rows] <|vision_end|> in place of each marker
+static q4mm::Seq image_prompt(const std::vector<q4vis::Image>& ims, const std::string& text, const std::string& system, bool think) {
+    const std::string MK = "\x01";
+    std::string user;
+    for (size_t i = 0; i < ims.size(); ++i) user += MK;
+    user += text;
+    const std::string full = qwfe::chat_prompt(user, system, think);
+    q4mm::Seq S;
+    size_t at = 0; int k = 0;
+    bool first = true;
+    for (;;) {
+        const size_t m = full.find(MK, at);
+        const std::string piece = full.substr(at, m == std::string::npos ? std::string::npos : m - at);
+        const std::string txt = (k > 0 ? std::string("<|vision_end|>") : std::string()) + piece + (m != std::string::npos ? "<|vision_start|>" : "");
+        S.add_tokens(qwfe::tokenize(txt, first));
+        first = false;
+        if (m == std::string::npos) break;
+        S.add_image(ims[k].emb.data(), ims[k].grid_x, ims[k].grid_y, q4vis::EMB_DIM);
+        ++k; at = m + MK.size();
+    }
+    return S;
+}
+
+// q4 vgen --model M --mmproj F --image P [--image P2] -p TEXT [-n N] [--think] [--system S] [--max-tokens N]
+//         [--chunk C] [--dump-seq F]: greedy answer about the images (chunk path for the prompt, C rows per chunk)
+static int cmd_vgen(const Args& a, const std::vector<std::string>& paths) {
+    apply_flags(a);
+    const std::string model = a.str("model", DEF_MODEL);
+    if (!qwfe::init(model.c_str())) { fprintf(stderr, "tokenizer init failed\n"); return 1; }
+    if (!q4vis::init(a.str("mmproj").c_str(), (int) a.num("max-tokens", 0))) return 1;
+    std::vector<q4vis::Image> ims(paths.size());
+    for (size_t i = 0; i < paths.size(); ++i) {
+        std::string err;
+        if (!q4vis::encode_file(paths[i], ims[i], &err)) { fprintf(stderr, "%s: %s\n", paths[i].c_str(), err.c_str()); return 1; }
+        fprintf(stderr, "%s: grid %d x %d = %d tokens, tower %.1f ms\n", paths[i].c_str(), ims[i].grid_x, ims[i].grid_y, ims[i].rows, ims[i].encode_ms);
+    }
+    q4mm::Seq S = image_prompt(ims, a.str("p", "Describe this image."), a.str("system"), a.has("think"));
+    if (a.has("dump-seq")) {
+        std::vector<int> k(S.size());
+        for (int i = 0; i < S.size(); ++i) k[i] = S.rowp[i] ? -1 : S.toks[i];
+        FILE* o = fopen(a.str("dump-seq").c_str(), "wb"); fwrite(k.data(), 4, k.size(), o); fclose(o);
+    }
+    const int N = (int) a.num("n", 256), C = (int) std::min<long>(a.num("chunk", pf::PF_TMAX), pf::PF_TMAX);
+    Engine e;
+    e.init(model.c_str(), (int) a.num("max-ctx", (long) S.size() + N + 64), a.str("ple"));
+    e.capture(0);
+    e.reset();
+    auto t0 = std::chrono::steady_clock::now();
+    for (int p = 0; p < S.size();) {
+        const int L = std::min(S.size() - p, C);
+        e.prefill_seq(S, p, L, p + L == S.size());
+        p += L;
+    }
+    int next = 0;
+    CK(cudaMemcpy(&next, e.s.pred, 4, cudaMemcpyDeviceToHost));
+    auto t1 = std::chrono::steady_clock::now();
+    std::string out;
+    std::vector<int> gen;
+    for (int i = 0; i < N; ++i) {
+        gen.push_back(next);
+        if (qwfe::is_eog(next)) break;
+        out += qwfe::piece(next);
+        e.step_tok(next);
+        CK(cudaMemcpyAsync(&next, e.s.pred, 4, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaStreamSynchronize(e.st));
+    }
+    auto t2 = std::chrono::steady_clock::now();
+    printf("%s\n", out.c_str());
+    fprintf(stderr, "prompt %d positions (rope end %d) %.2f s, %zu generated in %.2f s\n", S.size(), S.next_rp,
+            std::chrono::duration<double>(t1 - t0).count(), gen.size(), std::chrono::duration<double>(t2 - t1).count());
     if (a.has("pred")) { FILE* o = fopen(a.str("pred").c_str(), "wb"); fwrite(gen.data(), 4, gen.size(), o); fclose(o); }
     return 0;
 }
@@ -929,7 +1091,7 @@ static int cmd_bytes(const Args& a) {
 
 int main(int argc, char** argv) {
     using namespace qw;
-    if (argc < 2) { fprintf(stderr, "usage: q4 run|gen|bench|vtest|spec|serve|deqcheck|bytes [options]\n"); return 1; }
+    if (argc < 2) { fprintf(stderr, "usage: q4 run|gen|bench|vtest|spec|serve|vision|vgen|deqcheck|bytes [options]\n"); return 1; }
     const std::string cmd = argv[1];
     Args a(argc, argv, 2);
     if (cmd == "run") return cmd_run(a);
@@ -940,6 +1102,12 @@ int main(int argc, char** argv) {
     if (cmd == "spec") return cmd_spec(a);
     if (cmd == "bytes") return cmd_bytes(a);
     if (cmd == "serve") return cmd_serve(a);
+    if (cmd == "vision" || cmd == "vgen") {
+        std::vector<std::string> imgs;
+        for (int i = 2; i + 1 < argc; ++i) if (!strcmp(argv[i], "--image")) imgs.push_back(argv[i + 1]);
+        if (imgs.empty() || !a.has("mmproj")) { fprintf(stderr, "%s: --mmproj F and --image P required\n", cmd.c_str()); return 1; }
+        return cmd == "vision" ? cmd_vision(a, imgs) : cmd_vgen(a, imgs);
+    }
     fprintf(stderr, "unknown command %s\n", cmd.c_str());
     return 1;
 }

@@ -56,9 +56,9 @@ __global__ void __launch_bounds__(PT) k_pf_att_pre(PreP p) {
     __shared__ float cs[ATT_ROT / 2][2];
     const float ss = wsum(__fmul_rn(raw, raw));
     if ((t & 31) == 0) red[t >> 5] = ss;
-    const int rpos = *p.rpos + r;
+    const int4 rp = p.st.rpt[*p.pos + r];   // filled by the host for the chunk rows
     if (t < ATT_ROT / 2) {
-        double a = (double) rpos * p.w.inv_freq[t];
+        double a = (double) mrope_pos(rp, t) * p.w.inv_freq[t];
         a -= 6.283185307179586 * rint(a / 6.283185307179586);
         double s, c;
         sincos(a, &s, &c);
@@ -269,7 +269,7 @@ __global__ void __launch_bounds__(AT, 1) k_pf_attn(AttP p) {
     }
 }
 
-// T rows at cache indices *pos .. (rope positions *rpos ..): K/V rows written to the cache, gated output rows.
+// T rows at cache indices *pos .. (rope positions from st.rpt; rpos unused): K/V rows written to the cache, gated output rows.
 inline void attn_chunk(const AttW& w, AttState& st, const float* proj, int ldp, int T, const int* pos, const int* rpos, half* Q,
                        half* out_h, float* out_f32, cudaStream_t s, const unsigned* bits = nullptr, int wpr = 0) {
     static bool attr = false;

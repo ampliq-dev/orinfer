@@ -104,22 +104,23 @@ __global__ void __launch_bounds__(IDX_D) k_idx_pre(AttW w, AttState st, const in
     __shared__ float y[IDX_D];
     __shared__ float cs[ATT_ROT / 2][2];
     float raw;
-    int rp;
-    if (b < IDX_H) { raw = ip[b * IDX_D + t]; rp = rpos; }
+    int4 rp;
+    if (b < IDX_H) { raw = ip[b * IDX_D + t]; rp = make_int4(rpos, rpos, rpos, 0); }
     else {
         const float kr = ip[IDX_H * IDX_D + t];
         st.ikr[(size_t) pos * IDX_D + t] = kr;
+        if (t == 0) st.rpt[pos] = make_int4(rpos, rpos, rpos, 0);   // a decoded token is text
         if ((pos & (KPOOL - 1)) != KPOOL - 1) return;
         const int p0 = pos - (KPOOL - 1);
         float a = 0.f;
         for (int k = 0; k < KPOOL - 1; ++k) a += st.ikr[(size_t) (p0 + k) * IDX_D + t];
         raw = (a + kr) * (1.f / KPOOL);
-        rp = rpos - (KPOOL - 1);
+        rp = st.rpt[p0];   // the block's first member (an image row keeps its 2D position)
     }
     const float ss = wsum(raw * raw);
     if ((t & 31) == 0) red[t >> 5] = ss;
     if (t < ATT_ROT / 2) {
-        double a = (double) rp * w.inv_freq[t];
+        double a = (double) mrope_pos(rp, t) * w.inv_freq[t];
         a -= 6.283185307179586 * rint(a / 6.283185307179586);
         double sn, c;
         sincos(a, &sn, &c);

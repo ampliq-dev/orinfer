@@ -7,12 +7,19 @@ D = engine/qwen4
 T = engine/tok
 HDR = $(D)/*.h $(D)/*.cuh engine/core/mv.cuh $(D)/base/model.h $(D)/base/gguf.h engine/spec_sample.h
 TOKO = $(B)/tok.o $(B)/pretok.o $(B)/unicode.o
+# vision: stb_image of the llama.cpp tree the reference runs (the decoder of its mtmd helper)
+STB ?= /data/ref-qwen4-llama/vendor/stb
+VISO = $(B)/q4_vision.o $(B)/q4_vision_enc.o
 
 all: $(B)/q4
 
 $(B)/q4.o: $(D)/q4.cu $(HDR) | $(B)
 	$(NVCC) $(NVFLAGS) -c $< -o $@
 $(B)/q4_model.o: $(D)/q4_model.cu $(D)/q4_model.h $(D)/q4_cfg.h $(D)/base/model.h $(D)/base/gguf.h | $(B)
+	$(NVCC) $(NVFLAGS) -c $< -o $@
+$(B)/q4_vision.o: $(D)/q4_vision.cpp $(D)/q4_vision.h $(D)/q4_vision_enc.h | $(B)
+	g++ $(CXXFLAGS) -I$(STB) -c $< -o $@
+$(B)/q4_vision_enc.o: $(D)/q4_vision_enc.cu $(D)/q4_vision_enc.h $(D)/base/gguf.h | $(B)
 	$(NVCC) $(NVFLAGS) -c $< -o $@
 $(B)/q4_front.o: $(D)/q4_front.cpp $(D)/q4_front.h engine/spec_sample.h $(T)/tok.h | $(B)
 	g++ $(CXXFLAGS) -c $< -o $@
@@ -23,8 +30,14 @@ $(B)/pretok.o: $(T)/pretok.cpp $(T)/*.h | $(B)
 $(B)/unicode.o: $(T)/unicode.cpp $(T)/*.h $(T)/unicode_tables.inc | $(B)
 	g++ $(CXXFLAGS) -c $< -o $@
 
-$(B)/q4: $(B)/q4.o $(B)/q4_model.o $(B)/q4_front.o $(TOKO)
+$(B)/q4: $(B)/q4.o $(B)/q4_model.o $(B)/q4_front.o $(VISO) $(TOKO)
 	$(NVCC) $(NVFLAGS) $^ -o $@
+
+# llama.cpp + libmtmd vision reference (encoder dumps): make -f engine/qwen4/Makefile vref
+LLREF ?= /data/ref-qwen4-llama
+vref: $(B)/vref
+$(B)/vref: tools/vref/vref.cpp | $(B)
+	g++ -O2 -std=c++17 -I$(LLREF)/include -I$(LLREF)/ggml/include -I$(LLREF)/tools/mtmd $< -o $@ -L$(LLREF)/build/bin -lmtmd -lllama -lggml -lggml-base -Wl,-rpath,$(LLREF)/build/bin
 
 $(B):
 	mkdir -p $(B)

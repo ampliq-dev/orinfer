@@ -10,7 +10,54 @@
 // sequence; plain steps (and prompts of "off" requests, which skip the MTP rows) leave it stale, and such a request then
 // starts from a reset instead.
 // Sampling fields: temperature, top_k, top_p, seed. min_p, penalties and logit_bias are not implemented (ignored).
+//
+// Images (--mmproj F): an input segment {"image": {"data": BASE64, "sha256": HEX, "max_tokens": N}} becomes rows
+// embedding positions (grid from the image header and the size policy of q4_vision.h). Every position has an int key:
+// a token id (>= 0) or, for row r of an image, -1 - (iid * KEY_ROWS + r), iid a small id per (image hash, token cap), so
+// prefix reuse compares image spans by hash like tokens. The engine state holds <|image_pad|> at image rows (PLE) and
+// their M-RoPE positions (q4_mm.h). Embeddings live in an LRU cache in host memory (--image-cache-mb, default 512);
+// an image is encoded only when a span outside the reused prefix needs it and the cache misses.
 #pragma once
+// (<list>, <memory>: included by q4.cu before namespace qw)
+
+constexpr int KEY_ROWS = 8192;   // > any image's rows (4096 at most)
+
+inline bool b64_decode(const std::string& in, std::vector<uint8_t>& out) {
+    static int8_t T[256];
+    static bool init = false;
+    if (!init) {
+        memset(T, -1, sizeof T);
+        const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; i < 64; ++i) T[(uint8_t) a[i]] = (int8_t) i;
+        T[(uint8_t) '-'] = 62; T[(uint8_t) '_'] = 63;  // base64url too
+        init = true;
+    }
+    out.clear();
+    out.reserve(in.size() / 4 * 3 + 3);
+    uint32_t acc = 0;
+    int bits = 0, pad = 0;
+    for (unsigned char c : in) {
+        if (c == '=') { ++pad; continue; }
+        if (c == '\n' || c == '\r' || c == ' ' || c == '\t') continue;
+        if (pad || T[c] < 0) return false;
+        acc = (acc << 6) | (uint32_t) T[c];
+        bits += 6;
+        if (bits >= 8) { bits -= 8; out.push_back((uint8_t) (acc >> bits)); }
+    }
+    return bits < 6 && pad <= 2;
+}
+inline std::string hash_hex(const std::vector<uint8_t>& b) {   // engine-side content hash when the server sends none
+    uint64_t h1 = 1469598103934665603ULL, h2 = 0x9E3779B97F4A7C15ULL ^ b.size();
+    for (uint8_t c : b) { h1 = (h1 ^ c) * 1099511628211ULL; h2 = (h2 + c) * 0xff51afd7ed558ccdULL; h2 ^= h2 >> 29; }
+    char o[40];
+    snprintf(o, sizeof o, "fnv%016llx%016llx", (unsigned long long) h1, (unsigned long long) h2);
+    return o;
+}
+
+struct ImgSpan {
+    int pos = 0, rows = 0, gx = 0, gy = 0, iid = 0, cap = 0;
+    std::vector<uint8_t> bytes;
+};
 
 struct LineQueue {
     std::mutex m; std::condition_variable cv; std::deque<std::string> q; bool eof = false;
@@ -41,6 +88,17 @@ struct Server {
     std::deque<sj::Value> pending;
     bool cancel_cur = false;
     double acc0[Spec::DMAX + 1] = {};   // the gate's prior acceptance estimates, restored for every request
+    // vision
+    bool vision = false;
+    double max_mpix = 50;
+    std::map<std::string, int> iid_of;  // "hash/cap" -> iid
+    struct ImgEnt { std::shared_ptr<q4vis::Image> im; std::list<int>::iterator lru; };
+    std::map<int, ImgEnt> icache;
+    std::list<int> lru;                 // most recent first
+    size_t icache_bytes = 0, icache_cap = (size_t) 512 << 20;
+    long n_encoded_total = 0;
+    std::vector<int> pkeys;             // keys of the live prompt (e.seq beyond it: generated tokens)
+    int live_key(size_t i) const { return i < pkeys.size() ? pkeys[i] : e.seq[i]; }
     Server(Engine& en, Spec* s, FILE* o, const std::string& mode) : e(en), sp(s), out(o), spec_mode(mode) {
         CK(cudaHostAlloc(&hl, (size_t) VOCAB * 4, cudaHostAllocDefault));
         if (sp) std::copy(sp->acc, sp->acc + Spec::DMAX + 1, acc0);
@@ -54,7 +112,36 @@ struct Server {
     void error(const std::string& idk, const std::string& id, const char* code, const std::string& msg) {
         emit(sj::Obj().str("ev", "error").str(idk.c_str(), id).str("code", code).str("msg", msg).done());
     }
-    bool input_ids(const sj::Value& in, std::vector<int>& ids, std::string& err) {
+    // one image segment -> its span (layout only: header read, no pixel decode)
+    bool image_span(const sj::Value& seg, int pos, ImgSpan& sp, std::string& err) {
+        if (!vision) { err = "this engine was started without vision (no --mmproj): image input is disabled"; return false; }
+        const sj::Value& im = seg.get("image");
+        const sj::Value& data = im.get("data");
+        if (data.type != sj::Value::STR || data.s.empty()) { err = "image segment needs base64 'data'"; return false; }
+        if (!b64_decode(data.s, sp.bytes)) { err = "image data is not valid base64"; return false; }
+        int w = 0, h = 0;
+        if (!q4vis::probe_bytes(sp.bytes.data(), sp.bytes.size(), w, h, &err)) return false;
+        if ((double) w * h > max_mpix * 1e6) {
+            char b[200];
+            snprintf(b, sizeof b, "image too large: %d x %d px (%.1f megapixels); the limit is %.0f megapixels", w, h, w * h / 1e6, max_mpix);
+            err = b; return false;
+        }
+        const int mt = (int) im.num("max_tokens", 0);
+        sp.cap = mt > 0 ? std::min(mt, q4vis::token_cap()) : q4vis::token_cap();
+        q4vis::grid_for_size(w, h, sp.cap, sp.gx, sp.gy);
+        sp.rows = sp.gx * sp.gy; sp.pos = pos;
+        std::string sha = im.str("sha256");
+        if (sha.empty()) sha = hash_hex(sp.bytes);
+        const std::string key = sha + "/cap" + std::to_string(sp.cap);
+        auto it = iid_of.find(key);
+        if (it == iid_of.end()) {
+            if ((long) iid_of.size() >= (long) (INT32_MAX / KEY_ROWS - 1)) { err = "image id space exhausted; restart the engine"; return false; }
+            it = iid_of.emplace(key, (int) iid_of.size()).first;
+        }
+        sp.iid = it->second;
+        return true;
+    }
+    bool input_ids(const sj::Value& in, std::vector<int>& ids, std::string& err, std::vector<ImgSpan>* spans = nullptr) {
         if (in.type == sj::Value::STR) { ids = qwfe::tokenize(in.s, true); return true; }
         if (in.type != sj::Value::ARR) { err = "input must be an array of segments"; return false; }
         bool first = true;
@@ -68,18 +155,52 @@ struct Server {
             } else if (seg.has("text")) {
                 auto t = qwfe::tokenize(seg.str("text"), first);
                 ids.insert(ids.end(), t.begin(), t.end());
-            } else if (seg.has("image")) { err = "this model takes no images"; return false; }
-            else { err = "unknown segment"; return false; }
+            } else if (seg.has("image")) {
+                ImgSpan sp;
+                if (!image_span(seg, (int) ids.size(), sp, err)) return false;
+                for (int r = 0; r < sp.rows; ++r) ids.push_back(-1 - (sp.iid * KEY_ROWS + r));
+                if (spans) spans->push_back(std::move(sp));
+            } else { err = "unknown segment"; return false; }
             first = false;
         }
         return true;
+    }
+    std::string cache_json() const {
+        if (!vision) return "null";
+        return sj::Obj().integer("images", (long long) icache.size()).num("mib", icache_bytes / 1048576.0).num("cap_mib", icache_cap / 1048576.0)
+            .integer("known_images", (long long) iid_of.size()).integer("encoded_total", n_encoded_total).done();
+    }
+    // the embedding rows of an image span: cache hit, or decode + encode (inserted, LRU-evicted beyond the cap)
+    std::shared_ptr<q4vis::Image> image_rows(const ImgSpan& sp, bool& hit, std::string& err) {
+        auto it = icache.find(sp.iid);
+        if (it != icache.end()) {
+            lru.erase(it->second.lru); lru.push_front(sp.iid); it->second.lru = lru.begin();
+            hit = true; return it->second.im;
+        }
+        hit = false;
+        auto im = std::make_shared<q4vis::Image>();
+        if (!q4vis::encode_bytes(sp.bytes.data(), sp.bytes.size(), *im, &err, sp.cap)) return nullptr;
+        if (im->rows != sp.rows || im->grid_x != sp.gx) { err = "image layout mismatch"; return nullptr; }
+        ++n_encoded_total;
+        fprintf(stderr, "serve: image %dx%d px -> %dx%d px, grid %d x %d = %d tokens, prep %.0f ms, tower %.0f ms\n", im->src_w, im->src_h,
+                im->w, im->h, im->grid_x, im->grid_y, im->rows, im->prep_ms, im->encode_ms);
+        lru.push_front(sp.iid);
+        icache[sp.iid] = ImgEnt{im, lru.begin()};
+        icache_bytes += im->emb.size() * 4;
+        while (icache_bytes > icache_cap && lru.size() > 1) {   // the request holds its own shared_ptr
+            const int old = lru.back(); lru.pop_back();
+            auto o = icache.find(old);
+            icache_bytes -= o->second.im->emb.size() * 4;
+            icache.erase(o);
+        }
+        return im;
     }
     void status(const std::string& rid) {
         size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
         emit(sj::Obj().str("ev", "status").str("rid", rid).boolean("busy", !cur_id.empty()).str("current", cur_id).integer("gen_tokens", cur_gen)
                  .integer("pos", (long long) e.seq.size()).integer("ctx", ctx()).integer("queued", (long long) pending.size())
-                 .integer("served", served).num("gpu_free_mib", fr / 1048576.0).num("gpu_total_mib", tot / 1048576.0).boolean("vision", false)
-                 .raw("image_cache", "null").raw("speculation", spec_info()).raw("checkpoints", "[]").done());
+                 .integer("served", served).num("gpu_free_mib", fr / 1048576.0).num("gpu_total_mib", tot / 1048576.0).boolean("vision", vision)
+                 .raw("image_cache", cache_json()).raw("speculation", spec_info()).raw("checkpoints", "[]").done());
     }
     bool immediate(const sj::Value& r) {
         const std::string op = r.str("op");
@@ -87,7 +208,9 @@ struct Server {
             std::vector<int> ids; std::string err;
             const sj::Value& in = r.has("input") ? r.get("input") : r.get("text");
             if (!input_ids(in, ids, err)) { error("rid", r.str("rid"), "bad_request", err); return true; }
-            emit(sj::Obj().str("ev", "tokens").str("rid", r.str("rid")).raw("ids", sj::int_array(ids)).integer("image_tokens", 0).done());
+            long long ni = 0;
+            for (int t : ids) ni += t < 0;
+            emit(sj::Obj().str("ev", "tokens").str("rid", r.str("rid")).raw("ids", sj::int_array(ids)).integer("image_tokens", ni).done());
             return true;
         }
         if (op == "detokenize") {
@@ -114,15 +237,21 @@ struct Server {
             if (!immediate(r)) pending.push_back(r);
         }
     }
-    void reset() { e.reset(); mtp_ok = true; }
-    // the state holds ids (logits / pred of the last position on the device); returns the reused positions. On cancel
-    // the state holds a prefix of ids.
-    int prefill(const std::vector<int>& ids, bool allow_reuse, bool with_mtp, const char*& src) {
-        const size_t n = ids.size(), L = e.seq.size();
-        int reuse = 0;
-        if (allow_reuse && L > 0 && L < n && std::equal(e.seq.begin(), e.seq.end(), ids.begin()) && (!with_mtp || mtp_ok)) reuse = (int) L;
+    void reset() { e.reset(); mtp_ok = true; pkeys.clear(); }
+    // reuse decision: the live keys are a strict prefix of keys
+    int reusable(const std::vector<int>& keys, bool allow_reuse, bool with_mtp) const {
+        const size_t n = keys.size(), L = e.seq.size();
+        if (!allow_reuse || L == 0 || L >= n || (with_mtp && !mtp_ok)) return 0;
+        for (size_t i = 0; i < L; ++i) if (live_key(i) != keys[i]) return 0;
+        return (int) L;
+    }
+    // the state holds keys (logits / pred of the last position on the device); returns the reused positions. On cancel
+    // the state holds a prefix of keys. S: the prompt with its rope positions and image rows (q4_mm.h).
+    int prefill(const std::vector<int>& keys, const q4mm::Seq& S, int reuse, bool with_mtp, const char*& src) {
+        const size_t n = keys.size();
         src = reuse ? "live" : "cold";
         if (!reuse) reset();
+        pkeys = keys;
         e.mtp_prompt = with_mtp;
         if (e.mtp_on && !with_mtp) mtp_ok = false;
         while (e.seq.size() < n) {
@@ -131,7 +260,7 @@ struct Server {
             const size_t i = e.seq.size();
             const int T = (int) std::min(n - i, (size_t) pf::PF_TMAX);
             if (!e.prefill_handles((int) i, T)) { fprintf(stderr, "prefill: chunk %d at %zu refused\n", T, i); exit(1); }
-            e.prefill(ids.data() + i, T, i + T == n);
+            e.prefill_seq(S, (int) i, T, i + T == n);
         }
         e.mtp_prompt = true;
         return reuse;
@@ -145,11 +274,44 @@ struct Server {
     void generate(const sj::Value& r) {
         const std::string id = r.str("id");
         std::vector<int> ids; std::string err;
-        if (!input_ids(r.get("input"), ids, err)) { error("id", id, "bad_request", err); return; }
+        std::vector<ImgSpan> spans;
+        if (!input_ids(r.get("input"), ids, err, &spans)) { error("id", id, "bad_request", err); return; }
         if (ids.empty()) { error("id", id, "bad_request", "empty input"); return; }
         if ((int) ids.size() >= ctx()) { error("id", id, "context_overflow", "prompt of " + std::to_string(ids.size()) + " tokens exceeds ctx"); return; }
         const std::string spec_req = r.str("speculation", spec_mode == "auto" ? "auto" : "off");
         const bool use_spec = sp && spec_req != "off";
+        // the prompt as a mixed sequence; image rows of spans outside the reused prefix from the cache / the tower
+        // (before touching the state, so a bad image leaves it as it was)
+        const int reuse = reusable(ids, r.boolean("cache", true), use_spec);
+        q4mm::Seq S;
+        std::vector<std::shared_ptr<q4vis::Image>> held;
+        int n_enc = 0, n_hit = 0, n_inprefix = 0; long long img_tokens = 0;
+        double enc_s = 0;
+        {
+            auto te0 = std::chrono::steady_clock::now();
+            size_t at = 0;
+            for (const ImgSpan& sp : spans) {
+                S.add_tokens(ids.data() + at, sp.pos - (int) at);
+                img_tokens += sp.rows;
+                const float* rows = nullptr;
+                if (sp.pos + sp.rows <= reuse) ++n_inprefix;
+                else {
+                    bool hit = false;
+                    auto im = image_rows(sp, hit, err);
+                    if (!im) { error("id", id, "bad_image", err); return; }
+                    hit ? ++n_hit : ++n_enc;
+                    held.push_back(im);
+                    rows = im->emb.data();
+                }
+                S.add_image(rows, sp.gx, sp.gy, q4vis::EMB_DIM);
+                at = sp.pos + sp.rows;
+            }
+            S.add_tokens(ids.data() + at, (int) (ids.size() - at));
+            enc_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - te0).count();
+        }
+        const std::string vis_json = spans.empty() ? std::string("null") :
+            sj::Obj().integer("images", (long long) spans.size()).integer("image_tokens", img_tokens).integer("images_encoded", n_enc)
+                .integer("images_cached", n_hit).integer("images_in_reused_prefix", n_inprefix).num("encode_s", enc_s).done();
         Sampler& smp = use_spec ? sp->smp : own;
         smp.temp = (float) r.num("temperature", 0);
         smp.top_k = (int) r.num("top_k", 0);
@@ -165,18 +327,18 @@ struct Server {
         cur_id = id; cur_gen = 0; cancel_cur = false;
         auto t0 = std::chrono::steady_clock::now();
         const char* src = "cold";
-        const int reused = prefill(ids, r.boolean("cache", true), use_spec, src);
+        const int reused = prefill(ids, S, reuse, use_spec, src);
         auto t1 = std::chrono::steady_clock::now();
         const double pf_s = std::chrono::duration<double>(t1 - t0).count();
         if (e.seq.size() < ids.size()) {   // cancelled during the prompt
             emit(sj::Obj().str("ev", "done").str("id", id).str("reason", "cancel").integer("prompt_tokens", (long long) ids.size()).integer("reused", reused)
-                     .str("source", src).integer("prefilled", (long long) e.seq.size() - reused).integer("gen_tokens", 0).num("prefill_s", pf_s)
-                     .num("decode_s", 0).integer("pos", (long long) e.seq.size()).raw("vision", "null").raw("spec", "{\"mode\":\"off\"}").done());
+                     .str("source", src).integer("prefilled", (long long) e.seq.size() - reused).integer("gen_tokens", 0).num("prefill_s", pf_s + enc_s)
+                     .num("decode_s", 0).integer("pos", (long long) e.seq.size()).raw("vision", vis_json).raw("spec", "{\"mode\":\"off\"}").done());
             cur_id.clear(); ++served;
             return;
         }
         emit(sj::Obj().str("ev", "prefill").str("id", id).integer("prompt_tokens", (long long) ids.size()).integer("reused", reused).str("source", src)
-                 .boolean("swa_restored", false).num("prefill_s", pf_s).raw("vision", "null").done());
+                 .boolean("swa_restored", false).num("prefill_s", pf_s + enc_s).raw("vision", vis_json).done());
         qwfe::Utf8Stream u8;
         std::string reason = "length";
         auto handle = [&](int t) -> bool {   // count and emit t; false: the generation ends here
@@ -240,17 +402,18 @@ struct Server {
         auto t2 = std::chrono::steady_clock::now();
         const double dc_s = std::chrono::duration<double>(t2 - t1).count();
         emit(sj::Obj().str("ev", "done").str("id", id).str("reason", reason).integer("prompt_tokens", (long long) ids.size()).integer("reused", reused)
-                 .str("source", src).integer("prefilled", (long long) ids.size() - reused).integer("gen_tokens", cur_gen).num("prefill_s", pf_s)
+                 .str("source", src).integer("prefilled", (long long) ids.size() - reused).integer("gen_tokens", cur_gen).num("prefill_s", pf_s + enc_s)
                  .num("decode_s", dc_s).num("prefill_tps", (ids.size() - reused) / std::max(pf_s, 1e-9)).num("decode_tps", std::max(cur_gen - 1, 0) / std::max(dc_s, 1e-9))
-                 .integer("pos", (long long) e.seq.size()).integer("seed", (long long) seed).raw("vision", "null").raw("spec", spec_json).done());
+                 .integer("pos", (long long) e.seq.size()).integer("seed", (long long) seed).raw("vision", vis_json).raw("spec", spec_json).done());
         cur_id.clear(); ++served;
     }
     void run(double load_s) {
         std::thread rd([&] { lq.reader(); });
         rd.detach();
         emit(sj::Obj().str("ev", "ready").str("model", "qwen4").integer("ctx", ctx()).integer("vocab", VOCAB).num("load_s", load_s)
-                 .raw("eog", sj::int_array(qwfe::eog_ids())).integer("pid", getpid()).integer("prefill_chunk", pf::PF_TMAX).boolean("vision", false)
-                 .boolean("add_bos", false).raw("speculation", spec_info()).done());
+                 .raw("eog", sj::int_array(qwfe::eog_ids())).integer("pid", getpid()).integer("prefill_chunk", pf::PF_TMAX).boolean("vision", vision)
+                 .integer("image_max_tokens", vision ? q4vis::token_cap() : 0).num("image_cache_mib", icache_cap / 1048576.0)
+                 .num("image_max_mpix", max_mpix).boolean("add_bos", false).raw("speculation", spec_info()).done());
         for (;;) {
             sj::Value r;
             if (!pending.empty()) { r = pending.front(); pending.pop_front(); }
@@ -271,6 +434,7 @@ struct Server {
 };
 
 // q4 serve --model M [--ctx N (32768, <= 65536)] [--spec none|off|auto] [--dh-rank F [--dh-n 65536]] [--ple F]
+//          [--mmproj F [--image-max-tokens N (0 = 4096)] [--image-cache-mb N (512)] [--image-max-mpix N (50)]]
 static int cmd_serve(const Args& a) {
     const int proto = dup(1);   // the protocol owns stdout: everything else goes to stderr
     dup2(2, 1);
@@ -296,6 +460,14 @@ static int cmd_serve(const Args& a) {
     }
     e.reset();
     Server srv(e, sp, out, mode);
+    if (a.has("mmproj") && a.str("mmproj") != "none") {
+        if (!q4vis::init(a.str("mmproj").c_str(), (int) a.num("image-max-tokens", 0))) return 1;
+        srv.vision = true;
+        srv.icache_cap = (size_t) (atof(a.str("image-cache-mb", "512").c_str()) * 1048576.0);
+        srv.max_mpix = atof(a.str("image-max-mpix", "50").c_str());
+        fprintf(stderr, "serve: vision on (image cap %d tokens, embedding cache %.0f MiB, max %.0f MP)\n", q4vis::token_cap(),
+                srv.icache_cap / 1048576.0, srv.max_mpix);
+    }
     srv.run(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     return 0;
 }

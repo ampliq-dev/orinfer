@@ -22,6 +22,11 @@ Output (after the generation prompt):
     reasoning on:   {reasoning}</think>{content}[<tool_call>...]
     reasoning off:  {content}[<tool_call>...]
 Tool calls (Qwen3 XML): <tool_call>\\n<function=NAME>\\n<parameter=ARG>\\nVALUE\\n</parameter>\\n...</function>\\n</tool_call>
+
+Images (engine started with --mmproj): a message whose content holds image parts is flattened as llama-server does
+with --mmproj (common/chat.cpp: text parts joined by a newline, none next to an image), every image part becoming
+<|vision_start|>{placeholder}<|vision_end|> (mtmd's img_beg / img_end for this projector); the server splits the
+rendered prompt at the placeholder (chat.prompt_segments) and the engine puts the image's embedding rows there.
 """
 import json
 import os
@@ -118,12 +123,35 @@ def _content_text(c):
     return "\n".join(p.get("text", "") for p in c)
 
 
+VIS_S, VIS_E = "<|vision_start|>", "<|vision_end|>"
+
+
+def _flatten_media(content):
+    """A content list with image parts -> one string (llama.cpp concat_content_parts with media markers)."""
+    out, last_media = "", False
+    for p in content:
+        t = p.get("type") if isinstance(p, dict) else None
+        if t == "image":
+            out += VIS_S + chat.IMAGE_PLACEHOLDER + VIS_E
+            last_media = True
+        elif t == "text":
+            if out and not last_media:
+                out += "\n"
+            out += p.get("text", "")
+            last_media = False
+    return out
+
+
 def render(tmpl, messages, tools, effort):
     """Template messages -> (prompt, parser context). A final assistant message is continued (the prompt ends inside
     it, as llama.cpp's prefill_assistant does)."""
     kw = {"tools": tools} if tools else {}
     kw["reasoning_effort"] = effort
     msgs = [dict(m) for m in messages]
+    for m in msgs:
+        c = m.get("content")
+        if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") == "image" for p in c):
+            m["content"] = _flatten_media(c)
     if msgs and msgs[-1]["role"] == "assistant":
         last = msgs[-1]
         if len(msgs) >= 2 and msgs[-2]["role"] == "assistant":
@@ -366,7 +394,7 @@ class Qwen4Profile(profiles.ModelProfile):
     name = "qwen4"
     display_name = "Qwen4-35B-A3B"
     vocab_size = VOCAB
-    accepts_images = False      # the engine is text only
+    accepts_images = True       # with --mmproj (config "mmproj"; "none" = text only)
     reasoning_control = "effort"
 
     def config_defaults(self):
@@ -374,7 +402,7 @@ class Qwen4Profile(profiles.ModelProfile):
             "chat_template": TEMPLATE,
             "model_name": "qwen4",
             "drafter": None,
-            "mmproj": "none",
+            "mmproj": "/data/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf",
             "engine_args": ["--ctx", "32768"],
             "defaults": {"max_tokens": 4096, "temperature": 0.6, "top_p": 0.95, "top_k": 20, "reasoning_effort": None,
                          "reasoning": None},
@@ -390,7 +418,14 @@ class Qwen4Profile(profiles.ModelProfile):
     def engine_argv(self, cfg):
         # --spec: "auto" / "off" load the MTP drafter (request field "speculation" chooses per request); "none" does not
         argv = [cfg["engine"], "serve", "--model", cfg["model"]] + list(cfg.get("engine_args") or [])
-        return argv + ["--spec", cfg.get("speculation") or "none"]
+        argv += ["--spec", cfg.get("speculation") or "none"]
+        if cfg.get("mmproj") not in (None, "", "none"):
+            argv += ["--mmproj", cfg["mmproj"]]
+            for k, flag in (("image_max_tokens", "--image-max-tokens"), ("image_cache_mb", "--image-cache-mb"),
+                            ("image_max_mpix", "--image-max-mpix")):
+                if cfg.get(k) not in (None, ""):
+                    argv += [flag, str(cfg[k])]
+        return argv
 
     def load_template(self, path):
         return Qwen4Template(path)

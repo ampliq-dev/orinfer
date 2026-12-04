@@ -1,7 +1,7 @@
 // vref: llama.cpp + libmtmd reference for the orinfer vision path (links the unmodified beb9d49 build).
 //
 //   vref <model.gguf> <mmproj.gguf> <outdir> --prompt-file F [--image IMG]... [--gen N] [--max-tokens N]
-//        [--encode-only] [--reps R]
+//        [--encode-only] [--reps R] [--n-embd N]
 //
 // The prompt file is the chat-formatted text with one "<__media__>" marker per image (mtmd replaces each
 // marker with "<|content_image|>" + the image embeddings, exactly as llama-server does after its Inkling
@@ -75,7 +75,8 @@ int main(int argc, char** argv) {
     const std::vector<const mtmd_bitmap*> cbm(bm.begin(), bm.end());
     if (int r = mtmd_tokenize(mctx, chunks, &txt, cbm.data(), cbm.size())) { fprintf(stderr, "mtmd_tokenize: %d\n", r); return 1; }
 
-    const int n_embd = llama_model_n_embd_inp(model) > 0 ? llama_model_n_embd_inp(model) : 2304;  // 0 when vocab-only
+    // 0 when vocab-only: --n-embd (default 2304, Inkling; Qwen4 2048)
+    const int n_embd = llama_model_n_embd_inp(model) > 0 ? llama_model_n_embd_inp(model) : atoi(arg(argc, argv, "--n-embd", "2304"));
     std::vector<int> seq;
     std::vector<float> emb;
     FILE* fi = fopen((out + "/images.txt").c_str(), "w");

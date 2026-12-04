@@ -48,8 +48,8 @@ llama.cpp MTP output is not identical to its plain output (diverges after 12 / 7
 
 | | value |
 |---|---|
-| decode tg (graph 21.37 ms, was 21.7-21.9 before 778adcd; 3.06 GB of weights per token) | 46.7 t/s (was 45.3-45.6) |
-| decode at depth 8192 (graph 21.94 ms, 917db4e 22.43 same session) | 45.4 t/s host loop (was 44.2; 42.5 measured earlier) |
+| decode tg (graph 21.22-21.26 ms with the fused hc mix, 2fc8470; 89eaa14 21.39-21.44 same session; 3.06 GB of weights per token) | 47.0 t/s host loop (was 46.6) |
+| decode at depth 8192 (graph 21.80 ms, 2fc8470; 89eaa14 21.93 same session) | 45.7 t/s host loop (was 45.1-45.4) |
 | prefill pp1024 / pp2048 / pp8192 | 1155 / 1251 / 1153 t/s |
 | verify R = 2 / 3 / 4 (depth 1024) | 26.4 / 30.2 / 33.0 ms + commit 0.83 (1.27x / 1.45x / 1.58x a step; cb6f4f1: 1.44x / 1.80x / 2.15x) |
 | MTP draft (65,536-row head / full head), catch-up, GDN commit | 0.80 / 2.86, 0.44, 0.8-0.9 ms |
@@ -141,10 +141,80 @@ Tried, did not pay (all bit-identical, kernel micro-benchmarks `scratch/wip/kb2.
 - TLB warm-up of the next matrix (one load per 64 KB): -1.5 us on a 68 us kernel; allocation granularity (cudaMalloc
   vs cuMemCreate in 2 MB .. 3 GB chunks) makes no difference for fresh-region streams.
 - evict-first off for the codes (`MV_NO_EVICT_FIRST`): no change.
-What is left: ~4 ms over the read ceiling, mostly per-kernel fixed cost (549 kernels; an empty graph node costs
-0.7-1.8 us, small weight kernels 3-5 us over their bytes) and the GDN state write-back. Closing it needs fewer
-kernels (hc norm + di + mix as one kernel with a grid barrier and the up tile prefetched into shared memory), not
-tuning inside kernels.
+What was left after 778adcd: ~4 ms over the read ceiling, mostly per-kernel fixed cost (549 kernels; an empty graph
+node costs 0.7-1.8 us, small weight kernels 3-5 us over their bytes) and the GDN state write-back. Next section.
+
+## Plain step (2fc8470): the hc mix as one kernel
+
+`k_hc_fused` (q4_kernels.cuh) replaces k_hc_norm + k_hc_di + k_hc_mix_f1 on the plain step (81 mixes: 40 attention
+side, 40 FFN side, the head's): 64 blocks of 5 warps, all resident (4 per SM; occupancy checked at start, else the
+three kernels), two grid barriers on 64-bit arrival counters (generation = counter / 64 read at entry). Phases:
+norm slice of the block (k_hc_norm's block, same expressions) -> barrier 1 -> W_di rows (warps 0..3 one row each,
+warp 4 of blocks 0..3 the inject rows) -> lo -> barrier 2 -> silu(lo) -> gate dots and mix. Warp 4 starts the W_up
+tile (4 x 32 rows, 34 KB) by cp.async (L2 evict-first) once the block's W_di rows have arrived, in four commit groups of
+8 rows per stream; warps 0..3 run k_hc_mix_f's gate arithmetic group by group as each part lands. Bit-identical
+(chk.sh against the 89eaa14 binary: p24 logits + 40 rows, l1024 + 256 greedy, code plain sampled T 0 / 0.7 / 1.0,
+vtest 27 / 0). `Q4_HCF=0` = the three kernels (A/B in one binary).
+
+Kernels per step 549 -> 387. `q4 bench --tg 128 --verify`, same session, two runs each (89eaa14 -> 2fc8470):
+
+| | before | after |
+|---|---|---|
+| graph, depth 1024 | 21.394-21.438 ms (46.55-46.64 t/s host loop) | 21.220-21.260 ms (46.96-47.05) |
+| graph, depth 8192 | 21.925-21.936 ms (45.06-45.42) | 21.799-21.807 ms (45.66-45.67) |
+| verify R = 2 / 3 / 4, depth 1024 | 26.68 / 30.28 / 32.90 ms | 26.66 / 30.30 / 32.94 ms (unchanged: three kernels) |
+| verify R = 2 / 3 / 4, depth 8192 | 27.10 / 31.17 / 35.10 ms | 27.11 / 31.23 / 35.13 ms |
+
+`spec -n 256 --seed 7` (spec/m10: one run each, same session), t/s 89eaa14 -> 2fc8470:
+
+| prompt | T | plain | auto |
+|---|---|---|---|
+| prose l1024 | 0 | 45.04 -> 45.45 | 58.95 -> 59.12 |
+| prose | 0.7 | 44.09 -> 44.51 | 52.14 -> 49.23 |
+| prose | 1.0 | 44.27 -> 44.47 | 45.32 -> 45.60 |
+| code | 0 | 45.53 -> 45.92 | 63.33 -> 63.86 |
+| code | 0.7 | 44.94 -> 45.35 | 63.78 -> 64.96 |
+| code | 1.0 | 44.49 -> 44.71 | 58.68 -> 59.13 |
+
+Sampled auto rows move with acceptance (prose T = 0.7: 0.63 -> 0.56 at chain position 1, different draws once a round
+boundary shifts); plain rows +0.2-0.4 t/s everywhere. The gate's measured plain cost: 21.2-21.3 -> 21.09-21.10 ms.
+
+Server cells (bundle 2fc8470-q4, speed harness cells.py, 256 tokens greedy, one run each; before: 778adcd at 1k / 8k /
+65k, b601917 at 256k):
+
+| prompt | ctx | prefill t/s | off | auto | peak GB |
+|---|---|---|---|---|---|
+| 1,024 | 32,768 | 1005 | 46.5 -> 46.75 | 59.9 -> 59.80 | 26.6 |
+| 8,192 | 32,768 | 1072 | 45.3 -> 45.68 | 57.1 -> 57.77 | 28.7 |
+| 65,536 | 66,560 | 893 | 43.7 -> 44.03 | 55.2 -> 55.02 | 33.0 |
+| 256,000 | 257,024 | 624 (677 before; prefill path unchanged) | 38.7 -> 39.72 | 49.7 -> 51.21 | 38.7 |
+
+The 256k cell had not been re-run since b601917: its +1.0 / +1.5 t/s include the two plain-step rounds in between
+(778adcd cache policy, this one). auto at 1k / 65k within run-to-run noise (one run each).
+
+nsys (depth 1024): the 81 mixes 3.027 ms (norm 0.255 + di 1.291 + mix 1.481) -> 2.879 ms (35.5 us each, 4.5 MB of
+W_di + W_up: ~127 GB/s). Phase clocks (`-DHCF_TRACE`, clock64 per block, head mix): norm + barrier 1 ~3.6 us, W_di
+rows done ~17 us, W_up landed ~26-30 us, end ~34 us. The stream itself runs at the ceiling; what remains is the norm in
+front (its loads must not queue behind a weight stream) and the gate dots of the last W_up group + the mix (~3 us).
+
+Tried, did not pay (all bit-identical; same-session A/B):
+- First version (all weights requested at entry, norm by every block meanwhile, one tile in registers): 42 us per mix vs
+  37.6 for the three kernels (+0.35 ms per step): the norm's few loads queue behind 4.5 MB of weight requests (8-14 us).
+  Norm loads issued before the W_di rows (W_di in flight during the norm): the norm takes 16 us; step ~0.07 ms slower
+  than the version kept.
+- W_di and W_up requested together: W_di completes only at the end of the stream, so the lo -> gate dependency is not
+  resolved while W_up streams (break-even). Releasing W_up once W_di has arrived: the version kept.
+- Gate dots one thread per row (the warp_sum tree evaluated by one thread, 32 leaves): 11.5 us of compute vs ~7 for
+  the warp-per-stream form.
+- The router folded in as a fourth phase (third barrier; router rows loaded by warps 0..3 after their W_di rows or
+  after the gate dots; selection by the last block, k_router's code): 63 us vs 35.5 + 13.7 for fused hc + k_router,
+  +0.3-0.4 ms per step (bit-identical; 347 kernels). Not kept.
+- Verify rows (R = 2..4) through the fused kernel: +0.12 / +1.1 / +1.9 ms (the gate dots are R times the work and no
+  longer hide behind the stream; R = 4 spills). Verify rows keep the three kernels (`Q4_HCF=3` enables it there).
+
+What is left: ~4 ms over the 17.1 ms read ceiling, now 387 kernels. Per kernel group the fixed cost sits in out_comb
+(GDN state write-back), the expert kernels (~140-158 GB/s), the router (13.7 us for 1 MB) and the attention layers' 7
+small kernels; each further fusion needs a grid-wide dependency (partials, router logits) like this one.
 
 ## Screened Q6_K head (studied, not adopted)
 
@@ -180,7 +250,7 @@ q4serve.json; reasoning efforts off / low / high / xhigh). Bundle: `bash tools/q
 `/data/orinfer-qwen4-out/bundles/<rev>-q4/`; start `python3 BUNDLE/serve/run_server.py --config BUNDLE/q4serve.json`
 (model ~26-28 GB resident).
 
-Speed (bundle 952c603-q4, ctx 32768, speed harness cells.py: token-id prompts, 256 tokens greedy, ignore_eos, stream):
+Current cells: "Plain step (2fc8470)". Earlier speed (bundle 952c603-q4, ctx 32768, speed harness cells.py: token-id prompts, 256 tokens greedy, ignore_eos, stream):
 
 | prompt | mode | ttft s | pp t/s | tg t/s |
 |---|---|---|---|---|
@@ -258,6 +328,6 @@ the grouping of the online softmax (not bit-identical): not done.
 ## Open
 
 Vision: encoder outlier rows vs llama.cpp (f32 for the residual-sensitive parts untried); no video input.
-Decode headroom (~4 ms of 21.4 over the read ceiling) is per-kernel fixed cost: next step is fewer kernels (hc norm +
-di + mix fused with a grid barrier), see "Plain step (778adcd)"; draft head ranking from the context.
+Decode headroom (~4 ms of 21.2 over the read ceiling): fixed cost of the 387 kernels and the GDN state write-back,
+see "Plain step (2fc8470)"; draft head ranking from the context.
 Open at depth: a gathered (not bit-identical) chunk attention. Not checked: thinking-effort behaviour.

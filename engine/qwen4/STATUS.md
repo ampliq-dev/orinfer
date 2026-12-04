@@ -48,11 +48,11 @@ llama.cpp MTP output is not identical to its plain output (diverges after 12 / 7
 
 | | value |
 |---|---|
-| decode tg (graph 21.7-21.9 ms, 3.06 GB of weights per token) | 45.3-45.6 t/s |
-| decode at depth 8192 | 42.5 t/s |
+| decode tg (graph 21.37 ms, was 21.7-21.9 before 778adcd; 3.06 GB of weights per token) | 46.7 t/s (was 45.3-45.6) |
+| decode at depth 8192 (graph 21.94 ms, 917db4e 22.43 same session) | 45.4 t/s host loop (was 44.2; 42.5 measured earlier) |
 | prefill pp1024 / pp2048 / pp8192 | 1155 / 1251 / 1153 t/s |
-| verify R = 2 / 3 / 4 (depth 1024) | 27.2 / 31.4 / 34.4 ms + commit 0.82 (1.29x / 1.47x / 1.61x a step; was 1.44x / 1.80x / 2.15x) |
-| MTP draft (65,536-row head / full head), catch-up, GDN commit | 0.82 / 2.86, 0.46, 0.8-0.9 ms |
+| verify R = 2 / 3 / 4 (depth 1024) | 26.4 / 30.2 / 33.0 ms + commit 0.83 (1.27x / 1.45x / 1.58x a step; cb6f4f1: 1.44x / 1.80x / 2.15x) |
+| MTP draft (65,536-row head / full head), catch-up, GDN commit | 0.80 / 2.86, 0.44, 0.8-0.9 ms |
 | PLE gather (page cache warm) | 0.06-0.25 ms per token |
 
 Speculation after the cheaper verify rows (cf5839c, seed 7): prose T=0/0.7/1.0 auto 57.8/44.2/39.9 (plain 44.5/40.4/38.0),
@@ -70,6 +70,97 @@ prose T=0.7/1.0 plain 40.4/38.0 -> 43.3/43.3, auto 44.2/39.9 -> 47.9/45.4; code 
 Code prompt, greedy: plain 44.6, D = 1 full head 54.7 (92 %), 65,536-row head 57.3 (89 %), D = 2 53.2, D = 3 42.2.
 The kernels between the big matvecs run below the bandwidth ceiling (hc and combine ~122-132 GB/s, experts ~138 GB/s,
 nsys); graph gaps negligible.
+
+## Plain step (778adcd): cache policy of the weight side loads
+
+Finding (`q4 bench --replay`, `Q4_REPLAY=<letters>` replays kernel sequences on the real weights; nsys): a weight
+stream runs 5-12 us slower when the kernel before it left normal-priority lines in L2. The codes already streamed with
+L1::no_allocate + L2::evict_first, but the side loads (Q8_0 / Q5_K / Q6_K / Q4_K scales, high bits, block metadata),
+the hc up projection (int2 codes + scales via __ldg), the router rows and the attention KV / pooled-key reads were plain
+__ldg. Replay: out_comb alone 56.7 us; after hc_mix 61-68 us; after the fix 56-58. Now all of them use `mv::ldg_side`
+(evict-first with `MV_SIDE_EVICT_FIRST`, set in the qwen4 Makefile; other modules keep __ldg). Same values loaded,
+so outputs are bit-identical (below). The remaining slowness of the GDN layers' out_comb (66-69 vs 56.5 us after an
+attention layer) is the write-back of the 2 MB GDN state the kernel before it wrote: required traffic.
+
+Per kernel group, nsys, depth 1024, ms per step (GB/s on the weight bytes) 917db4e -> 778adcd:
+
+| group | MB / step | before | after |
+|---|---|---|---|
+| k_mv_seg (qkv_gate, q, k, v, beta/alpha; Q8_0) | 1007 | 5.808 (173) | 5.791 (174) |
+| k_ffn_gu1 (8 experts + shared gate/up) | 500 | 3.204 (156) | 3.174 (158) |
+| k_out_comb (ssm_out / attn_output + combine; + 60 MB GDN state write-back) | 357 | 2.781 (128) | 2.548 (140) |
+| k_head_r (Q6_K) | 417 | 2.333 (179) | 2.331 (179) |
+| k_ffn_dn (8 experts + shared down + combine) | 302 | 2.346 (129) | 2.134 (142) |
+| k_hc_mix_f1 (81) | 180 | 1.467 (123) | 1.481 (122) |
+| k_hc_di (81) | 183 | 1.271 (144) | 1.291 (142) |
+| k_gdn (30; state 2 MB read + 2 MB write each) | 60 + 60 | 0.941 | 0.962 |
+| k_router (BF16 rows) | 42 | 0.638 (66) | 0.552 (76) |
+| k_mv_bf16 (indexer, PLE) | 68 | 0.413 | 0.414 |
+| k_hc_norm (81) | - | 0.262 | 0.255 |
+| attention (att3, merge, pre, QSA) | - | 0.44 | 0.46 |
+| graph (event timing, no profiler) | 3060 | 21.85 | 21.37 |
+
+Step 21.85 -> 21.37 ms (bench tg64 45.66 -> 46.71 t/s host loop); verify R = 2 / 3 / 4: 27.28 / 31.43 / 34.48 ->
+26.41 / 30.24 / 32.98 ms (+ commit 0.83; 1.27x / 1.45x / 1.58x a step). Inside `spec` (calibration): plain 21.71 ->
+21.2-21.3, verify 26.0 / 30.0 / 34.2 -> 25.1 / 28.8 / 32.5, draft 0.82 -> 0.80, catch-up 0.47 -> 0.44 ms. The gate's
+costs are measured at start (`calibrate()`), so it picks the new costs up without a table change.
+
+Server cells (bundle 778adcd-q4, speed harness cells.py, 256 tokens greedy, one run each; before: bundle b601917):
+
+| prompt | ctx | prefill t/s | off | auto (acc.) | peak GB |
+|---|---|---|---|---|---|
+| 1,024 | 32,768 | 1010 | 45.2 -> 46.5 | 58.6 -> 59.9 | 26.7 |
+| 8,192 | 32,768 | 1077 | 44.2 -> 45.3 | 55.1 -> 57.1 | 28.8 |
+| 65,536 | 66,560 | 899 | 42.9 -> 43.7 | 53.5 -> 55.2 | 33.2 |
+
+Bit identity against the 917db4e binary (`/data/orinfer-qwen4-out/scratch/chk/chk.sh`): logits of p24 + 40 decode rows
+byte-identical; l1024 + 256 greedy predictions identical; code prompt plain sampled text identical at T = 0 / 0.7 / 1.0
+(seed 5); vtest 27 PASS / 0 FAIL; device sampler 0 mismatches.
+
+`spec -n 256 --seed 7` (one run each, same session), t/s 917db4e -> 778adcd:
+
+| prompt | T | plain | auto |
+|---|---|---|---|
+| prose l1024 | 0 | 44.35 -> 45.42 | 57.75 -> 59.20 |
+| prose | 0.7 | 43.46 -> 44.42 | 48.44 -> 52.64 |
+| prose | 1.0 | 43.49 -> 44.44 | 45.67 -> 45.02 |
+| code | 0 | 44.66 -> 45.52 | 61.96 -> 63.77 |
+| code | 0.7 | 44.19 -> 45.15 | 61.15 -> 63.70 |
+| code | 1.0 | 43.67 -> 44.60 | 59.45 -> 59.06 |
+
+Sampled auto rows move with acceptance (different random draws once a round boundary shifts); prose T=1.0 / code T=1.0
+are within run-to-run noise.
+
+Tried, did not pay (all bit-identical, kernel micro-benchmarks `scratch/wip/kb2.cu`, `pf*.cu`):
+- L2 prefetch of the next kernel's weights (prefetch.global.L2 / evict_last / ld.L2::256B, inside the previous kernel
+  or on a side branch of the graph): +1 to +12 us per layer. The hc kernels are not DRAM-bound from L2 either: hc_mix
+  from L2 11.4 us vs 17.8 cold, hc_di 14.4 vs 15.2.
+- hc_mix with 2 / 4 / 8 warps per stream (fewer rows per warp): 18.0-29 us vs 17.8; hc_di with its activation in
+  shared memory: 18.3 vs 17.9.
+- hc norm folded into hc_di (every block quantizes the full 8192-vector itself): 37-108 us vs 17.9.
+- TLB warm-up of the next matrix (one load per 64 KB): -1.5 us on a 68 us kernel; allocation granularity (cudaMalloc
+  vs cuMemCreate in 2 MB .. 3 GB chunks) makes no difference for fresh-region streams.
+- evict-first off for the codes (`MV_NO_EVICT_FIRST`): no change.
+What is left: ~4 ms over the read ceiling, mostly per-kernel fixed cost (549 kernels; an empty graph node costs
+0.7-1.8 us, small weight kernels 3-5 us over their bytes) and the GDN state write-back. Closing it needs fewer
+kernels (hc norm + di + mix as one kernel with a grid barrier and the up tile prefetched into shared memory), not
+tuning inside kernels.
+
+## Screened Q6_K head (studied, not adopted)
+
+`tools/q4/hs_study.py` on 68 real head inputs (prose, `q4 run --headin`), exact logits in FP64 against screens with
+rigorous elementwise bounds |w - w~| <= e |d sc| per 16-group, bound = e sum_j |d sc_j| ||x_j||_1:
+
+| screen (bytes / row vs Q6_K 1680) | bound median | K = 1 mean / max | K = 40 mean / max | K = 1024 mean / max |
+|---|---|---|---|---|
+| top 4 of the 6 bits + Q6_K scales (1168) | 6.8 | 16,743 / 204,263 | 188,267 / 247,670 | all rows |
+| top 5 bits + scales (1424) | 2.3 | 36 / 301 | 1,326 / 4,514 | 29,855 / 88,627 |
+| int4 g16 requantized (~1160) | 10.2 | 148,869 / all | all | all |
+| top 4 bits, Cauchy-Schwarz | 8.1 | 65,084 / 231,951 | 237,707 / 248,268 | all |
+
+Only the 5-bit screen is tight enough, and it reads 85 % of the head's bytes: at best ~0.3 ms (2.33 -> ~2.0 ms) for
+greedy and top-k 40, nothing for the sampler's default list (K = 1024: ~30k rows recomputed), for a second 353 MB copy.
+Not built. The draft head (65,536 rows) has the same structure: left alone.
 
 ## Accuracy at 2600 positions (FP64 reference, prompt `l2600`)
 
@@ -167,6 +258,6 @@ the grouping of the online softmax (not bit-identical): not done.
 ## Open
 
 Vision: encoder outlier rows vs llama.cpp (f32 for the residual-sensitive parts untried); no video input.
-Below-bandwidth small kernels (hc mix / combine) are the remaining decode headroom
-(~10 %); draft head ranking from the context; GPU sampling (host sampler costs ~1-2 t/s at T > 0).
+Decode headroom (~4 ms of 21.4 over the read ceiling) is per-kernel fixed cost: next step is fewer kernels (hc norm +
+di + mix fused with a grid barrier), see "Plain step (778adcd)"; draft head ranking from the context.
 Open at depth: a gathered (not bit-identical) chunk attention. Not checked: thinking-effort behaviour.

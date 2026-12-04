@@ -12,7 +12,7 @@ Measured against llama.cpp on the same machine, same GGUF files (256 generated t
 | Inkling-2-Mini, UD-IQ4_XS | 43.0 / 17.5 +spec (35.9 / 17.7 plain) | 666 / 171 |
 | GigaChat4-37B-A4B, Q4_K_M | 66.2 / 41.2 at 1k → 50.0 / 33.2 at 256k | 1 194 / 663 at 1k → 339 / 153 at 256k |
 | Ornith-1.5-35B-A3B, Q4_K_M | 76.3 / 58.6 at 1k → 19.3 / 19.2 at 256k | 1 435 / 821 at 1k → 501 / 473 at 256k |
-| Qwen4-35B-A3B, UD-Q4_K_XL | 58.6 / 43.1 +spec (45.3–45.6 / 31.4 plain) at 1k → 49.7 / 32.0 +spec (38.7 / 21.3 plain) at 256k | 1 155 / 663 at 1k → 677 / 589 at 256k |
+| Qwen4-35B-A3B, UD-Q4_K_XL | 59.9 / 43.1 +spec (46.5–46.7 / 31.4 plain) at 1k → 49.7 / 32.0 +spec (38.7 / 21.3 plain) at 256k | 1 155 / 663 at 1k → 677 / 589 at 256k |
 
 The full four-depth tables are below. Everything was measured on this box with `jetson_clocks` and an exclusive GPU.
 
@@ -94,9 +94,9 @@ Decode, 256 tokens, temperature 0. `+spec` = speculative decoding. `llama` = lla
 | Inkling UD-IQ4_XS | 1 024 | 35.9 | **43.0** | 17.7 | 17.5 | 2.03× |
 | | 8 192 | 34.2 | **42.1** | 16.7 | 16.5 | 2.05× |
 | | 65 536 | 25.0 | **31.9** | 11.7 | 11.5 | 2.14× |
-| Qwen4 UD-Q4_K_XL | 1 024 | 45.3 | **58.6**³ | 31.4 | 43.1 | 1.44× |
-| | 8 192 | 44.2 | **55.1**³ | 30.9 | 45.4 | 1.43× |
-| | 65 536 | 42.9 | **53.5**⁴ | 27.7 | 36.9 | 1.55× |
+| Qwen4 UD-Q4_K_XL | 1 024 | 46.5 | **59.9**³ | 31.4 | 43.1 | 1.48× |
+| | 8 192 | 45.3 | **57.1**³ | 30.9 | 45.4 | 1.47× |
+| | 65 536 | 43.7 | **55.2**⁴ | 27.7 | 36.9 | 1.58× |
 | | 256 000 | 38.7 | **49.7**⁴ | 21.3 | 32.0⁴ | 1.82× |
 
 Prefill (prompt processing), tok/s:
@@ -112,8 +112,8 @@ Prefill (prompt processing), tok/s:
 
 ¹ Ornith's llama.cpp +spec figure at 65k/256k was measured on degenerate, repeating output: the drafter then predicts the next token almost perfectly (our own acceptance on that text is 87.5%), so the number inflates to 63 while the text loops. On prose the 65k acceptance is 21–67% and each drafted row costs 0.52–0.59 of a plain step, so speculation is a loss and our gate keeps the request plain (41.9 = plain decode).
 ² GigaChat4 Q4 at 65k and FP8 at 256k: speculation is a loss there, so the gate keeps the request plain.
-³ Qwen4 +spec at 1k / 8k and plain at 8k: through the HTTP server (bundle b601917, one run per cell, 69% / 65% acceptance). Qwen4's llama.cpp +spec is MTP with n-max 1 (its best setting at 1k). llama.cpp's MTP text for Qwen4 is not identical to its own plain text (18/32 leading tokens at 65k); ours is.
-⁴ Qwen4 at 65k / 256k: through the HTTP server (bundle b601917, `--ctx` 66 560 / 257 024, one run per cell; peak memory of the engine process 33.4 / 38.8 GB, llama-server VmHWM 45.6–46.2 GB including mapped file pages). The QSA block selection that grows with depth runs on all SMs in decode, and the gate counts its measured cost per row, so `auto` drafts at depth (63% acceptance at 65k). The 256k prompt repeats its source text after ~161k tokens, so every drafter accepts almost everything there (ours 89%, llama.cpp 100%) and the +spec figures at 256k are optimistic for prose. A planted fact at positions 19k and 76k of 65k / 255k prompts is recalled by both engines.
+³ Qwen4 at 1k / 8k: through the HTTP server (bundle 778adcd, one run per cell). Qwen4's llama.cpp +spec is MTP with n-max 1 (its best setting at 1k). llama.cpp's MTP text for Qwen4 is not identical to its own plain text (18/32 leading tokens at 65k); ours is.
+⁴ Qwen4 at 65k / 256k: through the HTTP server (bundle 778adcd at 65k, b601917 at 256k; `--ctx` 66 560 / 257 024, one run per cell; peak memory of the engine process 33.4 / 38.8 GB, llama-server VmHWM 45.6–46.2 GB including mapped file pages). The QSA block selection that grows with depth runs on all SMs in decode, and the gate counts its measured cost per row, so `auto` drafts at depth (63% acceptance at 65k). The 256k prompt repeats its source text after ~161k tokens, so every drafter accepts almost everything there (ours 89%, llama.cpp 100%) and the +spec figures at 256k are optimistic for prose. A planted fact at positions 19k and 76k of 65k / 255k prompts is recalled by both engines.
 
 Inkling at depth is detailed in [docs/inkling-bench.md](docs/inkling-bench.md).
 

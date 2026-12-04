@@ -26,8 +26,10 @@ struct Sampler {
         buf.clear();
         const float cut = mx - 30.f * temp;   // exp(-30) relative: negligible
         for (int i = 0; i < VOCAB; ++i) if (l[i] >= cut) buf.push_back({l[i], i});
-        std::sort(buf.begin(), buf.end(), [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
-        if (top_k > 0 && (int) buf.size() > top_k) buf.resize(top_k);
+        auto gt = [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); };
+        const int keep = top_k > 0 ? top_k : 4096;   // without top-k: the 4096 largest (the rest is below exp(-30) or cut by top-p)
+        if ((int) buf.size() > keep) { std::nth_element(buf.begin(), buf.begin() + keep, buf.end(), gt); buf.resize(keep); }
+        std::sort(buf.begin(), buf.end(), gt);
         double sum = 0;
         for (auto& c : buf) { c.first = expf((c.first - mx) / temp); sum += c.first; }
         out.clear();

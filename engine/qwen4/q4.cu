@@ -869,7 +869,7 @@ static int cmd_spec(const Args& a) {
         if (a.has("check")) {
             int same = 0;
             while (same < N && ref[same] == outv[same]) ++same;
-            printf("check: %s (%d / %d identical)\n", same == N ? "IDENTICAL" : "DIFFERENT", same, N);
+            printf("check: %s (%d / %d identical)%s\n", same == N ? "IDENTICAL" : "DIFFERENT", same, N, temp > 0.f ? " (sampled: equal only in distribution)" : "");
         }
     }
     if (a.has("show") && !a.has("tokens")) { std::string t; for (int v : (outv.empty() ? ref : outv)) t += qwfe::piece(v); printf("%s\n", t.c_str()); }

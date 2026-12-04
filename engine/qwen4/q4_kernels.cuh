@@ -324,6 +324,209 @@ __global__ void __launch_bounds__(128) k_hc_mix(F f, const float* __restrict__ l
     }
 }
 
+// ------------------------------------------------------------------------------------------ hc mix, one launch
+// k_hc_norm + k_hc_di + k_hc_mix_f (Q8_0 W_di and W_up) as one kernel: 64 blocks of 5 warps, all resident (4 per SM,
+// checked at start), two grid barriers (64-bit arrival counters; every launch adds HCF_NB to each).
+//   all:            norm slice b (= k_hc_norm block b, threads 0..127); barrier 1 (before any weight load: a norm whose
+//                   loads queue behind a weight stream takes 15+ us)
+//   warps 0..3:     W_di row 4b + w -> lo; once the rows have arrived, warp 4 is released; barrier 2; z = silu(lo);
+//                   gate dots of the block's 4 x 32 W_up rows (k_hc_mix_f's arithmetic) in 4 groups of 8 rows, each as
+//                   soon as its part of the tile is in shared memory
+//   warp 4:         inject row 256 + b (blocks 0..3); the W_up tile by cp.async in 4 commit groups (after W_di, so the
+//                   lo -> z dependency is resolved while W_up streams)
+// then the mix of columns [32b, 32b + 32) -> xnf + q8_1. Every value is computed by the same expressions in the same
+// order as the three kernels (bit-identical outputs; k_hc_mix_f1 and k_hc_mix_f agree bit for bit). Plain step only:
+// with 2..4 verify rows the gate dots (R times the work) do not hide behind the stream (measured slower).
+constexpr int HCF_NB = E / 32, HCF_NW = 5, HCF_MINB = 4;
+static_assert(HCF_NB == HCD / NT_N && HCF_NB * 4 == HC_LR && HC_DI - HC_LR <= HCF_NB && NT_N == 128, "hc fused layout");
+#ifdef HCF_TRACE
+__device__ long long hcf_tr[HCF_NB][8];
+#define HCF_T(k) do { if ((threadIdx.x & 31) == 0) hcf_tr[blockIdx.x][k] = clock64(); } while (0)
+#else
+#define HCF_T(k) do {} while (0)
+#endif
+
+__device__ __forceinline__ unsigned long long ld_acq(const unsigned long long* p) {
+    unsigned long long v;
+    asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return v;
+}
+// 16-byte async copy global -> shared, L2 evict-first (the weight streams' policy)
+__device__ __forceinline__ void cp16_ef(void* sdst, const void* gsrc) {
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    const unsigned s = (unsigned) __cvta_generic_to_shared(sdst);
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;" :: "r"(s), "l"(gsrc), "l"(pol) : "memory");
+}
+
+template <int G> __device__ __forceinline__ void cp_wait_group() { asm volatile("cp.async.wait_group %0;" :: "n"(G) : "memory"); }
+
+template <int ROWS, int R>
+__global__ void __launch_bounds__(HCF_NW * 32, HCF_MINB) k_hc_fused(const float* __restrict__ X, const float* __restrict__ parts, int nparts,
+        const float* __restrict__ nw, float* xn, int8_t* actN, mv::FQ8<HCD> fdi, float* lo, const int8_t* __restrict__ codes,
+        const half* __restrict__ scales, int8_t* actE, float* xnf, unsigned long long* bar) {
+    using F = mv::FQ8<HCD>;
+    static_assert(mv::rpw_for(F::CPR) == 1, "one di row per warp");
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    const int i0 = blockIdx.x * 32;
+    constexpr bool INJ = ROWS > HC_LR;
+    const bool inj = INJ && blockIdx.x < ROWS - HC_LR;
+    __shared__ __align__(16) int2 cs[HC][32][32];      // W_up codes: [stream][row][lane] (lane's 8 codes)
+    __shared__ __align__(16) half ds[HC][32][8];       // W_up scales: [stream][row][group]
+    __shared__ __align__(16) float z[R][HC_LR];        // silu(lo); reused for v after the gate dots
+    __shared__ float sh[NT_N / 32];
+    __shared__ float rs_sh;
+    __shared__ unsigned long long gen_sh;
+    // generation of this launch: no barrier can complete before this block arrives, so floor(counter / NB) is it
+    if (t == 0) gen_sh = ld_acq(bar) / HCF_NB;
+    HCF_T(0);
+    // 1. norm slice blockIdx.x of every row (k_hc_norm, threads 0..127), then barrier 1 before any weight load (a norm
+    // whose loads queue behind a weight stream takes 15+ us)
+    float gv[R];
+    mv::Tile<F, 1> tl;
+    {
+        const int st = blockIdx.x / (E / NT_N);
+        const int i = blockIdx.x * NT_N + t;   // valid for t < NT_N
+#pragma unroll 1
+        for (int y = 0; y < R; ++y) {
+            float a = 0.f;
+            if (t < NT_N)
+                for (int p = t; p < nparts; p += NT_N) a += __ldcg(parts + y * S_PARTS + st * PSTRIDE + p);
+            a = warp_sum(a);
+            if ((t & 31) == 0 && t < NT_N) sh[t >> 5] = a;
+            __syncthreads();
+            if (t == 0) rs_sh = rsqrtf(((sh[0] + sh[1]) + (sh[2] + sh[3])) / (float) E + EPS);
+            __syncthreads();
+            if (t < NT_N) {
+                const float yv = X[y * S_X + i] * rs_sh * nw[i];
+                xn[y * S_X + i] = yv;
+                q8_group(actN + y * S_ACTN, HCD, i / 32, yv);
+            }
+            __syncthreads();
+        }
+    }
+    const unsigned long long tgt = (gen_sh + 1) * HCF_NB;
+    if (t == 0) { __threadfence(); atomicAdd(bar, 1ull); while (ld_acq(bar) < tgt) {} __threadfence(); }
+    __syncthreads();
+    HCF_T(1);
+    if (warp < 4) {
+        // 2. W_di row 4b + w: loads issued, then warp 4 may start the W_up tile (W_di first in the memory queue)
+        const int drow = blockIdx.x * 4 + warp;
+        mv::tile_load<F, HCD, 1>(fdi, drow, tl);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float out[1];
+            mv::tile_dot<F, HCD, 1>(fdi, tl, mv::Act<HCD>{actN + r * S_ACTN}, out);
+            if (lane == 0) lo[r * S_LO + drow] = out[0] * (1.f / HC);
+            if (r == 0) asm volatile("bar.arrive 2, 160;" ::: "memory");   // W_di arrived: warp 4 may start W_up
+        }
+        asm volatile("bar.sync 1, 128;" ::: "memory");
+        HCF_T(2);
+        if (t == 0) { __threadfence(); atomicAdd(bar + 1, 1ull); while (ld_acq(bar + 1) < tgt) {} __threadfence(); }
+        asm volatile("bar.sync 1, 128;" ::: "memory");
+        HCF_T(3);
+        for (int k = t; k < R * HC_LR; k += 128) z[k / HC_LR][k % HC_LR] = silu(__ldcg(lo + (k / HC_LR) * S_LO + k % HC_LR));
+        asm volatile("bar.sync 1, 128;" ::: "memory");
+        // 3. gate dots (k_hc_mix_f's arithmetic) by groups of 8 rows as the W_up tile arrives
+        float zz[R][8];
+#pragma unroll
+        for (int q = 0; q < R; ++q)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) zz[q][j] = z[q][lane * 8 + j];
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            if (g == 0) asm volatile("bar.sync 3, 160;" ::: "memory");
+            if (g == 1) asm volatile("bar.sync 4, 160;" ::: "memory");
+            if (g == 2) asm volatile("bar.sync 5, 160;" ::: "memory");
+            if (g == 3) asm volatile("bar.sync 6, 160;" ::: "memory");
+            float pv[R][8];
+#pragma unroll
+            for (int rr = 0; rr < 8; ++rr) {
+                const int r = 8 * g + rr;
+                const int2 cr = cs[warp][r][lane];
+                const unsigned w0 = (unsigned) cr.x ^ 0x80808080u, w1 = (unsigned) cr.y ^ 0x80808080u;
+                float f[8];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) { f[j] = s8f(w0, j); f[4 + j] = s8f(w1, j); }
+                const float dd = __half2float(ds[warp][r][lane >> 2]);
+#pragma unroll
+                for (int q = 0; q < R; ++q) {
+                    float a = 0.f;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        a = fmaf(f[j], zz[q][j], a);
+                        a = fmaf(f[4 + j], zz[q][4 + j], a);
+                    }
+                    pv[q][rr] = __fmul_rn(a, dd);
+                }
+            }
+#pragma unroll
+            for (int q = 0; q < R; ++q) {
+                float* p = pv[q];
+#pragma unroll
+                for (int o = 16, n = 4; o >= 4; o >>= 1, n >>= 1) {
+                    const bool up = (lane & o) != 0;
+#pragma unroll
+                    for (int i = 0; i < n; ++i) {
+                        const float send = up ? p[i] : p[i + n];
+                        const float keep = up ? p[i + n] : p[i];
+                        p[i] = __fadd_rn(keep, __shfl_xor_sync(0xffffffffu, send, o));
+                    }
+                }
+                p[0] = __fadd_rn(p[0], __shfl_xor_sync(0xffffffffu, p[0], 2));
+                p[0] = __fadd_rn(p[0], __shfl_xor_sync(0xffffffffu, p[0], 1));
+                const float tt = __shfl_sync(0xffffffffu, p[0], 4 * (lane & 7));
+                if ((lane >> 3) == g) gv[q] = tt;
+            }
+        }
+    } else {
+        // warp 4: inject row, then the W_up tile in 4 commit groups (rows 8g..8g+7 of every stream), released group by group
+        if (inj) mv::tile_load<F, HCD, 1>(fdi, HC_LR + blockIdx.x, tl);
+        asm volatile("bar.sync 2, 160;" ::: "memory");
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+#pragma unroll
+            for (int k = 0; k < 16; ++k) {   // 4 streams x 8 rows x 32 int2 = 512 chunks of 16 bytes
+                const int j = lane + 32 * k, sw = j >> 7, r = 8 * g + ((j >> 4) & 7), ch = j & 15;
+                cp16_ef(reinterpret_cast<char*>(&cs[sw][r][0]) + ch * 16, codes + ((long) sw * E + i0 + r) * HC_LR + ch * 16);
+            }
+            {   // scales of the group's 32 rows: one 16-byte row each
+                const int sw = lane >> 3, r = 8 * g + (lane & 7);
+                cp16_ef(&ds[sw][r][0], scales + ((long) sw * E + i0 + r) * (HC_LR / 32));
+            }
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        }
+        cp_wait_group<3>(); asm volatile("bar.arrive 3, 160;" ::: "memory");
+        cp_wait_group<2>(); asm volatile("bar.arrive 4, 160;" ::: "memory");
+        cp_wait_group<1>(); asm volatile("bar.arrive 5, 160;" ::: "memory");
+        cp_wait_group<0>(); asm volatile("bar.arrive 6, 160;" ::: "memory");
+        HCF_T(4);
+        if (inj) {
+            // actN of every block is complete (barrier 1)
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                float out[1];
+                mv::tile_dot<F, HCD, 1>(fdi, tl, mv::Act<HCD>{actN + r * S_ACTN}, out);
+                if (lane == 0) lo[r * S_LO + HC_LR + blockIdx.x] = out[0] * (1.f / HC);
+            }
+        }
+    }
+    HCF_T(5);
+    __syncthreads();   // z is read; v overlays it
+    float (*v)[HC][32] = reinterpret_cast<float (*)[HC][32]>(&z[0][0]);   // R x HC x 32 floats <= R x HC_LR
+    if (warp < HC)
+#pragma unroll
+        for (int q = 0; q < R; ++q) v[q][warp][lane] = __ldcg(xn + q * S_X + warp * E + i0 + lane) * sigm(gv[q]);
+    __syncthreads();
+    if (warp < R) {
+        const int q = warp;
+        const float mx = (((v[q][0][lane] + v[q][1][lane]) + v[q][2][lane]) + v[q][3][lane]) * (1.f / HC);
+        xnf[q * E + i0 + lane] = mx;
+        q8_group(actE + q * S_ACTE, E, blockIdx.x, mx);
+    }
+    HCF_T(6);
+}
+
 // ------------------------------------------------------------------------------------------ combine
 // rows of a producer: m[r] = v; X_s[r] += v * 2 sigmoid(inj[s]); per-stream partials of X_s^2 (block sums)
 template <int NW>

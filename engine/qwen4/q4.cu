@@ -132,6 +132,9 @@ struct Engine {
     void *gdn_scr = nullptr, *att_scr = nullptr;
     GdnState* gdn_layers[NL] = {};    // the GDN layers (commit after a verify pass)
     int n_gdn = 0;
+    unsigned long long* hcf_bar = nullptr;   // grid-barrier counter of k_hc_fused
+    bool hcf_on = false;                     // fused hc mix usable (occupancy, formats); Q4_HCF=0 disables
+    bool hcf_rows = false;                   // also for verify rows (Q4_HCF=3)
     int* d_commit = nullptr;          // device: rows to commit
     int* commit_pin = nullptr;        // pinned staging of the same
     float* iq = nullptr;
@@ -202,6 +205,7 @@ struct Engine {
         for (int il = 0; il < NL; ++il)
             if (gst[il].S) { gst[il].spec = dalloc<uint8_t>(gdn_spec_bytes(RMAX)); state += gdn_spec_bytes(RMAX); gdn_layers[n_gdn++] = &gst[il]; }
         d_commit = dalloc<int>(1);
+        hcf_init();
         CK(cudaHostAlloc(&commit_pin, 64, cudaHostAllocDefault));
         if (gdn_scratch_bytes()) gdn_scr = dalloc<uint8_t>(gdn_scratch_bytes());
         att_scr = dalloc<uint8_t>(attn_scratch_bytes());
@@ -269,8 +273,39 @@ struct Engine {
     void dump(const char* n, int il, const float* d, int len) { if (D) D->put(n, il, d, len, st); }
 
     // hc mix of the current X of R rows (partials: np per stream) -> actE / xnf (mixed), lo (down | inject)
+    template <int ROWS, int R>
+    static bool hcf_fits() {
+        CK(cudaFuncSetAttribute(k_hc_fused<ROWS, R>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        int nb = 0, nsm = 0, dev = 0;
+        CK(cudaGetDevice(&dev));
+        CK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
+        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, k_hc_fused<ROWS, R>, HCF_NW * 32, 0));
+        return nb * nsm >= HCF_NB;
+    }
+    void hcf_init() {
+        hcf_bar = dalloc<unsigned long long>(2);
+        const char* e = getenv("Q4_HCF");
+        hcf_on = !(e && e[0] == '0');
+        hcf_rows = e && e[0] == '3';
+        hcf_on = hcf_on && hcf_fits<HC_DI, 1>() && hcf_fits<HC_LR, 1>() && hcf_fits<HC_DI, 2>() && hcf_fits<HC_LR, 2>() &&
+                 hcf_fits<HC_DI, 3>() && hcf_fits<HC_LR, 3>() && hcf_fits<HC_DI, 4>() && hcf_fits<HC_LR, 4>();
+        if (!hcf_on && !(e && e[0] == '0')) fprintf(stderr, "hc mix: fused kernel not resident on all SMs, using three kernels\n");
+    }
+    static bool hcf_fmt(const HcW& h) {
+        auto al = [](const void* p) { return ((uintptr_t) p & 15) == 0; };
+        return h.di.fmt == F_Q8_0 && h.up.fmt == F_Q8_0 && al(h.up.p[0]) && al(h.up.p[1]);
+    }
+    // hc mix: one k_hc_fused launch (plain step, Q8_0 W_di / W_up), else k_hc_norm + k_hc_di + k_hc_mix*
     template <int R>
     void hc_mix(const HcW& h, int np, bool inject) {
+        if (hcf_on && hcf_fmt(h) && (R == 1 || hcf_rows)) {
+            const auto fdi = mv::FQ8<HCD>::mk(h.di.p[0], h.di.p[1], nullptr, nullptr);
+            const int8_t* uc = (const int8_t*) h.up.p[0]; const half* us = (const half*) h.up.p[1];
+            auto go = [&](auto kern) { kern<<<HCF_NB, HCF_NW * 32, 0, st>>>(s.X, s.parts, np, h.norm, s.xn, s.actN, fdi, s.lo, uc, us, s.actE, s.xnf, hcf_bar); };
+            if (inject) go(k_hc_fused<HC_DI, R>); else go(k_hc_fused<HC_LR, R>);
+            CK(cudaGetLastError());
+            return;
+        }
         k_hc_norm<<<dim3(HCD / NT_N, R), NT_N, 0, st>>>(s.X, s.parts, np, h.norm, s.xn, s.actN);
         with_fmt_s<HCD>(h.di, [&](auto f) {
             using F = decltype(f);
@@ -895,6 +930,13 @@ static int cmd_bench(const Args& a) {
     float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
     printf("tg%d @ depth %d: %.2f tok/s (%.3f ms/token, host loop); graph alone %.3f ms; ple gather %.3f ms/token\n", tg, depth, tg / dt,
            1e3 * dt / tg, ms / 16, 1e3 * (e.ple.gather_s - gather0) / tg);
+#ifdef HCF_TRACE
+    {   // phase clocks of the last k_hc_fused launch (the head mix): mean / max over blocks, relative to each block's start
+        long long tr[HCF_NB][8]; CK(cudaMemcpyFromSymbol(tr, hcf_tr, sizeof(tr)));
+        for (int k = 1; k < 7; ++k) { double mn = 0, mx = 0; for (int b = 0; b < HCF_NB; ++b) { double d = tr[b][k] - tr[b][0]; mn += d / HCF_NB; mx = std::max(mx, d); }
+            printf("hcf phase %d: mean %.0f max %.0f cycles\n", k, mn, mx); }
+    }
+#endif
     if (a.has("replay")) {   // diagnostic: groups of the step's kernels replayed alone (real weights), us per launch
         auto rep = [&](const char* nm, const std::function<void()>& f) {
             cudaGraph_t g; cudaGraphExec_t ex;

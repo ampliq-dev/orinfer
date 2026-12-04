@@ -1,0 +1,19 @@
+{
+  "_doc": "Qwen4-35B-A3B through the orinfer HTTP server (branch gigachat4-serve, unchanged) with the q4 engine (branch qwen4). Start: python3 /data/orinfer-qwen4/tools/q4/serve/run_server.py --config /data/orinfer-qwen4/tools/q4/serve/q4serve.json (a frozen bundle: tools/q4/make_bundle.sh)",
+  "engine": "/data/orinfer-qwen4/build/q4/q4",
+  "weights": "qwen4",
+  "models": {
+    "qwen4": {"profile": "qwen4", "path": "/data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+              "engine": "/data/orinfer-qwen4/build/q4/q4",
+              "engine_args": ["--ctx", "32768", "--dh-rank", "/data/orinfer-qwen4-out/soft_rank.i32"], "speculation": "auto"}
+  },
+  "speculation": "auto",
+  "host": "0.0.0.0",
+  "port": 8105,
+  "api_key": null,
+  "log": "/data/orinfer-qwen4-out/serve/server.log",
+  "engine_log": "/data/orinfer-qwen4-out/serve/engine.log",
+  "max_queue": 16,
+  "ready_timeout_s": 600,
+  "restart_on_crash": true
+}

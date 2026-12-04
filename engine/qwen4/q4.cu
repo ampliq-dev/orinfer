@@ -4,6 +4,8 @@
 //   q4 bench --model M [--tg N] [--depth D]
 //   q4 deqcheck --model M --out F          (dequantization hashes of every tensor, against tools/q4/deq_hash.py)
 //   q4 bytes --model M                     (weight bytes read per decoded token)
+//   q4 spec  --model M -p TEXT [--check]   (MTP speculative decoding, q4_spec.h)
+//   q4 serve --model M [--ctx N] [--spec none|off|auto] [--dh-rank F]   (JSON-lines engine protocol, q4_serve.cuh)
 // The PLE table is read from the second split next to the model (…-00002-of-00002.gguf) unless --ple F is given.
 #include "q4_kernels.cuh"
 #include "gdn.cuh"
@@ -12,14 +14,20 @@
 #include "q4_ple.h"
 #include "q4_front.h"
 #include "base/gguf.h"
+#include "../core/serve_json.h"
 
 namespace qw { using namespace dec; }
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <cstring>
 #include <map>
 #include <random>
@@ -915,11 +923,13 @@ static int cmd_bytes(const Args& a) {
     return 0;
 }
 
+#include "q4_serve.cuh"
+
 }  // namespace qw
 
 int main(int argc, char** argv) {
     using namespace qw;
-    if (argc < 2) { fprintf(stderr, "usage: q4 run|gen|bench|deqcheck|bytes [options]\n"); return 1; }
+    if (argc < 2) { fprintf(stderr, "usage: q4 run|gen|bench|vtest|spec|serve|deqcheck|bytes [options]\n"); return 1; }
     const std::string cmd = argv[1];
     Args a(argc, argv, 2);
     if (cmd == "run") return cmd_run(a);
@@ -929,6 +939,7 @@ int main(int argc, char** argv) {
     if (cmd == "vtest") return cmd_vtest(a);
     if (cmd == "spec") return cmd_spec(a);
     if (cmd == "bytes") return cmd_bytes(a);
+    if (cmd == "serve") return cmd_serve(a);
     fprintf(stderr, "unknown command %s\n", cmd.c_str());
     return 1;
 }

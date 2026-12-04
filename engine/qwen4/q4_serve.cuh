@@ -40,8 +40,10 @@ struct Server {
     std::string cur_id; int cur_gen = 0; long long served = 0;
     std::deque<sj::Value> pending;
     bool cancel_cur = false;
+    double acc0[Spec::DMAX + 1] = {};   // the gate's prior acceptance estimates, restored for every request
     Server(Engine& en, Spec* s, FILE* o, const std::string& mode) : e(en), sp(s), out(o), spec_mode(mode) {
         CK(cudaHostAlloc(&hl, (size_t) VOCAB * 4, cudaHostAllocDefault));
+        if (sp) std::copy(sp->acc, sp->acc + Spec::DMAX + 1, acc0);
     }
     int ctx() const { return e.max_ctx; }
     std::string spec_info() const {
@@ -196,6 +198,9 @@ struct Server {
             sp->mode = spec_req == "auto" ? -1 : (spec_req.size() == 2 && spec_req[0] == 'k' && spec_req[1] >= '0' && spec_req[1] <= '3') ? spec_req[1] - '0' : -1;
             const int mode_req = sp->mode;
             sp->rounds = sp->drafted = sp->accepted = sp->plain_steps = sp->emitted = 0;
+            // the gate learns acceptance only from drafting rounds: once it chooses plain steps it stays there, so
+            // estimates from an earlier request must not carry over
+            std::copy(acc0, acc0 + Spec::DMAX + 1, sp->acc);
             std::vector<int> outv;
             while (go) {
                 poll();

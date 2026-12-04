@@ -495,9 +495,8 @@ inline void attn_enqueue(const AttW& w, AttState& st, const AttIO& io, cudaStrea
     att::Scratch* sc = (att::Scratch*) io.scratch;
     if (io.iproj) {
         att::k_idx_pre<<<IDX_H + 1, IDX_D, 0, s>>>(w, st, io.pos, io.rpos, io.iproj, io.iq);
-        static bool attr = false;
-        if (!attr) { CK(cudaFuncSetAttribute(qsa::k_sel_tok, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) qsa::sel_smem(qsa::MAX_SEL_CTX))); attr = true; }
-        qsa::k_sel_tok<<<1, qsa::SEL_T, qsa::sel_smem(st.max_ctx), s>>>(io.iq, st.ikp, io.pos, sc->list, &sc->nsel, qsa::ovf());
+        qsa::k_sc_tok<<<qsa::TOK_SC_B, 256, 0, s>>>(io.iq, st.ikp, io.pos, qsa::tok_sc());
+        qsa::k_sel_tok<<<1, qsa::SEL_T, 0, s>>>(qsa::tok_sc(), io.pos, sc->list, &sc->nsel);
     }
     att::k_att_pre<<<ATT_H + ATT_KV, att::NT, 0, s>>>(w, st, io.pos, io.rpos, io.proj, sc);
     if (attn_version() == 1) {   // versions 1 and 2: dense only (no QSA selection)

@@ -24,6 +24,8 @@ inline size_t sel_smem(int max_ctx) { return (size_t) std::min(max_ctx / KPOOL, 
 // global overflow slots: row slot r at ovf() + r * ovf_stride() (floats), rows of a chunk up to PF_TMAX
 inline float*& ovf() { static float* p = nullptr; return p; }
 inline size_t& ovf_stride() { static size_t n = 0; return n; }
+// token path score buffer [MAX_SEL_CTX / KPOOL] (allocated by the engine)
+inline float*& tok_sc() { static float* p = nullptr; return p; }
 inline size_t ovf_floats(int max_ctx) { return max_ctx / KPOOL > SMEM_SC ? (size_t) (max_ctx / KPOOL - SMEM_SC) : 0; }
 
 // score of block i: shared memory below SMEM_SC, the row's global slot above
@@ -52,6 +54,57 @@ __device__ __forceinline__ void scores(const float* __restrict__ iq, const float
             s += fmaxf(d, 0.f);
         }
         if (l == 0) sc[b] = s;
+    }
+}
+
+// The same scores, 8 blocks per warp step: lane l's partial products (same expression as scores()) for 8 blocks, then
+// a transposed butterfly (offsets 16, 8, 4 halve the set of blocks a lane keeps, 2 and 1 as in warp_sum): every block's
+// sum is formed from the same pairs as warp_sum's (IEEE addition commutes), so the scores are bit-identical; 9 shuffles
+// per head for 8 blocks instead of 40. Warp gw of nw warps takes block groups gw, gw + nw, ...
+__device__ __forceinline__ void scores8(const float* __restrict__ iq, const float* __restrict__ ikp, int nvis, const Sc& sc, int gw, int nw) {
+    const int l = threadIdx.x & 31;
+    float q[IDX_H][4];
+#pragma unroll
+    for (int h = 0; h < IDX_H; ++h) {
+        const float4 v = reinterpret_cast<const float4*>(iq + h * IDX_D)[l];
+        q[h][0] = v.x; q[h][1] = v.y; q[h][2] = v.z; q[h][3] = v.w;
+    }
+    const bool b4 = l & 16, b3 = l & 8, b2 = l & 4;
+    for (int b0 = gw * 8; b0 < nvis; b0 += nw * 8) {
+        float4 k[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            k[j] = b0 + j < nvis ? __ldg(reinterpret_cast<const float4*>(ikp + (size_t) (b0 + j) * IDX_D) + l) : make_float4(0.f, 0.f, 0.f, 0.f);
+        float s = 0.f;
+#pragma unroll
+        for (int h = 0; h < IDX_H; ++h) {
+            float v[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = q[h][0] * k[j].x + q[h][1] * k[j].y + q[h][2] * k[j].z + q[h][3] * k[j].w;
+            float u[4];   // offset 16: keep blocks 0-3 (bit 4 clear) or 4-7
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float keep = b4 ? v[4 + j] : v[j], send = b4 ? v[j] : v[4 + j];
+                u[j] = keep + __shfl_xor_sync(0xffffffffu, send, 16);
+            }
+            float w2[2];  // offset 8: keep 2 of the 4
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float keep = b3 ? u[2 + j] : u[j], send = b3 ? u[j] : u[2 + j];
+                w2[j] = keep + __shfl_xor_sync(0xffffffffu, send, 8);
+            }
+            float d;      // offset 4: keep 1
+            {
+                const float keep = b2 ? w2[1] : w2[0], send = b2 ? w2[0] : w2[1];
+                d = keep + __shfl_xor_sync(0xffffffffu, send, 4);
+            }
+            d += __shfl_xor_sync(0xffffffffu, d, 2);
+            d += __shfl_xor_sync(0xffffffffu, d, 1);
+            s += fmaxf(d, 0.f);
+        }
+        // lane l holds block b0 + 4 b4 + 2 b3 + b2
+        const int b = b0 + (b4 ? 4 : 0) + (b3 ? 2 : 0) + (b2 ? 1 : 0);
+        if ((l & 3) == 0 && b < nvis) sc[b] = s;
     }
 }
 
@@ -123,14 +176,28 @@ __device__ __forceinline__ void select_pass(const Sc& sc, int n, unsigned thr, i
 }
 
 // token path: the position list of the token at *pos_p -> list[0, *nsel); *nsel = -1 when the row is dense
-__global__ void __launch_bounds__(SEL_T) k_sel_tok(const float* __restrict__ iq, const float* __restrict__ ikp, const int* pos_p, int* list, int* nsel,
-                                                   float* ovf) {
-    extern __shared__ float sh[];
-    const Sc sc{sh, ovf};
+// token path, step 1: scores of all visible blocks into gsc (global), TOK_SC_B blocks of 8 warps
+constexpr int TOK_SC_B = 64;
+__global__ void __launch_bounds__(256) k_sc_tok(const float* __restrict__ iq, const float* __restrict__ ikp, const int* pos_p, float* gsc) {
+    const int nvis = (*pos_p + 1) / KPOOL;
+    if (nvis <= IDX_TOPB) return;
+    scores8(iq, ikp, nvis, Sc{gsc, gsc + SMEM_SC}, blockIdx.x * 8 + (threadIdx.x >> 5), TOK_SC_B * 8);
+}
+// fill pooled-key rows [b0, b1) with deterministic pseudo-random values (gate calibration at synthetic depths; only
+// rows beyond the cached positions, which the cache writes before any read)
+__global__ void k_fill_ikp(float* ikp, int b0, int b1) {
+    const size_t n = (size_t) (b1 - b0) * IDX_D;
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
+        unsigned h = (unsigned) (i * 2654435761u) ^ 0x9E3779B9u; h ^= h >> 15; h *= 0x85EBCA6Bu; h ^= h >> 13;
+        ikp[(size_t) b0 * IDX_D + i] = (float) (h & 0xFFFF) * (1.f / 65536.f) - 0.5f;
+    }
+}
+
+// token path, step 2 (one block): selection over gsc
+__global__ void __launch_bounds__(SEL_T) k_sel_tok(const float* __restrict__ gsc, const int* pos_p, int* list, int* nsel) {
+    const Sc sc{const_cast<float*>(gsc), const_cast<float*>(gsc) + SMEM_SC};
     const int p = *pos_p, nvis = (p + 1) / KPOOL;
     if (nvis <= IDX_TOPB) { if (threadIdx.x == 0) *nsel = -1; return; }
-    scores(iq, ikp, nvis, sc);
-    __syncthreads();
     unsigned thr; int above;
     kth(sc, nvis, IDX_TOPB, thr, above);
     select_pass(sc, nvis, thr, IDX_TOPB - above, [&](int b, int r) {
@@ -152,7 +219,7 @@ __global__ void __launch_bounds__(SEL_T) k_sel_rows(const float* __restrict__ iq
     if (nvis <= IDX_TOPB) return;
     unsigned* row = bits + (size_t) t * wpr;
     for (int i = threadIdx.x; i < wpr; i += SEL_T) row[i] = 0u;
-    scores(iq + (size_t) t * IDX_H * IDX_D, ikp, nvis, sc);
+    scores8(iq + (size_t) t * IDX_H * IDX_D, ikp, nvis, sc, threadIdx.x >> 5, SEL_W);
     __syncthreads();
     unsigned thr; int above;
     kth(sc, nvis, IDX_TOPB, thr, above);

@@ -88,19 +88,65 @@ struct Spec {
         t_draft = time_ms(6, [&] { CK(cudaGraphLaunch(e.g_mdraft, e.st)); });
         t_catch = time_ms(6, [&] { CK(cudaGraphLaunch(e.g_mcatch, e.st)); });
         t_commit = time_ms(3, [&] { CK(cudaGraphLaunch(e.vgraph[2], e.st)); e.seq.resize(e.seq.size() + 2); e.commit(2, 2); }) - t_ver[2];
+        calibrate_sel();
         e.reset();
         printf("spec costs (ms): plain %.2f, verify R=2..%d", t_plain, RMAX);
         for (int R = 2; R <= RMAX; ++R) printf(" %.2f", t_ver[R]);
-        printf(", draft %.2f, catch-up %.2f, commit %.2f\n", t_draft, t_catch, t_commit);
+        printf(", draft %.2f, catch-up %.2f, commit %.2f; QSA selection per attention row at depth", t_draft, t_catch, t_commit);
+        for (int k = 0; k < n_sel; ++k) printf(" %dk %.3f", sel_pos[k] / 1024, sel_ms[k]);
+        printf("\n");
     }
-    int choose() const {
+    // Depth: the token / verify / MTP rows of an attention layer past 2048 positions run the QSA selection over all
+    // visible blocks (k_sc_tok + k_sel_tok, the only per-row cost that grows with depth: attention reads 2048 + tail
+    // keys). Timed here at synthetic depths (pooled-key rows beyond the prompt filled with pseudo-random values) and
+    // interpolated: a plain step adds NATT x sel(p), a verify pass of R rows R x NATT x sel(p), an MTP row sel(p).
+    static constexpr int NSELP = 6;
+    int n_sel = 0, sel_pos[NSELP] = {}, n_att = 0;
+    double sel_ms[NSELP] = {};
+    void calibrate_sel() {
+        n_att = 0;
+        for (int il = 0; il < NL; ++il) n_att += is_attn(il);
+        int il = 0;
+        while (!is_attn(il)) ++il;
+        const AttState& a = e.ast[il];
+        int *d_pos, *d_list, *d_nsel; float* d_iq;
+        CK(cudaMalloc(&d_pos, 4)); CK(cudaMalloc(&d_list, (IDX_TOPB + 1) * KPOOL * 4)); CK(cudaMalloc(&d_nsel, 4)); CK(cudaMalloc(&d_iq, IDX_H * IDX_D * 4));
+        std::vector<float> hq(IDX_H * IDX_D);
+        for (int i = 0; i < IDX_H * IDX_D; ++i) hq[i] = (float) ((i * 7919) % 1000) / 1000.f - 0.3f;
+        CK(cudaMemcpy(d_iq, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice));
+        const int nfill = a.max_ctx / KPOOL, b0 = (int) (e.seq.size() / KPOOL) + 1;
+        if (nfill > b0) qsa::k_fill_ikp<<<256, 256, 0, e.st>>>(a.ikp, b0, nfill);
+        const int pts[NSELP] = {4096, 16384, 32768, 65536, 131072, 262144};
+        n_sel = 0;
+        for (int k = 0; k < NSELP; ++k) {
+            const int p = std::min(pts[k], a.max_ctx) - 1;
+            if (k > 0 && p + 1 <= sel_pos[n_sel - 1]) break;
+            CK(cudaMemcpyAsync(d_pos, &p, 4, cudaMemcpyHostToDevice, e.st));
+            sel_ms[n_sel] = time_ms(4, [&] {
+                qsa::k_sc_tok<<<qsa::TOK_SC_B, 256, 0, e.st>>>(d_iq, a.ikp, d_pos, qsa::tok_sc());
+                qsa::k_sel_tok<<<1, qsa::SEL_T, 0, e.st>>>(qsa::tok_sc(), d_pos, d_list, d_nsel);
+            });
+            sel_pos[n_sel++] = p + 1;
+        }
+        CK(cudaStreamSynchronize(e.st));
+        cudaFree(d_pos); cudaFree(d_list); cudaFree(d_nsel); cudaFree(d_iq);
+    }
+    double sel_at(int pos) const {   // ms of one selecting row at position pos (0 while dense)
+        if ((pos + 1) / KPOOL <= IDX_TOPB || n_sel == 0) return 0.0;
+        if (pos < sel_pos[0]) return sel_ms[0] * pos / sel_pos[0];
+        for (int k = 1; k < n_sel; ++k)
+            if (pos < sel_pos[k]) return sel_ms[k - 1] + (sel_ms[k] - sel_ms[k - 1]) * (pos - sel_pos[k - 1]) / (sel_pos[k] - sel_pos[k - 1]);
+        return sel_ms[n_sel - 1];
+    }
+    int choose(int pos) const {
         if (mode >= 0) return mode;
-        double best = 1.0 / (t_plain + t_catch);
+        const double sl = sel_at(pos), dl = n_att * sl;   // per MTP row, per trunk row
+        double best = 1.0 / (t_plain + dl + t_catch + sl);
         int bd = 0;
         double pr = 1, en = 1;
         for (int D = 1; D <= DMAX; ++D) {
             pr *= acc[D]; en += pr;
-            const double tm = D * t_draft + t_ver[D + 1] + t_commit + (en - 1) * t_catch;
+            const double tm = D * (t_draft + sl) + t_ver[D + 1] + (D + 1) * dl + t_commit + (en - 1) * (t_catch + sl);
             if (en / tm > best) { best = en / tm; bd = D; }
         }
         return bd;
@@ -111,7 +157,7 @@ struct Spec {
     // chunk path. One round: appends the emitted tokens to out, updates x.
     void round(int& x, std::vector<int>& out) {
         const int p = (int) e.seq.size();
-        const int D = choose();
+        const int D = choose(p);
         ++rounds;
         if (D == 0) {
             // every 8th plain step also runs the draft head on the catch-up row: its guess for the next token is

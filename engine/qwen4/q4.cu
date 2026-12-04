@@ -175,6 +175,7 @@ struct Engine {
             }
         }
         rpt = dalloc<int4>((size_t) max_ctx + 64);
+        if (!qsa::tok_sc()) qsa::tok_sc() = dalloc<float>((size_t) qsa::MAX_SEL_CTX / KPOOL);
         if (qsa::ovf_floats(max_ctx) && !qsa::ovf()) {   // QSA scores beyond the shared-memory part, one slot per chunk row
             qsa::ovf_stride() = qsa::ovf_floats(max_ctx);
             qsa::ovf() = dalloc<float>((size_t) pf::PF_TMAX * qsa::ovf_stride());

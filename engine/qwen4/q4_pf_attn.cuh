@@ -30,7 +30,8 @@ constexpr int FK = 32;                   // keys per tile
 constexpr int AT = 256;                  // k_pf_attn threads (8 warps)
 constexpr int LDQ = ATT_D + 8;           // smem row stride (halves): 528 B, ldmatrix conflict-free
 constexpr int QROWS = BQ * ATT_G;        // 128
-constexpr size_t AT_SMEM = (size_t) (QROWS * LDQ + 2 * 2 * FK * LDQ) * sizeof(half);   // Q + 2 x (K, V) = 135,168 B
+constexpr int TM_WORDS = (262144 / FK + 31) / 32;   // QSA: needed-tile mask (tiles of FK keys up to 262,144 positions)
+constexpr size_t AT_SMEM = (size_t) (QROWS * LDQ + 2 * 2 * FK * LDQ) * sizeof(half) + TM_WORDS * 4;   // Q + 2 x (K, V) + mask = 136,192 B
 
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll
@@ -164,13 +165,57 @@ __global__ void __launch_bounds__(AT, 1) k_pf_attn(AttP p) {
 #pragma unroll
     for (int i = 0; i < ATT_D / 8; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
     const int ntile = plast / FK + 1;
-    issue(0, 0);
-    for (int it = 0; it < ntile; ++it) {
-        const int j0 = it * FK, buf = it & 1;
-        if (it + 1 < ntile) { issue(j0 + FK, buf ^ 1); asm volatile("cp.async.wait_group 1;" ::: "memory"); }
+    // QSA (every row of the block selects): only the key tiles some row needs -- its selected blocks or its tail -- are
+    // loaded, and a warp skips the tiles none of its two rows needs. A tile whose keys are all masked for a row leaves
+    // that row's m, l and o exactly unchanged (corr 1, probabilities 0), so skipping it changes no bit.
+    unsigned* tmask = reinterpret_cast<unsigned*>(KV + (size_t) 2 * 2 * FK * LDQ);
+    const bool sparse = p.bits && (pos0 + t0 + 1) / KPOOL > IDX_TOPB;
+    if (sparse) {
+        for (int i = tid; i < (ntile + 31) / 32; i += AT) tmask[i] = 0u;
+        __syncthreads();
+        for (int r = 0; r < nq; ++r) {
+            const int pr = pos0 + t0 + r, nv = (pr + 1) / KPOOL;
+            const unsigned* rb = p.bits + (size_t) (t0 + r) * p.wpr;
+            for (int w = tid; w < (nv + 31) / 32; w += AT) {   // bitmap word w = blocks [32 w, 32 w + 32) = tiles 4 w .. 4 w + 3
+                const unsigned u = rb[w];
+                if (u) {
+                    const unsigned m = ((u & 0xFFu) ? 1u : 0u) | ((u & 0xFF00u) ? 2u : 0u) | ((u & 0xFF0000u) ? 4u : 0u) | ((u & 0xFF000000u) ? 8u : 0u);
+                    atomicOr(&tmask[w >> 3], m << ((4 * w) & 31));
+                }
+            }
+            for (int tt = KPOOL * nv / FK + tid; tt <= pr / FK; tt += AT) atomicOr(&tmask[tt >> 5], 1u << (tt & 31));   // tail keys
+        }
+        __syncthreads();
+    }
+    auto next = [&](int t) {   // the next tile to process after t (ntile: none)
+        if (!sparse) return t + 1;
+        int i = t + 1;
+        while (i < ntile) {
+            const unsigned u = tmask[i >> 5] >> (i & 31);
+            if (u) return i + __ffs(u) - 1;
+            i = (i | 31) + 1;
+        }
+        return ntile;
+    };
+    int cur = next(-1);
+    issue(cur * FK, 0);
+    for (int it = 0; cur < ntile; ++it) {
+        const int j0 = cur * FK, buf = it & 1;
+        const int nx = next(cur);
+        if (nx < ntile) { issue(nx * FK, buf ^ 1); asm volatile("cp.async.wait_group 1;" ::: "memory"); }
         else asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
-        if (wvalid && j0 <= pw) {
+        bool need = wvalid && j0 <= pw;
+        if (need && sparse) {
+            bool a = false;
+#pragma unroll
+            for (int hr = 0; hr < 2; ++hr) {
+                const int kp = j0 + lane, b = kp / KPOOL;
+                a |= rvalid[hr] && kp <= prow[hr] && (b >= rnvis[hr] || ((rbits[hr][b >> 5] >> (b & 31)) & 1u));
+            }
+            need = __any_sync(0xffffffffu, a);
+        }
+        if (need) {
             const half* Ks = KV + (size_t) buf * 2 * FK * LDQ;
             const half* Vs = Ks + FK * LDQ;
             float sc[FK / 8][4];
@@ -247,6 +292,7 @@ __global__ void __launch_bounds__(AT, 1) k_pf_attn(AttP p) {
             }
         }
         __syncthreads();   // buffer buf is refilled by the next iteration's issue
+        cur = nx;
     }
     // output: O / l x sigmoid(gate)
 #pragma unroll

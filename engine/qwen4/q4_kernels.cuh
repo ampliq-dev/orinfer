@@ -1,0 +1,642 @@
+// q4_kernels.cuh — Qwen4 decode kernels outside the two mixers (sm_87, one token). Adapted from the Ornith module
+// (orn_kernels.cuh): projections, router, experts, head and argmax are Ornith's; the residual handling is new.
+//
+// Hyper-connections. The residual is X [HC][E] (stream-major). Every kernel that adds a block output m to it
+// ("combine": output projection, expert down projection) does X_s += m * w_s with w_s = 2 sigmoid(inject_s), and
+// writes per block and per stream the partial sum of X_s^2 over its rows ("partials", parts[s * PSTRIDE + block]).
+// An "hc mix" then is three kernels:
+//   k_hc_norm   per-stream RMSNorm from the partials: xn[s][i] = X_s[i] * rs_s * w[s][i]  -> f32 + q8_1 (K = HCD)
+//   k_hc_di     lo = (W_di xn) / HC: HC_LR down rows (+ HC inject rows), f32
+//   k_hc_mix    gate = W_up silu(lo[0:HC_LR]); mixed[i] = (1/HC) sum_s xn[s][i] sigmoid(gate[s][i]) -> f32 + q8_1 (K = E)
+// The mixed vector feeds the mixer / router / head; inject = lo[HC_LR + s] feeds the next combine.
+#pragma once
+#include "q4_model.h"
+#include "../core/mv.cuh"
+
+namespace qw {
+// pipeline kernels in qw::dec so that their names cannot collide with the mixers' own helpers (gdn.cuh, attn.cuh)
+namespace dec {
+
+using namespace ink;  // F_* formats
+
+constexpr int NT_N = 128;          // finish kernels: threads per block = elements per block
+constexpr int N_B = E / NT_N;      // 16 blocks for a 2048-vector
+constexpr int PSTRIDE = 512;       // partials per stream (max producer blocks)
+constexpr int ACT_E = q8_bytes(E), ACT_V = q8_bytes(GDN_VD), ACT_D = q8_bytes(FF), ACT_N = q8_bytes(HCD), ACT_L = q8_bytes(HC_LR);
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+__device__ __forceinline__ float bf2f(uint16_t b) { return __uint_as_float((uint32_t) b << 16); }
+__device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); }
+__device__ __forceinline__ float silu(float x) { return x / (1.f + expf(-x)); }
+
+// q8_1 of one 32-element group held one value per lane (llama.cpp quantize_q8_1: d = amax/127, q = round(v/d))
+__device__ __forceinline__ void q8_group(int8_t* dst, int K, int grp, float v) {
+    const float amax = warp_max(fabsf(v));
+    const float d = amax / 127.f;
+    const int q = amax == 0.f ? 0 : (int) roundf(v / d);
+    const float sum = warp_sum((float) q);
+    dst[grp * 32 + (threadIdx.x & 31)] = (int8_t) q;
+    if ((threadIdx.x & 31) == 0) reinterpret_cast<half2*>(dst + K)[grp] = __floats2half2_rn(d, d * sum);
+}
+
+// ------------------------------------------------------------------------------------------ scratch
+struct Scr {
+    int *pos, *rpos, *tok, *pred;
+    float* X;                 // residual streams [HC][E]
+    float* parts;             // [HC][PSTRIDE] partial sums of X_s^2 of the last producer
+    float* xn;                // [HCD] normed streams (hc mix)
+    int8_t* actN;             // q8_1 of xn (K = HCD)
+    float* lo;                // [HC_DI] (W_di xn) / HC: down rows | inject rows
+    int8_t* actE;             // q8_1 of the mixed E-vector feeding a matvec
+    float* xnf;               // f32 of the same (router / indexer / dumps)
+    float* proj;              // concatenated projection output [PROJ_MAX]
+    float* iproj;             // [IDX_PROJ] indexer projection
+    int8_t* actV;             // q8_1 [4096] mixer output
+    float* vf;                // f32 [4096] mixer output
+    float* m;                 // [E] block output (before the combine; dumps)
+    float* logit_r;           // [NEXP + 1] router logits | shared-expert gate logit
+    int* ids; float* wts;     // [TOPK], [NSLOT] (slot 8 = sigmoid of the shared-expert gate)
+    int* ticket;              // [4] last-block counters (self-resetting)
+    int8_t* actD;             // [NSLOT][ACT_D] q8_1 down inputs
+    float* logits;            // [VOCAB]
+    float* bmax; int* bidx;   // argmax partials
+    const int* forced;        // [T][NL][TOPK] forced expert ids by position, or nullptr
+    // PLE
+    const uint8_t* ple_rows;  // device view of the pinned host rows [PLE_NH][72] of this token
+    float* pemb;              // [PLE_IN] dequantized rows
+    float* pkv;               // [HCD + E] key | value
+    float* pring;             // [PLE_RING][HCD] normed gated values by position (p & 15)
+};
+
+// block sum (fixed order) of one value per thread, NW warps; result valid in thread 0
+template <int NW>
+__device__ __forceinline__ float block_sum(float v) {
+    __shared__ float sh[NW];
+    v = warp_sum(v);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float r = 0.f;
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int w = 0; w < NW; ++w) r += sh[w];
+    }
+    __syncthreads();
+    return r;
+}
+
+__constant__ int8_t kIQ4NL[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+// ------------------------------------------------------------------------------------------ embedding
+// X_s = token_embd[tok] for every stream (IQ4_NL row: d * kvalues[code]); partials of X^2 (equal for all streams)
+__global__ void __launch_bounds__(NT_N) k_embed(Scr s, WQ emb) {
+    const int i = blockIdx.x * NT_N + threadIdx.x;
+    const long row = *s.tok;
+    const long o = row * (E / 32) + i / 32;
+    const int l = i % 32;
+    const uint8_t q = ((const uint8_t*) emb.p[0])[o * 16 + (l & 15)];
+    const float d = __half2float(((const half*) emb.p[1])[o]);
+    const float v = __fmul_rn(d, (float) kIQ4NL[l < 16 ? (q & 0xF) : (q >> 4)]);
+#pragma unroll
+    for (int st = 0; st < HC; ++st) s.X[st * E + i] = v;
+    const float p = block_sum<NT_N / 32>(v * v);
+    if (threadIdx.x == 0)
+#pragma unroll
+        for (int st = 0; st < HC; ++st) s.parts[st * PSTRIDE + blockIdx.x] = p;
+}
+
+// ------------------------------------------------------------------------------------------ hc mix
+// per-stream RMSNorm from nparts partials per stream (fixed order) -> xn f32 + q8_1 (K = HCD). Grid HCD / 128.
+__global__ void __launch_bounds__(NT_N) k_hc_norm(const float* __restrict__ X, const float* __restrict__ parts, int nparts,
+                                                 const float* __restrict__ w, float* __restrict__ xn, int8_t* act) {
+    __shared__ float sh[NT_N / 32];
+    __shared__ float rs_sh;
+    const int t = threadIdx.x;
+    const int st = blockIdx.x / (E / NT_N);
+    float a = 0.f;
+    for (int p = t; p < nparts; p += NT_N) a += __ldcg(parts + st * PSTRIDE + p);
+    a = warp_sum(a);
+    if ((t & 31) == 0) sh[t >> 5] = a;
+    __syncthreads();
+    if (t == 0) rs_sh = rsqrtf(((sh[0] + sh[1]) + (sh[2] + sh[3])) / (float) E + EPS);
+    __syncthreads();
+    const int i = blockIdx.x * NT_N + t;   // = st * E + (i within the stream)
+    const float y = X[i] * rs_sh * w[i];
+    xn[i] = y;
+    q8_group(act, HCD, i / 32, y);
+}
+
+// lo[r] = (W_di xn)[r] / HC for ROWS rows (HC_DI with inject, HC_LR for the head mixers); NW warps per block
+template <class F, int ROWS, int NW>
+__global__ void __launch_bounds__(NW * 32) k_hc_di(F f, const int8_t* act, float* __restrict__ lo) {
+    constexpr int RPW = mv::rpw_for(F::CPR);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * NW + warp) * RPW;
+    if (row0 >= ROWS) return;
+    float out[RPW];
+    mv::warp_rows<F, HCD, RPW>(f, row0, mv::Act<HCD>{act}, out);
+#pragma unroll
+    for (int i = 0; i < RPW; ++i)
+        if (lane == i && row0 + i < ROWS) lo[row0 + i] = out[i] * (1.f / HC);
+}
+template <class F, int ROWS> constexpr int hc_di_blocks() { constexpr int RPW = mv::rpw_for(F::CPR); return (ROWS + 4 * RPW - 1) / (4 * RPW); }
+
+// gate = W_up silu(lo[0:HC_LR]) (q8_1 activation built per block in shared memory), then for the block's 32 columns
+// i: mixed[i] = (sum_s xn[s][i] sigmoid(gate[s * E + i])) / HC -> xnf + q8_1 (K = E). Block = 4 warps (warp s = stream s,
+// its 32 rows in one tile), grid E / 32.
+// Q8_0 W_up with f32 activations: the q8_1 rounding of silu(lo) (K = 256, 8 groups) alone moves the mixed vector by
+// ~1 % against the FP64 reference (measured, layer 0), so this matvec keeps silu(lo) in f32. Same grid / outputs as
+// k_hc_mix. Lane l holds codes [8l, 8l + 8) of each of the warp's 32 rows (scale group l / 4).
+__global__ void __launch_bounds__(128) k_hc_mix_f(const int8_t* __restrict__ codes, const half* __restrict__ scales, const float* __restrict__ lo,
+                                                  const float* __restrict__ xn, int8_t* actE, float* xnf) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int i0 = blockIdx.x * 32;
+    __shared__ float z[HC_LR];
+    __shared__ float v[HC][32];
+    for (int k = threadIdx.x; k < HC_LR; k += 128) z[k] = silu(lo[k]);
+    int2 c[32];
+    half d[32];
+#pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        const long row = (long) warp * E + i0 + r;
+        c[r] = __ldg(reinterpret_cast<const int2*>(codes + row * HC_LR) + lane);
+        d[r] = __ldg(scales + row * (HC_LR / 32) + (lane >> 2));
+    }
+    __syncthreads();
+    float zz[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) zz[j] = z[lane * 8 + j];
+    float gv = 0.f;
+#pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        const int w0 = c[r].x, w1 = c[r].y;
+        float a = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            a = fmaf((float) (int8_t) (w0 >> (8 * j)), zz[j], a);
+            a = fmaf((float) (int8_t) (w1 >> (8 * j)), zz[4 + j], a);
+        }
+        a = warp_sum(a * __half2float(d[r]));
+        if (lane == r) gv = a;
+    }
+    v[warp][lane] = xn[warp * E + i0 + lane] * sigm(gv);
+    __syncthreads();
+    if (warp == 0) {
+        const float mx = (((v[0][lane] + v[1][lane]) + v[2][lane]) + v[3][lane]) * (1.f / HC);
+        xnf[i0 + lane] = mx;
+        q8_group(actE, E, blockIdx.x, mx);
+    }
+}
+
+template <class F>
+__global__ void __launch_bounds__(128) k_hc_mix(F f, const float* __restrict__ lo, const float* __restrict__ xn, int8_t* actE, float* xnf) {
+    constexpr int RPW = 32;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int i0 = blockIdx.x * 32;
+    mv::Tile<F, RPW> t;
+    mv::tile_load<F, HC_LR, RPW>(f, (long) warp * E + i0, t);
+    __shared__ __align__(16) int8_t a[ACT_L];
+    __shared__ float v[HC][32];
+#pragma unroll
+    for (int g = warp; g < HC_LR / 32; g += 4) q8_group(a, HC_LR, g, silu(lo[g * 32 + lane]));
+    __syncthreads();
+    float out[RPW];
+    mv::tile_dot<F, HC_LR, RPW>(f, t, mv::Act<HC_LR>{a}, out);
+    float gv = 0.f;
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) if (lane == r) gv = out[r];
+    v[warp][lane] = xn[warp * E + i0 + lane] * sigm(gv);
+    __syncthreads();
+    if (warp == 0) {
+        const float mx = (((v[0][lane] + v[1][lane]) + v[2][lane]) + v[3][lane]) * (1.f / HC);
+        xnf[i0 + lane] = mx;
+        q8_group(actE, E, blockIdx.x, mx);
+    }
+}
+
+// ------------------------------------------------------------------------------------------ combine
+// rows of a producer: m[r] = v; X_s[r] += v * 2 sigmoid(inj[s]); per-stream partials of X_s^2 (block sums)
+template <int NW>
+__device__ __forceinline__ void combine_rows(float v, bool own, int row, float* __restrict__ m, float* __restrict__ X, const float* inj,
+                                             float* parts) {
+    float p[HC];
+#pragma unroll
+    for (int st = 0; st < HC; ++st) p[st] = 0.f;
+    if (own) {
+        m[row] = v;
+#pragma unroll
+        for (int st = 0; st < HC; ++st) {
+            const float w = 2.f * sigm(inj[st]);
+            const float xn = X[st * E + row] + v * w;
+            X[st * E + row] = xn;
+            p[st] = xn * xn;
+        }
+    }
+#pragma unroll
+    for (int st = 0; st < HC; ++st) {
+        const float b = block_sum<NW>(p[st]);
+        if (threadIdx.x == 0) parts[st * PSTRIDE + blockIdx.x] = b;
+    }
+}
+
+// output projection (E rows, K inputs, q8_1 activation) + combine
+template <class F, int K, int NW>
+__global__ void __launch_bounds__(NW * 32) k_out_comb(F f, const int8_t* a, const float* inj, float* __restrict__ m, float* __restrict__ X, float* parts) {
+    constexpr int RPW = mv::rpw_for(F::CPR);
+    static_assert(RPW <= 32, "rows per warp");
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * NW + warp) * RPW;
+    float out[RPW];
+    mv::warp_rows<F, K, RPW>(f, row0, mv::Act<K>{a}, out);
+    float v = 0.f;
+#pragma unroll
+    for (int i = 0; i < RPW; ++i) if (lane == i) v = out[i];
+    combine_rows<NW>(v, lane < RPW, row0 + lane, m, X, inj, parts);
+}
+
+// ------------------------------------------------------------------------------------------ projections
+// concatenated projection over row segments (formats Q8_0 / Q5_K, K = E), one q8_1 activation, f32 out
+struct SegP {
+    int nseg; int blk0[MAX_SEG + 1]; int row0[MAX_SEG]; WQ w[MAX_SEG];
+    const int8_t* a; float* y;
+};
+constexpr int SEG_NW = 8;
+template <class F>
+__device__ __forceinline__ void seg_rows(const F& f, int lb, int rows, const int8_t* a, float* __restrict__ y) {
+    constexpr int RPW = mv::rpw_for(F::CPR);
+    const int wg = lb * SEG_NW + (threadIdx.x >> 5);
+    if (wg * RPW >= rows) return;
+    float out[RPW];
+    mv::warp_rows<F, E, RPW>(f, (long) wg * RPW, mv::Act<E>{a}, out);
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int i = 0; i < RPW; ++i) if (lane == i && wg * RPW + i < rows) y[wg * RPW + i] = out[i];
+}
+__global__ void __launch_bounds__(SEG_NW * 32) k_mv_seg(SegP P) {
+    int s = 0;
+    while (s + 1 < P.nseg && (int) blockIdx.x >= P.blk0[s + 1]) ++s;
+    const WQ& w = P.w[s];
+    const int lb = blockIdx.x - P.blk0[s];
+    float* y = P.y + P.row0[s];
+    if (w.fmt == F_Q8_0) seg_rows(mv::FQ8<E>::mk(w.p[0], w.p[1], 0, 0), lb, w.rows, P.a, y);
+    else if (w.fmt == F_Q5_K) seg_rows(mv::FQ5K<E>::mk(w.p[0], w.p[1], w.p[2], 0), lb, w.rows, P.a, y);
+    else if (w.fmt == F_Q4_K) seg_rows(mv::FQ4K<E>::mk(w.p[0], w.p[1], 0, 0), lb, w.rows, P.a, y);
+    else if (w.fmt == F_Q6_K) seg_rows(mv::FQ6K<E>::mk(w.p[0], w.p[1], w.p[2], w.p[3]), lb, w.rows, P.a, y);
+}
+inline int seg_blocks(const WQ& w) {
+    const int cpr = w.fmt == F_Q8_0 ? E / 16 : E / 32;
+    const int rpw = mv::rpw_for(cpr);
+    return (w.rows + SEG_NW * rpw - 1) / (SEG_NW * rpw);
+}
+
+// BF16 matrix (rows x K) times an f32 vector, one warp per row: y[r] = W[r] . x. Grid rows / NW.
+template <int K, int NW>
+__global__ void __launch_bounds__(NW * 32) k_mv_bf16(const uint16_t* __restrict__ W, int rows, const float* __restrict__ x, float* __restrict__ y) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * NW + warp;
+    if (row >= rows) return;
+    constexpr int IT = K / 8 / 32;
+    const uint4* w = reinterpret_cast<const uint4*>(W + (size_t) row * K);
+    uint4 wv[IT];
+#pragma unroll
+    for (int k = 0; k < IT; ++k) { const int4 r = mv::ldg_stream(reinterpret_cast<const int4*>(w) + lane + 32 * k); wv[k] = *reinterpret_cast<const uint4*>(&r); }
+    float a = 0.f;
+#pragma unroll
+    for (int k = 0; k < IT; ++k) {
+        const float4* xp = reinterpret_cast<const float4*>(x + (lane + 32 * k) * 8);
+        const float4 x0 = xp[0], x1 = xp[1];
+        const uint32_t u[4] = {wv[k].x, wv[k].y, wv[k].z, wv[k].w};
+        a += __uint_as_float(u[0] << 16) * x0.x + __uint_as_float(u[0] & 0xFFFF0000u) * x0.y +
+             __uint_as_float(u[1] << 16) * x0.z + __uint_as_float(u[1] & 0xFFFF0000u) * x0.w +
+             __uint_as_float(u[2] << 16) * x1.x + __uint_as_float(u[2] & 0xFFFF0000u) * x1.y +
+             __uint_as_float(u[3] << 16) * x1.z + __uint_as_float(u[3] & 0xFFFF0000u) * x1.w;
+    }
+    a = warp_sum(a);
+    if (lane == 0) y[row] = a;
+}
+
+// ------------------------------------------------------------------------------------------ router
+// 256 x 2048 BF16 (exact copy of the F32 tensor) + the shared-expert gate (F32 2048-vector) as row 256, f32
+// activation xnf; one warp per row. The last block picks the top 8 by logit (ties: lower id), weights = softmax over
+// the 8 picked logits, slot 8 = sigmoid(gate logit). Forced ids (by position) replace the choice.
+constexpr int RT_NW = 8, RT_ROWS = NEXP + 1, RT_BLOCKS = (RT_ROWS + RT_NW - 1) / RT_NW;
+__global__ void __launch_bounds__(RT_NW * 32) k_router(Scr s, const uint16_t* __restrict__ W, const float* __restrict__ shg, int il) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * RT_NW + warp;
+    if (row < NEXP) {
+        const uint4* w = reinterpret_cast<const uint4*>(W + (size_t) row * E);
+        constexpr int IT = E / 8 / 32;
+        uint4 wv[IT];
+#pragma unroll
+        for (int k = 0; k < IT; ++k) wv[k] = __ldg(w + lane + 32 * k);
+        float a = 0.f;
+#pragma unroll
+        for (int k = 0; k < IT; ++k) {
+            const float4* xp = reinterpret_cast<const float4*>(s.xnf + (lane + 32 * k) * 8);
+            const float4 x0 = xp[0], x1 = xp[1];
+            const uint32_t u[4] = {wv[k].x, wv[k].y, wv[k].z, wv[k].w};
+            a += __uint_as_float(u[0] << 16) * x0.x + __uint_as_float(u[0] & 0xFFFF0000u) * x0.y +
+                 __uint_as_float(u[1] << 16) * x0.z + __uint_as_float(u[1] & 0xFFFF0000u) * x0.w +
+                 __uint_as_float(u[2] << 16) * x1.x + __uint_as_float(u[2] & 0xFFFF0000u) * x1.y +
+                 __uint_as_float(u[3] << 16) * x1.z + __uint_as_float(u[3] & 0xFFFF0000u) * x1.w;
+        }
+        a = warp_sum(a);
+        if (lane == 0) s.logit_r[row] = a;
+    } else if (row == NEXP) {
+        float a = 0.f;
+#pragma unroll
+        for (int k = 0; k < E / 4 / 32; ++k) {
+            const float4 g = __ldg(reinterpret_cast<const float4*>(shg) + lane + 32 * k);
+            const float4 x = reinterpret_cast<const float4*>(s.xnf)[lane + 32 * k];
+            a += g.x * x.x + g.y * x.y + g.z * x.z + g.w * x.w;
+        }
+        a = warp_sum(a);
+        if (lane == 0) s.logit_r[row] = a;
+    }
+    __shared__ int last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(s.ticket, 1) == (int) gridDim.x - 1;
+    __syncthreads();
+    if (!last || warp) return;
+    __threadfence();
+    constexpr int PL = NEXP / 32;
+    float sel[PL];
+#pragma unroll
+    for (int j = 0; j < PL; ++j) sel[j] = __ldcg(s.logit_r + lane * PL + j);
+    int ids[TOPK];
+    for (int k = 0; k < TOPK; ++k) {
+        float bv = -INFINITY; int bi = 1 << 30;
+#pragma unroll
+        for (int j = 0; j < PL; ++j) if (sel[j] > bv) { bv = sel[j]; bi = lane * PL + j; }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o); const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        ids[k] = bi;
+#pragma unroll
+        for (int j = 0; j < PL; ++j) if (lane * PL + j == bi) sel[j] = -INFINITY;
+    }
+    if (s.forced) {
+        const int* f = s.forced + ((size_t) *s.pos * NL + il) * TOPK;
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k) ids[k] = f[k];
+    }
+    if (lane == 0) {
+        float l8[TOPK], mx = -INFINITY, sum = 0.f;
+        for (int k = 0; k < TOPK; ++k) { l8[k] = __ldcg(s.logit_r + ids[k]); mx = fmaxf(mx, l8[k]); }
+        for (int k = 0; k < TOPK; ++k) { l8[k] = expf(l8[k] - mx); sum += l8[k]; }
+        for (int k = 0; k < TOPK; ++k) { s.ids[k] = ids[k]; s.wts[k] = l8[k] / sum; }
+        s.wts[TOPK] = sigm(__ldcg(s.logit_r + NEXP));
+        *s.ticket = 0;
+    }
+}
+
+// ------------------------------------------------------------------------------------------ FFN
+// gate/up of NSLOT slots (slot k < TOPK: routed expert ids[k] of the banks, format F; slot TOPK: the shared expert,
+// format FS), SwiGLU, q8_1 of the down input. Block: 16 warps x 2 rows = one q8_1 group of 32 down inputs.
+constexpr int GU_NW = 16;
+template <class F, class FS>
+__global__ void __launch_bounds__(GU_NW * 32, 2) k_ffn_gu(F g, F u, FS gs, FS us, const int8_t* a, const int* ids, int8_t* actD) {
+    constexpr int RPW = 2;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int slot = blockIdx.y;
+    __shared__ float v[32];
+    float og[RPW], ou[RPW];
+    if (slot == TOPK) {
+        const long row0 = blockIdx.x * 32 + warp * RPW;
+        mv::Tile<FS, RPW> tg, tu;
+        mv::tile_load<FS, E, RPW>(gs, row0, tg);
+        mv::tile_load<FS, E, RPW>(us, row0, tu);
+        mv::tile_dot<FS, E, RPW>(gs, tg, mv::Act<E>{a}, og);
+        mv::tile_dot<FS, E, RPW>(us, tu, mv::Act<E>{a}, ou);
+    } else {
+        const long row0 = (long) ids[slot] * FF + blockIdx.x * 32 + warp * RPW;
+        mv::Tile<F, RPW> tg, tu;
+        mv::tile_load<F, E, RPW>(g, row0, tg);
+        mv::tile_load<F, E, RPW>(u, row0, tu);
+        mv::tile_dot<F, E, RPW>(g, tg, mv::Act<E>{a}, og);
+        mv::tile_dot<F, E, RPW>(u, tu, mv::Act<E>{a}, ou);
+    }
+    if (lane < RPW) v[warp * RPW + lane] = silu(lane ? og[1] : og[0]) * (lane ? ou[1] : ou[0]);
+    __syncthreads();
+    if (warp == 0) q8_group(actD + slot * ACT_D, FF, blockIdx.x, v[lane]);
+}
+
+// down of NSLOT slots summed in slot order, weighted by wts[slot] (slot 8: the shared expert's sigmoid gate) into
+// m[E]; combine into X; per-stream partials
+template <class F, class FS, int NW>
+__global__ void __launch_bounds__(NW * 32) k_ffn_dn(F d, FS ds, const int8_t* actD, const int* ids, const float* wts, const float* inj,
+                                                    float* __restrict__ m, float* __restrict__ X, float* parts) {
+    constexpr int RPW = mv::rpw_for(F::CPR);
+    static_assert(mv::rpw_for(FS::CPR) <= RPW || true, "");
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * NW + warp) * RPW;
+    float acc[RPW];
+#pragma unroll
+    for (int i = 0; i < RPW; ++i) acc[i] = 0.f;
+    for (int sl = 0; sl < TOPK; ++sl) {
+        mv::Tile<F, RPW> t;
+        mv::tile_load<F, FF, RPW>(d, (long) ids[sl] * E + row0, t);
+        float out[RPW];
+        mv::tile_dot<F, FF, RPW>(d, t, mv::Act<FF>{actD + sl * ACT_D}, out);
+        const float wt = wts[sl];
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) acc[i] += wt * out[i];
+    }
+    {   // shared expert (its own format: rows per warp may differ; RPW rows as RPW / RS tiles of RS rows)
+        constexpr int RS = mv::rpw_for(FS::CPR);
+        static_assert(RPW % RS == 0, "shared-expert rows per warp must divide the routed ones");
+        const float wt = wts[TOPK];
+#pragma unroll
+        for (int k = 0; k < RPW / RS; ++k) {
+            mv::Tile<FS, RS> t;
+            mv::tile_load<FS, FF, RS>(ds, row0 + k * RS, t);
+            float out[RS];
+            mv::tile_dot<FS, FF, RS>(ds, t, mv::Act<FF>{actD + TOPK * ACT_D}, out);
+#pragma unroll
+            for (int i = 0; i < RS; ++i) acc[k * RS + i] += wt * out[i];
+        }
+    }
+    float v = 0.f;
+#pragma unroll
+    for (int i = 0; i < RPW; ++i) if (lane == i) v = acc[i];
+    combine_rows<NW>(v, lane < RPW, row0 + lane, m, X, inj, parts);
+}
+
+// ------------------------------------------------------------------------------------------ head, argmax
+constexpr int HEAD_NW = 8;
+template <class F>
+__global__ void __launch_bounds__(HEAD_NW * 32) k_head(F f, const int8_t* a, float* __restrict__ y) {
+    constexpr int RPW = mv::rpw_for(F::CPR);
+    const int row0 = (blockIdx.x * HEAD_NW + (threadIdx.x >> 5)) * RPW;
+    if (row0 >= VOCAB) return;
+    float out[RPW];
+    mv::warp_rows<F, E, RPW>(f, row0, mv::Act<E>{a}, out);
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int i = 0; i < RPW; ++i)
+        if (lane == i && row0 + i < VOCAB) y[row0 + i] = out[i];
+}
+
+constexpr int AM_BLOCKS = 64;
+// greedy argmax over VOCAB (ties: lower id); the last block writes pred and, if feed, tok; advances pos
+__global__ void __launch_bounds__(256) k_argmax(Scr s, int feed, int advance) {
+    const int per = (VOCAB + AM_BLOCKS - 1) / AM_BLOCKS;
+    const int b0 = blockIdx.x * per, b1 = min(b0 + per, VOCAB);
+    float bv = -INFINITY; int bi = 1 << 30;
+    for (int i = b0 + threadIdx.x; i < b1; i += 256) { const float v = s.logits[i]; if (v > bv) { bv = v; bi = i; } }
+    __shared__ float sv[256]; __shared__ int si[256]; __shared__ int last;
+    sv[threadIdx.x] = bv; si[threadIdx.x] = bi;
+    __syncthreads();
+    for (int o = 128; o; o >>= 1) {
+        if (threadIdx.x < o) {
+            const float ov = sv[threadIdx.x + o]; const int oi = si[threadIdx.x + o];
+            if (ov > sv[threadIdx.x] || (ov == sv[threadIdx.x] && oi < si[threadIdx.x])) { sv[threadIdx.x] = ov; si[threadIdx.x] = oi; }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) { s.bmax[blockIdx.x] = sv[0]; s.bidx[blockIdx.x] = si[0]; }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(s.ticket + 1, 1) == AM_BLOCKS - 1;
+    __syncthreads();
+    if (!last || threadIdx.x) return;
+    __threadfence();
+    float v = -INFINITY; int id = 1 << 30;
+    for (int b = 0; b < AM_BLOCKS; ++b) {
+        const float ov = __ldcg(s.bmax + b); const int oi = __ldcg(s.bidx + b);
+        if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+    }
+    *s.pred = id;
+    if (feed) *s.tok = id;
+    if (advance) { *s.pos += 1; *s.rpos += 1; }
+    s.ticket[1] = 0;
+}
+
+// position advance of a prompt step without the head
+__global__ void k_advance(int* pos, int* rpos) { *pos += 1; *rpos += 1; }
+
+// ------------------------------------------------------------------------------------------ PLE (layer 1)
+// rows (pinned host memory, [PLE_NH][72] IQ4_NL) -> pemb f32 [PLE_IN], value h * 128 + j. One block of 256.
+__global__ void __launch_bounds__(256) k_ple_emb(const uint8_t* __restrict__ rows, float* __restrict__ pemb) {
+    for (int i = threadIdx.x; i < PLE_IN; i += 256) {
+        const int blk = i / 32, l = i % 32;   // 4 blocks of 18 bytes per 128-value row, rows contiguous
+        const uint8_t* b = rows + blk * 18;
+        const float d = __half2float(__ushort_as_half((uint16_t) (b[0] | (b[1] << 8))));
+        const uint8_t q = b[2 + (l & 15)];
+        pemb[i] = __fmul_rn(d, (float) kIQ4NL[l < 16 ? (q & 0xF) : (q >> 4)]);
+    }
+}
+
+// key (HCD) | value (E) in pkv -> X_s += gated_s + silu(conv_s) (spec: build_ple). One block of 1024 threads; thread t
+// owns channels c = t + 1024 k (k < 8), stream c / E. Writes the normed gated value of this position into the ring
+// (row pos & 15) and its per-stream partials of X^2 (one partial per stream).
+constexpr int PLE_NT = 1024;   // thread t: elements t and t + 1024 of each of the 4 streams
+__global__ void __launch_bounds__(PLE_NT) k_ple_mix(Scr s, PleW w) {
+    const int t = threadIdx.x;
+    const int pos = *s.pos;
+    __shared__ float red[HC][PLE_NT / 32];
+    __shared__ float st_v[HC][3];   // per stream: rs of key, rs of X, gate
+    // thread t covers element e = t and t + 1024 of each stream (2 x 4 streams = 8 channels)
+    float key[HC][2], xq[HC][2], val[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) val[j] = s.pkv[HCD + t + j * PLE_NT];
+#pragma unroll
+    for (int st = 0; st < HC; ++st)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) { key[st][j] = s.pkv[st * E + t + j * PLE_NT]; xq[st][j] = s.X[st * E + t + j * PLE_NT]; }
+    auto bsum = [&](float v, int st) {   // block sum into red[st][*], result read by all after the barrier
+        v = warp_sum(v);
+        if ((t & 31) == 0) red[st][t >> 5] = v;
+    };
+    auto fin = [&](int st) {
+        float r = 0.f;
+        for (int k = 0; k < PLE_NT / 32; ++k) r += red[st][k];
+        return r;
+    };
+    // rs of key and of X per stream
+#pragma unroll
+    for (int st = 0; st < HC; ++st) bsum(key[st][0] * key[st][0] + key[st][1] * key[st][1], st);
+    __syncthreads();
+    if (t < HC) st_v[t][0] = rsqrtf(fin(t) / (float) E + EPS);
+    __syncthreads();
+#pragma unroll
+    for (int st = 0; st < HC; ++st) bsum(xq[st][0] * xq[st][0] + xq[st][1] * xq[st][1], st);
+    __syncthreads();
+    if (t < HC) st_v[t][1] = rsqrtf(fin(t) / (float) E + EPS);
+    __syncthreads();
+    // dot of the normed key and query per stream
+#pragma unroll
+    for (int st = 0; st < HC; ++st) {
+        float d = 0.f;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int c = st * E + t + j * PLE_NT;
+            const float kn = key[st][j] * st_v[st][0] * w.norm_key[c];
+            const float qn = xq[st][j] * st_v[st][1] * w.norm_query[c];
+            d += kn * qn;
+        }
+        bsum(d, st);
+    }
+    __syncthreads();
+    if (t < HC) {
+        const float sc = fin(t) * (1.f / sqrtf((float) E));
+        const float mag = sqrtf(fmaxf(fabsf(sc), 1e-6f));
+        const float sg = sc > 0.f ? 1.f : sc < 0.f ? -1.f : 0.f;
+        st_v[t][2] = sigm(sg * mag);
+    }
+    __syncthreads();
+    // gated value per stream, its RMSNorm (over E per stream) * norm_conv -> ring; conv; residual
+    float gv[HC][2];
+#pragma unroll
+    for (int st = 0; st < HC; ++st) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) gv[st][j] = val[j] * st_v[st][2];
+        bsum(gv[st][0] * gv[st][0] + gv[st][1] * gv[st][1], st);
+    }
+    __syncthreads();
+    float rsg[HC];
+#pragma unroll
+    for (int st = 0; st < HC; ++st) rsg[st] = rsqrtf(fin(st) / (float) E + EPS);
+    __syncthreads();
+    float* ring = s.pring;
+    float px[HC];
+#pragma unroll
+    for (int st = 0; st < HC; ++st) {
+        px[st] = 0.f;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int c = st * E + t + j * PLE_NT;
+            const float nv = gv[st][j] * rsg[st] * w.norm_conv[c];
+            ring[(size_t) (pos & (PLE_RING - 1)) * HCD + c] = nv;
+            float acc = 0.f;
+#pragma unroll
+            for (int k = 0; k < PLE_K; ++k) {
+                const int back = (PLE_K - 1 - k) * PLE_DIL;
+                const float hv = k == PLE_K - 1 ? nv : (pos - back >= 0 ? ring[(size_t) ((pos - back) & (PLE_RING - 1)) * HCD + c] : 0.f);
+                acc += w.conv[(size_t) c * PLE_K + k] * hv;
+            }
+            const float xn = xq[st][j] + (gv[st][j] + silu(acc));
+            s.X[c] = xn;
+            px[st] += xn * xn;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int st = 0; st < HC; ++st) bsum(px[st], st);
+    __syncthreads();
+    if (t < HC) s.parts[t * PSTRIDE] = fin(t);
+}
+
+}  // namespace dec
+}  // namespace qw

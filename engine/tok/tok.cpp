@@ -267,6 +267,8 @@ bool pre_config(const std::string& pre, PreConfig& c) {
     if (pre == "gigachat4") { c = {Splitter::O200K_CASED, false, false, false, false}; return true; }
     // beb9d49: "qwen35" -> QWEN35, clean_spaces = false
     if (pre == "qwen35") { c = {Splitter::QWEN35, false, false, false, false}; return true; }
+    // llama.cpp 59b7165 (Qwen4): "qwen4" -> QWEN35, ignore_merges = true, clean_spaces = false
+    if (pre == "qwen4") { c = {Splitter::QWEN35, false, true, false, false}; return true; }
     return false;
 }
 

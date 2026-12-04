@@ -1,8 +1,8 @@
-# orinfer — a from-scratch CUDA inference engine for three MoE models on one Jetson AGX Orin
+# orinfer — a from-scratch CUDA inference engine for four MoE models on one Jetson AGX Orin
 
-orinfer runs three large mixture-of-experts models on a single **Jetson AGX Orin 64 GB** (JetPack 7.2 / L4T R39.2,
-CUDA 13.2, compute capability 8.7): **Inkling-2-Mini (26.4B)**, **GigaChat4-37B-A4B** and **Ornith-1.5-35B-A3B**.
-No PyTorch and no TensorRT: GGUF weights, hand-written CUDA kernels, whole-token CUDA graphs, tensor-core prefill
+orinfer runs four large mixture-of-experts models on a single **Jetson AGX Orin 64 GB** (JetPack 7.2 / L4T R39.2,
+CUDA 13.2, compute capability 8.7): **Inkling-2-Mini (26.4B)**, **GigaChat4-37B-A4B**, **Ornith-1.5-35B-A3B** and
+**Qwen4-35B-A3B**. No PyTorch and no TensorRT: GGUF weights, hand-written CUDA kernels, whole-token CUDA graphs, tensor-core prefill
 and lossless speculative decoding. An HTTP server with OpenAI and Anthropic APIs and a web chat is included.
 
 Measured against llama.cpp on the same machine, same GGUF files (256 generated tokens, temperature 0):
@@ -12,6 +12,7 @@ Measured against llama.cpp on the same machine, same GGUF files (256 generated t
 | Inkling-2-Mini, UD-IQ4_XS | 43.0 / 17.5 +spec (35.9 / 17.7 plain) | 666 / 171 |
 | GigaChat4-37B-A4B, Q4_K_M | 66.2 / 41.2 at 1k → 50.0 / 33.2 at 256k | 1 194 / 663 at 1k → 339 / 153 at 256k |
 | Ornith-1.5-35B-A3B, Q4_K_M | 76.3 / 58.6 at 1k → 19.3 / 19.2 at 256k | 1 435 / 821 at 1k → 501 / 473 at 256k |
+| Qwen4-35B-A3B, UD-Q4_K_XL | 52.2 / 43.1 +spec (45.3–45.6 / 31.4 plain) at 1k → 42.5 / 30.9 plain at 8k | 1 155 / 663 at 1k → 1 153 / 709 at 8k |
 
 The full four-depth tables are below. Everything was measured on this box with `jetson_clocks` and an exclusive GPU.
 
@@ -23,19 +24,21 @@ export DATA=/data
 export MODELS=$DATA/models
 
 # 2. build: everything, or one module at a time
-make -j12                                              # all three modules
+make -j12                                              # all four modules
 make -f engine/inkling/Makefile    -j12                # Inkling  -> build/orinfer
 make -f engine/gigachat4/Makefile  -j12 all full       # GigaChat -> build/g4/g4_full
 make -f engine/ornith/Makefile     -j12 all            # Ornith   -> build/orn/orn
+make -f engine/qwen4/Makefile      -j12                # Qwen4    -> build/q4/q4
 
 # 3. run a greedy generation
 ./build/orinfer        $MODELS/Inkling-2-Mini-UD-IQ4_XS.gguf gen -p "Write a haiku about the sea."
 ./build/g4/g4_full     gen --model $MODELS/gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf --raw -p "def fact(n):" -n 128
 ./build/orn/orn        gen --model $MODELS/ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf -p "Explain attention."
+./build/q4/q4          gen --model $MODELS/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf -p "Explain attention."
 ```
 
 Each binary takes `MODEL.gguf` as its first argument. Memory: declare more than the weights need (see the table);
-GigaChat4 Q4 needs ~28 GB, its FP8 file ~44 GB, Ornith Q4 ~24 GB, FP8 ~41 GB, Inkling ~21 GB.
+GigaChat4 Q4 needs ~28 GB, its FP8 file ~44 GB, Ornith Q4 ~24 GB, FP8 ~41 GB, Inkling ~21 GB, Qwen4 ~28 GB.
 
 ## Models and builds
 
@@ -44,18 +47,19 @@ GigaChat4 Q4 needs ~28 GB, its FP8 file ~44 GB, Ornith Q4 ~24 GB, FP8 ~41 GB, In
 | Inkling-2-Mini (26.4B MoE, 5.4B active) | `engine/core/` + `engine/inkling/` | `Inkling-2-Mini-UD-IQ4_XS.gguf` (default), `Inkling-2-Mini-AD-Q4_K.gguf` | 21 GB | `make -f engine/inkling/Makefile -j12` | `build/orinfer` |
 | GigaChat4-37B-A4B (MoE, MLA + GDN) | `engine/gigachat4/` | `gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf`, `gigachat4-fp8-gguf/GigaChat4-37B-A4B-FP8-native.gguf` | 28 / 44 GB | `make -f engine/gigachat4/Makefile -j12 all full` | `build/g4/g4_full` |
 | Ornith-1.5-35B-A3B (MoE) | `engine/ornith/` | `ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf`, `ornith-1.5-35b-a3b-fp8-gguf/Ornith-1.5-35B-A3B-FP8-native.gguf` | 24 / 41 GB | `make -f engine/ornith/Makefile -j12 all` | `build/orn/orn` |
+| Qwen4-35B-A3B (MoE, GDN + sparse attention, hyper-connections) | `engine/qwen4/` | `qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (+ split 2, the per-layer token table, read through the page cache) | 28 GB | `make -f engine/qwen4/Makefile -j12` | `build/q4/q4` |
 
-Images for Inkling also need `mmproj-Inkling-2-Mini-Q8_0.gguf` next to the model (picked up automatically).
+Images for Inkling also need `mmproj-Inkling-2-Mini-Q8_0.gguf` next to the model (picked up automatically); Qwen4 takes `mmproj-Qwen4-35B-A3B-BF16.gguf` through the server config.
 The engine tokenizes with its own native tokenizer (`engine/tok/`; `make TOKENIZER=llama` uses libllama instead) and
 does all model math itself.
 
 ## Speculative decoding
 
-All three engines draft and then verify whole rows, so the generated text is **identical to plain decoding** by
+All four engines draft and then verify whole rows, so the generated text is **identical to plain decoding** by
 construction (greedy: bit-identical; sampled: the same distribution). Drafters:
 
 - Inkling: the publisher's DSpark drafter, plus DFlash2 and lookup drafting on `develop`.
-- GigaChat4 and Ornith: the model's own MTP head (GigaChat's MTP cache is filled over the prompt through the chunk
+- GigaChat4, Ornith and Qwen4: the model's own MTP head (GigaChat's MTP cache is filled over the prompt through the chunk
   path; the gate amortises that one-time fill over the request, so short generations at long prompts stay plain).
 
 ```bash
@@ -90,6 +94,8 @@ Decode, 256 tokens, temperature 0. `+spec` = speculative decoding. `llama` = lla
 | Inkling UD-IQ4_XS | 1 024 | 35.9 | **43.0** | 17.7 | 17.5 | 2.03× |
 | | 8 192 | 34.2 | **42.1** | 16.7 | 16.5 | 2.05× |
 | | 65 536 | 25.0 | **31.9** | 11.7 | 11.5 | 2.14× |
+| Qwen4 UD-Q4_K_XL | 1 024 | 45.3 | **52.2** | 31.4 | 43.1 | 1.44× |
+| | 8 192 | 42.5 | **47.1**³ | 30.9 | — | 1.38× |
 
 Prefill (prompt processing), tok/s:
 
@@ -100,9 +106,11 @@ Prefill (prompt processing), tok/s:
 | GigaChat4 Q4 | **1 194** / 663 (1.80×) | **944** / 590 (1.60×) | **657** / 353 (1.86×) | **339** / 153 (2.22×) |
 | GigaChat4 FP8 | **1 223** / 649 (1.88×) | **966** / 584 (1.65×) | **666** / 356 (1.87×) | **342** / 157 (2.18×) |
 | Inkling UD-IQ4_XS | **666** / 171 (3.9×) | **657** / 120 (5.5×) | **470** / 39 (12.1×) | — |
+| Qwen4 UD-Q4_K_XL | **1 155** / 663 (1.74×) | **1 153** / 709 (1.63×) | — | — |
 
 ¹ Ornith's llama.cpp +spec figure at 65k/256k was measured on degenerate, repeating output: the drafter then predicts the next token almost perfectly (our own acceptance on that text is 87.5%), so the number inflates to 63 while the text loops. On prose the 65k acceptance is 21–67% and each drafted row costs 0.52–0.59 of a plain step, so speculation is a loss and our gate keeps the request plain (41.9 = plain decode).
 ² GigaChat4 Q4 at 65k and FP8 at 256k: speculation is a loss there, so the gate keeps the request plain.
+³ Qwen4 at 8k +spec: measured through the HTTP server (plain there: 43.1). Qwen4 was measured up to 8k only. llama.cpp's MTP text for Qwen4 is not identical to its own plain text; ours is.
 
 Inkling at depth is detailed in [docs/inkling-bench.md](docs/inkling-bench.md).
 
@@ -111,21 +119,22 @@ same weights; on Ornith the llama.cpp text diverges from ours at token 3–8.
 
 ## Model benchmark screenshots
 
-Three local models driven through DeepSeek Harness in headless mode with full machine access (one run each).
+Four local models driven through DeepSeek Harness in headless mode with full machine access (one run each; Qwen4's
+horse needed a second run, see `docs/bench/browser-os/README.md`).
 Each wrote a single-file "Browser OS" (taskbar, clock, Start menu, Notes with localStorage, Calculator, Paint,
 draggable windows) and a low-poly galloping-horse three.js scene.
 
 **Browser OS** — each app with its Paint window drawing "LocalLama" and a heart:
 
-| Inkling-2-Mini | GigaChat4 | Ornith-1.5 |
-|---|---|---|
-| <img src="docs/bench/browser-os/inkling-2-mini.png" width="420"> | <img src="docs/bench/browser-os/gigachat4.png" width="420"> | <img src="docs/bench/browser-os/ornith.png" width="420"> |
+| Inkling-2-Mini | GigaChat4 | Ornith-1.5 | Qwen4 |
+|---|---|---|---|
+| <img src="docs/bench/browser-os/inkling-2-mini.png" width="420"> | <img src="docs/bench/browser-os/gigachat4.png" width="420"> | <img src="docs/bench/browser-os/ornith.png" width="420"> | <img src="docs/bench/browser-os/qwen4.png" width="420"> |
 
 **Galloping horse** — low-poly three.js scene with a seamless loop, shadows and orbit controls:
 
-| Inkling-2-Mini | GigaChat4 | Ornith-1.5 |
-|---|---|---|
-| <img src="docs/bench/horse/inkling-2-mini.png" width="420"> | <img src="docs/bench/horse/gigachat4.png" width="420"> | <img src="docs/bench/horse/ornith.png" width="420"> |
+| Inkling-2-Mini | GigaChat4 | Ornith-1.5 | Qwen4 |
+|---|---|---|---|
+| <img src="docs/bench/horse/inkling-2-mini.png" width="420"> | <img src="docs/bench/horse/gigachat4.png" width="420"> | <img src="docs/bench/horse/ornith.png" width="420"> | <img src="docs/bench/horse/qwen4.png" width="420"> |
 
 The harness, prompts and checkers live outside this repository (on the Orin: \`/data/tests\`, \`~/.dsh/profiles\`).
 
@@ -136,6 +145,9 @@ One model resident behind an OpenAI/Anthropic-compatible API plus a web chat (`s
 ```bash
 python3 serve/server.py --config serve/orinfer.json      # port 8080, Inkling by default
 ```
+
+Qwen4 runs as a bundle on port 8105 (image input included): `bash tools/q4/make_bundle.sh`, then
+`python3 BUNDLE/serve/run_server.py --config BUNDLE/q4serve.json` (see `engine/qwen4/STATUS.md`).
 
 The server supports per-request `"speculation": "auto" | "off"`, image input (`data:` URLs), prefix reuse and a
 bounded image-embedding cache. `serve/README.md` documents the API and the config.
@@ -165,6 +177,7 @@ and the timings will differ.
 | `engine/inkling/` | Inkling engine, kernels, chunk path, vision tower, speculative decoding (DSpark/DFlash2), server binding |
 | `engine/gigachat4/` | GigaChat4 engine: GDN + sparse MLA, tensor-core prefill, MTP drafter and its gate, server |
 | `engine/ornith/` | Ornith engine: attention v3 for long context, tensor-core prefill, MTP drafter and its gate, server |
+| `engine/qwen4/` | Qwen4 engine: hyper-connections, PLE, QSA block selection, tensor-core prefill, MTP drafter and its gate, vision tower, server |
 | `serve/` | HTTP server, web chat, config, tests |
 | `tools/`, `bench/` | checks, benches, reference tooling |
 | `STATUS.md`, `DESIGN.md`, `PROFILE.md`, `engine/*/STATUS*.md` | measured state, design notes, per-module status |

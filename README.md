@@ -141,6 +141,48 @@ draggable windows) and a low-poly galloping-horse three.js scene.
 
 The harness, prompts and checkers live outside this repository (on the Orin: \`/data/tests\`, \`~/.dsh/profiles\`).
 
+## Advanced agentic tests (75-minute runs)
+
+Three from-scratch engineering tasks, one per role, each graded by a hidden automatic checker that imports or
+compiles the deliverable. Unlike the UI tasks above, the model has to design an algorithm, write it, test it and
+debug it inside one session.
+
+| role | deliverable | what it must contain |
+|---|---|---|
+| CV engineer | `homography.py` | interest-point detector, rotation/scale-tolerant descriptors with a ratio test, RANSAC, DLT refinement, panorama stitch — numpy only, no OpenCV/scipy |
+| simulations engineer | `euler1d.py` | 1-D compressible Euler: HLLC flux, MUSCL reconstruction with a TVD limiter, second-order time integration, exact `t_end` |
+| embedded engineer | `proto.c`, `proto.h` | C11, no heap, no floating point, 128-byte stack: SPSC ring buffer, COBS/CRC-16 framing with a byte-wise decoder state machine, Q15 PID with anti-windup |
+
+The checkers are calibrated against reference solutions (32/32, 36/36, 29/29) and against deliberately broken
+variants (detector without rotation invariance 26/32, first-order solver 18/36, one wrong decoder rule 15/29), so a
+pass means the deliverable works, not that the checks are lenient.
+
+Conditions, identical for all four models: 4-bit weights, one server at a time, the same prompts; a 131,072-token
+context and a 16,384-token output cap for every model; 75 minutes of wall clock per task, with automatic
+continuation after an output-limit cut-off (the model is shown the last lines of its cut-off response and told to
+act); web tools disabled; each run isolated in its own workspace. One run per cell.
+
+| model | CV /32 | simulations /36 | embedded /29 | total /97 |
+|---|---|---|---|---|
+| Qwen4-35B-A3B, UD-Q4_K_XL | **7** (4/20 pairs, 3 stitch checks) | 4 | **29** | **40** |
+| GigaChat4-37B-A4B, Q4_K_M | 0 | 4 | 12 | 16 |
+| Inkling-2-Mini, UD-IQ4_XS | 3 (2/20, 1) | 4 | 0 | 7 |
+| Ornith-1.5-35B-A3B, Q4_K_M | 0 | 0 | 1 | 1 |
+
+- Only Qwen4 solved a task end to end: the embedded deliverable passes all 29 checks (strict compile with
+  `-Wall -Wextra -Werror -mgeneral-regs-only`, two-thread ring buffer, COBS edge cases, decoder error codes, CRC,
+  Q15 PID with saturation and extreme values) — in 50 minutes and 47 steps, before the cap.
+- No model solved the solver. The 4/36 shared by three models are the four runtime checks: the code runs, but the
+  solution contains NaN or does not converge under refinement.
+- CV separates the models: Qwen4 registers 4 of 20 pairs to 0.3–0.8 px and fails the rest (degenerate or wrong
+  homography); Inkling passes 2 pairs; GigaChat4 and Ornith return no usable homography (0/20).
+- Working style matters as much as size: on the embedded task Ornith produced 241k output tokens in 13
+  continuations, never ran a test and never compiled its code; Inkling produced no files at all in the same cell.
+  GigaChat4 got the ring buffer and the CRC (12/29) but no COBS, decoder or PID.
+- One run per cell: differences of a few points are not significant; the total is a coarse summary, not a ranking.
+
+The tasks, prompts and checkers live outside this repository (on the Orin: `/data/tests/adv3`, `~/.dsh/profiles`).
+
 ## Server
 
 One model resident behind an OpenAI/Anthropic-compatible API plus a web chat (`serve/`):

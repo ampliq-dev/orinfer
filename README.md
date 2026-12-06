@@ -181,6 +181,23 @@ act); web tools disabled; each run isolated in its own workspace. One run per ce
   GigaChat4 got the ring buffer and the CRC (12/29) but no COBS, decoder or PID.
 - One run per cell: differences of a few points are not significant; the total is a coarse summary, not a ranking.
 
+Per-run detail (one run per cell; wall clock, generated tokens, the model's own test runs and the deliverable):
+
+| model | task | score | wall | generated | own tests | deliverable |
+|---|---|---|---|---|---|---|
+| Qwen4 | embedded | 29/29 | 50:34 | 169k | 13 | `proto.c` 498 + `proto.h` 65 |
+| Qwen4 | CV | 7/32 | 75:00 | 211k | 62 | `homography.py` 484 |
+| Qwen4 | simulations | 4/36 | 75:01 | 222k | 32 | `euler1d.py` 161 |
+| GigaChat4 | embedded | 12/29 | 75:00 | 255k | 19 | `proto.c` 385 + `proto.h` 60 |
+| GigaChat4 | CV | 0/32 | 75:00 | 162k | 39 | `homography.py` 732 |
+| GigaChat4 | simulations | 4/36 | 52:15 | 179k | 23 | `euler1d.py` 428 |
+| Inkling-2-Mini | CV | 3/32 | 75:01 | 153k | 87 | `homography.py` 515 |
+| Inkling-2-Mini | simulations | 4/36 | 75:01 | 162k | 21 | `euler1d.py` 135 |
+| Inkling-2-Mini | embedded | 0/29 | 75:00 | 187k | 0 | no files |
+| Ornith-1.5 | simulations | 0/36 | 75:01 | 179k | 73 | `euler1d.py` 232 |
+| Ornith-1.5 | CV | 0/32 | 75:00 | 145k | 61 | `homography.py` 567 |
+| Ornith-1.5 | embedded | 1/29 | 75:00 | 242k | 0 | `proto.c` 164 + `proto.h` 83 |
+
 The tasks, prompts and checkers live outside this repository (on the Orin: `/data/tests/adv3`, `~/.dsh/profiles`).
 
 ## Server

@@ -18,11 +18,12 @@ distribution. See "Speculative decoding" below.
 Requests run one at a time, in arrival order. The server follows the serving model of the Strata project
 (engine behind a line protocol, mock engine, systemd unit, on/off/status scripts). All the code is new.
 
-> **Network exposure.** The server listens on **port 8080 on all interfaces (`0.0.0.0`)**. Anyone on the LAN
-> can use it at `http://192.168.0.84:8080/`. **No API key is set by default.** To require one, set
+> **Network exposure.** The shipped config listens on **port 8080, loopback only (`127.0.0.1`)**. To serve the
+> LAN, set `"host": "0.0.0.0"`; anyone on the LAN can then use it at `http://192.168.0.84:8080/`.
+> **No API key is set by default.** To require one, set
 > `"api_key": "some-secret"` in `serve/orinfer.json` and restart. Clients then send
 > `Authorization: Bearer some-secret` or `x-api-key: some-secret`. `/health` and the web pages stay open;
-> enter the key in the web chat's settings. To keep the server local, set `"host": "127.0.0.1"`.
+> enter the key in the web chat's settings.
 
 ## Start, stop, status (on the Jetson)
 
@@ -54,6 +55,8 @@ To reinstall the unit and scripts after changing them, run `serve/install.sh`. I
 not enabled. Logs go to `journalctl -u orinfer`, `logs/server.log` and `logs/engine.log`.
 
 ## Try it from another machine on the LAN
+
+(Needs `"host": "0.0.0.0"` in the config; see the note at the top.)
 
 - Web chat: <http://192.168.0.84:8080/>
 - Status page: <http://192.168.0.84:8080/status>
@@ -448,7 +451,7 @@ prefilled.
 | `engine_cmd` | full argv override (the tests use it to run `mock_engine.py`) |
 | `chat_template` | Jinja template file |
 | `model_name` | id reported by `/v1/models` and in responses |
-| `host`, `port` | listen address; default `0.0.0.0:8080` |
+| `host`, `port` | listen address; shipped config `127.0.0.1:8080` (built-in default when the config omits it: `0.0.0.0:8080`) |
 | `api_key` | `null` = no auth; otherwise required as Bearer token or `x-api-key` |
 | `log`, `engine_log` | server log and engine stderr |
 | `max_queue` | waiting requests before 429 |

@@ -225,6 +225,15 @@ sudo ln -s /path/to/models-root /data   # example
 
 The `DATA` and `MODELS` variables in the commands above are conveniences only; the binaries take paths as arguments.
 
+### Qwen4 on a fresh checkout
+
+Some Qwen4 defaults point at paths on the author's box. Each has an override:
+
+- **Build:** `engine/qwen4/Makefile` takes `stb_image.h` from `STB` (default `/data/ref-qwen4-llama/vendor/stb`). Point it at a directory (path without spaces) that holds `stb_image.h`: `make -f engine/qwen4/Makefile -j12 STB=/path/to/stb`.
+- **Model:** `--model` defaults to a path under `/data/models/qwen4-35b-a3b/`. Pass `--model FILE-00001-of-00002.gguf`. The per-layer token table is read from split 2, found by replacing that suffix with `-00002-of-00002.gguf`; if the file is named or placed differently, pass `--ple FILE`.
+- **Draft head:** used only when the MTP drafter is loaded (`q4 spec`, or `q4 serve --spec off|auto`; `--spec none` does not load it). `--dh-rank F` selects a reduced MTP draft head; without it the draft head is the full output head (a working baseline, but not the benchmark configuration). `F` must hold all 248,320 token ids as int32 in rank order (best first); the first `--dh-n` of them are used (`q4 serve` default 65,536, `q4 spec` 32,768).
+- **HTTP server:** `tools/q4/serve/run_server.py` uses the server directory named by `ORINFER_SERVE`, else a `server.py` next to it, else `/data/orinfer-gserve/serve` (the `gigachat4-serve` branch checkout).
+
 ## Reproducing the numbers
 
 All measurements were taken on an otherwise idle box with `jetson_clocks` and an exclusive GPU. If your machine runs

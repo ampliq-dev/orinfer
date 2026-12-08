@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -49,13 +50,30 @@ struct File {
     explicit File(const char* path) {
         FILE* f = fopen(path, "rb");
         if (!f) throw std::runtime_error(std::string("cannot open ") + path);
-        auto rd = [&](void* p, size_t n) { if (fread(p, 1, n, f) != n) throw std::runtime_error("gguf: short read"); };
+        std::unique_ptr<FILE, int (*)(FILE*)> fp(f, fclose);   // closed on every throw below
+        if (fseek(f, 0, SEEK_END) != 0) throw std::runtime_error("gguf: cannot size file");
+        const long end = ftell(f);
+        if (end < 0) throw std::runtime_error("gguf: cannot size file");
+        rewind(f);
+        const uint64_t fsize = (uint64_t) end;
+        uint64_t left = fsize;   // unread bytes: every count, length and offset read from the file is checked against this
+        auto rd = [&](void* p, size_t n) {
+            if (n > left) throw std::runtime_error("gguf: read beyond end of file");
+            if (fread(p, 1, n, f) != n) throw std::runtime_error("gguf: short read");
+            left -= n;
+        };
         auto u32 = [&] { uint32_t v; rd(&v, 4); return v; };
         auto u64 = [&] { uint64_t v; rd(&v, 8); return v; };
-        auto s = [&] { uint64_t n = u64(); std::string r(n, '\0'); rd(&r[0], n); return r; };
+        auto s = [&] {
+            uint64_t n = u64();
+            if (n > left) throw std::runtime_error("gguf: string length beyond end of file");
+            std::string r(n, '\0'); rd(&r[0], n); return r;
+        };
         if (u32() != 0x46554747u) throw std::runtime_error("not a GGUF file");
         if (u32() != 3) throw std::runtime_error("GGUF version != 3");
         const uint64_t nt = u64(), nkv = u64();
+        // a tensor entry is at least 24 bytes (name length, n_dims, type, offset), a kv entry at least 12 (key length, type)
+        if (nt > left / 24 || nkv > left / 12) throw std::runtime_error("gguf: tensor or kv count beyond end of file");
         auto scalar_size = [](uint32_t ty) -> int {
             switch (ty) { case 0: case 1: case 7: return 1; case 2: case 3: return 2; case 4: case 5: case 6: return 4; case 10: case 11: case 12: return 8; }
             return -1;
@@ -66,6 +84,9 @@ struct File {
             if (ty == 8) { str[key] = s(); continue; }
             if (ty == 9) {
                 const uint32_t et = u32(); const uint64_t n = u64();
+                const int esz = et == 8 ? 8 : scalar_size(et);   // a string element is at least its 8-byte length
+                if (esz < 0) throw std::runtime_error("gguf: bad array element type");
+                if (n > left / esz) throw std::runtime_error("gguf: array count beyond end of file");
                 std::vector<uint64_t> iv;
                 for (uint64_t j = 0; j < n; ++j) {
                     if (et == 8) { s(); continue; }
@@ -99,16 +120,26 @@ struct File {
         for (uint64_t i = 0; i < nt; ++i) {
             Tensor t; t.name = s();
             const uint32_t nd = u32();
+            if (nd > left / 8) throw std::runtime_error("gguf: dimension count beyond end of file");
             uint64_t n = 1;
-            for (uint32_t d = 0; d < nd; ++d) { t.ne.push_back(u64()); n *= t.ne.back(); }
+            for (uint32_t d = 0; d < nd; ++d) {
+                t.ne.push_back(u64());
+                if (t.ne.back() && n > UINT64_MAX / t.ne.back()) throw std::runtime_error("gguf: tensor element count overflows");
+                n *= t.ne.back();
+            }
             t.type = u32(); t.offset = u64(); t.bytes = type_bytes(t.type, n);
             list.push_back(t);
         }
-        const uint64_t align = num.count("general.alignment") ? (uint64_t) num["general.alignment"] : 32;
+        const double al = num.count("general.alignment") ? num["general.alignment"] : 32;
+        if (!(al >= 1 && al <= 1048576)) throw std::runtime_error("gguf: bad general.alignment");   // also rejects NaN
+        const uint64_t align = (uint64_t) al;
         const uint64_t pos = (uint64_t) ftell(f);
         data_start = (pos + align - 1) / align * align;
-        for (auto& t : list) { t.offset += data_start; tensors[t.name] = t; }
-        fclose(f);
+        for (auto& t : list) {
+            if (data_start > fsize || t.offset > fsize - data_start || t.bytes > fsize - data_start - t.offset)
+                throw std::runtime_error("gguf: tensor " + t.name + " lies beyond end of file");
+            t.offset += data_start; tensors[t.name] = t;
+        }
     }
 
     const Tensor& get(const std::string& name) const {

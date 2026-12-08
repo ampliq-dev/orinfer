@@ -79,7 +79,7 @@ DEFAULT_CONFIG = {
     "cwd": None,
     "chat_template": "/data/models/inkling2-mini-orig/chat_template.jinja",
     "model_name": "inkling-2-mini",
-    "host": "0.0.0.0",
+    "host": "127.0.0.1",
     "port": 8080,
     "api_key": None,
     "log": None,

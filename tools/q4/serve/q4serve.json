@@ -9,7 +9,7 @@
               "engine_args": ["--ctx", "32768", "--dh-rank", "/data/orinfer-qwen4-out/soft_rank.i32"], "speculation": "auto"}
   },
   "speculation": "auto",
-  "host": "0.0.0.0",
+  "host": "127.0.0.1",
   "port": 8105,
   "api_key": null,
   "log": "/data/orinfer-qwen4-out/serve/server.log",

@@ -50,5 +50,10 @@ $(B)/q4kbench: $(D)/q4kbench.cu $(HDR) $(B)/old_kernels.cuh | $(B)
 $(B):
 	mkdir -p $(B)
 
+# CPU-only test of the GGUF reader's bounds checks; no GPU, no model
+bounds: | $(B)
+	g++ $(CXXFLAGS) -I$(D) $(D)/gguf_bounds_test.cpp -o $(B)/gguf_bounds_test
+	$(B)/gguf_bounds_test $(B)
+
 clean:
 	rm -rf $(B)

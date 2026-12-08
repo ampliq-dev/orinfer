@@ -22,19 +22,24 @@ struct Tensor {
     uint64_t bytes;
 };
 
+// a * b with an overflow check: a crafted dimension list must not wrap a byte size down to a small value
+inline uint64_t mul_bytes(uint64_t a, uint64_t b) {
+    if (b && a > UINT64_MAX / b) throw std::runtime_error("gguf: tensor byte size overflows");
+    return a * b;
+}
 inline uint64_t type_bytes(uint32_t t, uint64_t n) {
     switch (t) {
-        case F32: return n * 4;
-        case F16: return n * 2;
-        case Q5_0: return n / 32 * 22;
-        case Q8_0: return n / 32 * 34;
-        case Q4_K: return n / 256 * 144;
-        case Q5_K: return n / 256 * 176;
-        case Q6_K: return n / 256 * 210;
-        case IQ4_NL: return n / 32 * 18;
-        case IQ4_XS: return n / 256 * 136;
-        case BF16: return n * 2;
-        case NVFP4: return n / 64 * 36;
+        case F32: return mul_bytes(n, 4);
+        case F16: return mul_bytes(n, 2);
+        case Q5_0: return mul_bytes(n / 32, 22);
+        case Q8_0: return mul_bytes(n / 32, 34);
+        case Q4_K: return mul_bytes(n / 256, 144);
+        case Q5_K: return mul_bytes(n / 256, 176);
+        case Q6_K: return mul_bytes(n / 256, 210);
+        case IQ4_NL: return mul_bytes(n / 32, 18);
+        case IQ4_XS: return mul_bytes(n / 256, 136);
+        case BF16: return mul_bytes(n, 2);
+        case NVFP4: return mul_bytes(n / 64, 36);
         case F8_E4M3: return n;   // OCP E4M3FN code bytes, no scale inside the type
     }
     throw std::runtime_error("unsupported ggml type " + std::to_string(t));

@@ -116,7 +116,8 @@ static std::vector<std::pair<std::string, std::function<bool()>>> cases() {
     c.push_back({"kv value type unknown", [] { return must_fail(W().head(0, 1).str("a").u32(77).zeros(16).v, "kv ty"); }});
     c.push_back({"huge dimension count", [] { return must_fail(W().head(1, 0).str("w").u32(0xFFFFFFFFu).zeros(32).v, "nd"); }});
     c.push_back({"tensor element count overflows", [] { return must_fail(W().head(1, 0).tensor("w", {1ull << 40, 1ull << 40}, 0, 0).pad32().zeros(16).v, "n overflow"); }});
-    c.push_back({"tensor offset past EOF", [] { return must_fail(W().head(1, 0).tensor("w", {4}, 0, 4096).pad32().zeros(16).v, "off"); }});
+
+    c.push_back({"tensor bytes overflow (2^62 F32)", [] { return must_fail(W().head(1, 0).tensor("w", {1ull << 40, 1ull << 22}, 0, 0).pad32().zeros(16).v, "bytes overflow"); }});    c.push_back({"tensor offset past EOF", [] { return must_fail(W().head(1, 0).tensor("w", {4}, 0, 4096).pad32().zeros(16).v, "off"); }});
     c.push_back({"tensor offset wraps (2^64-4)", [] { return must_fail(W().head(1, 0).tensor("w", {4}, 0, BIG - 3).pad32().zeros(16).v, "wrap"); }});
     c.push_back({"tensor bytes run past EOF", [] { return must_fail(W().head(1, 0).tensor("w", {1000}, 0, 0).pad32().zeros(16).v, "bytes"); }});
     c.push_back({"zero alignment", [] { return must_fail(W().head(0, 1).kv_u32("general.alignment", 0).v, "align 0"); }});

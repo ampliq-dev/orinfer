@@ -332,14 +332,16 @@ struct Engine {
     void batch_step_t(SessionState* const* ss, const int* toks, const int* poses) {
         CK(cudaStreamSynchronize(st));   // the previous step may still read ple_host
         int hp[RMAX], hr[RMAX];
+        const int* sq[RMAX]; int at[RMAX];
         batch = true;
         for (int r = 0; r < R; ++r) {
             bss[r] = ss[r];
             ss[r]->seq.push_back(toks[r]);
-            ple.gather(ss[r]->seq.data(), (int) ss[r]->seq.size() - 1, 1, ple_host + (size_t) r * Ple::TOKB);
+            sq[r] = ss[r]->seq.data(); at[r] = (int) ss[r]->seq.size() - 1;
             hp[r] = poses[r];
             hr[r] = poses[r] + ss[r]->rdelta;
         }
+        ple.gather_multi(sq, at, R, ple_host);   // one pass for the whole step (all rows' 16 n-gram rows)
         CK(cudaMemcpyAsync(s.tok, toks, (size_t) R * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(bpos, hp, (size_t) R * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(brpos, hr, (size_t) R * 4, cudaMemcpyHostToDevice, st));
@@ -488,12 +490,13 @@ struct Engine {
         }
         CK(cudaGetLastError());
         if (!L.attn) {
-            if (batch) {   // independent sequences: one plain GDN update per row, that row's own state and position
+            if (batch) {   // independent sequences: one launch for all rows, each with its own S / ring / position
+                GdnState* gs[RMAX] = {}; const float* pj[RMAX] = {}; int* ps[RMAX] = {}; int8_t* oq[RMAX] = {}; float* of[RMAX] = {};
                 for (int r = 0; r < R; ++r) {
                     const Scr q = row(r);
-                    GdnIO io; io.pos = q.pos; io.proj = q.proj; io.out_q8 = q.actV; io.out_f32 = q.vf; io.scratch = gdn_scr; io.layer = il;
-                    gdn_enqueue(L.gdn, bss[r]->gst[il], io, st);
+                    gs[r] = &bss[r]->gst[il]; pj[r] = q.proj; ps[r] = q.pos; oq[r] = q.actV; of[r] = q.vf;
                 }
+                gdn_enqueue_multi(L.gdn, gs, pj, GDN_PROJ, R, ps, oq, of, st);
             } else if (R == 1) {
                 GdnIO io; io.pos = s.pos; io.proj = s.proj; io.out_q8 = s.actV; io.out_f32 = s.vf; io.scratch = gdn_scr; io.layer = il;
                 gdn_enqueue(L.gdn, gst[il], io, st);

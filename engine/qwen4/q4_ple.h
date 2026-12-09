@@ -107,6 +107,22 @@ struct Ple {
         gather_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         gathered += n;
     }
+    // rows of several sequences in one pass (a batched decode step's rows): job k is token at[k] of seqs[k], each
+    // with its own history. One index buffer and one hint/copy loop for the whole step instead of one per row.
+    void gather_multi(const int* const* seqs, const int* at, int njob, uint8_t* dst) {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<uint32_t> idx((size_t) njob * PLE_NH);
+        for (int k = 0; k < njob; ++k) rows_at(seqs[k], at[k], &idx[(size_t) k * PLE_NH]);
+        const long pg = 4096;
+        for (uint32_t r : idx) {
+            const uint64_t a = data_off + (uint64_t) r * ROWB;
+            const uint64_t p0 = a & ~(uint64_t) (pg - 1), p1 = (a + ROWB - 1) & ~(uint64_t) (pg - 1);
+            madvise((void*) (map + p0), (size_t) (p1 - p0 + pg), MADV_WILLNEED);
+        }
+        for (size_t k = 0; k < idx.size(); ++k) memcpy(dst + k * ROWB, map + data_off + (uint64_t) idx[k] * ROWB, ROWB);
+        gather_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        gathered += njob;
+    }
     // drop this file's pages from the page cache (cold-cache measurements)
     void drop_cache() const { posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); }
 };

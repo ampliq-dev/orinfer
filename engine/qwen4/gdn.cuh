@@ -61,6 +61,7 @@ namespace gdn {
 constexpr int NT = 512;             // threads per block
 constexpr int TILE = 8;             // rows staged in shared memory at a time
 constexpr int SPEC_RMAX = 16;       // upper bound accepted by gdn_enqueue_spec (stash is sized by the caller)
+constexpr int GDN_RMAX = 4;         // independent sequences one gdn_enqueue_multi launch can run (rows of its grid)
 // row record (floats): q[128] (l2n / sqrt(128)) | k[128] (l2n) | v[128] | beta | decay | k.q partials[4] | pad 2
 constexpr int RQ = 0, RK = 128, RV = 256, RBETA = 384, RDEC = 385, RKQ = 386, ROWF = 392;
 constexpr int SPEC_HDR = 256;       // stash header bytes: int pos0, int R
@@ -207,7 +208,7 @@ __device__ __forceinline__ void stage(const Call& c, Smem& sm, int r0, int nr, i
 }
 
 template <int MODE>
-__global__ void __launch_bounds__(NT, 2) k_gdn(Call c) {
+__device__ __forceinline__ void gdn_body(const Call& c) {
     __shared__ __align__(16) Smem sm;
     const int h = blockIdx.x, kh = h & (GDN_NK - 1), tid = threadIdx.x, w = tid >> 5, l = tid & 31;
     const int rg = l & 15, j0 = 4 * (2 * w + (l >> 4));
@@ -368,6 +369,16 @@ __global__ void __launch_bounds__(NT, 2) k_gdn(Call c) {
     }
 }
 
+template <int MODE>
+__global__ void __launch_bounds__(NT, 2) k_gdn(Call c) { gdn_body<MODE>(c); }
+
+// R independent sequences (their own S, conv ring, position and rows) in one launch: block (h, r) runs value head h
+// of row r. Per row the arithmetic is exactly gdn_body's (same kernel code, same state), so the results equal R
+// separate gdn_enqueue calls; only the launch count and the tail of each 32-block wave are saved.
+struct CallR { Call c[GDN_RMAX]; };
+template <int MODE>
+__global__ void __launch_bounds__(NT, 2) k_gdn_rows(CallR cr) { gdn_body<MODE>(cr.c[blockIdx.y]); }
+
 // ring rows of the last min(R, 4) rows of a multi-row plain call (a 1-row call writes its row itself)
 __global__ void k_gdn_ring(const float* proj, int stride, int R, const int* pos, float* ring) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
@@ -444,6 +455,15 @@ inline void gdn_enqueue_rows(const GdnW& w, GdnState& st, const float* proj, int
                              int8_t* out_q8, float* out_f32, cudaStream_t s) {
     gdn::k_gdn<gdn::M_PLAIN><<<GDN_NV, gdn::NT, 0, s>>>(gdn::mk_call(w, st, proj, stride, R, pos, out_q8, out_f32));
     if (R > 1) gdn::k_gdn_ring<<<GDN_QKV / 256, 256, 0, s>>>(proj, stride, R, pos, st.conv);
+}
+
+// R independent sequences in one launch (R = 2..GDN_RMAX): each row's own S / ring / position / projection row.
+inline void gdn_enqueue_multi(const GdnW& w, GdnState* const* sts, const float* const* projs, int stride, int R,
+                              int* const* poss, int8_t* const* oq, float* const* of, cudaStream_t s) {
+    assert(R >= 1 && R <= gdn::GDN_RMAX);
+    gdn::CallR cr{};
+    for (int r = 0; r < R; ++r) cr.c[r] = gdn::mk_call(w, *sts[r], projs[r], stride, 1, poss[r], oq[r], of[r]);
+    gdn::k_gdn_rows<gdn::M_PLAIN><<<dim3(GDN_NV, R), gdn::NT, 0, s>>>(cr);
 }
 
 // R speculative tokens (R <= R_max of the stash): outputs for every row; S and the ring are not modified; the

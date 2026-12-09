@@ -810,13 +810,21 @@ struct Engine {
         }
         CK(cudaGetLastError());
         int nl = 0;
-        for (int g = 0; g < ns; ++g) {   // first-token logits of every completing slice, one head pass each
+        for (int g = 0; g < ns; ++g) {   // first-token logits of the completing slices: their last rows into rows 0..nl
             if (!in[g].last) continue;
             const int r = nl++;
-            pf::k_last_parts<<<HCD / NT_N, NT_N, 0, st>>>(pf::buf().X + (size_t) (in[g].t0 + in[g].n - 1) * HCD, s.X, s.parts);
-            enqueue_head<1>(N_B);   // -> s.logits row 0 (the head is not row-batched)
-            if (r) CK(cudaMemcpyAsync(s.logits + (size_t) r * VOCAB, s.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToDevice, st));
-            k_argmax<<<AM_BLOCKS, 256, 0, st>>>(row(r), 0, 0);   // reads logits row r, writes pred row r
+            pf::k_last_parts<<<HCD / NT_N, NT_N, 0, st>>>(pf::buf().X + (size_t) (in[g].t0 + in[g].n - 1) * HCD,
+                                                          s.X + (size_t) r * S_X, s.parts + (size_t) r * S_PARTS);
+        }
+        if (nl) {
+            // one hc mix + head pass over the completing rows (each row is exactly the one-row instance: k_head_r<1>)
+            switch (nl) {
+                case 1: enqueue_head<1>(N_B); break;
+                case 2: enqueue_head<2>(N_B); break;
+                case 3: enqueue_head<3>(N_B); break;
+                default: enqueue_head<4>(N_B); break;
+            }
+            for (int r = 0; r < nl; ++r) k_argmax<<<AM_BLOCKS, 256, 0, st>>>(row(r), 0, 0);   // logits row r -> pred row r
         }
         CK(cudaGetLastError());
         CK(cudaStreamSynchronize(st));   // ple_chunk / d_ptoks / rp_pin are reused by the next chunk

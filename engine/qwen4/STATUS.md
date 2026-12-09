@@ -250,6 +250,10 @@ q4serve.json; reasoning efforts off / low / high / xhigh). Bundle: `bash tools/q
 `/data/orinfer-qwen4-out/bundles/<rev>-q4/`; start `python3 BUNDLE/serve/run_server.py --config BUNDLE/q4serve.json`
 (model ~26-28 GB resident).
 
+Concurrent sessions (`--agents N`, `--batch`, `--pf-slice`) and the batched decode for independent sequences are on
+branch `concurrent`: design, memory, measurements and what is left in `STATUS-concurrent.md` at the repo root. The
+single-sequence path (`--agents 1`) is unchanged and bit-identical to `main`.
+
 Current cells: "Plain step (2fc8470)". Earlier speed (bundle 952c603-q4, ctx 32768, speed harness cells.py: token-id prompts, 256 tokens greedy, ignore_eos, stream):
 
 | prompt | mode | ttft s | pp t/s | tg t/s |

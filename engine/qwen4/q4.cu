@@ -5,7 +5,10 @@
 //   q4 deqcheck --model M --out F          (dequantization hashes of every tensor, against tools/q4/deq_hash.py)
 //   q4 bytes --model M                     (weight bytes read per decoded token)
 //   q4 spec  --model M -p TEXT [--check]   (MTP speculative decoding, q4_spec.h)
-//   q4 serve --model M [--ctx N] [--spec none|off|auto] [--dh-rank F] [--mmproj F]   (JSON-lines engine protocol, q4_serve.cuh)
+//   q4 serve --model M [--ctx N] [--spec none|off|auto] [--agents N] [--batch 0|1] [--dh-rank F] [--mmproj F]
+//                                           (JSON-lines engine protocol and concurrent sessions: q4_serve.cuh,
+//                                            STATUS-concurrent.md)
+//   q4 btest --model M --tokens F [--rows R] [--n N]   (batched rows of independent sessions = plain steps)
 //   q4 vision --mmproj F --image P [--out F]   (vision tower only: grid, timing, embedding rows)
 //   q4 vgen --model M --mmproj F --image P -p TEXT [-n N]   (greedy answer about an image)
 // The PLE table is read from the second split next to the model (…-00002-of-00002.gguf) unless --ple F is given.
@@ -35,6 +38,7 @@ namespace qw { using namespace dec; }
 #include <mutex>
 #include <thread>
 #include <cstring>
+#include <cstdarg>
 #include <map>
 #include <functional>
 #include <random>
@@ -122,6 +126,22 @@ struct Dumper {
 #ifndef OC_NW
 #define OC_NW 4
 #endif
+// Everything one live sequence owns (concurrent mode, --agents N): the engine's own gst/ast/rpt/seq/rdelta/s.pos/rpos/pring
+// are the working set of the selected sequence; Engine::select() swaps them with a slot. gst/ast are empty in slot 0 (its
+// state starts in the engine fields) and hold a full state set in slots 1..N-1.
+struct SessionState {
+    GdnState gst[NL + 1];
+    AttState ast[NL + 1];
+    int4* rpt = nullptr;
+    int* dpos = nullptr;      // device: cache index of the next token
+    int* drpos = nullptr;     // device: rope position of the next token
+    float* pring = nullptr;   // PLE conv ring
+    std::vector<int> seq;
+    int rdelta = 0;
+    float *hin = nullptr, *hprev = nullptr;   // MTP (unused in concurrent mode, kept for the swap)
+    cudaGraphExec_t graph = nullptr;   // plain step graph captured with this state selected
+};
+
 struct Engine {
     Model m;
     Ple ple;
@@ -178,7 +198,6 @@ struct Engine {
                 fprintf(stderr, "unexpected qwen4exp.rope.dimension_sections (11, 11, 10, 0 expected)\n"); exit(1);
             }
         }
-        rpt = dalloc<int4>((size_t) max_ctx + 64);
         if (!qsa::tok_sc()) qsa::tok_sc() = dalloc<float>((size_t) qsa::MAX_SEL_CTX / KPOOL);
         if (qsa::ovf_floats(max_ctx) && !qsa::ovf()) {   // QSA scores beyond the shared-memory part, one slot per chunk row
             qsa::ovf_stride() = qsa::ovf_floats(max_ctx);
@@ -188,28 +207,15 @@ struct Engine {
         CK(cudaHostAlloc(&rpos_pin, sizeof(int), cudaHostAllocDefault));
         d_emb = dalloc<float>((size_t) pf::PF_TMAX * E);
         d_erow = dalloc<int>(pf::PF_TMAX);
-        size_t state = 0;
-        const int nl_state = (load_mask >> MTP_LAYER) & 1 ? NL + 1 : NL;
-        for (int il = 0; il < nl_state; ++il) {
-            if (!m.L[il].attn) {
-                gst[il].S = dalloc<float>(GDN_S_BYTES / 4); gst[il].conv = dalloc<float>(GDN_CONV_BYTES / 4);
-                state += GDN_S_BYTES + GDN_CONV_BYTES;
-            } else {
-                ast[il].k = dalloc<half>((size_t) max_ctx * ATT_KV * ATT_D); ast[il].v = dalloc<half>((size_t) max_ctx * ATT_KV * ATT_D);
-                ast[il].ikr = dalloc<float>((size_t) max_ctx * IDX_D); ast[il].ikp = dalloc<float>((size_t) max_ctx / KPOOL * IDX_D);
-                ast[il].max_ctx = max_ctx;
-                ast[il].rpt = rpt;
-                state += (size_t) max_ctx * (ATT_KV * ATT_D * 2 * 2 + IDX_D * 4 + IDX_D);
-            }
-        }
+        size_t state = alloc_state(gst, ast, rpt, s.pos, s.rpos, s.pring);
         for (int il = 0; il < NL; ++il)
-            if (gst[il].S) { gst[il].spec = dalloc<uint8_t>(gdn_spec_bytes(RMAX)); state += gdn_spec_bytes(RMAX); gdn_layers[n_gdn++] = &gst[il]; }
+            if (gst[il].S) gdn_layers[n_gdn++] = &gst[il];
         d_commit = dalloc<int>(1);
         hcf_init();
         CK(cudaHostAlloc(&commit_pin, 64, cudaHostAllocDefault));
         if (gdn_scratch_bytes()) gdn_scr = dalloc<uint8_t>(gdn_scratch_bytes());
         att_scr = dalloc<uint8_t>(attn_scratch_bytes());
-        if (nl_state > NL) {
+        if ((load_mask >> MTP_LAYER) & 1) {
             mtp_on = true;
             alloc_scr(sm);
             hin = dalloc<float>(HCD); hprev = dalloc<float>(HCD); mact = dalloc<int8_t>(HC * ACT_2E);
@@ -218,6 +224,138 @@ struct Engine {
         printf("state: %.1f MB (max_ctx %d)%s\n", state / 1e6, max_ctx, mtp_on ? ", MTP block loaded" : "");
         check_formats();
         CK(cudaDeviceSynchronize());
+    }
+    // the state of one sequence: KV / indexer caches, GDN S + conv ring, PLE ring, rope table, positions. Null entries
+    // are allocated (slots of concurrent sessions); the engine's own pointers are passed in for the first sequence.
+    size_t alloc_state(GdnState* g, AttState* a, int4*& rp, int*& dp, int*& drp, float*& pr) {
+        size_t state = 0;
+        rp = dalloc<int4>((size_t) max_ctx + 64);
+        if (!dp) dp = dalloc<int>(1);
+        if (!drp) drp = dalloc<int>(1);
+        if (!pr) pr = dalloc<float>((size_t) PLE_RING * HCD);
+        const int nl_state = (load_mask >> MTP_LAYER) & 1 ? NL + 1 : NL;
+        for (int il = 0; il < nl_state; ++il) {
+            if (!m.L[il].attn) {
+                g[il].S = dalloc<float>(GDN_S_BYTES / 4); g[il].conv = dalloc<float>(GDN_CONV_BYTES / 4);
+                state += GDN_S_BYTES + GDN_CONV_BYTES;
+            } else {
+                a[il].k = dalloc<half>((size_t) max_ctx * ATT_KV * ATT_D); a[il].v = dalloc<half>((size_t) max_ctx * ATT_KV * ATT_D);
+                a[il].ikr = dalloc<float>((size_t) max_ctx * IDX_D); a[il].ikp = dalloc<float>((size_t) max_ctx / KPOOL * IDX_D);
+                a[il].max_ctx = max_ctx;
+                a[il].rpt = rp;
+                state += (size_t) max_ctx * (ATT_KV * ATT_D * 2 * 2 + IDX_D * 4 + IDX_D);
+            }
+        }
+        for (int il = 0; il < NL; ++il)
+            if (g[il].S) { g[il].spec = dalloc<uint8_t>(gdn_spec_bytes(RMAX)); state += gdn_spec_bytes(RMAX); }
+        return state;
+    }
+    // ---- concurrent sessions (--agents N): the engine's gst/ast/rpt/seq/rdelta/s.pos/rpos/pring are the selected
+    // session's working set; select() swaps it with a slot. The state of every session lives in exactly one place (a
+    // slot, or the engine fields for `loaded`), `where[]` says where.
+    int n_agents = 0;
+    std::vector<SessionState> sess;
+    std::vector<int> where;
+    int loaded = 0;
+    void swap_state(SessionState& t) {
+        for (int il = 0; il <= NL; ++il) { std::swap(gst[il], t.gst[il]); std::swap(ast[il], t.ast[il]); }
+        std::swap(rpt, t.rpt);
+        std::swap(seq, t.seq);
+        std::swap(rdelta, t.rdelta);
+        std::swap(s.pos, t.dpos);
+        std::swap(s.rpos, t.drpos);
+        std::swap(s.pring, t.pring);
+        std::swap(hin, t.hin);
+        std::swap(hprev, t.hprev);
+    }
+    void select(int i) {
+        if (i == loaded) { graph = sess[i].graph; return; }
+        const int w = where[i];
+        if (w < 0) { fprintf(stderr, "select: session %d is not in a slot\n", i); exit(1); }
+        swap_state(sess[w]);
+        if (loaded >= 0) where[loaded] = w;
+        where[i] = -1;
+        loaded = i;
+        graph = sess[i].graph;
+    }
+    // move the selected session's state out of the engine fields into a free slot (batched steps need the slots)
+    void unload() {
+        if (loaded < 0) return;
+        int f = -1;
+        for (int k = 0; k < (int) where.size() && f < 0; ++k) {
+            bool used = false;
+            for (int i = 0; i < n_agents; ++i) used |= where[i] == k;
+            if (!used) f = k;
+        }
+        if (f < 0) { fprintf(stderr, "unload: no free slot\n"); exit(1); }
+        swap_state(sess[f]);
+        where[loaded] = f;
+        loaded = -1;
+        graph = nullptr;
+    }
+    void init_agents(int n) {
+        if (n <= 1) return;
+        if (mtp_on) { fprintf(stderr, "--agents %d with the MTP block loaded: concurrent mode runs plain steps; start with --spec none\n", n); exit(1); }
+        sess.resize(n);
+        where.assign(n, -1);
+        bpos = dalloc<int>(RMAX);
+        brpos = dalloc<int>(RMAX);
+        for (int i = 1; i < n; ++i) {
+            alloc_state(sess[i].gst, sess[i].ast, sess[i].rpt, sess[i].dpos, sess[i].drpos, sess[i].pring);
+            where[i] = i;
+        }
+        where[0] = -1;   // session 0's state is the engine's own
+        loaded = 0;
+        n_agents = n;
+    }
+    // one plain-step graph per session: a graph bakes its kernel arguments, so the state pointers must be the session's
+    void capture_agents() {
+        for (int i = 0; i < n_agents; ++i) {
+            select(i);
+            graph = capture_one(0, true);
+            sess[i].graph = graph;
+        }
+        select(0);
+        for (int i = 0; i < n_agents; ++i) reset_session(i);
+    }
+    void reset_session(int i) { select(i); reset(); }
+    // the slot holding session sid's state (null when sid is the loaded one); call after unload() to step sessions
+    // that are not selected (batched steps): their state may live in any slot after earlier swaps
+    SessionState* slot_of(int sid) { const int w = where[sid]; return w >= 0 ? &sess[w] : nullptr; }
+    // ---- batched step of R independent sequences: row r runs the R-row kernels with SessionState ss[r]'s own KV, GDN
+    // state, PLE ring and position. Attention/GDN are launched per row (they are not weight-bound); everything weight-
+    // bound is one pass for all R rows. Not used for R = 1 (that keeps its own graph).
+    SessionState* bss[RMAX] = {};
+    bool batch = false;
+    int *bpos = nullptr, *brpos = nullptr;   // scratch positions of a batched step (no session is loaded then)
+    template <int R>
+    void batch_step_t(SessionState* const* ss, const int* toks, const int* poses) {
+        CK(cudaStreamSynchronize(st));   // the previous step may still read ple_host
+        int hp[RMAX], hr[RMAX];
+        batch = true;
+        for (int r = 0; r < R; ++r) {
+            bss[r] = ss[r];
+            ss[r]->seq.push_back(toks[r]);
+            ple.gather(ss[r]->seq.data(), (int) ss[r]->seq.size() - 1, 1, ple_host + (size_t) r * Ple::TOKB);
+            hp[r] = poses[r];
+            hr[r] = poses[r] + ss[r]->rdelta;
+        }
+        CK(cudaMemcpyAsync(s.tok, toks, (size_t) R * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(bpos, hp, (size_t) R * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(brpos, hr, (size_t) R * 4, cudaMemcpyHostToDevice, st));
+        int* sp = s.pos; int* sr = s.rpos;   // no session is selected: the rows read bpos/brpos
+        s.pos = bpos; s.rpos = brpos;
+        enqueue_rows<R>(0);
+        s.pos = sp; s.rpos = sr;
+        batch = false;
+    }
+    void batch_step(SessionState* const* ss, const int* toks, const int* poses, int R) {
+        switch (R) {
+            case 2: batch_step_t<2>(ss, toks, poses); break;
+            case 3: batch_step_t<3>(ss, toks, poses); break;
+            case 4: batch_step_t<4>(ss, toks, poses); break;
+            default: fprintf(stderr, "batch_step: R = %d is not supported\n", R); exit(1);
+        }
     }
     // per-token buffers for RMAX rows (strides S_* of q4_kernels.cuh)
     static void alloc_scr(Scr& s) {
@@ -328,7 +466,11 @@ struct Engine {
         if (il == PLE_LAYER) {
             for (int r = 0; r < R; ++r) k_ple_emb<<<1, 256, 0, st>>>(row(r).ple_rows, row(r).pemb);
             k_mv_bf16<PLE_IN, 8, R><<<(HCD + E) / 8, 256, 0, st>>>((const uint16_t*) m.ple.kv.p[0], HCD + E, s.pemb, s.pkv, PLE_IN, HCD + E);
-            for (int r = 0; r < R; ++r) k_ple_mix<<<1, PLE_NT, 0, st>>>(row(r), m.ple);
+            for (int r = 0; r < R; ++r) {   // batch: each row keeps its own PLE conv ring
+                Scr qr = row(r);
+                if (batch) qr.pring = bss[r]->pring;
+                k_ple_mix<<<1, PLE_NT, 0, st>>>(qr, m.ple);
+            }
             CK(cudaGetLastError());
             np = 1;
             dump("ple_emb", -1, s.pemb, PLE_IN);
@@ -346,7 +488,13 @@ struct Engine {
         }
         CK(cudaGetLastError());
         if (!L.attn) {
-            if (R == 1) {
+            if (batch) {   // independent sequences: one plain GDN update per row, that row's own state and position
+                for (int r = 0; r < R; ++r) {
+                    const Scr q = row(r);
+                    GdnIO io; io.pos = q.pos; io.proj = q.proj; io.out_q8 = q.actV; io.out_f32 = q.vf; io.scratch = gdn_scr; io.layer = il;
+                    gdn_enqueue(L.gdn, bss[r]->gst[il], io, st);
+                }
+            } else if (R == 1) {
                 GdnIO io; io.pos = s.pos; io.proj = s.proj; io.out_q8 = s.actV; io.out_f32 = s.vf; io.scratch = gdn_scr; io.layer = il;
                 gdn_enqueue(L.gdn, gst[il], io, st);
             } else {   // verify rows: S and the conv ring stay; the row records go to the stash (commit() replays them)
@@ -358,7 +506,7 @@ struct Engine {
                 const Scr q = row(r);
                 AttIO io; io.pos = q.pos; io.rpos = q.rpos; io.proj = q.proj; io.iproj = q.iproj; io.iq = iq + r * IDX_H * IDX_D;
                 io.out_q8 = q.actV; io.out_f32 = q.vf; io.scratch = att_scr; io.layer = il;
-                attn_enqueue(L.att, ast[il], io, st);
+                attn_enqueue(L.att, batch ? bss[r]->ast[il] : ast[il], io, st);
             }
         }
         CK(cudaGetLastError());
@@ -404,7 +552,7 @@ struct Engine {
     // through all R rows without changing S (gdn_enqueue_spec; commit() replays the accepted prefix).
     template <int R>
     void enqueue_rows(int feed, bool head = true) {
-        if (R > 1) k_rows_pos<<<1, 32, 0, st>>>(s.pos, s.rpos, R);
+        if (R > 1 && !batch) k_rows_pos<<<1, 32, 0, st>>>(s.pos, s.rpos, R);   // batch rows bring their own positions
         for (int r = 0; r < R; ++r) k_embed<<<N_B, NT_N, 0, st>>>(row(r), m.tok_embd);
         CK(cudaGetLastError());
         dump("embd", -1, s.X, E);
@@ -1179,13 +1327,86 @@ static int cmd_bytes(const Args& a) {
     return 0;
 }
 
+// batched-step check: R sessions with their own prompts and positions, stepped together. Every row of a batched step
+// must be byte-identical to the same session's own plain step (logits and greedy prediction).
+static int cmd_btest(const Args& a) {
+    apply_flags(a);
+    const std::string model = a.str("model", DEF_MODEL);
+    const int N = (int) a.num("n", 24), R = (int) a.num("rows", 2);
+    if (R < 2 || R > RMAX) { fprintf(stderr, "--rows: 2 .. %d\n", RMAX); return 1; }
+    Engine e;
+    e.init(model.c_str(), 512, a.str("ple"));
+    e.init_agents(R);
+    e.capture_agents();
+    std::vector<int> toks;
+    if (a.has("tokens")) toks = read_i32(a.str("tokens"));
+    else { toks.resize(512); for (int i = 0; i < 512; ++i) toks[i] = 1000 + (i * 7919) % 100000; }
+    if ((int) toks.size() < 13 * R + 40) { fprintf(stderr, "btest: token file too short\n"); return 1; }
+    std::vector<std::vector<int>> pr(R);
+    for (int r = 0; r < R; ++r) {   // different prompts and different lengths, so positions and KV content differ
+        const int L = 20 + 7 * r;
+        pr[r].assign(toks.begin() + 13 * r, toks.begin() + 13 * r + L);
+    }
+    for (int i = 0; i < R; ++i) e.reset_session(i);
+    // serial reference: each session on its own, plain steps
+    std::vector<float> ref((size_t) R * (N + 1) * VOCAB);
+    std::vector<int> rp((size_t) R * (N + 1));
+    for (int r = 0; r < R; ++r) {
+        e.select(r);
+        e.prefill(pr[r].data(), (int) pr[r].size(), true);
+        CK(cudaMemcpy(&rp[(size_t) r * (N + 1)], e.s.pred, 4, cudaMemcpyDeviceToHost));
+        int x = rp[(size_t) r * (N + 1)];
+        for (int t = 0; t < N; ++t) {
+            e.step_tok(x);
+            CK(cudaMemcpyAsync(ref.data() + ((size_t) r * (N + 1) + t + 1) * VOCAB, e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaMemcpyAsync(&rp[(size_t) r * (N + 1) + t + 1], e.s.pred, 4, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaStreamSynchronize(e.st));
+            x = rp[(size_t) r * (N + 1) + t + 1];
+        }
+    }
+    // batched pass: same prompts, rows of different sessions in one step each round
+    for (int i = 0; i < R; ++i) e.reset_session(i);
+    SessionState* ss[RMAX] = {};
+    int x[RMAX] = {}, pos[RMAX] = {};
+    for (int r = 0; r < R; ++r) {
+        e.select(r);
+        e.prefill(pr[r].data(), (int) pr[r].size(), true);
+        CK(cudaMemcpy(&x[r], e.s.pred, 4, cudaMemcpyDeviceToHost));
+    }
+    e.unload();
+    for (int r = 0; r < R; ++r) { ss[r] = e.slot_of(r); pos[r] = (int) ss[r]->seq.size(); }
+    int bad = 0;
+    std::vector<float> row(VOCAB);
+    for (int t = 0; t < N; ++t) {
+        e.batch_step(ss, x, pos, R);
+        int pred[RMAX] = {};
+        CK(cudaMemcpyAsync(pred, e.s.pred, (size_t) R * 4, cudaMemcpyDeviceToHost, e.st));
+        for (int r = 0; r < R; ++r) {
+            CK(cudaMemcpyAsync(row.data(), e.s.logits + (size_t) r * VOCAB, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaStreamSynchronize(e.st));
+            const float* rr = ref.data() + ((size_t) r * (N + 1) + t + 1) * VOCAB;
+            if (memcmp(row.data(), rr, VOCAB * 4)) {
+                double md = 0; int n = 0;
+                for (int i = 0; i < VOCAB; ++i) { const double d = fabs((double) row[i] - rr[i]); if (d > md) md = d; if (row[i] != rr[i]) ++n; }
+                printf("  row %d token %d: logits differ (max %.3g, %d values)\n", r, t + 1, md, n);
+                ++bad;
+            }
+            if (pred[r] != rp[(size_t) r * (N + 1) + t + 1]) { printf("  row %d token %d: pred %d != %d\n", r, t + 1, pred[r], rp[(size_t) r * (N + 1) + t + 1]); ++bad; }
+            x[r] = pred[r];
+            pos[r] = pos[r] + 1;
+        }
+    }
+    printf("btest R=%d, %d tokens x %d rows: %s (%d mismatches)\n", R, N, R, bad ? "DIFFERENT" : "IDENTICAL", bad);
+    return bad != 0;
+}
+
 #include "q4_serve.cuh"
 
 }  // namespace qw
 
 int main(int argc, char** argv) {
     using namespace qw;
-    if (argc < 2) { fprintf(stderr, "usage: q4 run|gen|bench|vtest|spec|serve|vision|vgen|deqcheck|bytes [options]\n"); return 1; }
+    if (argc < 2) { fprintf(stderr, "usage: q4 run|gen|bench|vtest|btest|spec|serve|vision|vgen|deqcheck|bytes [options]\n"); return 1; }
     const std::string cmd = argv[1];
     Args a(argc, argv, 2);
     if (cmd == "run") return cmd_run(a);
@@ -1193,6 +1414,7 @@ int main(int argc, char** argv) {
     if (cmd == "bench") return cmd_bench(a);
     if (cmd == "deqcheck") return cmd_deqcheck(a);
     if (cmd == "vtest") return cmd_vtest(a);
+    if (cmd == "btest") return cmd_btest(a);
     if (cmd == "spec") return cmd_spec(a);
     if (cmd == "bytes") return cmd_bytes(a);
     if (cmd == "serve") return cmd_serve(a);

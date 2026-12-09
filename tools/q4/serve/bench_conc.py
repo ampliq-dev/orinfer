@@ -34,6 +34,7 @@ def main():
     ap.add_argument("--batch", type=int, default=1)
     ap.add_argument("--pf-slice", type=int, default=128)
     ap.add_argument("--serial", action="store_true", help="send the requests one after another (baseline)")
+    ap.add_argument("--spec", default="none", help="engine --spec mode: none | off | auto (MTP loaded for off/auto)")
     ap.add_argument("--vary", action="store_true", help="different prompt slice per stream")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--timeout", type=float, default=900)
@@ -49,7 +50,7 @@ def main():
         prompts.append(ids[off:off + args.prompt_tokens])
 
     argv = [args.engine, "serve", "--model", args.model, "--ctx", str(args.ctx), "--agents", str(args.agents),
-            "--batch", str(args.batch), "--pf-slice", str(args.pf_slice)]
+            "--batch", str(args.batch), "--pf-slice", str(args.pf_slice), "--spec", args.spec]
     log = open("/tmp/bench_conc_engine.log", "wb")
     t_start = time.time()
     p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0)

@@ -7,7 +7,7 @@
 //   q4 spec  --model M -p TEXT [--check]   (MTP speculative decoding, q4_spec.h)
 //   q4 serve --model M [--ctx N] [--spec none|off|auto] [--agents N] [--batch 0|1] [--dh-rank F] [--mmproj F]
 //                                           (JSON-lines engine protocol and concurrent sessions: q4_serve.cuh,
-//                                            STATUS-concurrent.md)
+//                                            STATUS-concurrent.md; --agents N also runs the MTP block, per session)
 //   q4 btest --model M --tokens F [--rows R] [--n N]   (batched rows of independent sessions = plain steps)
 //   q4 vision --mmproj F --image P [--out F]   (vision tower only: grid, timing, embedding rows)
 //   q4 vgen --model M --mmproj F --image P -p TEXT [-n N]   (greedy answer about an image)
@@ -139,8 +139,12 @@ struct SessionState {
     float* pring = nullptr;   // PLE conv ring
     std::vector<int> seq;
     int rdelta = 0;
-    float *hin = nullptr, *hprev = nullptr;   // MTP (unused in concurrent mode, kept for the swap)
-    cudaGraphExec_t graph = nullptr;   // plain step graph captured with this state selected
+    float *hin = nullptr, *hprev = nullptr;   // MTP: entry hidden / trunk hidden of the last live position
+    int8_t* mact = nullptr;           // MTP mixing input
+    Scr sm{};                         // MTP per-token scratch (its two graphs bake these pointers)
+    cudaGraphExec_t graph = nullptr;  // plain step graph captured with this state selected
+    cudaGraphExec_t vgraph[RMAX + 1] = {};   // verify passes by row count (2..RMAX)
+    cudaGraphExec_t g_mdraft = nullptr, g_mcatch = nullptr;   // MTP draft (with head) / catch-up rows
 };
 
 struct Engine {
@@ -272,16 +276,23 @@ struct Engine {
         std::swap(s.pring, t.pring);
         std::swap(hin, t.hin);
         std::swap(hprev, t.hprev);
+        std::swap(mact, t.mact);
+        std::swap(sm, t.sm);
     }
     void select(int i) {
-        if (i == loaded) { graph = sess[i].graph; return; }
-        const int w = where[i];
-        if (w < 0) { fprintf(stderr, "select: session %d is not in a slot\n", i); exit(1); }
-        swap_state(sess[w]);
-        if (loaded >= 0) where[loaded] = w;
-        where[i] = -1;
-        loaded = i;
+        if (i != loaded) {
+            const int w = where[i];
+            if (w < 0) { fprintf(stderr, "select: session %d is not in a slot\n", i); exit(1); }
+            swap_state(sess[w]);
+            if (loaded >= 0) where[loaded] = w;
+            where[i] = -1;
+            loaded = i;
+        }
+        // every captured graph bakes this session's state pointers, so the current ones follow the selection
         graph = sess[i].graph;
+        for (int r = 2; r <= RMAX; ++r) vgraph[r] = sess[i].vgraph[r];
+        g_mdraft = sess[i].g_mdraft;
+        g_mcatch = sess[i].g_mcatch;
     }
     // move the selected session's state out of the engine fields into a free slot (batched steps need the slots)
     void unload() {
@@ -298,15 +309,21 @@ struct Engine {
         loaded = -1;
         graph = nullptr;
     }
+    void alloc_mtp(SessionState& t) {
+        alloc_scr(t.sm);
+        t.hin = dalloc<float>(HCD);
+        t.hprev = dalloc<float>(HCD);
+        t.mact = dalloc<int8_t>(HC * ACT_2E);
+    }
     void init_agents(int n) {
         if (n <= 1) return;
-        if (mtp_on) { fprintf(stderr, "--agents %d with the MTP block loaded: concurrent mode runs plain steps; start with --spec none\n", n); exit(1); }
         sess.resize(n);
         where.assign(n, -1);
         bpos = dalloc<int>(RMAX);
         brpos = dalloc<int>(RMAX);
         for (int i = 1; i < n; ++i) {
             alloc_state(sess[i].gst, sess[i].ast, sess[i].rpt, sess[i].dpos, sess[i].drpos, sess[i].pring);
+            if (mtp_on) alloc_mtp(sess[i]);
             where[i] = i;
         }
         where[0] = -1;   // session 0's state is the engine's own
@@ -322,6 +339,19 @@ struct Engine {
         }
         select(0);
         for (int i = 0; i < n_agents; ++i) reset_session(i);
+    }
+    // per-session verify and MTP graphs; after make_draft_head (the draft graph bakes the draft-head variant)
+    void capture_agents_spec() {
+        if (!mtp_on) return;
+        for (int i = 0; i < n_agents; ++i) {
+            select(i);
+            capture_verify();
+            for (int r = 2; r <= RMAX; ++r) sess[i].vgraph[r] = vgraph[r];
+            capture_mtp();
+            sess[i].g_mdraft = g_mdraft;
+            sess[i].g_mcatch = g_mcatch;
+        }
+        select(0);
     }
     void reset_session(int i) { select(i); reset(); }
     // the slot holding session sid's state (null when sid is the loaded one); call after unload() to step sessions
@@ -823,11 +853,6 @@ struct Engine {
         }
         pf::Ctx c0{0, &m, gst, ast, s.pos, s.rpos, s.forced};
         pf::run_seg(c0, sg, ns, d_ptoks, T, pf::PleIO{ple_chunk_dev, nullptr}, st);
-        for (int g = 0; g < ns; ++g) {   // each session's own position scalars advance by its slice
-            SessionState* ss = slot_of(in[g].sid);
-            pf::k_pos_add<<<1, 1, 0, st>>>(ss->dpos, ss->drpos, in[g].n);
-        }
-        CK(cudaGetLastError());
         int nl = 0;
         for (int g = 0; g < ns; ++g) {   // first-token logits of the completing slices: their last rows into rows 0..nl
             if (!in[g].last) continue;
@@ -835,6 +860,11 @@ struct Engine {
             pf::k_last_parts<<<HCD / NT_N, NT_N, 0, st>>>(pf::buf().X + (size_t) (in[g].t0 + in[g].n - 1) * HCD,
                                                           s.X + (size_t) r * S_X, s.parts + (size_t) r * S_PARTS);
         }
+        for (int g = 0; g < ns; ++g) {   // each session's own position scalars advance by its slice
+            SessionState* ss = slot_of(in[g].sid);
+            pf::k_pos_add<<<1, 1, 0, st>>>(ss->dpos, ss->drpos, in[g].n);
+        }
+        CK(cudaGetLastError());
         if (nl) {
             // one hc mix + head pass over the completing rows (each row is exactly the one-row instance: k_head_r<1>)
             switch (nl) {

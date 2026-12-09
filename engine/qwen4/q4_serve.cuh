@@ -9,6 +9,9 @@
 // MTP state: the MTP rows and hprev must cover every live position for a speculative request to continue the live
 // sequence; plain steps (and prompts of "off" requests, which skip the MTP rows) leave it stale, and such a request then
 // starts from a reset instead.
+// Concurrent mode (--agents N > 1): the MTP state (scratch, hprev/hin, the three graphs) and the gate are per session
+// (STATUS-concurrent.md, "Speculation (per session)"). A request may speculate only while it is the only decoder; its
+// prompt fills the MTP rows when it is admitted alone, and the first plain step ends its speculation for good.
 // Sampling fields: temperature, top_k, top_p, seed. min_p, penalties and logit_bias are not implemented (ignored).
 //
 // Images (--mmproj F): an input segment {"image": {"data": BASE64, "sha256": HEX, "max_tokens": N}} becomes rows
@@ -110,12 +113,17 @@ struct Server {
         bool ignore_eos = false;
         int maxn = 0, reuse = 0, gen = 0, sid = -1, x = -1;
         bool pf_done = false, cancel = false, done = false;
+        bool mtp_rows = false;   // this prompt fills the MTP rows (only when the request is alone at admission)
+        bool spec_ok = false;    // may keep speculating: MTP rows cover every live position (a plain step clears it)
+        int spec_rounds = 0;     // speculation rounds run for this request (reported in the done event)
+        std::string spec_req = "off";
         qwfe::Utf8Stream u8;
         uint64_t seed = 1;
         double t_req = 0, t_pf0 = 0, t_pf = 0, prefill_s = 0;   // host seconds / reported prefill time
     };
     std::list<Req> act;                 // live requests, the front one is what status reports as current
     std::vector<int> free_sess;
+    std::vector<std::unique_ptr<Spec>> spec_agent;   // concurrent mode: one gate / sampler state per session
     std::vector<std::vector<int>> spkeys;   // per session: keys of the live prompt (images) for prefix reuse
     static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
     int seq_len(int sid) const {
@@ -354,6 +362,21 @@ struct Server {
         q.maxn = (int) r.num("max_tokens", 512);
         if (!q.reuse) e.reset();
         spkeys[q.sid] = q.ids;
+        // Speculation (concurrent mode): the MTP rows of the prompt are filled by this request's prefill slices, so a
+        // request may speculate only if it is alone when it starts (a cold prompt: a reused prefix's rows are not ours).
+        // The first plain step clears spec_ok: a plain step does not write the MTP row of its position, so the rows
+        // would no longer cover the live sequence.
+        q.spec_req = r.str("speculation", spec_mode == "auto" ? "auto" : "off");
+        q.mtp_rows = sp && e.mtp_on && q.reuse == 0 && q.spec_req != "off" && act.size() == 1 && pending.empty();
+        q.spec_ok = q.mtp_rows;
+        q.spec_rounds = 0;
+        if (q.spec_ok) {
+            Spec* s = spec_agent[q.sid].get();
+            s->smp.temp = q.smp.temp; s->smp.top_k = q.smp.top_k; s->smp.top_p = q.smp.top_p;
+            s->smp.rng.seed(q.seed);
+            s->rounds = s->drafted = s->accepted = s->plain_steps = s->emitted = 0;
+            std::copy(acc0, acc0 + Spec::DMAX + 1, s->acc);
+        }
         return true;
     }
     // one prefill slice (chunks of the shared chunk path); true when the prompt is in
@@ -365,7 +388,9 @@ struct Server {
         const int T = (int) std::min<size_t>(n - i0, (size_t) budget);
         if (!e.prefill_handles(i0, T)) { q.reason = "context"; q.done = true; return true; }
         dlog("prefill %s sid %d [%d, %d)", q.id.c_str(), q.sid, i0, i0 + T);
+        e.mtp_prompt = q.mtp_rows;
         e.prefill_seq(q.S, i0, T, i0 + T == n);
+        e.mtp_prompt = true;
         return e.seq.size() >= (size_t) n;
     }
     // rows this request absorbs in this round: its slice budget, at most `room` rows of the chunk
@@ -395,12 +420,22 @@ struct Server {
     void finish(Req& q, const char* why) {
         const double t = now_s();
         const double dc = std::max(0.0, t - q.t_pf);
+        std::string spec_json = "{\"mode\":\"off\"}";
+        if (q.spec_rounds && q.sid >= 0 && q.sid < (int) spec_agent.size() && spec_agent[q.sid]) {
+            Spec* s = spec_agent[q.sid].get();
+            char b[320];
+            snprintf(b, sizeof b, "{\"mode\":\"%s\",\"drafter\":\"mtp\",\"rounds\":%ld,\"plain_steps\":%ld,\"drafted\":%ld,"
+                     "\"accepted\":%ld,\"accept_rate\":%.4f,\"tokens_per_round\":%.3f}", q.spec_req.c_str(), s->rounds, s->plain_steps,
+                     s->drafted, s->accepted, (double) s->accepted / std::max(1L, s->drafted),
+                     (double) s->emitted / std::max(1L, s->rounds));
+            spec_json = b;
+        }
         const int pref = std::max(0, seq_len(q.sid) - q.reuse);
         emit(sj::Obj().str("ev", "done").str("id", q.id).str("reason", why).integer("prompt_tokens", (long long) q.ids.size())
                  .integer("reused", q.reuse).str("source", q.src).integer("prefilled", pref).integer("gen_tokens", q.gen)
                  .num("prefill_s", q.prefill_s).num("decode_s", dc).num("prefill_tps", pref / std::max(q.prefill_s, 1e-9))
                  .num("decode_tps", std::max(q.gen - 1, 0) / std::max(dc, 1e-9)).integer("pos", seq_len(q.sid))
-                 .integer("seed", (long long) q.seed).raw("vision", q.vis_json).raw("spec", q.spec_json).done());
+                 .integer("seed", (long long) q.seed).raw("vision", q.vis_json).raw("spec", spec_json).done());
         give_back(q);
         ++served;
         q.done = true;
@@ -418,6 +453,7 @@ struct Server {
         if (!go) finish(q, q.reason.c_str());
     }
     bool decode_one(Req& q) {
+        q.spec_ok = false;   // a plain step does not write the MTP row of its position
         e.select(q.sid);
         if ((int) e.seq.size() >= ctx()) { q.reason = "context"; return false; }
         e.step_tok(q.x);
@@ -436,6 +472,7 @@ struct Server {
     // R independent sequences, one pass over the weights (Engine::batch_step); attention / GDN per row
     void batch_decode(const std::vector<Req*>& ds) {
         const int R = (int) ds.size();
+        for (int r = 0; r < R; ++r) ds[r]->spec_ok = false;   // a batched plain step leaves the MTP rows stale
         e.unload();
         SessionState* ss[RMAX] = {};
         int toks[RMAX] = {}, poses[RMAX] = {};
@@ -476,6 +513,22 @@ struct Server {
             ds[r]->x = pred[r];
             if (!handle(*ds[r], pred[r])) finish(*ds[r], ds[r]->reason.c_str());
         }
+    }
+    // one speculation round for a request whose MTP rows cover every live position (it is the only decoder)
+    void spec_round(Req& q) {
+        Spec* s = spec_agent[q.sid].get();
+        e.select(q.sid);
+        const int p = (int) e.seq.size();
+        if (p >= ctx()) { finish(q, "context"); return; }
+        const int mode_req = q.spec_req == "auto" ? -1 : (q.spec_req.size() == 2 && q.spec_req[0] == 'k' && q.spec_req[1] >= '0' && q.spec_req[1] <= '3') ? q.spec_req[1] - '0' : -1;
+        s->mode = p + RMAX > ctx() ? 0 : mode_req;   // near the end of the context: plain rounds
+        std::vector<int> outv;
+        int x = q.x;
+        s->round(x, outv);
+        q.x = x;
+        ++q.spec_rounds;
+        dlog("spec %s sid %d pos %d -> %d tokens", q.id.c_str(), q.sid, p, (int) outv.size());
+        for (int t : outv) if (!handle(q, t)) { finish(q, q.reason.c_str()); return; }
     }
     void sweep() { for (auto it = act.begin(); it != act.end();) it = it->done ? act.erase(it) : std::next(it); }
     void admit() {
@@ -545,7 +598,9 @@ struct Server {
         sweep();
         std::vector<Req*> ds;
         for (auto& q : act) if (q.pf_done && !q.done) ds.push_back(&q);
-        if (ds.size() >= 2 && batch_on) {
+        if (ds.size() == 1 && ds[0]->spec_ok && !spec_agent.empty()) {
+            spec_round(*ds[0]);
+        } else if (ds.size() >= 2 && batch_on) {
             if (ds.size() > RMAX) ds.resize(RMAX);
             batch_decode(ds);
         } else {
@@ -567,6 +622,17 @@ struct Server {
         emit_ready(load_s);
         spkeys.assign(agents, {});
         for (int i = 0; i < agents; ++i) free_sess.push_back(i);
+        if (sp) {   // one gate and sampler per session; the costs are the ones calibrated once at startup
+            for (int i = 0; i < agents; ++i) {
+                auto s = std::make_unique<Spec>(e);
+                s->t_plain = sp->t_plain; s->t_draft = sp->t_draft; s->t_catch = sp->t_catch; s->t_commit = sp->t_commit;
+                for (int r = 0; r <= RMAX; ++r) s->t_ver[r] = sp->t_ver[r];
+                s->n_sel = sp->n_sel; s->n_att = sp->n_att;
+                for (int k = 0; k < Spec::NSELP; ++k) { s->sel_pos[k] = sp->sel_pos[k]; s->sel_ms[k] = sp->sel_ms[k]; }
+                std::copy(sp->acc, sp->acc + Spec::DMAX + 1, s->acc);
+                spec_agent.push_back(std::move(s));
+            }
+        }
         for (;;) {
             poll();
             admit();
@@ -789,10 +855,6 @@ static int cmd_serve(const Args& a) {
     const int agents = (int) a.num("agents", 1);
     if (mode != "none" && mode != "off" && mode != "auto") { fprintf(stderr, "--spec: none | off | auto\n"); return 1; }
     if (agents < 1 || agents > RMAX) { fprintf(stderr, "--agents: 1 .. %d\n", RMAX); return 1; }
-    if (agents > 1 && mode != "none") {
-        fprintf(stderr, "serve: --agents %d runs plain steps (speculation off); MTP not loaded\n", agents);
-        mode = "none";
-    }
     if (!qwfe::init(model.c_str())) { fprintf(stderr, "tokenizer: cannot load %s\n", model.c_str()); return 1; }
     const int ctx = (int) a.num("ctx", 32768);
     if (ctx < 256 || ctx > qsa::MAX_SEL_CTX) { fprintf(stderr, "--ctx: 256 .. %d\n", qsa::MAX_SEL_CTX); return 1; }
@@ -800,7 +862,9 @@ static int cmd_serve(const Args& a) {
     if (mode != "none") e.load_mask = ALL_LAYERS;
     e.init(model.c_str(), ctx, a.str("ple"));
     if (agents > 1) {
-        const size_t per = (size_t) e.max_ctx * ((size_t) 10 * (ATT_KV * ATT_D * 2 * 2 + IDX_D * 4 + IDX_D) + sizeof(int4))
+        int n_att = 0;   // the attention layers of a state set (10, plus the MTP layer when the MTP block is loaded)
+        for (int il = 0; il < NL + (e.mtp_on ? 1 : 0); ++il) n_att += is_attn(il);
+        const size_t per = (size_t) e.max_ctx * ((size_t) n_att * (ATT_KV * ATT_D * 2 * 2 + IDX_D * 4 + IDX_D) + sizeof(int4))
                          + (size_t) NL * (GDN_S_BYTES + GDN_CONV_BYTES) + (size_t) PLE_RING * HCD * 4;
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
@@ -816,9 +880,10 @@ static int cmd_serve(const Args& a) {
     }
     Spec* sp = nullptr;
     if (mode != "none") {
-        e.capture_verify();
+        if (agents == 1) e.capture_verify();
         if (a.has("dh-rank")) e.make_draft_head(a.str("dh-rank"), (int) a.num("dh-n", 65536));
-        e.capture_mtp();
+        if (agents == 1) e.capture_mtp();
+        else e.capture_agents_spec();   // one verify + two MTP graphs per session (after the draft head)
         sp = new Spec(e);
         sp->calibrate();
     }

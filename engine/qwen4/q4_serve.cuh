@@ -91,9 +91,13 @@ struct Server {
     // ---- concurrent mode (--agents N): one request per session, round-robin rounds (run_conc below)
     int agents = 1, pf_slice = 128;
     bool batch_on = true;
+    bool pf_batch_on = true;   // several sessions' prompt slices through one chunk pass (--pf-batch 0 disables)
     const bool dbg = getenv("Q4_CONC_DBG") != nullptr;
+    double t_dbg0 = 0;   // run_conc start, for the dlog timeline
     void dlog(const char* f, ...) {
         if (!dbg) return;
+        if (t_dbg0 == 0) t_dbg0 = now_s();
+        fprintf(stderr, "[%8.3f] ", now_s() - t_dbg0);
         va_list ap; va_start(ap, f); vfprintf(stderr, f, ap); va_end(ap); fputc('\n', stderr); fflush(stderr);
     }
     struct Req {
@@ -364,6 +368,18 @@ struct Server {
         e.prefill_seq(q.S, i0, T, i0 + T == n);
         return e.seq.size() >= (size_t) n;
     }
+    // rows this request absorbs in this round: its slice budget, at most `room` rows of the chunk
+    int pf_rows(const Req& q, int room) const {
+        const int i0 = seq_len(q.sid), n = (int) q.ids.size();
+        const int budget = act.size() > 1 ? pf_slice : pf::PF_TMAX;
+        return std::max(0, std::min(std::min(n - i0, budget), room));
+    }
+    // a slice that needs the single-session path: image rows, or rows past the QSA selection threshold
+    bool pf_solo(const Req& q, int T) const {
+        const int i0 = seq_len(q.sid);
+        for (int t = 0; t < T; ++t) if (q.S.rowp[i0 + t]) return true;
+        return (i0 + T) / KPOOL > IDX_TOPB;
+    }
     bool handle(Req& q, int t) {   // emit t; false: the generation ends here
         ++q.gen;
         const bool is_stop = std::find(q.stop.begin(), q.stop.end(), t) != q.stop.end() || (!q.ignore_eos && qwfe::is_eog(t));
@@ -389,7 +405,7 @@ struct Server {
         ++served;
         q.done = true;
     }
-    void first_req(Req& q) {   // the prompt is in: report it and take the first token
+    void first_req(Req& q, int r = 0) {   // the prompt is in: report it and take the first token (logits row r)
         e.select(q.sid);
         q.prefill_s = now_s() - q.t_pf0;
         emit(sj::Obj().str("ev", "prefill").str("id", q.id).integer("prompt_tokens", (long long) q.ids.size()).integer("reused", q.reuse)
@@ -397,7 +413,7 @@ struct Server {
         q.t_pf = now_s();
         q.pf_done = true;
         dlog("first %s sid %d", q.id.c_str(), q.sid);
-        q.x = first_token(q.smp);
+        q.x = first_token_at(q.smp, r);
         const bool go = q.maxn > 0 && handle(q, q.x);
         if (!go) finish(q, q.reason.c_str());
     }
@@ -477,6 +493,10 @@ struct Server {
             if (!begin(act.back(), r)) act.pop_back();
         }
     }
+    // one round's prompt work. The requests still absorbing their prompts give one slice each, and up to RMAX of those
+    // slices go through one pass of the weight kernels (Engine::prefill_multi): the chunk's rows are the slices back to
+    // back, so a round now absorbs four prompts at once instead of serializing them. A slice with image rows or past the
+    // QSA selection threshold goes alone through the old single-session chunk path (the front request gets it first).
     void round() {
         dlog("round act %zu pending %zu", act.size(), pending.size());
         for (auto it = act.begin(); it != act.end();) {   // cancelled requests end here
@@ -484,15 +504,44 @@ struct Server {
             else ++it;
         }
         if (act.empty()) return;
-        const bool many = act.size() > 1;
-        for (auto& q : act) {   // one prefill slice per round: the chunk path's scratch is shared
-            if (q.pf_done) continue;
-            if (pf_step(q, many ? pf_slice : pf::PF_TMAX)) {
-                if (q.done) finish(q, q.reason.c_str());
-                else first_req(q);
+        std::vector<Req*> pfq;
+        for (auto& q : act) if (!q.pf_done && !q.done) pfq.push_back(&q);
+        if (!pfq.empty()) {
+            Req* q0 = pfq[0];
+            const int T0 = pf_rows(*q0, pf::PF_TMAX);
+            if (pfq.size() < 2 || !pf_batch_on || pf_solo(*q0, T0)) {
+                if (pf_step(*q0, act.size() > 1 ? pf_slice : pf::PF_TMAX)) {
+                    if (q0->done) finish(*q0, q0->reason.c_str());
+                    else first_req(*q0);
+                }
+            } else {
+                e.unload();   // the batched chunk writes every session's slot, so all of them must be there
+                Engine::PfIn in[RMAX];
+                int k = 0, rows = 0;
+                for (Req* q : pfq) {
+                    if (k >= RMAX) break;
+                    const int i0 = seq_len(q->sid), n = (int) q->ids.size();
+                    const int T = pf_rows(*q, pf::PF_TMAX - rows);
+                    if (T <= 0 || pf_solo(*q, T)) break;
+                    in[k].sid = q->sid; in[k].toks = q->ids.data() + i0; in[k].n = T; in[k].last = (i0 + T == n);
+                    rows += T; ++k;
+                }
+                if (k < 2) {   // nothing to combine after the checks: the ordinary single-session slice
+                    if (pf_step(*q0, act.size() > 1 ? pf_slice : pf::PF_TMAX)) {
+                        if (q0->done) finish(*q0, q0->reason.c_str());
+                        else first_req(*q0);
+                    }
+                } else {
+                    dlog("prefill batch %d slices %d rows", k, rows);
+                    e.prefill_multi(in, k);
+                    for (int g = 0, r = 0; g < k; ++g) {
+                        if (!in[g].last) continue;
+                        first_req(*pfq[g], r++);
+                    }
+                }
             }
-            break;
         }
+        dlog("prefill end");
         sweep();
         std::vector<Req*> ds;
         for (auto& q : act) if (q.pf_done && !q.done) ds.push_back(&q);
@@ -502,6 +551,7 @@ struct Server {
         } else {
             for (Req* q : ds) if (!decode_one(*q)) finish(*q, q->reason.c_str());
         }
+        dlog("decode end");
         sweep();
     }
     void emit_ready(double load_s) {
@@ -558,12 +608,13 @@ struct Server {
         e.mtp_prompt = true;
         return reuse;
     }
-    int first_token(Sampler& smp) {
+    int first_token_at(Sampler& smp, int r) {   // first token of logits row r (a batched prefill's completing slice)
         int x;
-        if (smp.temp <= 0.f) CK(cudaMemcpy(&x, e.s.pred, 4, cudaMemcpyDeviceToHost));
-        else { CK(cudaDeviceSynchronize()); smp.dists(e.s.logits, 1, e.st, hl, &dd); x = smp.draw(dd); }
+        if (smp.temp <= 0.f) CK(cudaMemcpy(&x, e.s.pred + r, 4, cudaMemcpyDeviceToHost));
+        else { CK(cudaDeviceSynchronize()); smp.dists(e.s.logits + (size_t) r * VOCAB, 1, e.st, hl, &dd); x = smp.draw(dd); }
         return x;
     }
+    int first_token(Sampler& smp) { return first_token_at(smp, 0); }
     void generate(const sj::Value& r) {
         const std::string id = r.str("id");
         std::vector<int> ids; std::string err;
@@ -725,6 +776,7 @@ struct Server {
 // q4 serve --model M [--ctx N (32768, <= 262144)] [--spec none|off|auto] [--dh-rank F [--dh-n 65536]] [--ple F]
 //          [--agents N (1: one sequence at a time; 2..4: N sessions, round-robin, batched decode)]
 //          [--pf-slice N (128: prompt tokens per round while several requests are active)] [--batch 0|1]
+//          [--pf-batch 0|1 (1: the round's slices of several sessions in one chunk pass; 0: one at a time)]
 //          [--mmproj F [--image-max-tokens N (0 = 4096)] [--image-cache-mb N (512)] [--image-max-mpix N (50)]]
 static int cmd_serve(const Args& a) {
     const int proto = dup(1);   // the protocol owns stdout: everything else goes to stderr
@@ -775,6 +827,7 @@ static int cmd_serve(const Args& a) {
     srv.agents = agents;
     srv.pf_slice = (int) std::max(1L, a.num("pf-slice", 128));
     srv.batch_on = a.num("batch", 1) != 0;
+    srv.pf_batch_on = a.num("pf-batch", 1) != 0;
     if (a.has("mmproj") && a.str("mmproj") != "none") {
         if (!q4vis::init(a.str("mmproj").c_str(), (int) a.num("image-max-tokens", 0))) return 1;
         srv.vision = true;

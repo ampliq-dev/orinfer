@@ -70,6 +70,20 @@ struct Ctx {
     const int* forced;                // [pos][NL][TOPK] or nullptr
 };
 
+// A run of chunk rows that belongs to one sequence: rows [t0, t0 + n) of the chunk's row buffers (B.*) are this
+// session's next n prompt tokens, with its own cache index (pos, host pos0), attention KV / indexer cache, GDN state,
+// conv ring and PLE ring. Several of them in row order = several sessions' prompts through one pass of the weight
+// kernels (Engine::prefill_multi). One segment covering [0, T) is the ordinary single-sequence chunk.
+struct Seg {
+    int t0 = 0, n = 0;
+    GdnState* gst = nullptr;
+    AttState* ast = nullptr;
+    int* pos = nullptr;               // device scalar: cache index of the segment's first row
+    int* rpos = nullptr;              // device scalar: rope position of the segment's first row
+    float* ring = nullptr;            // PLE conv ring of the sequence
+    int pos0 = 0;                     // host copy of *pos (QSA selection threshold)
+};
+
 // test hooks: per-layer dumps of T rows, projection override (unit tests feed reference projections)
 struct Dbg {
     std::function<void(const char* name, int il, const float* dev, int T, int n)> dump;
@@ -607,7 +621,10 @@ inline void hc_mix(Buf& B, const HcW& h, int T, int di_rows, cudaStream_t s) {
 }
 
 // ---------------------------------------------------------------------------------------------- one layer
-inline void layer(const Ctx& c, Buf& B, int il, int T, const PleIO& pio, cudaStream_t s) {
+// The weight-bound GEMMs run once over all T rows; the state-bound mixers (GDN, attention + indexer cache, the PLE
+// conv over the ring) run once per segment with that segment's own state, position and ring. One segment covering the
+// whole chunk is the ordinary single-sequence path: same kernels with the same arguments.
+inline void layer_seg(const Ctx& c, const Seg* sg, int nseg, Buf& B, int il, int T, const PleIO& pio, cudaStream_t s) {
     const Model& M = *c.m;
     const Layer& L = M.L[il];
     const int ldp = L.proj_rows;
@@ -617,8 +634,12 @@ inline void layer(const Ctx& c, Buf& B, int il, int T, const PleIO& pio, cudaStr
         k_pf_ple_emb<<<T, 256, 0, s>>>(pio.rows, B.pembh);
         pfg::dense(M.ple.kv, PLE_IN, B.pembh, PLE_IN, T, B.pkv, HCD + E, s);
         k_pf_ple1<<<T, 1024, 0, s>>>(B.X, B.pkv, M.ple, B.pn, B.pg);
-        k_pf_ple2<<<dim3(T, HCD / 256), 256, 0, s>>>(B.pkv, B.pn, B.pg, pio.ring, c.pos, M.ple, B.X);
-        k_pf_ple_ring<<<dim3(std::min(T, PLE_RING), HCD / 256), 256, 0, s>>>(B.pn, T, c.pos, pio.ring);
+        for (int g = 0; g < nseg; ++g) {   // conv over this segment's rows and its own ring (positions are its own)
+            const Seg& e = sg[g];
+            k_pf_ple2<<<dim3(e.n, HCD / 256), 256, 0, s>>>(B.pkv + (size_t) e.t0 * (HCD + E), B.pn + (size_t) e.t0 * HCD,
+                                                            B.pg + (size_t) e.t0 * HC, e.ring, e.pos, M.ple, B.X + (size_t) e.t0 * HCD);
+            k_pf_ple_ring<<<dim3(std::min(e.n, PLE_RING), HCD / 256), 256, 0, s>>>(B.pn + (size_t) e.t0 * HCD, e.n, e.pos, e.ring);
+        }
         CK(cudaGetLastError());
         dump("ple_out", B.X, HCD);
     }
@@ -628,20 +649,32 @@ inline void layer(const Ctx& c, Buf& B, int il, int T, const PleIO& pio, cudaStr
     for (int k = 0; k < L.nproj; ++k) pfg::dense(L.proj[k].w, E, B.ah, E, T, B.proj + L.proj[k].row0, ldp, s);
     if (D.proj_in) CK(cudaMemcpyAsync(B.proj, D.proj_in, (size_t) T * ldp * 4, cudaMemcpyDeviceToDevice, s));
     float* vf = D.dump ? B.vf : nullptr;
-    if (!L.attn) pfgdn::gdn_chunk(L.gdn, c.gst[il], B.proj, ldp, T, c.pos, B.dout, B.graw, B.vh, vf, s);
-    else {
-        pfg::dense(L.idx, E, B.ah, E, T, B.iproj, IDX_PROJ, s);
-        k_pf_ikr<<<T, IDX_D, 0, s>>>(B.iproj, T, c.pos, c.ast[il].ikr);
-        k_pf_ikp<<<T, IDX_D, 0, s>>>(L.att, c.ast[il], c.pos);
-        const bool sel = (c.pos0 + T) / KPOOL > IDX_TOPB;   // the last row sees more than IDX_TOPB blocks
-        if (sel) {
-            static bool attr = false;
-            if (!attr) { CK(cudaFuncSetAttribute(qsa::k_sel_rows, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) qsa::sel_smem(qsa::MAX_SEL_CTX))); attr = true; }
-            k_pf_iq<<<dim3(T, IDX_H), IDX_D, 0, s>>>(L.att, B.iproj, c.ast[il].rpt, c.pos, B.iq);
-            qsa::k_sel_rows<<<T, qsa::SEL_T, qsa::sel_smem(c.ast[il].max_ctx), s>>>(B.iq, c.ast[il].ikp, c.pos, SEL_WPR, B.bits, qsa::ovf(), qsa::ovf_stride());
-            CK(cudaGetLastError());
+    if (!L.attn) {
+        for (int g = 0; g < nseg; ++g) {   // one GDN scan per segment, from that segment's own S / conv ring
+            const Seg& e = sg[g];
+            pfgdn::gdn_chunk(L.gdn, e.gst[il], B.proj + (size_t) e.t0 * ldp, ldp, e.n, e.pos,
+                             B.dout + (size_t) e.t0 * (GDN_NV * gdn::ROWF), B.graw + (size_t) e.t0 * GDN_VD,
+                             B.vh + (size_t) e.t0 * GDN_VD, vf ? vf + (size_t) e.t0 * GDN_VD : nullptr, s);
         }
-        pfatt::attn_chunk(L.att, c.ast[il], B.proj, ldp, T, c.pos, c.rpos, B.Q, B.vh, vf, s, sel ? B.bits : nullptr, SEL_WPR);
+    } else {
+        pfg::dense(L.idx, E, B.ah, E, T, B.iproj, IDX_PROJ, s);
+        for (int g = 0; g < nseg; ++g) {   // cache rows + attention into that segment's own KV / indexer cache
+            const Seg& e = sg[g];
+            k_pf_ikr<<<e.n, IDX_D, 0, s>>>(B.iproj + (size_t) e.t0 * IDX_PROJ, e.n, e.pos, e.ast[il].ikr);
+            k_pf_ikp<<<e.n, IDX_D, 0, s>>>(L.att, e.ast[il], e.pos);
+            const bool sel = (e.pos0 + e.n) / KPOOL > IDX_TOPB;   // the last row sees more than IDX_TOPB blocks
+            if (sel && nseg > 1) { fprintf(stderr, "prefill: QSA selection in a multi-session chunk\n"); exit(1); }
+            if (sel) {
+                static bool attr = false;
+                if (!attr) { CK(cudaFuncSetAttribute(qsa::k_sel_rows, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) qsa::sel_smem(qsa::MAX_SEL_CTX))); attr = true; }
+                k_pf_iq<<<dim3(e.n, IDX_H), IDX_D, 0, s>>>(L.att, B.iproj, e.ast[il].rpt, e.pos, B.iq);
+                qsa::k_sel_rows<<<e.n, qsa::SEL_T, qsa::sel_smem(e.ast[il].max_ctx), s>>>(B.iq, e.ast[il].ikp, e.pos, SEL_WPR, B.bits, qsa::ovf(), qsa::ovf_stride());
+                CK(cudaGetLastError());
+            }
+            pfatt::attn_chunk(L.att, e.ast[il], B.proj + (size_t) e.t0 * ldp, ldp, e.n, e.pos, e.rpos,
+                              B.Q + (size_t) e.t0 * ATT_H * ATT_D, B.vh + (size_t) e.t0 * GDN_VD,
+                              vf ? vf + (size_t) e.t0 * GDN_VD : nullptr, s, sel ? B.bits : nullptr, SEL_WPR);
+        }
     }
     dump("mix_out", B.vf, GDN_VD);
     pfg::dense(L.out, GDN_VD, B.vh, GDN_VD, T, B.m, E, s);
@@ -685,14 +718,23 @@ inline void layer(const Ctx& c, Buf& B, int il, int T, const PleIO& pio, cudaStr
 // embedding + all layers over T rows at positions *c.pos ..; B.X holds the residual rows afterwards. Positions are
 // not advanced (the caller does that after the head). d_erow / d_emb (optional): image rows. The rope positions of
 // the rows are read from the AttState table rpt (the caller fills rpt[pos0 .. pos0 + T) first).
-inline void run(const Ctx& c, const int* d_toks, int T, const PleIO& pio, cudaStream_t s, const int* d_erow = nullptr,
-                const float* d_emb = nullptr) {
+inline void run_seg(const Ctx& c, const Seg* sg, int nseg, const int* d_toks, int T, const PleIO& pio, cudaStream_t s,
+                    const int* d_erow = nullptr, const float* d_emb = nullptr) {
     Buf& B = buf();
     const Model& M = *c.m;
     k_pf_embed<<<T, RT, 0, s>>>(d_toks, M.tok_embd, B.X);
     if (d_erow) k_pf_embed_rows<<<T, RT, 0, s>>>(d_erow, d_emb, B.X);
     CK(cudaGetLastError());
-    for (int il = 0; il < NL; ++il) layer(c, B, il, T, pio, s);
+    for (int il = 0; il < NL; ++il) layer_seg(c, sg, nseg, B, il, T, pio, s);
+}
+inline void layer(const Ctx& c, Buf& B, int il, int T, const PleIO& pio, cudaStream_t s) {
+    const Seg one{0, T, c.gst, c.ast, c.pos, c.rpos, pio.ring, c.pos0};
+    layer_seg(c, &one, 1, B, il, T, pio, s);
+}
+inline void run(const Ctx& c, const int* d_toks, int T, const PleIO& pio, cudaStream_t s, const int* d_erow = nullptr,
+                const float* d_emb = nullptr) {
+    const Seg one{0, T, c.gst, c.ast, c.pos, c.rpos, pio.ring, c.pos0};
+    run_seg(c, &one, 1, d_toks, T, pio, s, d_erow, d_emb);
 }
 
 }  // namespace pf

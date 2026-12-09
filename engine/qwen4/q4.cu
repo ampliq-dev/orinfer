@@ -760,6 +760,65 @@ struct Engine {
         prefill(S.toks.data() + i, T, want_logits, &mc);
     }
 
+    // ---- batched prompt prefill: the prompt slices of several sessions through one pass of the weight kernels.
+    // The chunk's rows are the slices one after another (each session's slice contiguous), so every weight-bound GEMM
+    // runs once for all of them, while GDN / attention / the PLE conv run per slice on that session's own state.
+    // Caller: every session unloaded (in a slot), text-only slices, below the QSA selection threshold, rows <= PF_TMAX.
+    struct PfIn {
+        int sid = -1;
+        const int* toks = nullptr;
+        int n = 0;
+        bool last = false;   // this slice completes the prompt: produce the first-token logits
+        int pos0 = 0, t0 = 0;   // filled in: cache index of the slice's first row / its row in the chunk
+    };
+    // returns the number of first-token rows written (s.pred[0..k), s.logits[0..k * VOCAB))
+    int prefill_multi(PfIn* in, int ns) {
+        int T = 0;
+        for (int g = 0; g < ns; ++g) {
+            SessionState* ss = slot_of(in[g].sid);
+            if (!ss) { fprintf(stderr, "prefill_multi: session %d is loaded\n", in[g].sid); exit(1); }
+            in[g].pos0 = (int) ss->seq.size();
+            in[g].t0 = T;
+            if (in[g].n <= 0 || T + in[g].n > pf::PF_TMAX) { fprintf(stderr, "prefill_multi: chunk of %d rows\n", T + in[g].n); exit(1); }
+            if (in[g].pos0 + in[g].n > max_ctx) { fprintf(stderr, "prefill_multi: beyond ctx\n"); exit(1); }
+            if ((in[g].pos0 + in[g].n) / KPOOL > IDX_TOPB) { fprintf(stderr, "prefill_multi: QSA row in a combined chunk\n"); exit(1); }
+            T += in[g].n;
+        }
+        for (int g = 0; g < ns; ++g) {
+            SessionState* ss = slot_of(in[g].sid);
+            const int p0 = in[g].pos0, n = in[g].n, pos = in[g].t0;
+            ss->seq.insert(ss->seq.end(), in[g].toks, in[g].toks + n);
+            ple.gather(ss->seq.data(), p0, n, ple_chunk + (size_t) pos * Ple::TOKB);
+            for (int t = 0; t < n; ++t) { const int p = p0 + t + ss->rdelta; rp_pin[pos + t] = make_int4(p, p, p, 0); }
+            CK(cudaMemcpyAsync(ss->rpt + p0, rp_pin + pos, (size_t) n * sizeof(int4), cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d_ptoks + pos, in[g].toks, (size_t) n * 4, cudaMemcpyHostToDevice, st));
+        }
+        pf::Seg sg[RMAX];
+        for (int g = 0; g < ns; ++g) {
+            SessionState* ss = slot_of(in[g].sid);
+            sg[g] = pf::Seg{in[g].t0, in[g].n, ss->gst, ss->ast, ss->dpos, ss->drpos, ss->pring, in[g].pos0};
+        }
+        pf::Ctx c0{0, &m, gst, ast, s.pos, s.rpos, s.forced};
+        pf::run_seg(c0, sg, ns, d_ptoks, T, pf::PleIO{ple_chunk_dev, nullptr}, st);
+        for (int g = 0; g < ns; ++g) {   // each session's own position scalars advance by its slice
+            SessionState* ss = slot_of(in[g].sid);
+            pf::k_pos_add<<<1, 1, 0, st>>>(ss->dpos, ss->drpos, in[g].n);
+        }
+        CK(cudaGetLastError());
+        int nl = 0;
+        for (int g = 0; g < ns; ++g) {   // first-token logits of every completing slice, one head pass each
+            if (!in[g].last) continue;
+            const int r = nl++;
+            pf::k_last_parts<<<HCD / NT_N, NT_N, 0, st>>>(pf::buf().X + (size_t) (in[g].t0 + in[g].n - 1) * HCD, s.X, s.parts);
+            enqueue_head<1>(N_B);   // -> s.logits row 0 (the head is not row-batched)
+            if (r) CK(cudaMemcpyAsync(s.logits + (size_t) r * VOCAB, s.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToDevice, st));
+            k_argmax<<<AM_BLOCKS, 256, 0, st>>>(row(r), 0, 0);   // reads logits row r, writes pred row r
+        }
+        CK(cudaGetLastError());
+        CK(cudaStreamSynchronize(st));   // ple_chunk / d_ptoks / rp_pin are reused by the next chunk
+        return nl;
+    }
+
     // host: the PLE rows of seq[i] -> pinned buffer (the next launch reads them)
     void stage_ple(int i) { ple.gather(seq.data(), i, 1, ple_host); }
 

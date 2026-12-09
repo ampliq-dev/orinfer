@@ -4,7 +4,8 @@
 One engine process per mode (--agents 4, --pf-slice 2048 so every prompt is one chunk in both passes):
   1. four requests sent at once (batched decode), their greedy token ids collected;
   2. the same four requests one after another (one session busy at a time);
-  3. the same four again with --batch 0 (time-sliced single steps, no batched decode).
+  3. the same four again with --batch 0 (time-sliced single steps, no batched decode);
+  4. the same four with --pf-batch 0 (prompt slices one session at a time, the old chunk path).
 All three must give identical token ids per stream: concurrency changes *when* a step runs, not what it computes.
 
 usage: python3 conc_test.py [--engine PATH] [--n 24] [--ctx 8192]
@@ -33,10 +34,10 @@ def wait_mem(gb):
 
 
 class Eng:
-    def __init__(self, engine, ctx, batch, agents=4):
+    def __init__(self, engine, ctx, batch, agents=4, pf_batch=1):
         wait_mem(40)
         argv = [engine, "serve", "--model", MODEL, "--ctx", str(ctx), "--agents", str(agents),
-                "--batch", str(batch), "--pf-slice", "2048"]
+                "--batch", str(batch), "--pf-slice", "2048", "--pf-batch", str(pf_batch)]
         self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=open("/tmp/conc_test_engine.log", "ab"), bufsize=0)
         t0 = time.time()
@@ -96,14 +97,15 @@ def main():
     ids = json.load(open(PROMPTS))
     prompts = [ids[(k * 97) % 7:][:200] for k in range(4)]
     res = {}
-    for name, batch, concurrent in (("concurrent", 1, True), ("serial", 1, False), ("sliced", 0, True)):
-        e = Eng(args.engine, args.ctx, batch)
+    for name, batch, concurrent, pfb in (("concurrent", 1, True, 1), ("serial", 1, False, 1),
+                                         ("sliced", 0, True, 1), ("pf-serial", 1, True, 0)):
+        e = Eng(args.engine, args.ctx, batch, pf_batch=pfb)
         res[name] = e.run(prompts, args.n, concurrent)
         e.quit()
         print("%-10s tokens %s" % (name, [len(res[name][k]) for k in range(4)]), flush=True)
     ok = True
     for k in range(4):
-        for other in ("serial", "sliced"):
+        for other in ("serial", "sliced", "pf-serial"):
             same = res["concurrent"][k] == res[other][k]
             ok &= same
             print("stream %d concurrent == %-8s %s" % (k, other, "yes" if same else "NO"), flush=True)

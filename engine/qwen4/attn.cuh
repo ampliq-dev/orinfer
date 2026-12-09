@@ -485,6 +485,252 @@ __global__ void __launch_bounds__(ATT_D) k_att_merge(const Scratch2* s2, const f
 
 }  // namespace att
 
+// ---- batched attention of independent rows (concurrent mode): the 2..4 rows of one batched decode step
+// Every kernel below takes grid.y = row and that row's own AttState / position / projection / output / scratch, so one
+// launch per kernel replaces one launch per row (a batched step of 4 rows went from 24 to 6 launches per layer). Per row
+// the arithmetic is exactly the single-row instance's: the bodies are the ones above with the row's arguments selected.
+constexpr int ATT_ROWS = 4;   // row capacity of these kernels (Engine::RMAX)
+struct AttRows {
+    AttState st[ATT_ROWS];
+    const int* pos[ATT_ROWS];
+    const int* rpos[ATT_ROWS];
+    const float* proj[ATT_ROWS];
+    const float* iproj[ATT_ROWS];
+    float* iq[ATT_ROWS];
+    int8_t* out_q8[ATT_ROWS];
+    float* out_f32[ATT_ROWS];
+    att::Scratch* sc[ATT_ROWS];
+    att::Scratch2* s2[ATT_ROWS];
+    float* gsc[ATT_ROWS];   // QSA score buffer of the row (qsa::MAX_SEL_CTX / KPOOL floats)
+};
+
+namespace att {
+
+// k_idx_pre, one row per grid.y
+__global__ void __launch_bounds__(IDX_D) k_idx_pre_r(AttW w, AttRows R) {
+    const int row = blockIdx.y, b = blockIdx.x, t = threadIdx.x;
+    const AttState st = R.st[row];
+    const float* __restrict__ ip = R.iproj[row];
+    float* __restrict__ iq = R.iq[row];
+    const int pos = *R.pos[row], rpos = *R.rpos[row];
+    __shared__ float red[IDX_D / 32];
+    __shared__ float y[IDX_D];
+    __shared__ float cs[ATT_ROT / 2][2];
+    float raw;
+    int4 rp;
+    if (b < IDX_H) { raw = ip[b * IDX_D + t]; rp = make_int4(rpos, rpos, rpos, 0); }
+    else {
+        const float kr = ip[IDX_H * IDX_D + t];
+        st.ikr[(size_t) pos * IDX_D + t] = kr;
+        if (t == 0) st.rpt[pos] = make_int4(rpos, rpos, rpos, 0);
+        if ((pos & (KPOOL - 1)) != KPOOL - 1) return;
+        const int p0 = pos - (KPOOL - 1);
+        float a = 0.f;
+        for (int k = 0; k < KPOOL - 1; ++k) a += st.ikr[(size_t) (p0 + k) * IDX_D + t];
+        raw = (a + kr) * (1.f / KPOOL);
+        rp = st.rpt[p0];
+    }
+    const float ss = wsum(raw * raw);
+    if ((t & 31) == 0) red[t >> 5] = ss;
+    if (t < ATT_ROT / 2) {
+        double a = (double) mrope_pos(rp, t) * w.inv_freq[t];
+        a -= 6.283185307179586 * rint(a / 6.283185307179586);
+        double sn, c;
+        sincos(a, &sn, &c);
+        cs[t][0] = (float) c; cs[t][1] = (float) sn;
+    }
+    __syncthreads();
+    const float tot = (red[0] + red[1]) + (red[2] + red[3]);
+    const float rs = rsqrtf(tot / (float) IDX_D + EPS);
+    y[t] = raw * rs * (b < IDX_H ? w.iq_norm[t] : w.ik_norm[t]);
+    __syncthreads();
+    float v = y[t];
+    if (t < ATT_ROT) {
+        const int i = t & (ATT_ROT / 2 - 1);
+        const float c = cs[i][0], sn = cs[i][1];
+        v = t < ATT_ROT / 2 ? y[t] * c - y[t + ATT_ROT / 2] * sn : y[t] * c + y[t - ATT_ROT / 2] * sn;
+    }
+    if (b < IDX_H) iq[b * IDX_D + t] = v;
+    else st.ikp[(size_t) (pos / KPOOL) * IDX_D + t] = v;
+}
+
+// k_att_pre, one row per grid.y
+__global__ void __launch_bounds__(NT) k_att_pre_r(AttW w, AttRows R) {
+    const int row = blockIdx.y, b = blockIdx.x, t = threadIdx.x;
+    const AttState st = R.st[row];
+    Scratch* sc = R.sc[row];
+    const float* __restrict__ proj = R.proj[row];
+    const int* pos_p = R.pos[row];
+    const int* rpos_p = R.rpos[row];
+    const bool isq = b < ATT_H;
+    const int j = b - ATT_H;   // KV head (k blocks)
+    const float raw = isq ? proj[ATT_P_Q + b * 2 * ATT_D + t] : proj[ATT_P_K + j * ATT_D + t];
+    __shared__ float red[NT / 32];
+    __shared__ float y[ATT_D];
+    __shared__ float cs[ATT_ROT / 2][2];
+    const float ss = wsum(raw * raw);
+    if ((t & 31) == 0) red[t >> 5] = ss;
+    const int rpos = *rpos_p;
+    if (t < ATT_ROT / 2) {
+        double a = (double) rpos * w.inv_freq[t];
+        a -= 6.283185307179586 * rint(a / 6.283185307179586);
+        double s, c;
+        sincos(a, &s, &c);
+        cs[t][0] = (float) c; cs[t][1] = (float) s;
+    }
+    __syncthreads();
+    float tot = 0.f;
+#pragma unroll
+    for (int k = 0; k < NT / 32; ++k) tot += red[k];
+    const float rs = rsqrtf(tot / (float) ATT_D + EPS);
+    y[t] = raw * rs * (isq ? w.q_norm[t] : w.k_norm[t]);
+    __syncthreads();
+    float v = y[t];
+    if (t < ATT_ROT) {
+        const int i = t & (ATT_ROT / 2 - 1);
+        const float c = cs[i][0], s = cs[i][1];
+        v = t < ATT_ROT / 2 ? y[t] * c - y[t + ATT_ROT / 2] * s : y[t] * c + y[t - ATT_ROT / 2] * s;
+    }
+    if (isq) {
+        sc->q[b][t] = v * 0.0625f;
+    } else {
+        const size_t row_ = ((size_t) *pos_p * ATT_KV + j) * ATT_D + t;
+        st.k[row_] = __float2half_rn(v);
+        st.v[row_] = __float2half_rn(proj[ATT_P_V + j * ATT_D + t]);
+    }
+}
+
+// k_att3, one row per grid.y (row x split)
+__global__ void __launch_bounds__(NT3) k_att3_r(AttRows R, bool qsa) {
+    const int row = blockIdx.y, s = blockIdx.x, w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    const AttState st = R.st[row];
+    const Scratch* sc = R.sc[row];
+    Scratch2* s2 = R.s2[row];
+    const int* pos_p = R.pos[row];
+    const int j = w >> 1, h0 = (w & 1) * 4;
+    const int ns = qsa ? sc->nsel : -1;
+    const int* lst = ns >= 0 ? sc->list : nullptr;
+    const int n = ns >= 0 ? ns : *pos_p + 1;
+    auto P = [&](int i) { return lst ? lst[i] : i; };
+    const int per = (n + NS2 - 1) / NS2;
+    const int p0 = s * per, p1 = min(n, p0 + per);
+    float q[4][8];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const float4* qp = reinterpret_cast<const float4*>(sc->q[j * ATT_G + h0 + h] + l * 8);
+        const float4 a = qp[0], b = qp[1];
+        q[h][0] = a.x; q[h][1] = a.y; q[h][2] = a.z; q[h][3] = a.w; q[h][4] = b.x; q[h][5] = b.y; q[h][6] = b.z; q[h][7] = b.w;
+    }
+    float m[4], ls[4], o[4][8];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        m[h] = -INFINITY; ls[h] = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[h][i] = 0.f;
+    }
+    if (p0 < p1) {
+        const int last = p1 - 1, pA = min(p0 + 1, last);
+        uint4 kr = mv::ldg_side(reinterpret_cast<const uint4*>(st.k + ((size_t) P(p0) * ATT_KV + j) * ATT_D + l * 8));
+        uint4 vr = mv::ldg_side(reinterpret_cast<const uint4*>(st.v + ((size_t) P(p0) * ATT_KV + j) * ATT_D + l * 8));
+        uint4 jr = mv::ldg_side(reinterpret_cast<const uint4*>(st.k + ((size_t) P(pA) * ATT_KV + j) * ATT_D + l * 8));
+        uint4 jv = mv::ldg_side(reinterpret_cast<const uint4*>(st.v + ((size_t) P(pA) * ATT_KV + j) * ATT_D + l * 8));
+        for (int p = p0; p < p1; ++p) {
+            const int pn = min(p + 2, last);
+            const size_t row_ = ((size_t) P(pn) * ATT_KV + j) * ATT_D + l * 8;
+            const uint4 nk = mv::ldg_side(reinterpret_cast<const uint4*>(st.k + row_));
+            const uint4 nv = mv::ldg_side(reinterpret_cast<const uint4*>(st.v + row_));
+            float sc4[4];
+            kv_dots4(q, kr, sc4);
+            float v[8];
+            const half2* vh = reinterpret_cast<const half2*>(&vr);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { const float2 f = __half22float2(vh[i]); v[2 * i] = f.x; v[2 * i + 1] = f.y; }
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                if (sc4[h] > m[h]) {
+                    const float corr = __expf(m[h] - sc4[h]);
+                    ls[h] *= corr;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) o[h][i] *= corr;
+                    m[h] = sc4[h];
+                }
+                const float e = __expf(sc4[h] - m[h]);
+                ls[h] += e;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[h][i] = fmaf(e, v[i], o[h][i]);
+            }
+            kr = jr; vr = jv; jr = nk; jv = nv;
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        float4* op = reinterpret_cast<float4*>(s2->po[j][s][h0 + h] + l * 8);
+        op[0] = make_float4(o[h][0], o[h][1], o[h][2], o[h][3]);
+        op[1] = make_float4(o[h][4], o[h][5], o[h][6], o[h][7]);
+        if (l == 0) { s2->pm[j][s][h0 + h] = m[h]; s2->pl[j][s][h0 + h] = ls[h]; }
+    }
+}
+
+// k_att_merge, one row per grid.y
+__global__ void __launch_bounds__(ATT_D) k_att_merge_r(AttRows R) {
+    const int row = blockIdx.y, hq = blockIdx.x, t = threadIdx.x;
+    const Scratch2* s2 = R.s2[row];
+    const float* __restrict__ proj = R.proj[row];
+    int8_t* out_q8 = R.out_q8[row];
+    float* out_f32 = R.out_f32[row];
+    const int j = hq / ATT_G, hh = hq % ATT_G;
+    float M = -INFINITY;
+    for (int k = 0; k < NS2; ++k) M = fmaxf(M, s2->pm[j][k][hh]);
+    float L = 0.f, O = 0.f;
+    for (int k = 0; k < NS2; ++k) {
+        const float mk = s2->pm[j][k][hh];
+        if (mk == -INFINITY) continue;
+        const float f = __expf(mk - M);
+        L += f * s2->pl[j][k][hh];
+        O += f * s2->po[j][k][hh][t];
+    }
+    const float g = proj[ATT_P_Q + hq * 2 * ATT_D + ATT_D + t];
+    const float y = (O / L) * (1.f / (1.f + expf(-g)));
+    const int i = hq * ATT_D + t;
+    if (out_f32) out_f32[i] = y;
+    q8g(out_q8, ATT_OD, i / 32, y);
+}
+
+}  // namespace att
+
+namespace qsa {
+
+// k_sc_tok, one row per grid.y (per-row query, pooled keys, position and score buffer)
+__global__ void __launch_bounds__(256) k_sc_tok_r(AttRows R) {
+    const int row = blockIdx.y;
+    const int nvis = (*R.pos[row] + 1) / KPOOL;
+    if (nvis <= IDX_TOPB) return;
+    float* gsc = R.gsc[row];
+    scores8(R.iq[row], R.st[row].ikp, nvis, Sc{gsc, gsc + SMEM_SC}, blockIdx.x * 8 + (threadIdx.x >> 5), TOK_SC_B * 8);
+}
+
+// k_sel_tok, one row per grid.y
+__global__ void __launch_bounds__(SEL_T) k_sel_tok_r(AttRows R) {
+    const int row = blockIdx.y;
+    float* gsc = R.gsc[row];
+    const Sc sc{gsc, gsc + SMEM_SC};
+    const int p = *R.pos[row], nvis = (p + 1) / KPOOL;
+    int* list = R.sc[row]->list;
+    int* nsel = &R.sc[row]->nsel;
+    if (nvis <= IDX_TOPB) { if (threadIdx.x == 0) *nsel = -1; return; }
+    unsigned thr; int above;
+    kth(sc, nvis, IDX_TOPB, thr, above);
+    select_pass(sc, nvis, thr, IDX_TOPB - above, [&](int b, int r) {
+#pragma unroll
+        for (int k = 0; k < KPOOL; ++k) list[r * KPOOL + k] = b * KPOOL + k;
+    });
+    const int ntail = p - KPOOL * nvis + 1;
+    if (threadIdx.x < ntail) list[IDX_TOPB * KPOOL + threadIdx.x] = KPOOL * nvis + threadIdx.x;
+    if (threadIdx.x == 0) *nsel = IDX_TOPB * KPOOL + ntail;
+}
+
+}  // namespace qsa
+
 // default 3 (k_att3 + k_att_merge): 4 query heads per warp, both KV heads per block, two positions prefetched (~depth
 // speed). 2: the 8-heads-per-warp kernel (same results as v1 to rounding, rel. 2.2e-7 per token), --att 2.
 // 1: k_att (ticket merge), --att 1.
@@ -507,6 +753,18 @@ inline void attn_enqueue(const AttW& w, AttState& st, const AttIO& io, cudaStrea
     if (attn_version() == 3) att::k_att3<<<att::NS2, att::NT3, 0, s>>>(st, io.pos, sc, s2, io.iproj != nullptr);
     else att::k_att2<<<dim3(att::NS2, ATT_KV), att::NT2, 0, s>>>(st, io.pos, sc, s2);
     att::k_att_merge<<<ATT_H, ATT_D, 0, s>>>(s2, io.proj, io.out_q8, io.out_f32);
+}
+
+// n <= ATT_ROWS independent rows, one launch per kernel instead of one per row. Only the default attention version
+// (3) has row-batched kernels; the caller falls back to attn_enqueue per row otherwise.
+inline void attn_enqueue_rows(const AttW& w, const AttRows& R, int n, cudaStream_t s) {
+    if (attn_version() != 3) { fprintf(stderr, "attn_enqueue_rows: attention version %d has no row-batched kernels\n", attn_version()); exit(1); }
+    att::k_idx_pre_r<<<dim3(IDX_H + 1, n), IDX_D, 0, s>>>(w, R);
+    qsa::k_sc_tok_r<<<dim3(qsa::TOK_SC_B, n), 256, 0, s>>>(R);
+    qsa::k_sel_tok_r<<<dim3(1, n), qsa::SEL_T, 0, s>>>(R);
+    att::k_att_pre_r<<<dim3(ATT_H + ATT_KV, n), att::NT, 0, s>>>(w, R);
+    att::k_att3_r<<<dim3(att::NS2, n), att::NT3, 0, s>>>(R, true);
+    att::k_att_merge_r<<<dim3(ATT_H, n), ATT_D, 0, s>>>(R);
 }
 
 }  // namespace qw

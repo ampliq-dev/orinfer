@@ -151,6 +151,8 @@ struct Engine {
     GdnState gst[NL + 1];
     AttState ast[NL + 1];
     void *gdn_scr = nullptr, *att_scr = nullptr;
+    void* att_scr_rows = nullptr;    // RMAX per-row attention scratch (batch steps)
+    float* tok_sc_rows = nullptr;    // RMAX per-row QSA score buffers (batch steps)
     GdnState* gdn_layers[NL] = {};    // the GDN layers (commit after a verify pass)
     int n_gdn = 0;
     unsigned long long* hcf_bar = nullptr;   // grid-barrier counter of k_hc_fused
@@ -216,6 +218,8 @@ struct Engine {
         CK(cudaHostAlloc(&commit_pin, 64, cudaHostAllocDefault));
         if (gdn_scratch_bytes()) gdn_scr = dalloc<uint8_t>(gdn_scratch_bytes());
         att_scr = dalloc<uint8_t>(attn_scratch_bytes());
+        att_scr_rows = dalloc<uint8_t>((size_t) RMAX * attn_scratch_bytes());
+        tok_sc_rows = dalloc<float>((size_t) RMAX * (qsa::MAX_SEL_CTX / KPOOL));
         if ((load_mask >> MTP_LAYER) & 1) {
             mtp_on = true;
             alloc_scr(sm);
@@ -353,6 +357,7 @@ struct Engine {
         batch = false;
     }
     void batch_step(SessionState* const* ss, const int* toks, const int* poses, int R) {
+        static_assert(RMAX <= ATT_ROWS, "batched attention row capacity");
         switch (R) {
             case 2: batch_step_t<2>(ss, toks, poses); break;
             case 3: batch_step_t<3>(ss, toks, poses); break;
@@ -506,11 +511,25 @@ struct Engine {
             }
         } else {
             k_mv_bf16<E, 8, R><<<IDX_PROJ / 8, 256, 0, st>>>((const uint16_t*) L.idx.p[0], IDX_PROJ, s.xnf, s.iproj, E, IDX_PROJ);
-            for (int r = 0; r < R; ++r) {
-                const Scr q = row(r);
-                AttIO io; io.pos = q.pos; io.rpos = q.rpos; io.proj = q.proj; io.iproj = q.iproj; io.iq = iq + r * IDX_H * IDX_D;
-                io.out_q8 = q.actV; io.out_f32 = q.vf; io.scratch = att_scr; io.layer = il;
-                attn_enqueue(L.att, batch ? bss[r]->ast[il] : ast[il], io, st);
+            if (batch && R > 1) {   // one attention launch per kernel over the R rows (each row its own state / scratch)
+                AttRows ar{};
+                for (int r = 0; r < R; ++r) {
+                    const Scr q = row(r);
+                    ar.st[r] = bss[r]->ast[il];
+                    ar.pos[r] = q.pos; ar.rpos[r] = q.rpos; ar.proj[r] = q.proj; ar.iproj[r] = q.iproj;
+                    ar.iq[r] = iq + r * IDX_H * IDX_D; ar.out_q8[r] = q.actV; ar.out_f32[r] = q.vf;
+                    ar.sc[r] = (att::Scratch*) ((char*) att_scr_rows + (size_t) r * attn_scratch_bytes());
+                    ar.s2[r] = (att::Scratch2*) ((char*) ar.sc[r] + sizeof(att::Scratch));
+                    ar.gsc[r] = tok_sc_rows + (size_t) r * (qsa::MAX_SEL_CTX / KPOOL);
+                }
+                attn_enqueue_rows(L.att, ar, R, st);
+            } else {
+                for (int r = 0; r < R; ++r) {
+                    const Scr q = row(r);
+                    AttIO io; io.pos = q.pos; io.rpos = q.rpos; io.proj = q.proj; io.iproj = q.iproj; io.iq = iq + r * IDX_H * IDX_D;
+                    io.out_q8 = q.actV; io.out_f32 = q.vf; io.scratch = att_scr; io.layer = il;
+                    attn_enqueue(L.att, batch ? bss[r]->ast[il] : ast[il], io, st);
+                }
             }
         }
         CK(cudaGetLastError());

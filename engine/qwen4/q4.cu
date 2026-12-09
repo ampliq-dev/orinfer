@@ -25,6 +25,7 @@
 
 namespace qw { using namespace dec; }
 
+#include <cuda_profiler_api.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -1459,6 +1460,67 @@ static int cmd_btest(const Args& a) {
         }
     }
     printf("btest R=%d, %d tokens x %d rows: %s (%d mismatches)\n", R, N, R, bad ? "DIFFERENT" : "IDENTICAL", bad);
+    if (a.has("time")) {   // ms per step of the batched step vs a plain step of one session, at the same depth
+        const int NS = (int) a.num("time", 60), D = (int) a.num("depth", 200);
+        for (int i = 0; i < R; ++i) e.reset_session(i);
+        for (int r = 0; r < R; ++r) {   // prompts (plus filler tokens) to depth D, so both paths run the same context
+            e.select(r);
+            std::vector<int> pr2 = pr[r];
+            while ((int) pr2.size() < D) pr2.push_back(toks[(13 * r + (int) pr2.size()) % toks.size()]);
+            e.prefill(pr2.data(), (int) pr2.size(), true);
+            CK(cudaMemcpy(&x[r], e.s.pred, 4, cudaMemcpyDeviceToHost));
+            pos[r] = (int) e.seq.size();
+        }
+        e.unload();
+        for (int r = 0; r < R; ++r) ss[r] = e.slot_of(r);
+        cudaEvent_t ev0, ev1;
+        CK(cudaEventCreate(&ev0)); CK(cudaEventCreate(&ev1));
+        const bool prof = a.has("prof");
+        if (a.has("verify-time")) {   // verify R rows + commit(1): the same weight pass with one shared GDN state
+            e.select(0);
+            e.capture_verify();
+            std::vector<int> vt(R, 0);
+            CK(cudaEventRecord(ev0, e.st));
+            for (int t = 0; t < NS; ++t) { e.verify(vt.data(), R); e.commit(1, R); CK(cudaStreamSynchronize(e.st)); }
+            CK(cudaEventRecord(ev1, e.st)); CK(cudaStreamSynchronize(e.st));
+            float mv = 0; CK(cudaEventElapsedTime(&mv, ev0, ev1));
+            printf("btest verify R=%d: %.2f ms/pass (depth %d)\n", R, mv / NS, D);
+            pos[0] = (int) e.seq.size();
+            e.unload();
+        }
+        auto run_batch = [&] {
+            if (prof) CK(cudaProfilerStart());
+            CK(cudaEventRecord(ev0, e.st));
+            for (int t = 0; t < NS; ++t) {
+                e.batch_step(ss, x, pos, R);
+                int pred[RMAX] = {};
+                CK(cudaMemcpyAsync(pred, e.s.pred, (size_t) R * 4, cudaMemcpyDeviceToHost, e.st));
+                CK(cudaStreamSynchronize(e.st));
+                for (int r = 0; r < R; ++r) { x[r] = pred[r]; pos[r] += 1; }
+            }
+            CK(cudaEventRecord(ev1, e.st)); CK(cudaStreamSynchronize(e.st));
+            float ms = 0; CK(cudaEventElapsedTime(&ms, ev0, ev1));
+            if (prof) CK(cudaProfilerStop());
+            return ms / NS;
+        };
+        const double mb = run_batch();
+        e.select(0);
+        int x0;
+        CK(cudaMemcpy(&x0, e.s.pred, 4, cudaMemcpyDeviceToHost));
+        const bool prof1 = a.has("prof-plain");
+        if (prof1) CK(cudaProfilerStart());
+        CK(cudaEventRecord(ev0, e.st));
+        for (int t = 0; t < NS; ++t) {
+            e.step_tok(x0);
+            CK(cudaMemcpyAsync(&x0, e.s.pred, 4, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaStreamSynchronize(e.st));
+        }
+        CK(cudaEventRecord(ev1, e.st)); CK(cudaStreamSynchronize(e.st));
+        if (prof1) CK(cudaProfilerStop());
+        float ms1 = 0; CK(cudaEventElapsedTime(&ms1, ev0, ev1));
+        printf("btest time R=%d: batch %.2f ms/step, plain %.2f ms/step, extra %.2f ms, depth %d\n", R, mb, ms1 / NS, mb - ms1 / NS, D);
+        CK(cudaEventDestroy(ev0)); CK(cudaEventDestroy(ev1));
+    }
     return bad != 0;
 }
 

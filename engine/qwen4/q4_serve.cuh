@@ -88,6 +88,37 @@ struct Server {
     std::deque<sj::Value> pending;
     bool cancel_cur = false;
     double acc0[Spec::DMAX + 1] = {};   // the gate's prior acceptance estimates, restored for every request
+    // ---- concurrent mode (--agents N): one request per session, round-robin rounds (run_conc below)
+    int agents = 1, pf_slice = 128;
+    bool batch_on = true;
+    const bool dbg = getenv("Q4_CONC_DBG") != nullptr;
+    void dlog(const char* f, ...) {
+        if (!dbg) return;
+        va_list ap; va_start(ap, f); vfprintf(stderr, f, ap); va_end(ap); fputc('\n', stderr); fflush(stderr);
+    }
+    struct Req {
+        std::string id, src = "cold", vis_json = "null", spec_json = "{\"mode\":\"off\"}", reason = "length";
+        std::vector<int> ids, stop;
+        q4mm::Seq S;
+        std::vector<std::shared_ptr<q4vis::Image>> held;
+        Sampler smp;
+        std::vector<std::pair<float, int>> dd;
+        bool ignore_eos = false;
+        int maxn = 0, reuse = 0, gen = 0, sid = -1, x = -1;
+        bool pf_done = false, cancel = false, done = false;
+        qwfe::Utf8Stream u8;
+        uint64_t seed = 1;
+        double t_req = 0, t_pf0 = 0, t_pf = 0, prefill_s = 0;   // host seconds / reported prefill time
+    };
+    std::list<Req> act;                 // live requests, the front one is what status reports as current
+    std::vector<int> free_sess;
+    std::vector<std::vector<int>> spkeys;   // per session: keys of the live prompt (images) for prefix reuse
+    static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+    int seq_len(int sid) const {
+        if (sid == e.loaded) return (int) e.seq.size();
+        const int w = e.where[sid];
+        return w >= 0 ? (int) e.sess[w].seq.size() : 0;
+    }
     // vision
     bool vision = false;
     double max_mpix = 50;
@@ -197,10 +228,15 @@ struct Server {
     }
     void status(const std::string& rid) {
         size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
-        emit(sj::Obj().str("ev", "status").str("rid", rid).boolean("busy", !cur_id.empty()).str("current", cur_id).integer("gen_tokens", cur_gen)
-                 .integer("pos", (long long) e.seq.size()).integer("ctx", ctx()).integer("queued", (long long) pending.size())
+        const int cur_gen_ = agents > 1 ? (act.empty() ? 0 : act.front().gen) : cur_gen;
+        const long long pos_ = agents > 1 ? (act.empty() ? 0 : seq_len(act.front().sid)) : (long long) e.seq.size();
+        const int nact = agents > 1 ? (int) act.size() : 0;
+        emit(sj::Obj().str("ev", "status").str("rid", rid).boolean("busy", agents > 1 ? !act.empty() : !cur_id.empty())
+                 .str("current", agents > 1 ? (act.empty() ? std::string() : act.front().id) : cur_id).integer("gen_tokens", cur_gen_)
+                 .integer("pos", pos_).integer("ctx", ctx()).integer("queued", (long long) pending.size())
                  .integer("served", served).num("gpu_free_mib", fr / 1048576.0).num("gpu_total_mib", tot / 1048576.0).boolean("vision", vision)
-                 .raw("image_cache", cache_json()).raw("speculation", spec_info()).raw("checkpoints", "[]").done());
+                 .raw("image_cache", cache_json()).raw("speculation", spec_info()).raw("checkpoints", "[]")
+                 .integer("agents", agents).integer("active", nact).done());
     }
     bool immediate(const sj::Value& r) {
         const std::string op = r.str("op");
@@ -222,6 +258,13 @@ struct Server {
         if (op == "status") { status(r.str("rid")); return true; }
         if (op == "cancel") {
             const std::string id = r.str("id");
+            if (agents > 1) {   // concurrent: the current request, or by id, active or still queued
+                const std::string cid = act.empty() ? std::string() : act.front().id;
+                for (auto& q : act) if (q.sid >= 0 && (id.empty() ? q.id == cid : q.id == id)) q.cancel = true;
+                for (auto it = pending.begin(); it != pending.end(); ++it)
+                    if (it->str("op") == "generate" && it->str("id") == id) { pending.erase(it); break; }
+                return true;
+            }
             if (!cur_id.empty() && (id.empty() || id == cur_id)) { cancel_cur = true; return true; }
             for (auto it = pending.begin(); it != pending.end(); ++it)
                 if (it->str("op") == "generate" && it->str("id") == id) { pending.erase(it); break; }
@@ -238,6 +281,256 @@ struct Server {
         }
     }
     void reset() { e.reset(); mtp_ok = true; pkeys.clear(); }
+    // --------------------------------------------------------------------------------------- concurrent mode
+    // prefix reuse against one session's live sequence (same rule as reusable(): the live keys are a strict prefix)
+    int sp_reuse(int sid, const std::vector<int>& keys, bool allow) const {
+        if (!allow) return 0;
+        const std::vector<int>& live = sid == e.loaded ? e.seq : e.sess[e.where[sid]].seq;
+        const size_t L = live.size(), n = keys.size();
+        if (L == 0 || L >= n) return 0;
+        const std::vector<int>& pk = spkeys[sid];
+        for (size_t i = 0; i < L; ++i) { const int k = i < pk.size() ? pk[i] : live[i]; if (k != keys[i]) return 0; }
+        return (int) L;
+    }
+    void give_back(Req& q) { if (q.sid >= 0) { free_sess.push_back(q.sid); q.sid = -1; } }
+    // tokenize + images + sampling parameters, bind a session, reset the state or keep the reusable prefix
+    bool begin(Req& q, const sj::Value& r) {
+        q.id = r.str("id");
+        std::vector<ImgSpan> spans;
+        std::string err;
+        if (!input_ids(r.get("input"), q.ids, err, &spans)) { error("id", q.id, "bad_request", err); return false; }
+        if (q.ids.empty()) { error("id", q.id, "bad_request", "empty input"); return false; }
+        if ((int) q.ids.size() >= ctx()) {
+            error("id", q.id, "context_overflow", "prompt of " + std::to_string(q.ids.size()) + " tokens exceeds ctx");
+            return false;
+        }
+        if (free_sess.empty()) { error("id", q.id, "bad_request", "no free session"); return false; }
+        q.sid = free_sess.front();
+        free_sess.erase(free_sess.begin());
+        dlog("begin %s sid %d prompt %zu", q.id.c_str(), q.sid, q.ids.size());
+        q.t_req = q.t_pf0 = now_s();
+        e.select(q.sid);
+        q.reuse = sp_reuse(q.sid, q.ids, r.boolean("cache", true));
+        q.src = q.reuse ? "live" : "cold";
+        // the prompt as a mixed sequence; image rows outside the reused prefix come from the cache / the tower
+        int n_enc = 0, n_hit = 0, n_inprefix = 0;
+        long long img_tokens = 0;
+        {
+            size_t at = 0;
+            for (const ImgSpan& sp : spans) {
+                q.S.add_tokens(q.ids.data() + at, sp.pos - (int) at);
+                img_tokens += sp.rows;
+                const float* rows = nullptr;
+                if (sp.pos + sp.rows <= q.reuse) ++n_inprefix;
+                else {
+                    bool hit = false;
+                    auto im = image_rows(sp, hit, err);
+                    if (!im) { error("id", q.id, "bad_image", err); give_back(q); return false; }
+                    hit ? ++n_hit : ++n_enc;
+                    q.held.push_back(im);
+                    rows = im->emb.data();
+                }
+                q.S.add_image(rows, sp.gx, sp.gy, q4vis::EMB_DIM);
+                at = sp.pos + sp.rows;
+            }
+            q.S.add_tokens(q.ids.data() + at, (int) (q.ids.size() - at));
+        }
+        q.vis_json = spans.empty() ? std::string("null") :
+            sj::Obj().integer("images", (long long) spans.size()).integer("image_tokens", img_tokens).integer("images_encoded", n_enc)
+                .integer("images_cached", n_hit).integer("images_in_reused_prefix", n_inprefix).num("encode_s", 0.0).done();
+        q.smp.temp = (float) r.num("temperature", 0);
+        q.smp.top_k = (int) r.num("top_k", 0);
+        if (q.smp.top_k < 0 || q.smp.top_k >= VOCAB) q.smp.top_k = 0;
+        q.smp.top_p = (float) r.num("top_p", 1);
+        if (!(q.smp.top_p > 0.f && q.smp.top_p <= 1.f)) q.smp.top_p = 1.f;
+        q.seed = r.has("seed") ? (uint64_t) r.num("seed", 1) : (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+        q.smp.rng.seed(q.seed);
+        for (const auto& v : r.get("stop_ids").a) q.stop.push_back((int) v.n);
+        q.ignore_eos = r.boolean("ignore_eos", false);
+        q.maxn = (int) r.num("max_tokens", 512);
+        if (!q.reuse) e.reset();
+        spkeys[q.sid] = q.ids;
+        return true;
+    }
+    // one prefill slice (chunks of the shared chunk path); true when the prompt is in
+    bool pf_step(Req& q, int budget) {
+        e.select(q.sid);
+        const int n = (int) q.ids.size();
+        const int i0 = (int) e.seq.size();
+        if (i0 >= n) return true;
+        const int T = (int) std::min<size_t>(n - i0, (size_t) budget);
+        if (!e.prefill_handles(i0, T)) { q.reason = "context"; q.done = true; return true; }
+        dlog("prefill %s sid %d [%d, %d)", q.id.c_str(), q.sid, i0, i0 + T);
+        e.prefill_seq(q.S, i0, T, i0 + T == n);
+        return e.seq.size() >= (size_t) n;
+    }
+    bool handle(Req& q, int t) {   // emit t; false: the generation ends here
+        ++q.gen;
+        const bool is_stop = std::find(q.stop.begin(), q.stop.end(), t) != q.stop.end() || (!q.ignore_eos && qwfe::is_eog(t));
+        if (is_stop) {
+            emit(sj::Obj().str("ev", "tok").str("id", q.id).integer("t", t).str("s", q.u8.flush()).boolean("sp", true).boolean("final", true).done());
+            q.reason = "stop";
+            return false;
+        }
+        emit(sj::Obj().str("ev", "tok").str("id", q.id).integer("t", t).str("s", q.u8.push(qwfe::piece(t))).boolean("sp", qwfe::is_control(t)).done());
+        if (q.gen >= q.maxn) { q.reason = "length"; return false; }
+        return true;
+    }
+    void finish(Req& q, const char* why) {
+        const double t = now_s();
+        const double dc = std::max(0.0, t - q.t_pf);
+        const int pref = std::max(0, seq_len(q.sid) - q.reuse);
+        emit(sj::Obj().str("ev", "done").str("id", q.id).str("reason", why).integer("prompt_tokens", (long long) q.ids.size())
+                 .integer("reused", q.reuse).str("source", q.src).integer("prefilled", pref).integer("gen_tokens", q.gen)
+                 .num("prefill_s", q.prefill_s).num("decode_s", dc).num("prefill_tps", pref / std::max(q.prefill_s, 1e-9))
+                 .num("decode_tps", std::max(q.gen - 1, 0) / std::max(dc, 1e-9)).integer("pos", seq_len(q.sid))
+                 .integer("seed", (long long) q.seed).raw("vision", q.vis_json).raw("spec", q.spec_json).done());
+        give_back(q);
+        ++served;
+        q.done = true;
+    }
+    void first_req(Req& q) {   // the prompt is in: report it and take the first token
+        e.select(q.sid);
+        q.prefill_s = now_s() - q.t_pf0;
+        emit(sj::Obj().str("ev", "prefill").str("id", q.id).integer("prompt_tokens", (long long) q.ids.size()).integer("reused", q.reuse)
+                 .str("source", q.src).boolean("swa_restored", false).num("prefill_s", q.prefill_s).raw("vision", q.vis_json).done());
+        q.t_pf = now_s();
+        q.pf_done = true;
+        dlog("first %s sid %d", q.id.c_str(), q.sid);
+        q.x = first_token(q.smp);
+        const bool go = q.maxn > 0 && handle(q, q.x);
+        if (!go) finish(q, q.reason.c_str());
+    }
+    bool decode_one(Req& q) {
+        e.select(q.sid);
+        if ((int) e.seq.size() >= ctx()) { q.reason = "context"; return false; }
+        e.step_tok(q.x);
+        int y;
+        if (q.smp.temp <= 0.f) {
+            CK(cudaMemcpyAsync(hl, e.s.pred, 4, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaStreamSynchronize(e.st));
+            y = *(int*) hl;
+        } else {
+            q.smp.dists(e.s.logits, 1, e.st, hl, &q.dd);
+            y = q.smp.draw(q.dd);
+        }
+        q.x = y;
+        return handle(q, y);
+    }
+    // R independent sequences, one pass over the weights (Engine::batch_step); attention / GDN per row
+    void batch_decode(const std::vector<Req*>& ds) {
+        const int R = (int) ds.size();
+        e.unload();
+        SessionState* ss[RMAX] = {};
+        int toks[RMAX] = {}, poses[RMAX] = {};
+        for (int r = 0; r < R; ++r) {
+            ss[r] = e.slot_of(ds[r]->sid);
+            if (!ss[r]) { fprintf(stderr, "batch_decode: session %d has no slot\n", ds[r]->sid); exit(1); }
+            toks[r] = ds[r]->x;
+            poses[r] = (int) ss[r]->seq.size();
+        }
+        dlog("batch R=%d pos %d %d %d %d", R, poses[0], R > 1 ? poses[1] : 0, R > 2 ? poses[2] : 0, R > 3 ? poses[3] : 0);
+        e.batch_step(ss, toks, poses, R);
+        int pred[RMAX] = {};
+        bool greedy = true;
+        for (int r = 0; r < R; ++r) greedy &= ds[r]->smp.temp <= 0.f;
+        if (greedy) {
+            CK(cudaMemcpyAsync(pred, e.s.pred, (size_t) R * 4, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaStreamSynchronize(e.st));
+        } else {
+            for (int r = 0; r < R; ++r) {
+                if (ds[r]->smp.temp <= 0.f) {
+                    CK(cudaMemcpyAsync(pred + r, e.s.pred + r, 4, cudaMemcpyDeviceToHost, e.st));
+                    CK(cudaStreamSynchronize(e.st));
+                } else {   // sampled row: its logits through the host sampler (the device pre-filter is per temperature)
+                    CK(cudaMemcpyAsync(hl, e.s.logits + (size_t) r * VOCAB, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+                    CK(cudaStreamSynchronize(e.st));
+                    ds[r]->smp.dist(hl, ds[r]->dd);
+                    pred[r] = ds[r]->smp.draw(ds[r]->dd);
+                }
+            }
+        }
+        for (int r = 0; r < R; ++r) {   // the batch step wrote the scratch positions; keep the sessions' own in sync
+            int p1[2] = {poses[r] + 1, poses[r] + 1 + ss[r]->rdelta};
+            CK(cudaMemcpyAsync(ss[r]->dpos, p1, 4, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(ss[r]->drpos, p1 + 1, 4, cudaMemcpyHostToDevice, e.st));
+        }
+        CK(cudaStreamSynchronize(e.st));
+        for (int r = 0; r < R; ++r) {
+            ds[r]->x = pred[r];
+            if (!handle(*ds[r], pred[r])) finish(*ds[r], ds[r]->reason.c_str());
+        }
+    }
+    void sweep() { for (auto it = act.begin(); it != act.end();) it = it->done ? act.erase(it) : std::next(it); }
+    void admit() {
+        for (auto it = pending.begin(); it != pending.end();) {
+            const std::string op = it->str("op");
+            if (op == "quit") { emit("{\"ev\":\"bye\"}"); fflush(nullptr); _exit(0); }
+            if (op == "reset") { for (int i = 0; i < agents; ++i) e.reset_session(i); it = pending.erase(it); continue; }
+            if (op != "generate") { error("rid", it->str("rid"), "bad_request", "unknown op " + op); it = pending.erase(it); continue; }
+            ++it;
+        }
+        while (!pending.empty() && !free_sess.empty()) {   // FIFO admission into the free sessions
+            sj::Value r = pending.front();
+            pending.pop_front();
+            act.emplace_back();
+            if (!begin(act.back(), r)) act.pop_back();
+        }
+    }
+    void round() {
+        dlog("round act %zu pending %zu", act.size(), pending.size());
+        for (auto it = act.begin(); it != act.end();) {   // cancelled requests end here
+            if (it->cancel) { finish(*it, "cancel"); it = act.erase(it); }
+            else ++it;
+        }
+        if (act.empty()) return;
+        const bool many = act.size() > 1;
+        for (auto& q : act) {   // one prefill slice per round: the chunk path's scratch is shared
+            if (q.pf_done) continue;
+            if (pf_step(q, many ? pf_slice : pf::PF_TMAX)) {
+                if (q.done) finish(q, q.reason.c_str());
+                else first_req(q);
+            }
+            break;
+        }
+        sweep();
+        std::vector<Req*> ds;
+        for (auto& q : act) if (q.pf_done && !q.done) ds.push_back(&q);
+        if (ds.size() >= 2 && batch_on) {
+            if (ds.size() > RMAX) ds.resize(RMAX);
+            batch_decode(ds);
+        } else {
+            for (Req* q : ds) if (!decode_one(*q)) finish(*q, q->reason.c_str());
+        }
+        sweep();
+    }
+    void emit_ready(double load_s) {
+        emit(sj::Obj().str("ev", "ready").str("model", "qwen4").integer("ctx", ctx()).integer("vocab", VOCAB).num("load_s", load_s)
+                 .raw("eog", sj::int_array(qwfe::eog_ids())).integer("pid", getpid()).integer("prefill_chunk", pf::PF_TMAX)
+                 .boolean("vision", vision).integer("image_max_tokens", vision ? q4vis::token_cap() : 0)
+                 .num("image_cache_mib", icache_cap / 1048576.0).num("image_max_mpix", max_mpix).boolean("add_bos", false)
+                 .raw("speculation", spec_info()).integer("agents", agents).integer("batch", batch_on ? 1 : 0).done());
+    }
+    void run_conc(double load_s) {
+        std::thread rd([&] { lq.reader(); });
+        rd.detach();
+        emit_ready(load_s);
+        spkeys.assign(agents, {});
+        for (int i = 0; i < agents; ++i) free_sess.push_back(i);
+        for (;;) {
+            poll();
+            admit();
+            if (act.empty() && pending.empty()) {
+                std::string line;
+                if (!lq.pop(line, true)) { fflush(nullptr); _exit(0); }   // EOF
+                sj::Value r; std::string err;
+                if (!sj::parse(line, r, err)) { error("rid", "", "bad_json", err); continue; }
+                if (!immediate(r)) pending.push_back(r);
+                continue;
+            }
+            round();
+        }
+    }
     // reuse decision: the live keys are a strict prefix of keys
     int reusable(const std::vector<int>& keys, bool allow_reuse, bool with_mtp) const {
         const size_t n = keys.size(), L = e.seq.size();
@@ -406,12 +699,10 @@ struct Server {
         cur_id.clear(); ++served;
     }
     void run(double load_s) {
+        if (agents > 1) { run_conc(load_s); return; }
         std::thread rd([&] { lq.reader(); });
         rd.detach();
-        emit(sj::Obj().str("ev", "ready").str("model", "qwen4").integer("ctx", ctx()).integer("vocab", VOCAB).num("load_s", load_s)
-                 .raw("eog", sj::int_array(qwfe::eog_ids())).integer("pid", getpid()).integer("prefill_chunk", pf::PF_TMAX).boolean("vision", vision)
-                 .integer("image_max_tokens", vision ? q4vis::token_cap() : 0).num("image_cache_mib", icache_cap / 1048576.0)
-                 .num("image_max_mpix", max_mpix).boolean("add_bos", false).raw("speculation", spec_info()).done());
+        emit_ready(load_s);
         for (;;) {
             sj::Value r;
             if (!pending.empty()) { r = pending.front(); pending.pop_front(); }
@@ -432,6 +723,8 @@ struct Server {
 };
 
 // q4 serve --model M [--ctx N (32768, <= 262144)] [--spec none|off|auto] [--dh-rank F [--dh-n 65536]] [--ple F]
+//          [--agents N (1: one sequence at a time; 2..4: N sessions, round-robin, batched decode)]
+//          [--pf-slice N (128: prompt tokens per round while several requests are active)] [--batch 0|1]
 //          [--mmproj F [--image-max-tokens N (0 = 4096)] [--image-cache-mb N (512)] [--image-max-mpix N (50)]]
 static int cmd_serve(const Args& a) {
     const int proto = dup(1);   // the protocol owns stdout: everything else goes to stderr
@@ -439,15 +732,36 @@ static int cmd_serve(const Args& a) {
     FILE* out = fdopen(proto, "w");
     auto t0 = std::chrono::steady_clock::now();
     apply_flags(a);
-    const std::string model = a.str("model", DEF_MODEL), mode = a.str("spec", "none");
+    const std::string model = a.str("model", DEF_MODEL);
+    std::string mode = a.str("spec", "none");
+    const int agents = (int) a.num("agents", 1);
     if (mode != "none" && mode != "off" && mode != "auto") { fprintf(stderr, "--spec: none | off | auto\n"); return 1; }
+    if (agents < 1 || agents > RMAX) { fprintf(stderr, "--agents: 1 .. %d\n", RMAX); return 1; }
+    if (agents > 1 && mode != "none") {
+        fprintf(stderr, "serve: --agents %d runs plain steps (speculation off); MTP not loaded\n", agents);
+        mode = "none";
+    }
     if (!qwfe::init(model.c_str())) { fprintf(stderr, "tokenizer: cannot load %s\n", model.c_str()); return 1; }
     const int ctx = (int) a.num("ctx", 32768);
     if (ctx < 256 || ctx > qsa::MAX_SEL_CTX) { fprintf(stderr, "--ctx: 256 .. %d\n", qsa::MAX_SEL_CTX); return 1; }
     Engine e;
     if (mode != "none") e.load_mask = ALL_LAYERS;
     e.init(model.c_str(), ctx, a.str("ple"));
-    e.capture(0);
+    if (agents > 1) {
+        const size_t per = (size_t) e.max_ctx * ((size_t) 10 * (ATT_KV * ATT_D * 2 * 2 + IDX_D * 4 + IDX_D) + sizeof(int4))
+                         + (size_t) NL * (GDN_S_BYTES + GDN_CONV_BYTES) + (size_t) PLE_RING * HCD * 4;
+        size_t fr = 0, tot = 0;
+        CK(cudaMemGetInfo(&fr, &tot));
+        if (per * (size_t) (agents - 1) + (size_t) 2 * (1u << 30) > fr) {
+            fprintf(stderr, "serve: --agents %d at ctx %d needs %.1f GB of session state, %.1f GB free\n", agents, ctx,
+                    per * (double) (agents - 1) / 1e9, fr / 1e9);
+            return 1;
+        }
+        e.init_agents(agents);
+        e.capture_agents();
+    } else {
+        e.capture(0);
+    }
     Spec* sp = nullptr;
     if (mode != "none") {
         e.capture_verify();
@@ -458,6 +772,9 @@ static int cmd_serve(const Args& a) {
     }
     e.reset();
     Server srv(e, sp, out, mode);
+    srv.agents = agents;
+    srv.pf_slice = (int) std::max(1L, a.num("pf-slice", 128));
+    srv.batch_on = a.num("batch", 1) != 0;
     if (a.has("mmproj") && a.str("mmproj") != "none") {
         if (!q4vis::init(a.str("mmproj").c_str(), (int) a.num("image-max-tokens", 0))) return 1;
         srv.vision = true;

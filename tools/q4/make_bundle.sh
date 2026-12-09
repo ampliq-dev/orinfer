@@ -19,7 +19,7 @@ mkdir -p $B
 cp build/q4/q4 $B/q4
 cp /data/orinfer-qwen4-out/soft_rank.i32 $B/soft_rank.i32
 rsync -a --exclude __pycache__ --exclude tests $GS/serve/ $B/serve/
-cp tools/q4/serve/qwen4.py tools/q4/serve/Qwen4.jinja tools/q4/serve/run_server.py $B/serve/
+cp tools/q4/serve/qwen4.py tools/q4/serve/Qwen4.jinja tools/q4/serve/run_server.py tools/q4/serve/q4concurrent.py $B/serve/
 echo "qwen4 $REV" > $B/engine.rev
 echo "gigachat4-serve $(git -C $GS rev-parse --short HEAD)" > $B/gserve.rev
 python3 - "$B" "$PORT" "$MODEL" "$MMPROJ" <<'PY'

@@ -431,7 +431,7 @@ struct Server {
     }
 };
 
-// q4 serve --model M [--ctx N (32768, <= 262144)] [--spec none|off|auto] [--dh-rank F [--dh-n 65536]] [--ple F]
+// q4 serve --model M [--ctx N (32768, <= 262144)] [--spec none|off|auto] [--dh-rank F [--dh-n 65536]] [--dh-lo nv4|screen] [--ple F]
 //          [--mmproj F [--image-max-tokens N (0 = 4096)] [--image-cache-mb N (512)] [--image-max-mpix N (50)]]
 static int cmd_serve(const Args& a) {
     const int proto = dup(1);   // the protocol owns stdout: everything else goes to stderr
@@ -452,6 +452,12 @@ static int cmd_serve(const Args& a) {
     if (mode != "none") {
         e.capture_verify();
         if (a.has("dh-rank")) e.make_draft_head(a.str("dh-rank"), (int) a.num("dh-n", 65536));
+        if (a.has("dh-lo")) {   // low-bit head for the MTP draft step: nv4 (4-bit argmax) | screen (4-bit screen, exact rescore)
+            const std::string lo = a.str("dh-lo");
+            if (lo == "nv4") e.make_lo_head(1, 0);
+            else if (lo == "screen") e.make_lo_head(2, (int) a.num("dh-cap", 512));
+            else { fprintf(stderr, "dh-lo: nv4|screen\n"); return 1; }
+        }
         e.capture_mtp();
         sp = new Spec(e);
         sp->calibrate();

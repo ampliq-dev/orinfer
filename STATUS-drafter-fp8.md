@@ -9,7 +9,7 @@ download/converter in this session).
 Our files are the Dec 3 release with the old built-in MTP. The publisher's `MTP/graft_mtp.py`
 patches only the `blk.40.*` bytes in place and verifies sha256 of the old and of the new whole
 file. `huggingface_hub` is not installed on the box, so an equivalent stdlib+curl script
-(`/tmp/graft2.py`, same GGUF header parse / byte range / sha256 checks) was used.
+(`tools/q4/graft_mtp.py`, same GGUF header parse / byte range / sha256 checks) was used.
 
 - split 1: old sha256 `c70ce391…97cb8` (matches HF revision `85a5118`), new sha256
   `df7f699d…421e6` (current `main`). MTP range `23,421,977,696 .. 24,015,863,904` (0.594 GB,

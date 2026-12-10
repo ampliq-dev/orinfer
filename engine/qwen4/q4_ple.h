@@ -25,8 +25,12 @@
 namespace qw {
 
 struct Ple {
-    static constexpr int ROWB = PLE_HD / 32 * 18;   // 72 bytes per IQ4_NL row of 128 values
-    static constexpr int TOKB = PLE_NH * ROWB;      // 1152 bytes per token
+    static constexpr int ROWB_IQ4 = PLE_HD / 32 * 18;   // 72 bytes per IQ4_NL row of 128 values
+    static constexpr int ROWB_Q8 = PLE_HD / 32 * 34;    // 136 bytes per Q8_0 row (half d + 32 int8)
+    static constexpr int TOKB_MAX = PLE_NH * ROWB_Q8;   // 2176 bytes per token (16 Q8 rows)
+    int rowb = ROWB_IQ4;            // bytes per row of this file's table (IQ4_NL 72, Q8_0 136)
+    int tokb = PLE_NH * ROWB_IQ4;   // bytes per token
+    bool q8 = false;                // Q8_0 table (the full-Q8_0 file) instead of IQ4_NL
     int fd = -1;
     const uint8_t* map = nullptr;
     size_t map_len = 0;
@@ -58,18 +62,21 @@ struct Ple {
         }
         gguf::File g2(split2.c_str());
         const auto& t = g2.get("per_layer_token_embd.weight");
-        if (t.type != gguf::IQ4_NL || t.ne.size() != 2 || t.ne[0] != (uint64_t) PLE_HD) { fprintf(stderr, "ple: table is not IQ4_NL [128, rows]\n"); exit(1); }
+        if ((t.type != gguf::IQ4_NL && t.type != gguf::Q8_0) || t.ne.size() != 2 || t.ne[0] != (uint64_t) PLE_HD) { fprintf(stderr, "ple: table is not IQ4_NL/Q8_0 [128, rows]\n"); exit(1); }
+        q8 = t.type == gguf::Q8_0;
+        rowb = q8 ? ROWB_Q8 : ROWB_IQ4;
+        tokb = PLE_NH * rowb;
         nrows = t.ne[1];
         for (int h = 0; h < PLE_NH; ++h)
             if (off[h] + vs[h] > nrows) { fprintf(stderr, "ple: head %d range beyond the table\n", h); exit(1); }
         data_off = t.offset;
         fd = ::open(split2.c_str(), O_RDONLY);
         if (fd < 0) { perror("ple open"); exit(1); }
-        map_len = (size_t) (data_off + nrows * ROWB);
+        map_len = (size_t) (data_off + nrows * (uint64_t) rowb);
         map = (const uint8_t*) mmap(nullptr, map_len, PROT_READ, MAP_SHARED, fd, 0);
         if (map == MAP_FAILED) { perror("ple mmap"); exit(1); }
         madvise((void*) map, map_len, MADV_RANDOM);
-        printf("ple: table %.2f GB (%lu rows), mmap, page cache\n", nrows * ROWB / 1e9, (unsigned long) nrows);
+        printf("ple: table %s %.2f GB (%lu rows), mmap, page cache\n", q8 ? "Q8_0" : "IQ4_NL", nrows * (double) rowb / 1e9, (unsigned long) nrows);
     }
 
     // the 16 row indices of the token at index i of seq (seq[0..i] = tokens of the sequence so far)
@@ -99,11 +106,11 @@ struct Ple {
         for (int k = 0; k < n; ++k) rows_at(seq, i0 + k, &idx[(size_t) k * PLE_NH]);
         const long pg = 4096;
         for (uint32_t r : idx) {
-            const uint64_t a = data_off + (uint64_t) r * ROWB;
-            const uint64_t p0 = a & ~(uint64_t) (pg - 1), p1 = (a + ROWB - 1) & ~(uint64_t) (pg - 1);
+            const uint64_t a = data_off + (uint64_t) r * (uint64_t) rowb;
+            const uint64_t p0 = a & ~(uint64_t) (pg - 1), p1 = (a + rowb - 1) & ~(uint64_t) (pg - 1);
             madvise((void*) (map + p0), (size_t) (p1 - p0 + pg), MADV_WILLNEED);
         }
-        for (size_t k = 0; k < idx.size(); ++k) memcpy(dst + k * ROWB, map + data_off + (uint64_t) idx[k] * ROWB, ROWB);
+        for (size_t k = 0; k < idx.size(); ++k) memcpy(dst + k * rowb, map + data_off + (uint64_t) idx[k] * (uint64_t) rowb, rowb);
         gather_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         gathered += n;
     }

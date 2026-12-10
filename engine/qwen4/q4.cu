@@ -166,10 +166,10 @@ struct Engine {
         ple.open(path, p2);
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         alloc_scr(s);
-        CK(cudaHostAlloc(&ple_host, (size_t) RMAX * Ple::TOKB, cudaHostAllocMapped));
+        CK(cudaHostAlloc(&ple_host, (size_t) RMAX * Ple::TOKB_MAX, cudaHostAllocMapped));
         { void* dp; CK(cudaHostGetDevicePointer(&dp, ple_host, 0)); s.ple_rows = (const uint8_t*) dp; }
         iq = dalloc<float>(RMAX * IDX_H * IDX_D);
-        CK(cudaHostAlloc(&ple_chunk, (size_t) pf::PF_TMAX * Ple::TOKB, cudaHostAllocMapped));
+        CK(cudaHostAlloc(&ple_chunk, (size_t) pf::PF_TMAX * Ple::TOKB_MAX, cudaHostAllocMapped));
         { void* dp; CK(cudaHostGetDevicePointer(&dp, ple_chunk, 0)); ple_chunk_dev = (const uint8_t*) dp; }
         d_ptoks = dalloc<int>(pf::PF_TMAX);
         {   // M-RoPE layout this engine implements (q4_cfg.h mrope_pos)
@@ -244,7 +244,7 @@ struct Engine {
         q.xnf += r * E; q.proj += r * S_PROJ; q.iproj += r * IDX_PROJ; q.actV += r * S_ACTV; q.vf += r * GDN_VD; q.m += r * E;
         q.logit_r += r * (NEXP + 1); q.ids += r * S_IDS; q.wts += r * S_WTS; q.ticket += r * 4; q.actD += r * S_ACTD;
         q.logits += (size_t) r * VOCAB; q.bmax += r * AM_BLOCKS; q.bidx += r * AM_BLOCKS;
-        q.ple_rows += (size_t) r * Ple::TOKB; q.pemb += r * PLE_IN; q.pkv += r * (HCD + E);
+        q.ple_rows += (size_t) r * ple.tokb; q.pemb += r * PLE_IN; q.pkv += r * (HCD + E);
         return q;
     }
     void check_formats() {
@@ -327,7 +327,10 @@ struct Engine {
     void layer_rows(int il, int& np) {
         const Layer& L = m.L[il];
         if (il == PLE_LAYER) {
-            for (int r = 0; r < R; ++r) k_ple_emb<<<1, 256, 0, st>>>(row(r).ple_rows, row(r).pemb);
+            for (int r = 0; r < R; ++r) {
+                if (ple.q8) k_ple_emb<true><<<1, 256, 0, st>>>(row(r).ple_rows, row(r).pemb);
+                else k_ple_emb<false><<<1, 256, 0, st>>>(row(r).ple_rows, row(r).pemb);
+            }
             if (m.ple.kv.fmt == F_Q8_0)
                 k_mv_q8<PLE_IN, 8, R><<<(HCD + E) / 8, 256, 0, st>>>((const int8_t*) m.ple.kv.p[0], (const half*) m.ple.kv.p[1],
                                                                    HCD + E, s.pemb, s.pkv, PLE_IN, HCD + E);
@@ -498,7 +501,8 @@ struct Engine {
     }
     void mtp_enqueue(bool head) {
         std::swap(s, sm);
-        k_mtp_in<<<1, 1024, 0, st>>>(s.tok, m.tok_embd, m.mtp_enorm, m.mtp_hnorm, hin, mact);
+        if (m.tok_embd.fmt == F_Q8_0) k_mtp_in<true><<<1, 1024, 0, st>>>(s.tok, m.tok_embd, m.mtp_enorm, m.mtp_hnorm, hin, mact);
+        else k_mtp_in<false><<<1, 1024, 0, st>>>(s.tok, m.tok_embd, m.mtp_enorm, m.mtp_hnorm, hin, mact);
         int np = 0;
         with_fmt_s<2 * E>(m.mtp_eh, [&](auto f) {
             using F = decltype(f);
@@ -586,7 +590,7 @@ struct Engine {
             if (e.second.empty()) { e.first = len; e.second.assign((size_t) D->T * len, 0.f); }
             memcpy(e.second.data() + (size_t) pos0 * len, h.data(), h.size() * 4);
         };
-        pf::run(c, d_ptoks, T, pf::PleIO{ple_chunk_dev, s.pring}, st, nimg ? d_erow : nullptr, d_emb);
+        pf::run(c, d_ptoks, T, pf::PleIO{ple_chunk_dev, s.pring, ple.q8}, st, nimg ? d_erow : nullptr, d_emb);
         pf::dbg().dump = nullptr;
         if (want_logits) {
             pf::k_last_parts<<<HCD / NT_N, NT_N, 0, st>>>(pf::buf().X + (size_t) (T - 1) * HCD, s.X, s.parts);
@@ -595,11 +599,12 @@ struct Engine {
         }
         if (mtp_on && mtp_prompt) {   // MTP rows of the chunk positions (entries from the trunk's final residual rows)
             pf::Buf& B = pf::buf();
-            pf::k_mtp_in_rows<<<T, 1024, 0, st>>>(d_ptoks, m.tok_embd, m.mtp_enorm, m.mtp_hnorm, B.X, hprev, B.mtph);
+            if (m.tok_embd.fmt == F_Q8_0) pf::k_mtp_in_rows<true><<<T, 1024, 0, st>>>(d_ptoks, m.tok_embd, m.mtp_enorm, m.mtp_hnorm, B.X, hprev, B.mtph);
+            else pf::k_mtp_in_rows<false><<<T, 1024, 0, st>>>(d_ptoks, m.tok_embd, m.mtp_enorm, m.mtp_hnorm, B.X, hprev, B.mtph);
             CK(cudaMemcpyAsync(hprev, B.X + (size_t) (T - 1) * HCD, HCD * 4, cudaMemcpyDeviceToDevice, st));
             pfg::dense(m.mtp_eh, 2 * E, B.mtph, 2 * E, T * HC, B.X, E, st);
             pf::Ctx cm{pos0, &m, gst, ast, s.pos, s.rpos, nullptr};
-            pf::layer(cm, B, MTP_LAYER, T, pf::PleIO{ple_chunk_dev, s.pring}, st);
+            pf::layer(cm, B, MTP_LAYER, T, pf::PleIO{ple_chunk_dev, s.pring, ple.q8}, st);
         }
         pf::k_pos_add<<<1, 1, 0, st>>>(s.pos, s.rpos, T);
         if (mm && mm->rp) {   // the rope position of the next text token

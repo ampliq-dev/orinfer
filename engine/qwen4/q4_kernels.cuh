@@ -1049,12 +1049,19 @@ __global__ void k_rows_pos(int* pos, int* rpos, int R) {
 __global__ void k_advance(int* pos, int* rpos) { *pos += 1; *rpos += 1; }
 
 // ------------------------------------------------------------------------------------------ PLE (layer 1)
-// rows (pinned host memory, [PLE_NH][72] IQ4_NL) -> pemb f32 [PLE_IN], value h * 128 + j. One block of 256.
+// rows (pinned host memory: [PLE_NH][72] IQ4_NL or [PLE_NH][136] Q8_0) -> pemb f32 [PLE_IN], value h * 128 + j.
+// One block of 256. Q8=false: IQ4_NL blocks of 18 bytes; Q8=true: Q8_0 blocks of 34 bytes (half d + 32 int8).
+// rows (pinned host memory: [PLE_NH][72] IQ4_NL or [PLE_NH][136] Q8_0) -> pemb f32 [PLE_IN], value h * 128 + j.
+// One block of 256. The 16 rows are contiguous, so block blk = i / 32 runs across them: IQ4_NL 18 bytes per block,
+// Q8_0 34 bytes (half d + 32 int8).
+template <bool Q8>
 __global__ void __launch_bounds__(256) k_ple_emb(const uint8_t* __restrict__ rows, float* __restrict__ pemb) {
+    constexpr int BB = Q8 ? 34 : 18;
     for (int i = threadIdx.x; i < PLE_IN; i += 256) {
-        const int blk = i / 32, l = i % 32;   // 4 blocks of 18 bytes per 128-value row, rows contiguous
-        const uint8_t* b = rows + blk * 18;
+        const int blk = i / 32, l = i % 32;
+        const uint8_t* b = rows + blk * BB;
         const float d = __half2float(__ushort_as_half((uint16_t) (b[0] | (b[1] << 8))));
+        if (Q8) { pemb[i] = __fmul_rn(d, (float) (int8_t) b[2 + l]); continue; }
         const uint8_t q = b[2 + (l & 15)];
         pemb[i] = __fmul_rn(d, (float) kIQ4NL[l < 16 ? (q & 0xF) : (q >> 4)]);
     }
@@ -1164,6 +1171,7 @@ __global__ void __launch_bounds__(PLE_NT) k_ple_mix(Scr s, PleW w) {
 // MTP entry (token y, trunk hidden H [HC][E]): cat_s = [rms(embd(y)) * enorm ; rms(H_s) * hnorm_s] (K = 2E) -> q8_1,
 // one activation per stream (act + s * ACT_2E); eh_proj then maps each to the stream's E-vector.
 constexpr int ACT_2E = q8_bytes(2 * E);
+template <bool Q8>
 __global__ void __launch_bounds__(1024) k_mtp_in(const int* tok, WQ emb, const float* __restrict__ enorm, const float* __restrict__ hnorm,
                                                  const float* __restrict__ H, int8_t* act) {
     const int t = threadIdx.x, w = t >> 5, l = t & 31;
@@ -1176,8 +1184,11 @@ __global__ void __launch_bounds__(1024) k_mtp_in(const int* tok, WQ emb, const f
         const int i = t + 1024 * j;
         const long o = row * (E / 32) + i / 32;
         const int li = i % 32;
-        const uint8_t q = ((const uint8_t*) emb.p[0])[o * 16 + (li & 15)];
-        e[j] = __fmul_rn(__half2float(((const half*) emb.p[1])[o]), (float) kIQ4NL[li < 16 ? (q & 0xF) : (q >> 4)]);
+        if (Q8) e[j] = __fmul_rn(__half2float(((const half*) emb.p[1])[o]), (float) ((const int8_t*) emb.p[0])[row * E + i]);
+        else {
+            const uint8_t q = ((const uint8_t*) emb.p[0])[o * 16 + (li & 15)];
+            e[j] = __fmul_rn(__half2float(((const half*) emb.p[1])[o]), (float) kIQ4NL[li < 16 ? (q & 0xF) : (q >> 4)]);
+        }
     }
     float h[HC][2];
 #pragma unroll

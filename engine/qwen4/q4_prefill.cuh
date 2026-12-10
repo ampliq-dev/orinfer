@@ -111,18 +111,26 @@ __device__ __forceinline__ void rms8(const float (&v)[8], const float* __restric
     for (int j = 0; j < 8; ++j) y[j] = __fmul_rn(__fmul_rn(v[j], rs), wv[j]);
 }
 
-// embedding rows (IQ4_NL, as k_embed) -> X, every stream
+// embedding rows (IQ4_NL, as k_embed; Q8_0 as k_embed_q8) -> X, every stream
+template <bool Q8>
 __global__ void __launch_bounds__(RT) k_pf_embed(const int* toks, WQ emb, float* X) {
     const int t = blockIdx.x, i0 = threadIdx.x * 8;
     const long row = toks[t];
-    const long o = row * (E / 32) + i0 / 32;
-    const uint8_t* q = (const uint8_t*) emb.p[0] + o * 16;
-    const float d = __half2float(((const half*) emb.p[1])[o]);
     float v[8];
+    if (Q8) {   // codes [row][E], scales half [row][E/32]
+        const int8_t* q = (const int8_t*) emb.p[0] + row * E + i0;
+        const float d = __half2float(((const half*) emb.p[1])[row * (E / 32) + i0 / 32]);
 #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        const int l = i0 % 32 + k;
-        v[k] = __fmul_rn(d, (float) dec::kIQ4NL[l < 16 ? (q[l] & 0xF) : (q[l - 16] >> 4)]);
+        for (int k = 0; k < 8; ++k) v[k] = __fmul_rn(d, (float) q[k]);
+    } else {
+        const long o = row * (E / 32) + i0 / 32;
+        const uint8_t* q = (const uint8_t*) emb.p[0] + o * 16;
+        const float d = __half2float(((const half*) emb.p[1])[o]);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int l = i0 % 32 + k;
+            v[k] = __fmul_rn(d, (float) dec::kIQ4NL[l < 16 ? (q[l] & 0xF) : (q[l - 16] >> 4)]);
+        }
     }
 #pragma unroll
     for (int st = 0; st < HC; ++st) store8f(X + ((size_t) t * HC + st) * E + i0, v);
@@ -208,13 +216,17 @@ __global__ void __launch_bounds__(RT) k_pf_comb(const float* m, const float* dou
 }
 
 // ---- PLE over a chunk
-// staged rows [T][PLE_NH][72] (pinned host memory) -> f16 [T][PLE_IN]
+// staged rows [T][PLE_NH][72] IQ4_NL or [T][PLE_NH][136] Q8_0 (pinned host memory) -> f16 [T][PLE_IN]
+template <bool Q8>
 __global__ void __launch_bounds__(256) k_pf_ple_emb(const uint8_t* rows, half* out) {
+    constexpr int RB = PLE_HD / 32 * (Q8 ? 34 : 18);   // bytes per row (72 IQ4_NL, 136 Q8_0)
+    constexpr int BB = Q8 ? 34 : 18;                   // bytes per 32-value block
     const int t = blockIdx.x;
     for (int i = threadIdx.x; i < PLE_IN; i += 256) {
-        const uint8_t* b = rows + (size_t) t * PLE_NH * 72 + (i / 32) * 18;
+        const uint8_t* b = rows + (size_t) t * PLE_NH * RB + (i / 32) * BB;
         const int l = i % 32;
         const float d = __half2float(__ushort_as_half((uint16_t) (b[0] | (b[1] << 8))));
+        if (Q8) { out[(size_t) t * PLE_IN + i] = __float2half_rn(__fmul_rn(d, (float) (int8_t) b[2 + l])); continue; }
         const uint8_t q = b[2 + (l & 15)];
         out[(size_t) t * PLE_IN + i] = __float2half_rn(__fmul_rn(d, (float) dec::kIQ4NL[l < 16 ? (q & 0xF) : (q >> 4)]));
     }
@@ -525,6 +537,7 @@ __global__ void __launch_bounds__(dec::NT_N) k_last_parts(const float* x, float*
 // MTP entries of the chunk rows: row t (position pos0 + t) pairs token toks[t] with the trunk hidden of position
 // pos0 + t - 1 (Xtr row t - 1, or hprev for t = 0): out[t][s] = [rms(embd) * enorm ; rms(H_s) * hnorm_s] (f16, 2E).
 // Grid T, 1024 threads (as dec::k_mtp_in).
+template <bool Q8>
 __global__ void __launch_bounds__(1024) k_mtp_in_rows(const int* toks, WQ emb, const float* __restrict__ enorm, const float* __restrict__ hnorm,
                                                       const float* __restrict__ Xtr, const float* __restrict__ hprev, half* out) {
     const int r = blockIdx.x, t = threadIdx.x, w = t >> 5, l = t & 31;
@@ -538,8 +551,11 @@ __global__ void __launch_bounds__(1024) k_mtp_in_rows(const int* toks, WQ emb, c
         const int i = t + 1024 * j;
         const long o = row * (E / 32) + i / 32;
         const int li = i % 32;
-        const uint8_t q = ((const uint8_t*) emb.p[0])[o * 16 + (li & 15)];
-        e[j] = __fmul_rn(__half2float(((const half*) emb.p[1])[o]), (float) dec::kIQ4NL[li < 16 ? (q & 0xF) : (q >> 4)]);
+        if (Q8) e[j] = __fmul_rn(__half2float(((const half*) emb.p[1])[o]), (float) ((const int8_t*) emb.p[0])[row * E + i]);
+        else {
+            const uint8_t q = ((const uint8_t*) emb.p[0])[o * 16 + (li & 15)];
+            e[j] = __fmul_rn(__half2float(((const half*) emb.p[1])[o]), (float) dec::kIQ4NL[li < 16 ? (q & 0xF) : (q >> 4)]);
+        }
 #pragma unroll
         for (int st = 0; st < HC; ++st) h[st][j] = H[st * E + i];
     }
@@ -593,7 +609,7 @@ inline Buf& buf() {
 }
 
 // what the host adds for the PLE: the staged rows of the chunk (device view of pinned memory) and the ring
-struct PleIO { const uint8_t* rows; float* ring; };
+struct PleIO { const uint8_t* rows; float* ring; bool q8 = false; };
 
 // hc mix of the T rows of B.X -> B.ah / B.af (mixed), B.lo (down | inject, unscaled)
 inline void hc_mix(Buf& B, const HcW& h, int T, int di_rows, cudaStream_t s) {
@@ -614,7 +630,8 @@ inline void layer(const Ctx& c, Buf& B, int il, int T, const PleIO& pio, cudaStr
     Dbg& D = dbg();
     auto dump = [&](const char* n, const float* d, int len) { if (D.dump) { CK(cudaStreamSynchronize(s)); D.dump(n, il, d, T, len); } };
     if (il == PLE_LAYER) {
-        k_pf_ple_emb<<<T, 256, 0, s>>>(pio.rows, B.pembh);
+        if (pio.q8) k_pf_ple_emb<true><<<T, 256, 0, s>>>(pio.rows, B.pembh);
+        else k_pf_ple_emb<false><<<T, 256, 0, s>>>(pio.rows, B.pembh);
         pfg::dense(M.ple.kv, PLE_IN, B.pembh, PLE_IN, T, B.pkv, HCD + E, s);
         k_pf_ple1<<<T, 1024, 0, s>>>(B.X, B.pkv, M.ple, B.pn, B.pg);
         k_pf_ple2<<<dim3(T, HCD / 256), 256, 0, s>>>(B.pkv, B.pn, B.pg, pio.ring, c.pos, M.ple, B.X);
@@ -689,7 +706,8 @@ inline void run(const Ctx& c, const int* d_toks, int T, const PleIO& pio, cudaSt
                 const float* d_emb = nullptr) {
     Buf& B = buf();
     const Model& M = *c.m;
-    k_pf_embed<<<T, RT, 0, s>>>(d_toks, M.tok_embd, B.X);
+    if (M.tok_embd.fmt == ink::F_Q8_0) k_pf_embed<true><<<T, RT, 0, s>>>(d_toks, M.tok_embd, B.X);
+    else k_pf_embed<false><<<T, RT, 0, s>>>(d_toks, M.tok_embd, B.X);
     if (d_erow) k_pf_embed_rows<<<T, RT, 0, s>>>(d_erow, d_emb, B.X);
     CK(cudaGetLastError());
     for (int il = 0; il < NL; ++il) layer(c, B, il, T, pio, s);

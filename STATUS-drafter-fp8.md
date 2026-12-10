@@ -95,3 +95,43 @@ branches are **compiled but not yet exercised on a real Q8 file**; the Q4 path s
 3. Add `F_F8` to the decode matvecs in `engine/qwen4/q4_kernels.cuh` (+ call sites), applying the
    per-row scale like `fp8.cuh`; keep the arithmetic order deterministic.
 4. Validate logits rows against a float64 reference from the same safetensors, then decode/prefill.
+
+## C. Q8_0 file: PLE n-gram table and the prefill / MTP embedding (fixed 2026-12-10)
+
+The Q8_0 support committed in `34bd325` covered the decode path only. On the real file two more places
+were still IQ4_NL-only, so the Q8 cells of the matrix initially could not run:
+
+- `q4_ple.h` accepted only an IQ4_NL `per_layer_token_embd.weight` and exited. The Q8_0 file's table is
+  Q8_0, 21.76 GB (136 B/row = 4 blocks of 34) instead of 11.52 GB (72 B/row). `Ple` now carries
+  `rowb/tokb/q8`; `k_ple_emb` and `k_pf_ple_emb` have a `<bool Q8>` instantiation (Q8_0 block = half d +
+  32 int8; per-block stride 34 B, per-row stride 136 B).
+- `k_pf_embed` (chunk path), `pf::k_mtp_in_rows` and `dec::k_mtp_in` decoded the token embedding as
+  IQ4_NL. For a Q8_0 `token_embd` the rows were garbage, so a prefilled prompt produced noise
+  ("1. 1. 1.") while single-token decode was correct. All three now take `<bool Q8>` too.
+
+Validation: `q4 vtest` 27/27 PASS and `q4 spec --tokens p1k -n 256 --mode 3 --check` IDENTICAL with the
+same acceptance as before the change (70.3 %, mean 3.11) — the Q4 path is untouched. For the Q8 file,
+the layer-0..3 dumps against the FP64 reference (`tools/q4/qwen4_ref.py --layers 4`) agree to 0.7 %
+(quantization), the head matches an exact numpy Q8_0 x q8_1 recomputation (max 3e-6), and all four spec
+runs are IDENTICAL 256/256. Q8 greedy text is coherent.
+
+Matrix (ctx 8192, 256 greedy tokens, same prompts as section A, MAXN + `jetson_clocks`):
+
+| file | depth | mode | plain tok/s | spec tok/s | speedup | mean acc | acc 1/2/3 | TTFT |
+|---|---|---|---|---|---|---|---|---|
+| Q4_K_XL | 1k | decode | 46.96 | — | — | — | — | — |
+| Q4_K_XL | 1k | auto | 45.53 | 68.05 | 1.49x | 2.59 | 90.9 / 78.8 / 66.7 | 0.96 s |
+| Q4_K_XL | 1k | fixed 3 | 45.64 | 67.55 | 1.48x | 3.11 | 90.4 / 72.0 / 85.2 | 0.96 s |
+| Q4_K_XL | 8k | decode | 45.61 | — | — | — | — | — |
+| Q4_K_XL | 8k | auto | 44.25 | 54.74 | 1.24x | 2.07 | 68.4 / 70.8 / 75.0 | 7.55 s |
+| Q4_K_XL | 8k | fixed 3 | 44.24 | 51.17 | 1.16x | 2.43 | 64.8 / 75.0 / 60.8 | 7.55 s |
+| Q8_0 | 1k | decode | 41.52 | — | — | — | — | — |
+| Q8_0 | 1k | auto | 40.43 | 61.21 | 1.51x | 2.90 | 92.0 / 95.0 / 76.9 | 0.93 s |
+| Q8_0 | 1k | fixed 3 | 40.40 | 63.77 | 1.58x | 3.54 | 91.7 / 93.9 / 88.7 | 0.93 s |
+| Q8_0 | 8k | decode | 40.69 | — | — | — | — | — |
+| Q8_0 | 8k | auto | 39.30 | 48.42 | 1.23x | 1.93 | 74.4 / 67.7 / 57.1 | 7.38 s |
+| Q8_0 | 8k | fixed 3 | 39.54 | 46.10 | 1.17x | 2.60 | 70.4 / 79.7 / 60.0 | 7.41 s |
+
+Prefill: Q4 1144 / 1239 tok/s (pp1024 / pp2048), Q8 1173 / 1263. Load 12.0 s vs 16.1 s; peak VmHWM
+25.97 GB vs 40.08 GB (8k spec). Q8 costs ~11 % decode, gains ~2 % prefill; the Q8 file's MTP head
+accepts better (mean 2.90 vs 2.59 at 1k), so spec stays 1.5x.

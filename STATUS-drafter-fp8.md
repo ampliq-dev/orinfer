@@ -135,3 +135,116 @@ Matrix (ctx 8192, 256 greedy tokens, same prompts as section A, MAXN + `jetson_c
 Prefill: Q4 1144 / 1239 tok/s (pp1024 / pp2048), Q8 1173 / 1263. Load 12.0 s vs 16.1 s; peak VmHWM
 25.97 GB vs 40.08 GB (8k spec). Q8 costs ~11 % decode, gains ~2 % prefill; the Q8 file's MTP head
 accepts better (mean 2.90 vs 2.59 at 1k), so spec stays 1.5x.
+
+## D. B1: dense-mixer re-encode pack, 2.75 GB/token (Q8_0 -> Q6_K / Q5_K)
+
+The mixer/dense tensors that the UD-Q4_K_XL file stores as Q8_0 were rewritten to Q6_K (and, in a
+rejected variant, Q5_K). No new GGUF formats: the pack uses Q4_K/Q5_K/Q6_K/IQ4_NL only, all of which
+the engine already read. The hyper-connection tensors stay Q8_0 (`k_hc_fused` requires Q8_0), so the
+fused hc path is untouched.
+
+### Tool and exact build command
+
+`tools/q4/gguf_requant.cpp`: copies the GGUF header verbatim except the type/offset fields of the
+selected tensors, copies every other tensor's bytes as-is, and re-encodes the selected Q8_0 tensors
+with llama.cpp's own reference quantizers (`quantize_row_q6_K_ref` / `quantize_row_q5_K_ref` from
+`ggml/src/ggml-quants.c`, dequantized from Q8_0 first). Tensor order and metadata are unchanged.
+
+```bash
+gcc -O2 -I/data/llama.cpp/ggml/src -I/data/llama.cpp/ggml/include -c \
+    /data/llama.cpp/ggml/src/ggml-quants.c -o /tmp/ggml-quants.o
+g++ -O2 -I/data/llama.cpp/ggml/src -I/data/llama.cpp/ggml/include tools/q4/gguf_requant.cpp \
+    /tmp/ggml-quants.o -o build/q4/gguf_requant -L/data/llama.cpp/build/bin -lggml-base \
+    -Wl,-rpath,/data/llama.cpp/build/bin -lm
+build/q4/gguf_requant <base>-00001-of-00002.gguf <b1>-00001-of-00002.gguf \
+    --to 'Q6_K:^blk\.[0-9]+\.(attn_qkv_gate|ssm_beta_alpha|attn_q|attn_k|attn_v|ssm_out|attn_output)\.weight$'
+```
+(`--list` prints the per-class byte plan; the rule matches the 130 trunk Q8_0 projection tensors.)
+
+Delivered pack `/mnt/ssd/models/qwen4-b1/Qwen4-35B-A3B-B1-Q6K-00001-of-00002.gguf` (24.41 GB,
+sha256 `be3e40e5…7e5081`); `…-00002-of-00002.gguf` there is a hard link to the unchanged PLE split.
+The base Q4 file was not touched: `q4 vtest` 27/27 PASS and `q4 spec --check` IDENTICAL 128/128 after
+the engine change.
+
+### Engine support for Q6_K dense mixers
+
+`with_fmt_s` (shared-expert / hc / out-projection dispatch) accepts F_Q6_K, and the prefill GEMM
+compiles Q6_K for every K (until now only K = E / FF). Decode already handled Q6_K in `k_mv_seg` /
+`k_out_comb`; the hc tensors stay Q8_0, so verify rows are unchanged.
+
+### Measurements (MAXN + jetson_clocks, same session, 256 greedy tokens)
+
+Prompts: `p1k`/`p8k` = first 1024/8192 tokens of README+DESIGN+PROFILE+STATUS+engine/qwen4/STATUS+
+docs/*.md; `c1k` = first 1024 tokens of `engine/qwen4/q4_kernels.cuh` (tokenized with
+`/data/ref-qwen4-llama/build/bin/llama-tokenize`, engine input `*.i32`). Files in
+`/mnt/ssd/models/qwen4-b1/prompts/`.
+
+| file | bytes/tok | plain 1k | plain 8k | auto 1k | fixed3 1k | auto 8k | fixed3 8k | fixed3 code |
+|---|---|---|---|---|---|---|---|---|
+| Q4_K_XL (base) | 3063.7 MB | 45.50 | 44.07 | 66.99 | 66.33 | 52.78 | 50.04 | 67.04 |
+| **B1 Q6_K** | **2752.9 MB** | **49.43** | **47.98** | **73.19** | **72.44** | **59.21** | **54.26** | **68.33** |
+| B1 Q5_K (rejected) | 2582.5 MB | 51.80 | 49.77 | 73.51 | 71.63 | 58.81 | 55.76 | 67.77 |
+
+Q6 pack: plain +8.6 % (1k) / +8.9 % (8k); auto +9.3 % / +12.2 %; fixed 3 +9.2 % / +8.4 %.
+Prefill pp1024/pp2048: base 1139.8 / 1236.8 tok/s, Q6 1107.4 / 1188.9 (-3 %, Q6 tiles are slower
+than the Q8_0 GEMM fast path). Peak VmHWM at 8k: base 25.59 GB, Q6 25.29 GB (arena 22.42 -> 22.13 GiB).
+
+The 85 tok/s target was not reached: 72-75 tok/s with MTP at 1k. A spec round has ~10 ms of fixed
+cost (3 drafts 2.85 ms each + catch-up + commit) that does not shrink with the weight bytes, and the
+acceptance on this prompt (90 / 90 / 93 %) is lower than the code prompt's. The 128-token cell is
+faster (79.5 tok/s fixed 3 on the B1-Q5 file, 75.6 on Q6).
+
+### KLD gate (3 documents x 32 tokens: README, DESIGN, engine/qwen4/q4_kernels.cuh)
+
+Reference: `tools/q4/qwen4_ref.py` (FP64 forward of the **base file's** weights) on
+`/mnt/ssd/models/qwen4-b1/kld/`; engine logits `q4 run --logits`; KL over the top-64 of each row
+(`tools/q4/kldstat.py`, paired differences in `tools/q4/kldgate.py`). Because the reference uses the
+base weights, `base` below is the engine's own activation error (not the 0.0375-vs-BF16 figure).
+
+| file | mean KL | med | max | top-1 vs ref | added vs base (paired mean / med) |
+|---|---|---|---|---|---|
+| base Q4 | 0.01961 | 0.00582 | 0.1939 | 90/96 | — |
+| **B1 Q6_K** | **0.01994** | 0.00793 | 0.1623 | **91/96** | **+0.00032 / -0.00033** |
+| B1 Q5_K | 0.03239 | 0.01429 | 0.3451 | 87/96 | +0.01278 / +0.00237 |
+| B1 Q5 proj + Q6 out | 0.04431 | 0.01036 | 1.7118 | 87/96 | +0.02470 / +0.00454 |
+
+Q6_K passes the <= 0.005 gate with margin (+0.0003 mean, top-1 equal or better); Q5_K fails (+0.013),
+so the 2.58 GB variant was rejected and deleted (reproducible with `--to 'Q5_K:^blk\.[0-9]+\.(attn_qkv_gate|
+ssm_beta_alpha|attn_q|attn_k|attn_v|ssm_out|attn_output)\.weight$'`). The Q6 file is 2.75 GB/token,
+10.1 % below the base; going below ~2.75 GB needs Q5_K on the dense path, which the gate rejects.
+
+## E. Draft-depth study, D = 1..6
+
+`q4 spec --tokens F -n N --dstudy` (new; `q4_spec.h Spec::dstudy`): a plain greedy run that, at every
+trunk position, drafts 6 tokens with the chained MTP head (the same `mtp_draft` the round uses), then
+feeds the target's own greedy token. Draft k at position p is confirmed iff it equals the token fed at
+p+1+k; the target tokens are the plain greedy stream, so no R=5/6 verify is needed. Acceptance at depth
+k is counted only over positions whose shorter prefix matched (the spec rule). The 6-step chain and a
+1-step chain (every 8th position) are timed with events for the marginal draft cost.
+
+B1 Q6_K, greedy, 256 positions (128 at 8k):
+
+| prompt | d1 | d2 | d3 | d4 | d5 | d6 | mean accepted D=3 / 4 / 5 / 6 | draft ms/step |
+|---|---|---|---|---|---|---|---|---|
+| 1k docs | 90.6 % | 90.0 % | 92.8 % | 91.7 % | 89.8 % | 90.5 % | 2.48 / 3.17 / 3.79 / 4.36 | 2.87 |
+| 1k code | 89.8 % | 85.1 % | 82.4 % | 77.8 % | 78.0 % | 79.2 % | 2.29 / 2.78 / 3.16 / 3.47 | 2.87 |
+| 8k docs | 76.4 % | 71.9 % | 66.7 % | 56.5 % | 46.2 % | 18.2 %* | 1.68 / 1.89 / 1.98 / 2.00 | 2.93 |
+
+`*` 2/11 positions; d5/d6 at 8k are based on < 30 positions.
+
+Draft cost is flat at ~2.87 ms per extra step (single `g_mdraft` graph launch, full 248320-row head;
+3-step chain 8.6 ms, 6-step 17.3 ms). Round model (`choose()` costs, verify R=5/6 = R=4 + 3.7 / 7.4 ms
+per row, PLE gather + host overhead of ~3.5 ms/round not included):
+
+| prompt | R=4 | R=5 | R=6 | measured spec D=3 |
+|---|---|---|---|---|
+| 1k docs | 84.4 | 86.8 | 87.3 | 73.2 (auto) / 72.4 (fixed 3) |
+| 1k code | 80.2 | 79.1 | 76.4 | 68.3 (fixed 3) |
+| 8k docs | 62.6 | 57.8 | 52.3 | 59.2 (auto) / 54.3 (fixed 3) |
+
+The model is 8-17 % optimistic in absolute terms (it omits the per-round PLE gather/host cost), so
+the same deltas anchored on the measured fixed-3 round time (44.7 / 44.5 / 46.3 ms at 1k docs / code /
+8k) give: R=5 76.2 / 68.7 / 51.0 tok/s, R=6 77.8 / 67.1 / 46.7 tok/s, i.e. **+5 % / +0.5 % / -6 %
+for R=5 and at most +2 % more for R=6**, all within the run-to-run spread of the gate. **R>4 is not
+worth implementing:** the acceptance at depths 4-6 is high only on short-context prose, it collapses
+at 8k (56 / 46 / 18 %) and on code, and each extra row costs 3.7 ms of verify plus 2.87 ms of draft.

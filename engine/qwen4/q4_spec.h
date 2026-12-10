@@ -403,10 +403,16 @@ struct Spec {
             }
         }
         double pacc[DS + 1] = {};
-        printf("dstudy: %d positions, %d tokens, %s head, greedy\n", (int) recs.size(), T, e.dh_n ? "ranked" : "full");
+        printf("dstudy: %d positions, %d tokens, %s head, greedy\n", (int) recs.size(), T,
+               e.dh_lo == 2 ? "nvfp4-screen" : e.dh_lo == 1 ? "nvfp4" : e.dh_n ? "ranked" : "full");
         for (int k = 1; k <= DS; ++k) {
             pacc[k] = att[k] ? (double) acc[k] / att[k] : 0.0;
             printf("  depth %d: %5.1f%% (%ld/%ld)\n", k, 100.0 * pacc[k], acc[k], att[k]);
+        }
+        {   // FNV-1a over every drafted token: two runs with the same hash drafted the identical token sequence
+            unsigned long long h = 1469598103934665603ull;
+            for (auto& r : recs) for (int k = 0; k < DS; ++k) { h ^= (unsigned) r.d[k]; h *= 1099511628211ull; }
+            printf("  draft token hash: %016llx\n", h);
         }
         double pr = 1, mean[DS + 1] = {1};
         for (int D = 1; D <= DS; ++D) { pr *= pacc[D]; mean[D] = mean[D - 1] + pr; }
@@ -414,6 +420,12 @@ struct Spec {
         const double marg = n1 ? (t6 / n6 - t1 / n1) / (DS - 1) : t_draft;   // ms per extra draft step
         printf("  draft chain: %.2f ms for %d steps, %.2f ms for 1; marginal %.2f ms/step (calibrate %.2f)\n",
                t6 / n6, DS, n1 ? t1 / n1 : 0.0, marg, t_draft);
+        if (e.dh_stat) {
+            long st[2] = {0, 0};
+            CK(cudaMemcpy(st, e.dh_stat, sizeof st, cudaMemcpyDeviceToHost));
+            printf("  screen: %.1f candidates/step, the exact rescore changed the nv4 argmax in %ld of %ld steps\n",
+                   (double) st[0] / std::max<size_t>(1, recs.size() * DS), st[1], (long) recs.size() * DS);
+        }
         // expected effective tok/s of a round at D = 3, 4, 5 (R = 4, 5, 6) with the measured costs, the same model
         // as choose(); verify R > 4 extrapolated at 3.7 ms per row (the brief's curve, R = 4 measured here)
         const int p0 = T - N / 2;

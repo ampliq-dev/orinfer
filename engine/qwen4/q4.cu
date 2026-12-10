@@ -4,7 +4,7 @@
 //   q4 bench --model M [--tg N] [--depth D]
 //   q4 deqcheck --model M --out F          (dequantization hashes of every tensor, against tools/q4/deq_hash.py)
 //   q4 bytes --model M                     (weight bytes read per decoded token)
-//   q4 spec  --model M -p TEXT [--check]   (MTP speculative decoding, q4_spec.h)
+//   q4 spec  --model M -p TEXT [--check] [--dh-rank F [--dh-n N] [--dh-lo nv4|screen]]   (MTP speculative decoding, q4_spec.h)
 //   q4 serve --model M [--ctx N] [--spec none|off|auto] [--dh-rank F] [--mmproj F]   (JSON-lines engine protocol, q4_serve.cuh)
 //   q4 vision --mmproj F --image P [--out F]   (vision tower only: grid, timing, embedding rows)
 //   q4 vgen --model M --mmproj F --image P -p TEXT [-n N]   (greedy answer about an image)
@@ -42,6 +42,7 @@ namespace qw { using namespace dec; }
 #include <vector>
 
 namespace qw {
+#include "q4_dhlow.cuh"
 
 static const char* DEF_MODEL = "/data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
 
@@ -500,6 +501,46 @@ struct Engine {
         dh_n = n;
         printf("draft head: %d rows (%.1f MB)\n", n, n * 1680.0 / 1e6);
     }
+    // ---- low-bit draft head (q4_dhlow.cuh): a 4-bit side copy of the same Q6_K rows, built at load. dh_lo 0 = off
+    // (Q6_K rows, unchanged path), 1 = NVFP4 argmax, 2 = NVFP4 screen + exact Q6_K rescore of the candidates.
+    int dh_lo = 0, dh_cap = 512;
+    WQ dhl{};                   // NVFP4 (qs, sc) rows of the same table
+    int* dh_cand = nullptr; int* dh_cnt = nullptr; float* dh_clog = nullptr; long* dh_stat = nullptr;
+    void make_lo_head(int mode, int cap) {
+        const int n = dh_n ? dh_n : VOCAB;
+        if (m.head.fmt != F_Q6_K) { fprintf(stderr, "low-bit draft head: the head is %s, Q6_K only\n", fmt_name(m.head.fmt)); exit(1); }
+        if (!dh_n) {   // the full output table: identity row map so the argmax kernels read token ids unchanged
+            std::vector<int> id(n);
+            for (int i = 0; i < n; ++i) id[i] = i;
+            dh_map = dalloc<int>(n);
+            CK(cudaMemcpy(dh_map, id.data(), (size_t) n * 4, cudaMemcpyHostToDevice));
+        }
+        const WQ src = dh_n ? dh : m.head;   // rows 0..n of the table the MTP step reads
+        dhl = src;
+        dhl.p[0] = dalloc<uint8_t>((size_t) n * (E / 2));
+        dhl.p[1] = dalloc<uint8_t>((size_t) n * (E / 16));
+        dhl.p[2] = dhl.p[3] = nullptr;
+        dhl.rows = n;
+        float* err = dalloc<float>(n);
+        k_lo_quant<<<(n + 7) / 8, 256>>>(src, (uint8_t*) dhl.p[0], (uint8_t*) dhl.p[1], err, n);
+        CK(cudaDeviceSynchronize());
+        CK(cudaGetLastError());
+        std::vector<float> e(n);
+        CK(cudaMemcpy(e.data(), err, (size_t) n * 4, cudaMemcpyDeviceToHost));
+        cudaFree(err);
+        double sum = 0; float mx = 0;
+        for (float v : e) { sum += v; mx = std::max(mx, v); }
+        dh_lo = mode; dh_cap = cap > 0 ? std::min(cap, 512) : 512;
+        if (mode == 2) {
+            dh_cand = dalloc<int>(dh_cap); dh_cnt = dalloc<int>(1); dh_clog = dalloc<float>(dh_cap);
+            dh_stat = dalloc<long>(2);
+        }
+        printf("draft head: %s %d rows (%.1f MB), Q6_K %.1f MB, weight rel err mean %.3f %% max %.3f %%\n",
+               mode == 2 ? "nvfp4+screen" : "nvfp4", n, n * (E / 2 + E / 16) / 1e6,
+               n * (E / 2 + E / 4 + E / 16 + E / 256 * 2) / 1e6, 100.0 * sum / n, 100.0 * mx);
+        if (mode == 2) printf("draft head: screen top-%d of the nv4 logits, up to %d exact rescored rows/step\n",
+                              dh_cap * 3 / 4, dh_cap);
+    }
     void mtp_enqueue(bool head) {
         std::swap(s, sm);
         if (m.tok_embd.fmt == F_Q8_0) k_mtp_in<true><<<1, 1024, 0, st>>>(s.tok, m.tok_embd, m.mtp_enorm, m.mtp_hnorm, hin, mact);
@@ -513,7 +554,20 @@ struct Engine {
         });
         CK(cudaGetLastError());
         layer_rows<1>(MTP_LAYER, np);
-        if (head && dh_n) {   // draft head: the dh_n most frequent tokens
+        if (head && dh_lo) {   // low-bit draft head: NVFP4 rows of the same table, optionally screened + rescored
+            hc_mix<1>(m.mtp_hc, np, false);
+            const int hn = dh_n ? dh_n : VOCAB;
+            const int rpb = HEAD_NW * mv::rpw_for(E / 32);
+            auto f = mv::FNV4<E>::mk(dhl.p[0], dhl.p[1], nullptr, nullptr);
+            k_head_r<mv::FNV4<E>, 1><<<(hn + rpb - 1) / rpb, HEAD_NW * 32, 0, st>>>(f, s.actE, s.logits, hn);
+            if (dh_lo == 1) k_argmax_map<<<1, 1024, 0, st>>>(s, dh_map, hn);
+            else {
+                const WQ q6 = dh_n ? dh : m.head;
+                k_dh_select<<<1, 1024, 0, st>>>(s.logits, hn, dh_cap * 3 / 4, dh_cand, dh_cnt, dh_cap);
+                k_head_cand<<<(dh_cap + 7) / 8, 256, 0, st>>>(q6, dh_cand, dh_cnt, dh_cap, dh_clog, s.actE);
+                k_pick_cand<<<1, 1024, 0, st>>>(s, dh_cand, dh_clog, dh_cnt, dh_cap, dh_map, dh_stat);
+            }
+        } else if (head && dh_n) {   // draft head: the dh_n most frequent tokens
             hc_mix<1>(m.mtp_hc, np, false);
             auto f = mv::FQ6K<E>::mk(dh.p[0], dh.p[1], dh.p[2], dh.p[3]);
             const int rpb = HEAD_NW * mv::rpw_for(E / 32);
@@ -1116,6 +1170,12 @@ static int cmd_spec(const Args& a) {
     e.capture(0);
     e.capture_verify();
     if (a.has("dh-rank")) e.make_draft_head(a.str("dh-rank"), (int) a.num("dh-n", 32768));
+    if (a.has("dh-lo")) {   // low-bit draft head built at load: nv4 (4-bit argmax) | screen (4-bit screen, exact rescore)
+        const std::string lo = a.str("dh-lo");
+        if (lo == "nv4") e.make_lo_head(1, 0);
+        else if (lo == "screen") e.make_lo_head(2, (int) a.num("dh-cap", 512));
+        else { fprintf(stderr, "dh-lo: nv4|screen\n"); return 1; }
+    }
     e.capture_mtp();
     Spec sp(e);
     sp.calibrate();

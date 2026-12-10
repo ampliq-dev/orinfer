@@ -248,3 +248,83 @@ the same deltas anchored on the measured fixed-3 round time (44.7 / 44.5 / 46.3 
 for R=5 and at most +2 % more for R=6**, all within the run-to-run spread of the gate. **R>4 is not
 worth implementing:** the acceptance at depths 4-6 is high only on short-context prose, it collapses
 at 8k (56 / 46 / 18 %) and on code, and each extra row costs 3.7 ms of verify plus 2.87 ms of draft.
+
+## F. Low-bit draft head (NVFP4 side copy, built at load)
+
+The draft step reads the whole draft table for one argmax, so it is memory bound on that table. The table is the
+output head (Q6_K, 0.82 B/weight): the full 248,320-row table is 417.2 MB, the `--dh-rank` subset is 55.1 MB at
+32,768 rows. `--dh-lo nv4|screen` builds an NVFP4 copy of exactly the rows the MTP step reads — full table or the
+ranked subset — once at load into a side buffer (`k_lo_quant` in `engine/qwen4/q4_dhlow.cuh`: 4-bit E2M1 codes, one
+UE4M3 scale per 16 values, 0.5625 B/weight) and drafts from it. The model file is not modified; the flag is off by
+default and the Q6_K path is untouched.
+
+- `nv4`: argmax over the 4-bit logits (an NVFP4 copy of what the step read before).
+- `screen`: the 4-bit pass keeps the top-384 rows of its own logits (2048-bin histogram over the 24 logits below the
+  max, the 4-bit argmax row always first), then those rows are rescored exactly on the Q6_K rows with the baseline
+  head's own `tile_load`/`tile_dot`, so the drafted token is the exact Q6_K argmax. Gate: the FNV-1a hash over all
+  drafted tokens (new `dstudy` line) is **identical** to the Q6_K baseline on every measured run (1k docs / 1k code /
+  8k docs), so only the read cost changes.
+
+### Correction to D/E: the measured draft cost was the full table
+
+`bench_b1.sh` (used for D/E) passes no `--dh-rank`, so the 2.87 ms/step in D/E is the **full** 248,320-row table.
+Measured on the same tip: full table 2.85 ms/step (6-step chain 17.3 ms), `--dh-rank` 32,768 rows **0.80 ms/step**
+(chain 4.96 ms), 65,536 rows 1.11 ms/step. The ranked head is 3.6x cheaper but its ranking (Ornith's, same
+vocabulary) costs 12 pp of top-1 acceptance on Qwen4 (90.2 -> 78.0 % at 1k docs), so it is 67.97 vs 72.59 tok/s at
+1k and 58.31 vs 53.62 at 8k (fixed D=3): not a win at 1k, but it shows the head bytes are the draft step.
+
+### Measurements (B1 Q6_K pack, MAXN + jetson_clocks, exclusive GPU, 256 greedy tokens)
+
+`--dstudy` N=256 at 1k / 128 at 8k, conditional acceptance per chain position (`acc 1/2/3` and `4/5/6`); draft ms
+are the marginal of the 6-step chain (single step / 6-step chain in the text).
+
+| variant | table | draft ms/step | 1k docs acc 1/2/3 (4/5/6) | 1k code acc 1/2/3 (4/5/6) | 8k docs acc 1/2/3 (4/5/6) |
+|---|---|---|---|---|---|
+| Q6_K (baseline) | full | 2.87 | 90.2/85.2/84.0 (85.8/83.5/81.9) | 85.9/85.3/79.5 (80.1/74.1/74.1) | 78.7/64.0/56.2 (58.3/47.6/30.0) |
+| NVFP4 `nv4` | full | 2.16 | 89.4/84.6/83.8 (85.5/82.4/80.4) | 83.9/85.4/81.2 (79.5/73.9/72.6) | 81.1/58.8/53.3 (50.0/56.2/33.3) |
+| NVFP4 `screen` | full | 2.31 | = Q6_K (exact, hash equal) | = Q6_K | = Q6_K |
+| Q6_K (baseline) | 32,768 | 0.81 | 78.0/75.8/73.8 (78.0/71.8/68.9) | 80.0/81.3/75.6 (78.0/74.7/75.7) | 70.9/57.8/51.9 (59.3/37.5/50.0) |
+| NVFP4 `nv4` | 32,768 | 0.73 | 76.9/74.9/73.8 (76.4/71.6/69.0) | 78.8/81.5/77.8 (76.8/74.7/75.7) | 74.8/52.1/51.0 (48.0/41.7/20.0) |
+| NVFP4 `screen` | 32,768 | 0.78 | = Q6_K 32k (exact, hash equal) | = Q6_K 32k | = Q6_K 32k |
+
+Spec tok/s, fixed D=3 (`--mode 3 --check`, 2-3 runs per cell, spread +-0.5):
+
+| variant | 1k docs | 1k code | 8k docs |
+|---|---|---|---|
+| Q6_K full (baseline) | 72.9 | 67.9 | 53.9 |
+| NVFP4 full | 75.2 (+3.2 %) | 72.5 (+6.6 %) | 57.6 (+6.9 %) |
+| NVFP4 full + screen | **76.3 (+4.6 %)** | **71.2 (+4.9 %)** | **56.3 (+4.5 %)** |
+| Q6_K 32,768 | 68.0 | — | 58.3 |
+| NVFP4 32,768 | 67.2 | — | 60.0 |
+| NVFP4 32,768 + screen | 68.5 | — | 58.8 |
+
+`q4 spec --check` is IDENTICAL 256/256 in all 12 spec runs; `q4 vtest` 27/27 PASS; with the flag off the Q8 file's
+1k fixed-3 cell is 63.88 tok/s, identical to C. Side buffers: 286.1 MB (full) / 37.7 MB (32,768) plus the 55.1 MB
+Q6_K gather when `--dh-rank` is used; load time unchanged. Screen overhead: +0.15 ms/step on the full table
+(+0.04 ms on 32,768) — one 2048-bin pass over 248,320 logits + the exact rescore of <= 512 rows (<= 0.86 MB).
+
+### R = 5/6 re-model with the new draft cost
+
+Same model as `choose()`, anchored on the measured fixed-3 tok/s, verify R=5/6 = R=4 + 3.7/7.4 ms per row, with
+this session's measured acceptance (today's dstudy) and, in brackets, the depths 4-6 from E:
+
+| prompt | variant | R=4 (measured) | R=5 | R=6 |
+|---|---|---|---|---|
+| 1k docs | Q6_K full | 72.9 | 73.0 (+0.2 %) | 71.7 (-1.7 %) |
+| 1k docs | NVFP4 full + screen | 76.3 | 76.9 (+0.7 %) | 75.8 (-0.7 %) |
+| 1k code | NVFP4 full + screen | 71.2 | 70.6 (-0.9 %) | 68.1 (-4.4 %) |
+| 8k docs | NVFP4 full + screen | 56.3 | 51.8 (-8.0 %) | 47.0 (-16.5 %) |
+
+With E's depths 4-6 (91.7/89.8/90.5 at 1k docs, 77.8/78.0/79.2 on code, 56.5/46.2/18.2 at 8k) and the new draft
+cost, the same model gives R=5 = 75.0 / 78.9 / 70.7 / 52.5 tok/s (+2.9 / +3.4 / -0.8 / -6.8 %) and R=6 =
+75.5 / 79.8 / 68.5 / 47.8.
+
+**R>4 still does not pay.** The cheaper draft raises R=5's gain by only ~0.5 pp: best case +0.8 % at 1k docs, and
+negative on code (-0.9 %) and at 8k (-8 %). The 3.7 ms verify row is untouched by the head change, and depth 4-6
+acceptance measured today is lower than E's (85.8/83.5 vs 91.7/89.8 at 1k docs); even with E's numbers R=5 would be
++3.4 % at 1k docs only, i.e. inside the gate's noise, and still negative on code and at 8k. **Keep DMAX = 3.**
+
+**Recommendation:** `--dh-lo screen` on the full table (same drafted tokens as today, -0.56 ms/step, +4.5-4.9 % spec
+tok/s at D=3 on all three prompts); `nv4` is 0.15 ms/step cheaper still and its drafts differ only where they were
+rejected anyway (acceptance within 0.04 mean tokens), for +3.2/+6.6/+6.9 %. The 32,768-row table is only worth it at
+8k with the cheap head (+11 % over the Q6_K full baseline), never at 1k.

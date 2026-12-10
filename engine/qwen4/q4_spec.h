@@ -351,5 +351,81 @@ struct Spec {
         emitted += n;
         x = y[n - 1];
     }
+
+    // Draft-depth study (task B): a plain greedy run that, at every trunk position p, drafts DS = 6 tokens with
+    // the MTP head (the same chained mtp_draft the spec round uses), then feeds the target's own greedy token.
+    // The tokens fed are e.seq, so draft k made at position p is confirmed iff it equals the token fed at
+    // p + 1 + k. Acceptance at depth k is counted only over rounds whose shorter prefix all matched (the spec
+    // rule); chain survival is the probability that the first k drafts all match. No R = 5/6 verify is run.
+    void dstudy(int N, std::vector<int>& out) {
+        constexpr int DS = 6;
+        struct Rec { int p; int d[DS]; };
+        std::vector<Rec> recs;
+        recs.reserve(N);
+        double t6 = 0, t1 = 0; long n6 = 0, n1 = 0;
+        cudaEvent_t a, b;
+        CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
+        for (int i = 0; i < N; ++i) {
+            const int p = (int) e.seq.size();
+            Rec r; r.p = p;
+            const bool probe1 = (i % 8 == 0);   // a one-step chain on the same entry: the marginal step cost
+            if (probe1) {
+                int d1[1];
+                CK(cudaEventRecord(a, e.st));
+                e.mtp_draft(p, out.back(), 1, d1);
+                CK(cudaEventRecord(b, e.st)); CK(cudaEventSynchronize(b));
+                float t = 0; CK(cudaEventElapsedTime(&t, a, b)); t1 += t; ++n1;
+            }
+            CK(cudaEventRecord(a, e.st));
+            e.mtp_draft(p, out.back(), DS, r.d);
+            CK(cudaEventRecord(b, e.st)); CK(cudaEventSynchronize(b));
+            float t = 0; CK(cudaEventElapsedTime(&t, a, b)); t6 += t; ++n6;
+            recs.push_back(r);
+            e.mtp_row(p, out.back(), e.hprev, false);   // keep the MTP cache complete, as a plain round does
+            e.step_tok(out.back());
+            int y;
+            CK(cudaMemcpyAsync(&y, e.s.pred, 4, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaMemcpyAsync(e.hprev, e.s.X, HCD * 4, cudaMemcpyDeviceToDevice, e.st));
+            CK(cudaStreamSynchronize(e.st));
+            out.push_back(y);
+        }
+        const int T = (int) e.seq.size();
+        long att[DS + 1] = {}, acc[DS + 1] = {};
+        for (auto& r : recs) {
+            bool chain = true;
+            for (int k = 0; k < DS && chain; ++k) {
+                const int q = r.p + 1 + k;
+                if (q >= T) break;
+                ++att[k + 1];
+                const bool ok = r.d[k] == e.seq[q];
+                if (ok) ++acc[k + 1];
+                chain = ok;
+            }
+        }
+        double pacc[DS + 1] = {};
+        printf("dstudy: %d positions, %d tokens, %s head, greedy\n", (int) recs.size(), T, e.dh_n ? "ranked" : "full");
+        for (int k = 1; k <= DS; ++k) {
+            pacc[k] = att[k] ? (double) acc[k] / att[k] : 0.0;
+            printf("  depth %d: %5.1f%% (%ld/%ld)\n", k, 100.0 * pacc[k], acc[k], att[k]);
+        }
+        double pr = 1, mean[DS + 1] = {1};
+        for (int D = 1; D <= DS; ++D) { pr *= pacc[D]; mean[D] = mean[D - 1] + pr; }
+        for (int D = 1; D <= DS; ++D) printf("  mean accepted with D=%d: %.2f\n", D, mean[D] - 1.0);
+        const double marg = n1 ? (t6 / n6 - t1 / n1) / (DS - 1) : t_draft;   // ms per extra draft step
+        printf("  draft chain: %.2f ms for %d steps, %.2f ms for 1; marginal %.2f ms/step (calibrate %.2f)\n",
+               t6 / n6, DS, n1 ? t1 / n1 : 0.0, marg, t_draft);
+        // expected effective tok/s of a round at D = 3, 4, 5 (R = 4, 5, 6) with the measured costs, the same model
+        // as choose(); verify R > 4 extrapolated at 3.7 ms per row (the brief's curve, R = 4 measured here)
+        const int p0 = T - N / 2;
+        const double sl = sel_at(p0), dl = n_att * sl;
+        printf("  expected tok/s at this depth (plain %.2f ms, sel per row %.3f ms):\n", t_plain + dl, sl);
+        for (int D = 3; D <= 5; ++D) {
+            const double tv = D + 1 <= RMAX ? t_ver[D + 1] : t_ver[RMAX] + 3.7 * (D + 1 - RMAX);
+            const double en = mean[D];
+            const double tm = D * (t_draft + sl) + tv + (D + 1) * dl + (en - 1) * (t_catch + sl) + t_commit;
+            printf("    R=%d: %.2f tok/s (tokens/round %.2f, round %.2f ms)\n", D + 1, en / tm * 1e3, en, tm);
+        }
+        (void) p0; (void) dl;
+    }
 };
 

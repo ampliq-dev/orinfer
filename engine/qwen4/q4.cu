@@ -66,6 +66,7 @@ template <int K, class Fn>
 void with_fmt_s(const WQ& w, Fn&& fn) {
     if (w.fmt == F_Q8_0) fn(mv::FQ8<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
     else if (w.fmt == F_Q5_K) fn(mv::FQ5K<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
+    else if (w.fmt == F_Q6_K) fn(mv::FQ6K<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
     else { fprintf(stderr, "with_fmt_s: format %s not compiled for the shared expert / hc\n", fmt_name(w.fmt)); exit(1); }
 }
 
@@ -1118,6 +1119,17 @@ static int cmd_spec(const Args& a) {
     e.capture_mtp();
     Spec sp(e);
     sp.calibrate();
+    if (a.has("dstudy")) {   // task B: plain greedy with a 6-token MTP draft chain at every position (no R=6 verify)
+        std::vector<int> out(1);
+        e.reset();
+        for (int p = 0; p < (int) toks.size();) { const int L = std::min((int) toks.size() - p, pf::PF_TMAX); e.prefill(toks.data() + p, L, true); p += L; }
+        CK(cudaMemcpy(out.data(), e.s.pred, 4, cudaMemcpyDeviceToHost));
+        sp.dstudy(N, out);
+        printf("dstudy first tokens:");
+        for (int i = 0; i < std::min<int>(12, (int) out.size()); ++i) printf(" %d", out[i]);
+        printf("\n");
+        return 0;
+    }
     const std::string md = a.str("mode", "auto");
     const float temp = (float) atof(a.str("temp", "0").c_str());
     double ttft = 0;

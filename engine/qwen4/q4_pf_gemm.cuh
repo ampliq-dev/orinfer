@@ -554,7 +554,7 @@ void gemm_fmt(int fmt, const GemmP& g, int gx, int bn, cudaStream_t s) {
     if (fmt == F_Q8_0) gemm_launch<F_Q8_0, K>(g, gx, bn, s);
     else if (fmt == F_Q5_K) gemm_launch<F_Q5_K, K>(g, gx, bn, s);
     else if (fmt == F_Q4_K && kE) { if constexpr (kE) gemm_launch<F_Q4_K, K>(g, gx, bn, s); }
-    else if (fmt == F_Q6_K && (kE || kF)) { if constexpr (kE || kF) gemm_launch<F_Q6_K, K>(g, gx, bn, s); }
+    else if (fmt == F_Q6_K) { gemm_launch<F_Q6_K, K>(g, gx, bn, s); }
     else if (fmt == F_BF16 && kE) { if constexpr (kE) gemm_launch<F_BF16, K>(g, gx, bn, s); }
     else { fprintf(stderr, "q4 prefill GEMM: format %d not compiled for K %d\n", fmt, K); exit(1); }
 }

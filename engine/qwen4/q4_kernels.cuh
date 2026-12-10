@@ -610,6 +610,7 @@ __global__ void __launch_bounds__(SEG_NW * 32) k_mv_seg(SegP P) {
     else if (w.fmt == F_Q5_K) seg_rows<mv::FQ5K<E>, R>(mv::FQ5K<E>::mk(w.p[0], w.p[1], w.p[2], 0), lb, w.rows, P.a, y);
     else if (w.fmt == F_Q4_K) seg_rows<mv::FQ4K<E>, R>(mv::FQ4K<E>::mk(w.p[0], w.p[1], 0, 0), lb, w.rows, P.a, y);
     else if (w.fmt == F_Q6_K) seg_rows<mv::FQ6K<E>, R>(mv::FQ6K<E>::mk(w.p[0], w.p[1], w.p[2], w.p[3]), lb, w.rows, P.a, y);
+    else if (w.fmt == F_IQ3_XXS) seg_rows<mv::FIQ3XXS<E>, R>(mv::FIQ3XXS<E>::mk(w.p[0], w.p[1], w.p[2], 0), lb, w.rows, P.a, y);
 }
 inline int seg_blocks(const WQ& w) {
     const int cpr = w.fmt == F_Q8_0 ? E / 16 : E / 32;

@@ -115,6 +115,7 @@ struct WQ8 { int4 a, b; half d; };    // 32 Q8_0 codes + the block scale (loader
 template <int FMT, int K> struct GW { using R = WRaw; static constexpr bool generic = false; };
 template <int K> struct GW<F_Q5_K, K> { using F = mv::FQ5K<K>; using R = typename F::R; static constexpr bool generic = true; };
 template <int K> struct GW<F_Q6_K, K> { using F = mv::FQ6K<K>; using R = typename F::R; static constexpr bool generic = true; };
+template <int K> struct GW<F_IQ3_XXS, K> { using F = mv::FIQ3XXS<K>; using R = typename F::R; static constexpr bool generic = true; };
 template <int K> struct GW<F_F8, K> { using R = WF8; static constexpr bool generic = false; };
 template <int K> struct GW<F_BF16, K> { using R = WBF; static constexpr bool generic = false; };
 template <int K> struct GW<F_Q8_0, K> { using R = WQ8; static constexpr bool generic = false; };
@@ -556,6 +557,7 @@ void gemm_fmt(int fmt, const GemmP& g, int gx, int bn, cudaStream_t s) {
     else if (fmt == F_Q4_K && kE) { if constexpr (kE) gemm_launch<F_Q4_K, K>(g, gx, bn, s); }
     else if (fmt == F_Q6_K && (kE || kF)) { if constexpr (kE || kF) gemm_launch<F_Q6_K, K>(g, gx, bn, s); }
     else if (fmt == F_BF16 && kE) { if constexpr (kE) gemm_launch<F_BF16, K>(g, gx, bn, s); }
+    else if (fmt == F_IQ3_XXS && (kE || kF)) { if constexpr (kE || kF) gemm_launch<F_IQ3_XXS, K>(g, gx, bn, s); }
     else { fprintf(stderr, "q4 prefill GEMM: format %d not compiled for K %d\n", fmt, K); exit(1); }
 }
 // runtime K -> compiled K

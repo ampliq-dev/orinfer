@@ -12,7 +12,7 @@
 
 namespace gguf {
 
-enum Type : uint32_t { F32 = 0, F16 = 1, Q5_0 = 6, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ4_NL = 20, IQ4_XS = 23, BF16 = 30, NVFP4 = 40, F8_E4M3 = 43 };
+enum Type : uint32_t { F32 = 0, F16 = 1, Q5_0 = 6, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, IQ1_M = 29, BF16 = 30, NVFP4 = 40, F8_E4M3 = 43 };
 
 struct Tensor {
     std::string name;
@@ -36,6 +36,13 @@ inline uint64_t type_bytes(uint32_t t, uint64_t n) {
         case Q4_K: return mul_bytes(n / 256, 144);
         case Q5_K: return mul_bytes(n / 256, 176);
         case Q6_K: return mul_bytes(n / 256, 210);
+        case IQ2_XXS: return mul_bytes(n / 256, 66);
+        case IQ2_XS: return mul_bytes(n / 256, 74);
+        case IQ3_XXS: return mul_bytes(n / 256, 98);
+        case IQ1_S: return mul_bytes(n / 256, 50);
+        case IQ3_S: return mul_bytes(n / 256, 110);
+        case IQ2_S: return mul_bytes(n / 256, 82);
+        case IQ1_M: return mul_bytes(n / 256, 56);
         case IQ4_NL: return mul_bytes(n / 32, 18);
         case IQ4_XS: return mul_bytes(n / 256, 136);
         case BF16: return mul_bytes(n, 2);

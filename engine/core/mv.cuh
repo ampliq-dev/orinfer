@@ -37,6 +37,19 @@ __device__ __forceinline__ int4 ldg_stream(const int4* p) {
     return r;
 }
 #endif
+// 8-byte variant (IQ3_XXS grid codes: 8 B per 32 values)
+__device__ __forceinline__ uint2 ldg_stream2(const uint2* p) {
+    uint2 r;
+#ifndef MV_NO_EVICT_FIRST
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;" : "=r"(r.x), "=r"(r.y) : "l"(p), "l"(pol));
+#else
+    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p));
+#endif
+    return r;
+}
+template <bool S> __device__ __forceinline__ uint2 ldw2(const uint2* p) { return S ? ldg_stream2(p) : __ldg(p); }
 
 // side loads of a weight stream (scales, high bits, block metadata): read once per token like the codes. With
 // MV_SIDE_EVICT_FIRST they take the codes' policy (no L1 allocation, evict-first in L2) instead of a plain __ldg, so
@@ -511,6 +524,132 @@ struct FBF16 {
     }
 };
 
+// ----------------------------------------------------------------------------------------------- IQ3_XXS
+// GGUF block (256 values, 98 B): half d | qs[64] grid codes | qs[64..96] scales_and_signs (4 B per 32 values:
+// four 7-bit sign fields | 4-bit scale). iq3xxs_grid[] is 256 entries of 4 values (0..62, the 8-symbol alphabet
+// {4,12,20,28,36,44,52,62}); value = d * (0.5 + ls) * 0.5 * grid * sign, the 8th sign of a field = parity of the
+// 7 bits (ggml's unpack_ksigns). Device planes: codes [rows][K/4] (8 B per 32 values), meta [rows][K/8] (4 B per
+// 32 values), d half [rows][K/256]. deq is bit-identical to llama.cpp's dequantize_row_iq3_xxs.
+struct Iq3 { uint2 c; unsigned m; half d; };   // codes | scale+signs | block scale of one 32-value chunk
+static __device__ unsigned mv_iq3_grid[256] = {
+    0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
+    0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
+    0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404,
+    0x04140414, 0x04140424, 0x04140c0c, 0x04141404, 0x04141414, 0x04141c0c, 0x04141c1c, 0x04141c3e,
+    0x04142c0c, 0x04142c3e, 0x04143e2c, 0x041c040c, 0x041c043e, 0x041c0c04, 0x041c0c14, 0x041c142c,
+    0x041c3e04, 0x04240c1c, 0x04241c3e, 0x04242424, 0x04242c3e, 0x04243e1c, 0x04243e2c, 0x042c040c,
+    0x042c043e, 0x042c1c14, 0x042c2c14, 0x04341c2c, 0x04343424, 0x043e0c04, 0x043e0c24, 0x043e0c34,
+    0x043e241c, 0x043e340c, 0x0c04040c, 0x0c04041c, 0x0c040c04, 0x0c040c14, 0x0c04140c, 0x0c04141c,
+    0x0c041c04, 0x0c041c14, 0x0c041c24, 0x0c04243e, 0x0c042c04, 0x0c0c0404, 0x0c0c0414, 0x0c0c0c0c,
+    0x0c0c1404, 0x0c0c1414, 0x0c14040c, 0x0c14041c, 0x0c140c04, 0x0c140c14, 0x0c14140c, 0x0c141c04,
+    0x0c143e14, 0x0c1c0404, 0x0c1c0414, 0x0c1c1404, 0x0c1c1c0c, 0x0c1c2434, 0x0c1c3434, 0x0c24040c,
+    0x0c24042c, 0x0c242c04, 0x0c2c1404, 0x0c2c1424, 0x0c2c2434, 0x0c2c3e0c, 0x0c34042c, 0x0c3e1414,
+    0x0c3e2404, 0x14040404, 0x14040414, 0x14040c0c, 0x14040c1c, 0x14041404, 0x14041414, 0x14041434,
+    0x14041c0c, 0x14042414, 0x140c040c, 0x140c041c, 0x140c042c, 0x140c0c04, 0x140c0c14, 0x140c140c,
+    0x140c1c04, 0x140c341c, 0x140c343e, 0x140c3e04, 0x14140404, 0x14140414, 0x14140c0c, 0x14140c3e,
+    0x14141404, 0x14141414, 0x14141c3e, 0x14142404, 0x14142c2c, 0x141c040c, 0x141c0c04, 0x141c0c24,
+    0x141c3e04, 0x141c3e24, 0x14241c2c, 0x14242c1c, 0x142c041c, 0x142c143e, 0x142c240c, 0x142c3e24,
+    0x143e040c, 0x143e041c, 0x143e0c34, 0x143e242c, 0x1c04040c, 0x1c040c04, 0x1c040c14, 0x1c04140c,
+    0x1c04141c, 0x1c042c04, 0x1c04342c, 0x1c043e14, 0x1c0c0404, 0x1c0c0414, 0x1c0c1404, 0x1c0c1c0c,
+    0x1c0c2424, 0x1c0c2434, 0x1c14040c, 0x1c14041c, 0x1c140c04, 0x1c14142c, 0x1c142c14, 0x1c143e14,
+    0x1c1c0c0c, 0x1c1c1c1c, 0x1c241c04, 0x1c24243e, 0x1c243e14, 0x1c2c0404, 0x1c2c0434, 0x1c2c1414,
+    0x1c2c2c2c, 0x1c340c24, 0x1c341c34, 0x1c34341c, 0x1c3e1c1c, 0x1c3e3404, 0x24040424, 0x24040c3e,
+    0x24041c2c, 0x24041c3e, 0x24042c1c, 0x24042c3e, 0x240c3e24, 0x24141404, 0x24141c3e, 0x24142404,
+    0x24143404, 0x24143434, 0x241c043e, 0x241c242c, 0x24240424, 0x24242c0c, 0x24243424, 0x242c142c,
+    0x242c241c, 0x242c3e04, 0x243e042c, 0x243e0c04, 0x243e0c14, 0x243e1c04, 0x2c040c14, 0x2c04240c,
+    0x2c043e04, 0x2c0c0404, 0x2c0c0434, 0x2c0c1434, 0x2c0c2c2c, 0x2c140c24, 0x2c141c14, 0x2c143e14,
+    0x2c1c0414, 0x2c1c2c1c, 0x2c240c04, 0x2c24141c, 0x2c24143e, 0x2c243e14, 0x2c2c0414, 0x2c2c1c0c,
+    0x2c342c04, 0x2c3e1424, 0x2c3e2414, 0x34041424, 0x34042424, 0x34042434, 0x34043424, 0x340c140c,
+    0x340c340c, 0x34140c3e, 0x34143424, 0x341c1c04, 0x341c1c34, 0x34242424, 0x342c042c, 0x342c2c14,
+    0x34341c1c, 0x343e041c, 0x343e140c, 0x3e04041c, 0x3e04042c, 0x3e04043e, 0x3e040c04, 0x3e041c14,
+    0x3e042c14, 0x3e0c1434, 0x3e0c2404, 0x3e140c14, 0x3e14242c, 0x3e142c14, 0x3e1c0404, 0x3e1c0c2c,
+    0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
+};
+__device__ __forceinline__ unsigned iq3g(unsigned idx) { return __ldg(&mv_iq3_grid[idx]); }
+// 4 bytes of grid values -> per-byte sign flip (sign bit j of `sg` for value j; bytes < 128)
+__device__ __forceinline__ int iq3_signed(unsigned g, unsigned sg, unsigned sel) {
+    const int m = (int) __vcmpne4((int) (sg & sel), 0);
+    return (int) __vsub4(g ^ (unsigned) m, (unsigned) m);
+}
+// the 7-bit sign field -> 8 sign bits: the 8th is the parity of the 7 (ggml ksigns / unpack_ksigns)
+__device__ __forceinline__ unsigned iq3_signs(unsigned v) { return (v ^ ((__popc(v) & 1u) << 7)); }
+
+// g = the 256-entry grid: global (iq3g, L1) or a block's shared-memory copy (the faster variant)
+template <bool SM>
+__device__ __forceinline__ float iq3_dot32_g(const Iq3& r, const int8_t* aqs, const half2* ads, int kc, const unsigned* g) {
+    const int4* ap = reinterpret_cast<const int4*>(aqs + kc * 32);
+    const int4 x0 = ap[0], x1 = ap[1];
+    const int xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+    int s = 0;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const unsigned v = (r.m >> (7 * l)) & 127u;
+        const unsigned sg = iq3_signs(v) * 0x01010101u;
+        const unsigned cb = (l < 2 ? r.c.x : r.c.y) >> (16 * (l & 1));
+        const unsigned g1 = SM ? g[cb & 0xFF] : iq3g(cb & 0xFF), g2 = SM ? g[(cb >> 8) & 0xFF] : iq3g((cb >> 8) & 0xFF);
+        s = dp4a(iq3_signed(g1, sg, 0x08040201u), xw[2 * l], s);
+        s = dp4a(iq3_signed(g2, sg, 0x80402010u), xw[2 * l + 1], s);
+    }
+    const float db = __half2float(r.d) * (0.5f + (float) (r.m >> 28)) * 0.5f;
+    return db * __low2float(ads[kc]) * (float) s;
+}
+__device__ __forceinline__ float iq3_dot32(const Iq3& r, const int8_t* aqs, const half2* ads, int kc) {
+    return iq3_dot32_g<false>(r, aqs, ads, kc, nullptr);
+}
+// the 32 values as floats, same operation order as ggml's dequantize_row_iq3_xxs (each value db * grid, then the sign)
+__device__ __forceinline__ void iq3_deq32(const Iq3& r, float (&w)[32]) {
+    const float db = __half2float(r.d) * (0.5f + (float) (r.m >> 28)) * 0.5f;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const unsigned sg = iq3_signs((r.m >> (7 * l)) & 127u);
+        const unsigned cb = (l < 2 ? r.c.x : r.c.y) >> (16 * (l & 1));
+        const unsigned g1 = iq3g(cb & 0xFF), g2 = iq3g((cb >> 8) & 0xFF);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float v1 = db * (float) (int) ((g1 >> (8 * j)) & 0xFF);
+            const float v2 = db * (float) (int) ((g2 >> (8 * j)) & 0xFF);
+            w[8 * l + j] = (sg >> j) & 1u ? -v1 : v1;
+            w[8 * l + j + 4] = (sg >> (j + 4)) & 1u ? -v2 : v2;
+        }
+    }
+}
+
+// one GGUF block_iq3_xxs (98 B: half d | 64 code bytes | 32 scale/sign bytes) -> planes of one block
+__device__ __forceinline__ void iq3_block_to_planes(const uint8_t* s, uint8_t* codes, uint8_t* meta, half* d) {
+    // block_iq3_xxs: half d | uint8_t qs[96] = 64 code bytes | 32 scale/sign bytes. 98 B, so only 2-byte
+    // alignment is guaranteed: copy through locals.
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        uint2 v;
+        memcpy(&v, s + 2 + j * 8, 8);
+        *reinterpret_cast<uint2*>(codes + j * 8) = v;
+        unsigned m;
+        memcpy(&m, s + 66 + j * 4, 4);
+        *reinterpret_cast<unsigned*>(meta + j * 4) = m;
+    }
+    uint16_t h;
+    memcpy(&h, s, 2);
+    *d = __ushort_as_half(h);
+}
+
+template <int K>
+struct FIQ3XXS {
+    static constexpr int CPR = K / 32;  // 32 values per chunk (8 code bytes + 4 scale/sign bytes)
+    using R = Iq3;
+    const uint8_t* codes; const uint8_t* meta; const half* d;
+    __host__ __device__ static FIQ3XXS mk(const void* a, const void* b, const void* c, const void*) {
+        return {(const uint8_t*) a, (const uint8_t*) b, (const half*) c};
+    }
+    template <bool S = true>
+    __device__ __forceinline__ void load(long row, int kc, R& r) const {
+        const uint2* p = reinterpret_cast<const uint2*>(codes + row * (K / 4)) + kc;
+        r.c = ldw2<S>(p);
+        r.m = ldg_side(reinterpret_cast<const unsigned*>(meta + row * (K / 8)) + kc);
+        r.d = ldg_side(d + row * (K / 256) + (kc >> 3));
+    }
+    __device__ __forceinline__ float dot(const R& r, Act<K> a, int kc) const { return iq3_dot32(r, a.qs, a.ds(), kc); }
+    static __device__ __forceinline__ void deq32(const R& r, int, float (&w)[32]) { iq3_deq32(r, w); }
+};
 // debug (-DMV_DOTREF): the decode dot of the formats with deq32 recomputed from deq32 and the same q8_1 activation
 template <class F> struct HasDeq { static constexpr bool value = false; };
 template <int K> struct HasDeq<FNV4<K>> { static constexpr bool value = true; };
@@ -519,6 +658,7 @@ template <int K> struct HasDeq<FIQ4XS<K>> { static constexpr bool value = true; 
 template <int K> struct HasDeq<FQ5K<K>> { static constexpr bool value = true; };
 template <int K> struct HasDeq<FQ6K<K>> { static constexpr bool value = true; };
 template <int K> struct HasDeq<FBF16<K>> { static constexpr bool value = true; };
+template <int K> struct HasDeq<FIQ3XXS<K>> { static constexpr bool value = true; };
 template <class F, int K>
 __device__ __forceinline__ float dot_ref(const typename F::R& r, Act<K> a, int kc) {
     float w[32];

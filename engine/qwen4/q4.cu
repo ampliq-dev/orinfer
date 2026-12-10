@@ -51,6 +51,7 @@ void with_fmt(const WQ& w, Fn&& fn) {
     else if (w.fmt == F_Q5_K) fn(mv::FQ5K<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
     else if (w.fmt == F_Q4_K) fn(mv::FQ4K<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
     else if (w.fmt == F_Q6_K) fn(mv::FQ6K<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
+    else if (w.fmt == F_IQ3_XXS) fn(mv::FIQ3XXS<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
     else { fprintf(stderr, "with_fmt: format %s not compiled for this matrix\n", fmt_name(w.fmt)); exit(1); }
 }
 // routed experts: Q4_K / Q5_K gate-up, Q5_K / Q6_K down; the shared expert Q8_0 (trunk) or Q5_K (MTP block)
@@ -59,6 +60,7 @@ void with_fmt_e(const WQ& w, Fn&& fn) {
     if (w.fmt == F_Q4_K) fn(mv::FQ4K<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
     else if (w.fmt == F_Q5_K) fn(mv::FQ5K<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
     else if (w.fmt == F_Q6_K) fn(mv::FQ6K<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
+    else if (w.fmt == F_IQ3_XXS) fn(mv::FIQ3XXS<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
     else { fprintf(stderr, "with_fmt_e: format %s not compiled for experts\n", fmt_name(w.fmt)); exit(1); }
 }
 template <int K, class Fn>

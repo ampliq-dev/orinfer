@@ -8,6 +8,7 @@
 // load). Projections that share an input and a format are placed in one allocation (concatenated rows).
 #include "base/gguf.h"
 #include "q4_model.h"
+#include "../core/mv.cuh"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -43,6 +44,7 @@ __global__ void k_relayout(const uint8_t* __restrict__ src, RelP P) {
         case F_Q8_0: bvals = 32; bbytes = 34; break;
         case F_Q5_K: bvals = 256; bbytes = 176; break;
         case F_IQ4_NL: bvals = 32; bbytes = 18; break;
+        case F_IQ3_XXS: bvals = 256; bbytes = 98; break;
         default: bvals = 32; bbytes = 128; break;  // BF16 from F32
     }
     // BF16 <- F32 is row-major in both: done over the flat values (K = 16 rows of GatedNorm gate_down are
@@ -106,6 +108,10 @@ __global__ void k_relayout(const uint8_t* __restrict__ src, RelP P) {
                     }
                     reinterpret_cast<uint32_t*>(P.p[1])[ch] = h;
                 }
+            } break;
+            case F_IQ3_XXS: {  // half d | qs[64] grid codes | 4 B scale/signs per 32 values
+                const long o = dr * nb + b;
+                mv::iq3_block_to_planes(s, P.p[0] + o * 64, P.p[1] + o * 32, (half*) P.p[2] + o);
             } break;
             case F_IQ4_NL: {
                 const long o = dr * nb + b;
@@ -305,8 +311,8 @@ struct Planner {
 }  // namespace
 
 const char* fmt_name(int f) {
-    static const char* n[] = {"Q8_0", "Q4_K", "Q5_0", "NVFP4", "Q5_K", "Q6_K", "IQ4_XS", "IQ4_NL", "BF16", "F8_E4M3"};
-    return f >= 0 && f <= F_F8 ? n[f] : "none";
+    static const char* n[] = {"Q8_0", "Q4_K", "Q5_0", "NVFP4", "Q5_K", "Q6_K", "IQ4_XS", "IQ4_NL", "BF16", "F8_E4M3", "IQ3_XXS"};
+    return f >= 0 && f <= F_IQ3_XXS ? n[f] : "none";
 }
 int fmt_of_type(int t) {
     switch (t) {
@@ -318,6 +324,7 @@ int fmt_of_type(int t) {
         case gguf::IQ4_NL: return F_IQ4_NL;
         case gguf::BF16: return F_BF16;
         case gguf::F8_E4M3: return F_F8;
+        case gguf::IQ3_XXS: return F_IQ3_XXS;
         case gguf::F32: return F_BF16;   // matrices only (vectors go through vec()); exactness checked at load
     }
     fprintf(stderr, "unsupported GGUF type %d\n", t);
@@ -590,6 +597,14 @@ __device__ void deq_chunk(const WQ& w, int K, long row, int kc, float (&v)[32]) 
                 const int c = (l < 16 ? (qs[l] & 0xF) : (qs[l - 16] >> 4)) | (int) (((qh >> l) & 1u) << 4);
                 v[l] = __fsub_rn(__fmul_rn(ds, (float) c), dm);
             }
+        } break;
+        case F_IQ3_XXS: {
+            const long ch = row * (K / 32) + kc;
+            mv::Iq3 r;
+            r.c = *reinterpret_cast<const uint2*>((const uint8_t*) w.p[0] + ch * 8);
+            r.m = *reinterpret_cast<const unsigned*>((const uint8_t*) w.p[1] + ch * 4);
+            r.d = ((const half*) w.p[2])[row * (K / 256) + (kc >> 3)];
+            mv::iq3_deq32(r, v);
         } break;
         case F_IQ4_NL: {
             const long o = row * (K / 32) + kc;

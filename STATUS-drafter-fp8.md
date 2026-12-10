@@ -71,12 +71,20 @@ some matrices). All existing branches are untouched; the new code selects on the
 ### Download status
 
 `aria2c -c -x 8 -s 8` to `/mnt/ssd/models/qwen4-35b-a3b-q8/`
-(`Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf` 38,232,743,776 B, `...-00002-of-00002.gguf`
-21,760,487,616 B). aria2 ftruncates the files to full size, so `ls -l` is misleading; real
-progress is `du` / `write_bytes`. The Wi-Fi link sustains ~8 MB/s (measured with 8 parallel
-connections, aria2 paused), so ~60 GB needs ~2 h. At 18:30 MSK only ~18.6 GB of sparse data was
-written (~9.3 GB per split); the download is still running and will be resumed if interrupted.
-The Q8 load / matrix cells are therefore **not yet measured**.
+(`Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf` 38,232,743,776 B,
+sha256 `6c05843b…39ba04`; `...-00002-of-00002.gguf` 21,760,487,616 B,
+sha256 `537fac73…67ba0e`). aria2 ftruncates the files to full size, so `ls -l` is misleading;
+real progress is `du` / `write_bytes`.
+
+**Stopped at 18:33 MSK** (session end, aria2 SIGTERM — the `.aria2` control files are kept):
+11,084,083,200 B + 10,918,367,232 B = **22.0 GB allocated of 60.0 GB (36.7 %)**. The Wi-Fi link
+sustains ~8 MB/s (8 parallel curls and aria2 agree; a single HF connection is 2–4 MB/s and
+`hf-mirror.com` is slower), i.e. ~70 more minutes for the remaining 38 GB. Resume with the same
+`aria2c -c -x 8 -s 8` commands, verify the two sha256 values above, then run
+`/tmp/matrix_q8.sh` (decode depth 1k/8k, prefill 1k/2k, `spec` p1k/p8k auto + fixed-3,
+`gen` sanity). The Q8 load and matrix cells are therefore **not measured** and the new Q8
+branches are **compiled but not yet exercised on a real Q8 file**; the Q4 path still passes
+`spec --check` after the change.
 
 ### FP8 safetensors path (deferred, what it would take)
 

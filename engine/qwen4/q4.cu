@@ -1049,6 +1049,21 @@ static int cmd_bench(const Args& a) {
         rep("ffn_dn", [&] { for (int il = 0; il < NL; ++il) { const Layer& L = e.m.L[il]; with_fmt_e<FF>(L.down, [&](auto d) { with_fmt_s<FF>(L.sh_down, [&](auto ds) {
             using F = decltype(d); using FS = decltype(ds); constexpr int RPW = mv::rpw_for(F::CPR);
             k_ffn_dn<F, FS, 8, 1><<<E / (8 * RPW), 256, 0, e.st>>>(d, ds, s.actD, s.ids, s.wts, s.lo + HC_LR, s.m, s.X, s.parts); }); }); } });
+        // The head kernel is the step's purest weight stream (178 GB/s over the whole table). Restricting its row count
+        // gives the same code at a smaller burst, i.e. what a short stream costs on this box: 6.9 MB, the size of one
+        // out_comb launch, already loses ~5 % of the ceiling. This is the reference for "is this kernel slow because of
+        // its code or because of its size".
+        auto head_n = [&](int nrows) { auto f = mv::FQ6K<E>::mk(e.m.head.p[0], e.m.head.p[1], e.m.head.p[2], e.m.head.p[3]);
+            k_head_r<mv::FQ6K<E>, 1><<<(nrows + HEAD_NW - 1) / HEAD_NW, HEAD_NW * 32, 0, e.st>>>(f, s.actE, s.logits, nrows); };
+        rep("head_6.9M", [&] { for (int il = 0; il < NL; ++il) head_n(4096); });
+        rep("head_13.8", [&] { for (int il = 0; il < NL; ++il) head_n(8192); });
+        {   // the plain step's fused hc mix, production shape (81 launches of one mix each)
+            auto hcf = [&](int il) { const HcW& h = e.m.L[il].hca;
+                const auto fdi = mv::FQ8<HCD>::mk(h.di.p[0], h.di.p[1], nullptr, nullptr);
+                k_hc_fused<HC_DI, 1><<<HCF_NB, HCF_NW * 32, 0, e.st>>>(s.X, s.parts, 512, h.norm, s.xn, s.actN, fdi, s.lo,
+                    (const int8_t*) h.up.p[0], (const half*) h.up.p[1], s.actE, s.xnf, e.hcf_bar); };
+            rep("hc_fused", [&] { for (int il = 0; il < NL; ++il) hcf(il); });
+        }
     }
     if (a.has("verify")) {   // verify passes (rows at the current position, nothing committed) + a full restore
         e.capture_verify();

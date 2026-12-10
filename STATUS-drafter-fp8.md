@@ -328,3 +328,88 @@ acceptance measured today is lower than E's (85.8/83.5 vs 91.7/89.8 at 1k docs);
 tok/s at D=3 on all three prompts); `nv4` is 0.15 ms/step cheaper still and its drafts differ only where they were
 rejected anyway (acceptance within 0.04 mean tokens), for +3.2/+6.6/+6.9 %. The 32,768-row table is only worth it at
 8k with the cheap head (+11 % over the Q6_K full baseline), never at 1k.
+
+## G. Plain step on B1: where the ~4 ms outside weight streaming goes (2026-12-11)
+
+Profile: `q4 bench --tg 128 --depth 1024` (B1 Q6_K, MAXN + `jetson_clocks`, exclusive GPU) under
+`nsys --cuda-graph-trace=node`; budget with the new `tools/q4/prof_budget.py` (per-kernel-group time against the
+bytes that group should read from the tensor table). Captures: `/mnt/ssd/q4prof/b1_base.sqlite` (tip) and
+`b1_comb.sqlite` (after the change below).
+
+Baseline in this session: graph **19.455 ms** (9 runs, ±0.02), host loop 19.49 ms -> **51.3 tok/s**, 387
+kernels/token, 2745.8 MB of weights/token. (Section D's 49.43 tok/s is a different session: the same binary gives
+51.3 here, and `q4 spec`'s own plain calibration says 19.31 ms.)
+
+Budget (node trace, 128 tokens; "over" = time above the same bytes at 178 GB/s):
+
+| bucket | ms | what |
+|---|---|---|
+| weight reads at 178 GB/s | 15.43 | 2745.8 MB |
+| GDN state (read + write) at 178 | 0.75 | 133.7 MB, required traffic |
+| slow weight kernels | 2.64 | hc_fused 0.84, out_comb 0.51, ffn_dn 0.38, ffn_gu1 0.36, router 0.31, mv_seg 0.14, idx 0.03 |
+| GDN state above ceiling | 0.20 | k_gdn runs at 141 GB/s |
+| attention + QSA glue | 0.45 | 60 launches, 7.5 us each, no weights (KV re-read 8x out of L2) |
+| sampler / embed / PLE mix | 0.05 | k_argmax 11 us, k_ple_mix 26 us, k_embed 6 us |
+| host (memcpy + sync per token) | 0.05 | graph 19.45 vs host loop 19.49 |
+| **total** | **19.5** | trace wall 19.94; the 0.51 ms of "gaps" there is a node-tracing artifact |
+
+Per group, ms/token (GB/s): mv_seg gdn 3.599 (173), head 2.333 (179), ffn_gu1 3.168 (158), hc_fused 2.884 (126),
+out_comb 2.053 (134), ffn_dn 2.080 (145), gdn 0.947 (141 incl. state), mv_seg attn 0.909 (170), router 0.546 (77),
+attention glue 0.450, ple matvec 0.238 (177), indexer proj 0.176 (149).
+
+Causes, top five:
+
+1. `k_hc_fused` 0.84 ms, 81 launches of 4.49 MB (126 GB/s). Inside one launch both streams already run at ~170 GB/s
+   (W_di 13.4 us, W_up 9-13 us); the loss is the serialized norm + grid barrier (~3.6 us), the W_di -> W_up
+   handshake, and the last W_up group's tail (~4 us). Requesting both streams together was measured break-even
+   before: `lo` then arrives at the end and the gate dots move into the tail.
+2. `k_out_comb` 0.51 ms, 40 x 6.88 MB (134). Same tile code as the head, which does 169 GB/s on exactly these
+   bytes; the combine costs ~5 us. On the 30 GDN layers it is 5.3 us worse (52.9 vs 47.6 us after an attention
+   layer): the 2 MB of state `k_gdn` just wrote is flushed out of L2 by the next weight stream.
+3. `k_ffn_dn` 0.38 ms, 40 x 7.55 MB (145). Eight expert tiles of 2 rows (840 B) per warp, NB = 2 in flight; NB = 4 /
+   8 spill, MINB = 8 and RPW = 4 are within 1 %, so it is latency-bound on 16 rows per block, not occupancy-bound.
+4. `k_ffn_gu1` 0.36 ms, 40 x 12.5 MB (158; Q5_K layers 150, Q4_K 162). 4.5 waves of 144 blocks, 2 rows per warp.
+5. `k_router` 0.31 ms, 40 x 1.05 MB (77). 1 MB read plus the top-8 tail; ~131 GB/s for its burst, the rest is
+   latency. One warp per block vs 2 / 8 / 32 warps: all within 4 %.
+
+The head kernel at smaller row counts (same code and tile path) is the reference for what a short stream costs
+here: 6.9 MB 40.6 us (169 GB/s), 13.8 MB 79.0 (174), 34 MB 194 (177), 417 MB 2334 (179). A 7 MB stream loses ~5 %
+of the ceiling, not 25 %, so the excess above is kernel structure rather than burst length.
+
+**Kept:** `combine_rows` stages the four streams' warp partials in shared memory and reduces them after a single
+barrier instead of 2 x 4 barriers — the same sequential sum over the NW warp partials, so the partials are
+bit-identical. out_comb and ffn_dn both call it on their dependent tail. Graph 19.455 -> 19.375 ms (-0.08 ms,
+-0.4 %; 51.3 -> 51.5 tok/s); nsys: ffn_dn 2.122 -> 2.080, out_comb 2.066 -> 2.053, total excess 4.085 -> 4.005 ms.
+Bit-identity: p1k logits + 128 predictions md5-equal to the cf91586 binary, `q4 vtest` 27 PASS / 0 FAIL,
+`q4 spec --check` IDENTICAL 256/256.
+
+Tried, not kept (all measured on real weights, `--replay` plus full-step A/B):
+
+- `k_ffn_gu1` shape: NW/RPW 8/4, 32/1, 4/8 and min-blocks 4 gave 43.0 / 88.1 / 24.1 / 101.9 us per layer against
+  78.3. With the indexing fixed to `og[lane]` all shapes are equal (51.23 vs 51.27 tok/s, identical logits), so the
+  2-rows-per-warp shape is not the problem. **Trap for the next session:** the body indexes `og[lane ? 1 : 0]`, so
+  RPW > 2 silently drops rows 2..RPW-1 and ptxas deletes their loads — that is where the apparent 24.1 us
+  (519 GB/s, above the DRAM ceiling) came from.
+- `k_ffn_dn`: NB = 4 (57.0), NB = 8 (82.8), MINB = 8 (51.9), RPW = 4 with NW = 4 (51.0) vs 52.6 us.
+- `k_router` one warp per block (257 blocks): 12.1 vs 12.4 us per launch, step unchanged (51.22 vs 51.27 tok/s).
+- `k_out_comb` OC_NW = 2: 43.5 vs 46.0 us, but nparts goes 512 -> 1024 and the X^2 partial tree changes, so it is
+  not bit-identical — parked.
+- L2 evict_first on the GDN state store was already measured slower (`st_state`, gdn.cuh).
+
+What is left, and why it needs a larger change:
+
+- The 2.6 ms of slow weight kernels is the stream ramp of ~200 dependent kernels of 1-20 MB. The only lever left is
+  fewer streams: one megakernel per layer (out_comb -> hc -> router -> gu -> dn behind grid barriers) would merge
+  five of them, ~1.5-2 ms, but it is a rewrite of the layer pipeline. Every fusion so far paid only where the fused
+  phases were independent (hc: -0.17 ms).
+- attention glue 0.45 ms: 60 kernels of 1.6-25.8 us. `k_att3` (25.8 us/layer) reads the 2 MB KV cache 8x from L2
+  (~620 GB/s), so it is L2-bound, and tiling KV instead of query heads changes the online-softmax grouping.
+- the indexer projection (0.18 ms at 1k) is dead work while the selection is dense (positions <= 2050); skipping it
+  needs a runtime branch inside a graph-captured kernel.
+
+Spec after this change: `--dh-lo screen`, fixed D = 3, p1k: **76.79 tok/s**, IDENTICAL 256/256 (76.28 before, inside
+the run-to-run spread). The plain step moved 0.4 %, so at 1.54x the projection is ~77 tok/s. Where spec time really
+goes: 42.5 ms per round measured (256 tokens / 76.79 = 3.33 s over 79 rounds) against 38.9 ms from the calibrated
+costs plus three drafts (verify 30.84 + 3 x 2.29 + catch-up 0.45 + commit 0.75) — **~3.6 ms per round** is
+host/PLE/launch cost the gate's model does not see, 0.28 s of the 3.33 s. That is the bigger remaining lever for
+spec tok/s, not the plain step.

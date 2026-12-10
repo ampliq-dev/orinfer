@@ -547,6 +547,10 @@ __global__ void __launch_bounds__(HCF_NW * 32, HCF_MINB) k_hc_fused(const float*
 template <int NW>
 __device__ __forceinline__ void combine_rows(float v, bool own, int row, float* __restrict__ m, float* __restrict__ X, const float* inj,
                                              float* parts) {
+    // All four streams' warp partials are staged in shared memory and reduced by one thread after a single barrier:
+    // the reduction is the same sequential sum over the NW warp partials that block_sum<NW> did, so the partials are
+    // bit-identical, but the block no longer pays 2 * HC barriers on the dependent tail of the kernel.
+    __shared__ float sh[HC][NW];
     float p[HC];
 #pragma unroll
     for (int st = 0; st < HC; ++st) p[st] = 0.f;
@@ -561,10 +565,20 @@ __device__ __forceinline__ void combine_rows(float v, bool own, int row, float* 
         }
     }
 #pragma unroll
-    for (int st = 0; st < HC; ++st) {
-        const float b = block_sum<NW>(p[st]);
-        if (threadIdx.x == 0) parts[st * PSTRIDE + blockIdx.x] = b;
-    }
+    for (int st = 0; st < HC; ++st) p[st] = warp_sum(p[st]);   // every lane: a shuffle needs the whole warp
+    __syncthreads();          // the previous call's sh[] has been read
+    if ((threadIdx.x & 31) == 0)
+#pragma unroll
+        for (int st = 0; st < HC; ++st) sh[st][threadIdx.x >> 5] = p[st];
+    __syncthreads();
+    if (threadIdx.x == 0)
+#pragma unroll
+        for (int st = 0; st < HC; ++st) {
+            float b = sh[st][0];
+#pragma unroll
+            for (int w = 1; w < NW; ++w) b += sh[st][w];
+            parts[st * PSTRIDE + blockIdx.x] = b;
+        }
 }
 
 // output projection (E rows, K inputs, q8_1 activation) + combine
@@ -689,11 +703,14 @@ __global__ void __launch_bounds__(NW * 32) k_mv_q8(const int8_t* __restrict__ co
 // activation xnf; one warp per row. The last block picks the top 8 by logit (ties: lower id), weights = softmax over
 // the 8 picked logits, slot 8 = sigmoid(gate logit). Forced ids (by position) replace the choice.
 constexpr int RT_NW = 8, RT_ROWS = NEXP + 1, RT_BLOCKS = (RT_ROWS + RT_NW - 1) / RT_NW;
+// Plain step: one warp per block (RT_ROWS blocks, 32 threads) spreads the 1 MB read over every SM; R > 1 keeps the
+// 8-warp shape, because the last block's selection uses one warp per row.
+template <int R, int NW = RT_NW> struct RtShape { static constexpr int nw = NW, blocks = (RT_ROWS + NW - 1) / NW; };
 // R rows: each warp's weight row is loaded once for all rows; the last block's warp r picks row r's experts
-template <int R = 1>
-__global__ void __launch_bounds__(RT_NW * 32) k_router(Scr s, const uint16_t* __restrict__ W, const float* __restrict__ shg, int il) {
+template <int R = 1, int NW = RT_NW>
+__global__ void __launch_bounds__(NW * 32) k_router(Scr s, const uint16_t* __restrict__ W, const float* __restrict__ shg, int il) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row = blockIdx.x * RT_NW + warp;
+    const int row = blockIdx.x * NW + warp;
     if (row < NEXP) {
         const uint4* w = reinterpret_cast<const uint4*>(W + (size_t) row * E);
         constexpr int IT = E / 8 / 32;
@@ -804,9 +821,9 @@ __device__ __forceinline__ void expert_unit(const int* __restrict__ ids, int u, 
 
 // grid (FF / 32, R * TOPK + 1): y < R * TOPK = unit (routed expert), y = R * TOPK the shared expert (all rows)
 // verify rows keep both tiles across the row loop: one block per SM so that they fit in registers
-template <class F, class FS, int R = 1>
-__global__ void __launch_bounds__(GU_NW * 32, 2) k_ffn_gu1(F g, F u, FS gs, FS us, const int8_t* a, const int* ids, int8_t* actD) {
-    constexpr int RPW = 2;
+template <class F, class FS, int R = 1, int NW = GU_NW, int RPW = 2, int MINB = 2>
+__global__ void __launch_bounds__(NW * 32, MINB) k_ffn_gu1(F g, F u, FS gs, FS us, const int8_t* a, const int* ids, int8_t* actD) {
+    static_assert(NW * RPW == 32, "a block covers 32 gate/up rows");
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int slot = blockIdx.y;
     __shared__ float v[32];
@@ -821,7 +838,7 @@ __global__ void __launch_bounds__(GU_NW * 32, 2) k_ffn_gu1(F g, F u, FS gs, FS u
         for (int r = 0; r < R; ++r) {
             mv::tile_dot<FS, E, RPW>(gs, tg, mv::Act<E>{a + r * S_ACTE}, og);
             mv::tile_dot<FS, E, RPW>(us, tu, mv::Act<E>{a + r * S_ACTE}, ou);
-            if (lane < RPW) v[warp * RPW + lane] = silu(lane ? og[1] : og[0]) * (lane ? ou[1] : ou[0]);
+            if (lane < RPW) v[warp * RPW + lane] = silu(og[lane]) * ou[lane];
             __syncthreads();
             if (warp == 0) q8_group(actD + r * S_ACTD + slot * ACT_D, FF, blockIdx.x, v[lane]);
             __syncthreads();
@@ -836,7 +853,7 @@ __global__ void __launch_bounds__(GU_NW * 32, 2) k_ffn_gu1(F g, F u, FS gs, FS u
         mv::tile_dot<F, E, RPW>(g, tg, mv::Act<E>{a}, og);
         mv::tile_dot<F, E, RPW>(u, tu, mv::Act<E>{a}, ou);
     }
-    if (lane < RPW) v[warp * RPW + lane] = silu(lane ? og[1] : og[0]) * (lane ? ou[1] : ou[0]);
+    if (lane < RPW) v[warp * RPW + lane] = silu(og[lane]) * ou[lane];
     __syncthreads();
     if (warp == 0) q8_group(actD + slot * ACT_D, FF, blockIdx.x, v[lane]);
 }
@@ -898,10 +915,10 @@ __host__ __device__ constexpr int dn_rpw() {
 // m[E]; combine into X; per-stream partials. R rows: the distinct experts of all rows' slots ("units") are loaded once,
 // eight tiles in flight per batch; each (row, slot) product is parked in shared memory, then every row sums its slots in
 // slot order exactly as the one-row kernel did.
-template <class F, class FS, int NW, int R = 1, int NB = DN_NB, int MINB = DN_MINB>
+template <class F, class FS, int NW, int R = 1, int NB = DN_NB, int MINB = DN_MINB, int RPW_ = 0>
 __global__ void __launch_bounds__(NW * 32, MINB) k_ffn_dn(F d, FS ds, const int8_t* actD, const int* ids, const float* wts, const float* inj,
                                                           float* __restrict__ m, float* __restrict__ X, float* parts) {
-    constexpr int RPW = dn_rpw<F, FS>();
+    constexpr int RPW = RPW_ ? RPW_ : dn_rpw<F, FS>();
     constexpr int NS = R * TOPK;
     static_assert(NS <= 32, "one warp holds every slot");
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;

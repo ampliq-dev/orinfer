@@ -119,6 +119,21 @@ __global__ void __launch_bounds__(NT_N) k_embed(Scr s, WQ emb) {
         for (int st = 0; st < HC; ++st) s.parts[st * PSTRIDE + blockIdx.x] = p;
 }
 
+// same for a Q8_0 token_embd (codes plane [row][E], scales plane [row][E/32])
+__global__ void __launch_bounds__(NT_N) k_embed_q8(Scr s, WQ emb) {
+    const int i = blockIdx.x * NT_N + threadIdx.x;
+    const long row = *s.tok;
+    const int b = i >> 5;
+    const float d = __half2float(((const half*) emb.p[1])[row * (E / 32) + b]);
+    const float v = __fmul_rn(d, (float) ((const int8_t*) emb.p[0])[row * E + i]);
+#pragma unroll
+    for (int st = 0; st < HC; ++st) s.X[st * E + i] = v;
+    const float p = block_sum<NT_N / 32>(v * v);
+    if (threadIdx.x == 0)
+#pragma unroll
+        for (int st = 0; st < HC; ++st) s.parts[st * PSTRIDE + blockIdx.x] = p;
+}
+
 // ------------------------------------------------------------------------------------------ hc mix
 // per-stream RMSNorm from nparts partials per stream (fixed order) -> xn f32 + q8_1 (K = HCD). Grid HCD / 128.
 __global__ void __launch_bounds__(NT_N) k_hc_norm(const float* __restrict__ X, const float* __restrict__ parts, int nparts,
@@ -647,6 +662,28 @@ __global__ void __launch_bounds__(NW * 32) k_mv_bf16(const uint16_t* __restrict_
     }
 }
 
+// Q8_0 matrix (rows x K) times an f32 vector, one warp per row: y[r] = W[r] . x. Grid rows / NW.
+// codes plane [row][K], scales plane [row][K/32]; lane bit of each 32-value block, deterministic b order.
+template <int K, int NW, int R = 1>
+__global__ void __launch_bounds__(NW * 32) k_mv_q8(const int8_t* __restrict__ codes, const half* __restrict__ scales, int rows,
+                                                   const float* __restrict__ x, float* __restrict__ y, int xs = 0, int ys = 0) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * NW + warp;
+    if (row >= rows) return;
+    constexpr int NB = K / 32;
+    const int8_t* c = codes + (size_t) row * K;
+    const half* sc = scales + (size_t) row * NB;
+#pragma unroll 1
+    for (int r = 0; r < R; ++r) {
+        float a = 0.f;
+#pragma unroll 4
+        for (int b = 0; b < NB; ++b)
+            a = fmaf(__half2float(sc[b]) * (float) c[b * 32 + lane], x[r * xs + b * 32 + lane], a);
+        a = warp_sum(a);
+        if (lane == 0) y[r * ys + row] = a;
+    }
+}
+
 // ------------------------------------------------------------------------------------------ router
 // 256 x 2048 BF16 (exact copy of the F32 tensor) + the shared-expert gate (F32 2048-vector) as row 256, f32
 // activation xnf; one warp per row. The last block picks the top 8 by logit (ties: lower id), weights = softmax over
@@ -850,6 +887,13 @@ __global__ void __launch_bounds__(GU_NW * 32, R == 1 ? 2 : 1) k_ffn_gu(F g, F u,
 #ifndef DN_MINB
 #define DN_MINB 4
 #endif
+// routed rows per warp of the down matvec: must be a multiple of the shared expert's (the shared tile is
+// loaded once per routed row group). Both are 1..2 for the compiled formats; the max also covers mixed
+// (file, expert) pairs that are compiled but never selected, e.g. Q8_0 routed with a Q5_K shared expert.
+template <class F, class FS>
+__host__ __device__ constexpr int dn_rpw() {
+    return mv::rpw_for(F::CPR) > mv::rpw_for(FS::CPR) ? mv::rpw_for(F::CPR) : mv::rpw_for(FS::CPR);
+}
 // down of NSLOT slots summed in slot order, weighted by wts[slot] (slot 8: the shared expert's sigmoid gate) into
 // m[E]; combine into X; per-stream partials. R rows: the distinct experts of all rows' slots ("units") are loaded once,
 // eight tiles in flight per batch; each (row, slot) product is parked in shared memory, then every row sums its slots in
@@ -857,7 +901,7 @@ __global__ void __launch_bounds__(GU_NW * 32, R == 1 ? 2 : 1) k_ffn_gu(F g, F u,
 template <class F, class FS, int NW, int R = 1, int NB = DN_NB, int MINB = DN_MINB>
 __global__ void __launch_bounds__(NW * 32, MINB) k_ffn_dn(F d, FS ds, const int8_t* actD, const int* ids, const float* wts, const float* inj,
                                                           float* __restrict__ m, float* __restrict__ X, float* parts) {
-    constexpr int RPW = mv::rpw_for(F::CPR);
+    constexpr int RPW = dn_rpw<F, FS>();
     constexpr int NS = R * TOPK;
     static_assert(NS <= 32, "one warp holds every slot");
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;

@@ -53,10 +53,11 @@ void with_fmt(const WQ& w, Fn&& fn) {
     else if (w.fmt == F_Q6_K) fn(mv::FQ6K<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
     else { fprintf(stderr, "with_fmt: format %s not compiled for this matrix\n", fmt_name(w.fmt)); exit(1); }
 }
-// routed experts: Q4_K / Q5_K gate-up, Q5_K / Q6_K down; the shared expert Q8_0 (trunk) or Q5_K (MTP block)
+// routed experts: Q4_K / Q5_K / Q6_K / Q8_0 gate-up and down; the shared expert Q8_0 (trunk) or Q5_K (MTP block)
 template <int K, class Fn>
 void with_fmt_e(const WQ& w, Fn&& fn) {
-    if (w.fmt == F_Q4_K) fn(mv::FQ4K<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
+    if (w.fmt == F_Q8_0) fn(mv::FQ8<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
+    else if (w.fmt == F_Q4_K) fn(mv::FQ4K<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
     else if (w.fmt == F_Q5_K) fn(mv::FQ5K<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
     else if (w.fmt == F_Q6_K) fn(mv::FQ6K<K>::mk(w.p[0], w.p[1], w.p[2], w.p[3]));
     else { fprintf(stderr, "with_fmt_e: format %s not compiled for experts\n", fmt_name(w.fmt)); exit(1); }
@@ -248,9 +249,9 @@ struct Engine {
     }
     void check_formats() {
         auto need = [](bool ok, const char* what, int f) { if (!ok) { fprintf(stderr, "unexpected format %s: %s\n", fmt_name(f), what); exit(1); } };
-        need(m.head.fmt == F_Q6_K, "head (Q6_K)", m.head.fmt);
-        need(m.tok_embd.fmt == F_IQ4_NL, "token_embd (IQ4_NL)", m.tok_embd.fmt);
-        need(m.ple.kv.fmt == F_BF16, "PLE key/value (BF16)", m.ple.kv.fmt);
+        need(m.head.fmt == F_Q6_K || m.head.fmt == F_Q8_0, "head (Q6_K or Q8_0)", m.head.fmt);
+        need(m.tok_embd.fmt == F_IQ4_NL || m.tok_embd.fmt == F_Q8_0, "token_embd (IQ4_NL or Q8_0)", m.tok_embd.fmt);
+        need(m.ple.kv.fmt == F_BF16 || m.ple.kv.fmt == F_Q8_0, "PLE key/value (BF16 or Q8_0)", m.ple.kv.fmt);
         for (int il = 0; il < NL; ++il) {
             const Layer& L = m.L[il];
             need(L.gate.fmt == L.up.fmt, "experts up (= gate)", L.up.fmt);
@@ -327,7 +328,11 @@ struct Engine {
         const Layer& L = m.L[il];
         if (il == PLE_LAYER) {
             for (int r = 0; r < R; ++r) k_ple_emb<<<1, 256, 0, st>>>(row(r).ple_rows, row(r).pemb);
-            k_mv_bf16<PLE_IN, 8, R><<<(HCD + E) / 8, 256, 0, st>>>((const uint16_t*) m.ple.kv.p[0], HCD + E, s.pemb, s.pkv, PLE_IN, HCD + E);
+            if (m.ple.kv.fmt == F_Q8_0)
+                k_mv_q8<PLE_IN, 8, R><<<(HCD + E) / 8, 256, 0, st>>>((const int8_t*) m.ple.kv.p[0], (const half*) m.ple.kv.p[1],
+                                                                   HCD + E, s.pemb, s.pkv, PLE_IN, HCD + E);
+            else
+                k_mv_bf16<PLE_IN, 8, R><<<(HCD + E) / 8, 256, 0, st>>>((const uint16_t*) m.ple.kv.p[0], HCD + E, s.pemb, s.pkv, PLE_IN, HCD + E);
             for (int r = 0; r < R; ++r) k_ple_mix<<<1, PLE_NT, 0, st>>>(row(r), m.ple);
             CK(cudaGetLastError());
             np = 1;
@@ -389,7 +394,7 @@ struct Engine {
         with_fmt_e<FF>(L.down, [&](auto d) {
             with_fmt_s<FF>(L.sh_down, [&](auto ds) {
                 using F = decltype(d); using FS = decltype(ds);
-                constexpr int RPW = mv::rpw_for(F::CPR);
+                constexpr int RPW = dn_rpw<F, FS>();
                 np = E / (8 * RPW);
                 k_ffn_dn<F, FS, 8, R><<<np, 256, 0, st>>>(d, ds, s.actD, s.ids, s.wts, s.lo + HC_LR, s.m, s.X, s.parts);
             });
@@ -405,7 +410,10 @@ struct Engine {
     template <int R>
     void enqueue_rows(int feed, bool head = true) {
         if (R > 1) k_rows_pos<<<1, 32, 0, st>>>(s.pos, s.rpos, R);
-        for (int r = 0; r < R; ++r) k_embed<<<N_B, NT_N, 0, st>>>(row(r), m.tok_embd);
+        for (int r = 0; r < R; ++r) {
+            if (m.tok_embd.fmt == F_Q8_0) k_embed_q8<<<N_B, NT_N, 0, st>>>(row(r), m.tok_embd);
+            else k_embed<<<N_B, NT_N, 0, st>>>(row(r), m.tok_embd);
+        }
         CK(cudaGetLastError());
         dump("embd", -1, s.X, E);
         int np = N_B;
@@ -420,9 +428,15 @@ struct Engine {
     void enqueue_head(int np, const HcW* hc = nullptr) {
         hc_mix<R>(hc ? *hc : m.out_hc, np, false);
         dump("result_norm", -1, s.xnf, E);
-        auto f = mv::FQ6K<E>::mk(m.head.p[0], m.head.p[1], m.head.p[2], m.head.p[3]);
-        const int rows_per_block = HEAD_NW * mv::rpw_for(E / 32);
-        k_head_r<mv::FQ6K<E>, R><<<(VOCAB + rows_per_block - 1) / rows_per_block, HEAD_NW * 32, 0, st>>>(f, s.actE, s.logits);
+        if (m.head.fmt == F_Q8_0) {
+            auto f = mv::FQ8<E>::mk(m.head.p[0], m.head.p[1], m.head.p[2], m.head.p[3]);
+            const int rows_per_block = HEAD_NW * mv::rpw_for(E / 16);
+            k_head_r<mv::FQ8<E>, R><<<(VOCAB + rows_per_block - 1) / rows_per_block, HEAD_NW * 32, 0, st>>>(f, s.actE, s.logits);
+        } else {
+            auto f = mv::FQ6K<E>::mk(m.head.p[0], m.head.p[1], m.head.p[2], m.head.p[3]);
+            const int rows_per_block = HEAD_NW * mv::rpw_for(E / 32);
+            k_head_r<mv::FQ6K<E>, R><<<(VOCAB + rows_per_block - 1) / rows_per_block, HEAD_NW * 32, 0, st>>>(f, s.actE, s.logits);
+        }
         CK(cudaGetLastError());
     }
     // after a verify pass of R rows: keep the first n (1 <= n <= R): the GDN layers replay the accepted rows' records
@@ -468,6 +482,7 @@ struct Engine {
     cudaGraphExec_t g_mdraft = nullptr, g_mcatch = nullptr;
     int dh_n = 0; WQ dh{}; int* dh_map = nullptr;   // draft head: Q6_K rows of the dh_n top-ranked tokens
     void make_draft_head(const std::string& rank_file, int n) {
+        if (m.head.fmt != F_Q6_K) { fprintf(stderr, "draft head: the ranked-row gather is Q6_K only (head is %s)\n", fmt_name(m.head.fmt)); exit(1); }
         auto r = read_file(rank_file);
         if ((long) r.size() != (long) VOCAB * 4 || n <= 0 || n > VOCAB) { fprintf(stderr, "draft head: bad rank file / size\n"); exit(1); }
         dh_map = dalloc<int>(n);

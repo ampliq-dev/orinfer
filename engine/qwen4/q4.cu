@@ -1100,16 +1100,20 @@ static int cmd_spec(const Args& a) {
     sp.calibrate();
     const std::string md = a.str("mode", "auto");
     const float temp = (float) atof(a.str("temp", "0").c_str());
+    double ttft = 0;
     auto run = [&](int mode, std::vector<int>& out) {
         sp.mode = mode;
         sp.smp.temp = temp; sp.smp.top_k = (int) a.num("top-k", 0); sp.smp.top_p = (float) atof(a.str("top-p", "1").c_str());
         sp.smp.rng.seed((uint64_t) a.num("seed", 11));
         sp.rounds = sp.drafted = sp.accepted = sp.plain_steps = sp.emitted = 0;
+        for (int i = 0; i <= Spec::DMAX; ++i) sp.pos_att[i] = sp.pos_acc[i] = 0;
+        auto tt0 = std::chrono::steady_clock::now();
         e.reset();
         for (int p = 0; p < (int) toks.size();) { const int L = std::min((int) toks.size() - p, pf::PF_TMAX); e.prefill(toks.data() + p, L, true); p += L; }
         int x;
         if (temp <= 0.f) CK(cudaMemcpy(&x, e.s.pred, 4, cudaMemcpyDeviceToHost));
         else { CK(cudaDeviceSynchronize()); sp.smp.dists(e.s.logits, 1, e.st, sp.hl, &sp.dd); x = sp.smp.draw(sp.dd); }
+        ttft = std::chrono::duration<double>(std::chrono::steady_clock::now() - tt0).count();
         out.assign(1, x);
         auto t0 = std::chrono::steady_clock::now();
         while ((int) out.size() < N) sp.round(x, out);
@@ -1120,14 +1124,19 @@ static int cmd_spec(const Args& a) {
     std::vector<int> ref, outv;
     if (a.has("check") || md == "plain") {
         const double tps = run(0, ref);
-        printf("plain: %.2f tok/s\n", tps);
+        printf("plain: %.2f tok/s, TTFT %.0f ms\n", tps, ttft * 1e3);
     }
     if (md != "plain") {
         const int mode = md == "auto" ? -1 : atoi(md.c_str());
         const double tps = run(mode, outv);
-        printf("spec %s: %.2f tok/s; rounds %ld (plain %ld), drafted %ld, accepted %ld (%.1f %%), tokens/round %.2f; acc est %.2f %.2f %.2f\n",
-               md.c_str(), tps, sp.rounds, sp.plain_steps, sp.drafted, sp.accepted, 100.0 * sp.accepted / std::max(1L, sp.drafted),
+        printf("spec %s: %.2f tok/s, TTFT %.0f ms; rounds %ld (plain %ld), drafted %ld, accepted %ld (%.1f %%), tokens/round %.2f; acc est %.2f %.2f %.2f\n",
+               md.c_str(), tps, ttft * 1e3, sp.rounds, sp.plain_steps, sp.drafted, sp.accepted, 100.0 * sp.accepted / std::max(1L, sp.drafted),
                (double) sp.emitted / std::max(1L, sp.rounds), sp.acc[1], sp.acc[2], sp.acc[3]);
+        printf("acc per draft: 1 %.1f%% (%ld/%ld), 2 %.1f%% (%ld/%ld), 3 %.1f%% (%ld/%ld); mean accepted %.2f tokens/round\n",
+               100.0 * sp.pos_acc[1] / std::max(1L, sp.pos_att[1]), sp.pos_acc[1], sp.pos_att[1],
+               100.0 * sp.pos_acc[2] / std::max(1L, sp.pos_att[2]), sp.pos_acc[2], sp.pos_att[2],
+               100.0 * sp.pos_acc[3] / std::max(1L, sp.pos_att[3]), sp.pos_acc[3], sp.pos_att[3],
+               (double) sp.emitted / std::max(1L, sp.rounds));
         if (a.has("check")) {
             int same = 0;
             while (same < N && ref[same] == outv[same]) ++same;

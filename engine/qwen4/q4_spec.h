@@ -195,6 +195,7 @@ struct Spec {
     double t_plain = 0, t_ver[RMAX + 1] = {}, t_draft = 0, t_catch = 0, t_commit = 0;   // ms
     double acc[DMAX + 1] = {0, 0.75, 0.6, 0.5};   // running conditional acceptance per chain position
     long rounds = 0, drafted = 0, accepted = 0, plain_steps = 0, emitted = 0;
+    long pos_att[DMAX + 1] = {}, pos_acc[DMAX + 1] = {};   // exact per-chain-position attempts / accepts
     float* hl = nullptr;         // pinned [RMAX][VOCAB] logits rows (sampled mode)
     std::vector<std::pair<float, int>> dd, dr[RMAX];
     explicit Spec(Engine& en) : e(en) { CK(cudaHostAlloc(&hl, (size_t) RMAX * VOCAB * 4, cudaHostAllocDefault)); }
@@ -290,7 +291,10 @@ struct Spec {
     // chunk path. One round: appends the emitted tokens to out, updates x.
     void round(int& x, std::vector<int>& out) {
         const int p = (int) e.seq.size();
-        const int D = choose(p);
+        int D = choose(p);
+        // every 16th round probe the longest chain: the gate can only learn acc[DMAX] from rounds that try it,
+        // and the old head's 0.16 initialisation otherwise keeps DMAX from ever being chosen with the new one
+        if (mode < 0 && rounds % 16 == 0) D = DMAX;
         ++rounds;
         if (D == 0) {
             // every 8th plain step also runs the draft head on the catch-up row: its guess for the next token is
@@ -324,8 +328,8 @@ struct Spec {
         if (smp.temp <= 0.f) {
             CK(cudaMemcpyAsync(y, e.s.pred, R * 4, cudaMemcpyDeviceToHost, e.st));
             CK(cudaStreamSynchronize(e.st));
-            while (n <= D && d[n - 1] == y[n - 1]) { observe(n, true); ++n; }
-            if (n <= D) observe(n, false);
+            while (n <= D && d[n - 1] == y[n - 1]) { observe(n, true); ++pos_att[n]; ++pos_acc[n]; ++n; }
+            if (n <= D) { observe(n, false); ++pos_att[n]; }
         } else {
             smp.dists(e.s.logits, R, e.st, hl, dr);
             for (int i = 0; i < R; ++i) {
@@ -333,8 +337,8 @@ struct Spec {
                 if (i == D) { y[i] = smp.draw(dd); break; }
                 float pd = 0;
                 for (auto& c : dd) if (c.second == d[i]) pd = c.first;
-                if (smp.uni() < pd) { y[i] = d[i]; observe(i + 1, true); ++n; continue; }
-                observe(i + 1, false);
+                if (smp.uni() < pd) { y[i] = d[i]; observe(i + 1, true); ++pos_att[i + 1]; ++pos_acc[i + 1]; ++n; continue; }
+                observe(i + 1, false); ++pos_att[i + 1];
                 y[i] = smp.draw(dd, d[i]);
                 break;
             }

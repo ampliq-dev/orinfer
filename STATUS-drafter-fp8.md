@@ -486,3 +486,41 @@ existing R=D+1 round graph. DMAX=3 remains the cap; output is unchanged because 
 Adaptive: **+8.0 % vs auto / +8.5 % vs fixed-3 at 8k**, parity with fixed-3 (+2.0 % vs auto) at 1k;
 `spec --check` IDENTICAL 256/256 on both prompts; `q4 vtest` 27/27 PASS.
 
+## J. Serve adaptive selector + 2/3-bit draft screen variants (2026-12-15, `029c123`)
+
+### Serve `/spec adaptive`
+
+- `q4 serve --spec adaptive` (alias not needed) is accepted next to `none|off|auto`; the request field
+  `speculation` also accepts `adaptive` (and still `auto`, `off`, `k0..k3`; default = server mode).
+  `/v1/models` speculation info reports `{"default":"adaptive","drafter":"mtp"}`, and the engine logs
+  `serve: speculation adaptive (per-round draft stop, thr 0.460, DMAX 3)` at startup. Legacy `auto`
+  remains available via `--spec auto` or per-request `speculation=auto`.
+- Pi config `/mnt/ssd/pi-agx/q4serve-b1.json`: engine `/mnt/ssd/orinfer-drafter/build/q4/q4`, model
+  Swift Q4_K_XL, ctx 262144, `--dh-lo screen`, model-level `"speculation": "adaptive"`. The top-level
+  `"speculation"` stays `"auto"` only because the unchanged Pi HTTP server (`/data/orinfer-gserve/serve/server.py`)
+  validates the top-level key before merging the model entry; the model entry overrides it to adaptive and
+  passes `--spec adaptive` to the engine. Restarted with `/mnt/ssd/pi-agx/start-qwen4.sh`:
+  `/v1/models` reports `loaded: true`; one `/v1/chat/completions` returned `OK` with
+  `timings.speculation.mode="adaptive"`; `server.log` line:
+  `... gen=2 ... spec=adaptive rounds=1 tok/round=4.00 acc=100% plain=0`; engine argv has `--spec adaptive`.
+
+### `--dh-lo screen2|screen3` (2-bit / 3-bit screen, same Q6_K exact rescore)
+
+Both variants quantize the same 248,320 Q6_K rows with the same per-16 UE4M3 block scale and odd
+symmetric levels (2-bit: 158.9 MB, mean rel err 45.1 %; 3-bit: 222.5 MB, 21.5 %), keep the top-384
+candidate screen and rescore those rows exactly on Q6_K. Drafted-token hashes are **identical** to the
+4-bit `screen` (`8c433e0d4a700e57` at p1k N=256, `73355aea191618b3` at p8k N=64); the low-bit screen
+itself differs (exact rescore flips the low-bit argmax in 98/1536 and 50/1536 steps at 1k for screen2/3
+vs 31/1536 for screen; 187/384, 78/384 vs 51/384 at 8k), but the chosen token after rescore is the same
+on all measured positions. Draft-step cost is **worse** because the decode kernel is compute-bound:
+`spec costs` t_draft = **2.28/2.29 ms (screen), 2.38/2.38 ms (screen2), 2.44/2.43 ms (screen3)** at
+1k/8k; dstudy marginal 1k = 2.31/2.41/2.47 ms, 8k = 2.37/2.46/2.52 ms. (A 256-entry LUT decode and a
+shared-memory LUT were tried and were slower, 3.25/3.28 ms, so the bit-spread/prmt decode is kept.)
+Adaptive 256-token tok/s (p1k/p8k): screen **82.02 / 61.34**, screen2 82.61 / 59.80, screen3 82.09 /
+60.56; mean drafted 2.81/1.97, 2.75/1.78, 2.75/1.75 — the lower-bit logits also change the adaptive
+stop probabilities slightly. **Best config stays `--dh-lo screen` (default)**; screen2/3 are behind
+flags only.
+
+Gates on this commit: `q4 vtest` 27/27 PASS; `spec --check` IDENTICAL 256/256 for p1k adaptive screen2,
+p1k adaptive screen3, p8k adaptive screen, and p1k auto screen. Legacy `auto`/fixed paths unchanged.
+

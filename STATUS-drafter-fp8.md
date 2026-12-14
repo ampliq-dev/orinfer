@@ -413,3 +413,76 @@ goes: 42.5 ms per round measured (256 tokens / 76.79 = 3.33 s over 79 rounds) ag
 costs plus three drafts (verify 30.84 + 3 x 2.29 + catch-up 0.45 + commit 0.75) — **~3.6 ms per round** is
 host/PLE/launch cost the gate's model does not see, 0.28 s of the 3.33 s. That is the bigger remaining lever for
 spec tok/s, not the plain step.
+
+## H. One graph per speculative round (2026-12-14, `e3c262c`)
+
+### Host-time profile of the legacy round
+
+Timers inside `Spec::round` / `Engine::verify` on Q4_K_XL (Swift file, `--dh-lo screen`, p1k fixed-3,
+256 tokens, exclusive GPU with `jetson_clocks`): round **44.18 ms**, of which **host CPU 0.26 ms/round**
+(choose 0.000, draft enqueue 0.048, `cudaStreamSynchronize` call overhead 0.002, PLE gather 0.111 ms/round
+= 0.042 ms/token over 1373 rows, verify launch 0.020, accept 0.000, commit 0.021, catch-up enqueue 0.055,
+tail 0.005). Blocking waits are 43.9 ms: draft sync 8.93 ms (commit + catch-up + 3 drafts) and verify
+wait 34.99 ms. nsys confirms only tiny GPU gaps (~0.2 ms at the draft->verify transition); the report's
+~3.6 ms/round "hidden host/PLE/launch" is **not** host CPU:
+- the cost model calibrates verify R=4 at 64 positions (32.65 ms), while the 1k verify graph is ~34-35 ms
+  (attention over the longer KV cache; +~1.2-2.3 ms at 1k, more at 8k);
+- the fixed-3 model counted one catch-up (0.45 ms) instead of the actual `n-1` average 2.61 catch-ups
+  (1.17 ms, +0.72 ms);
+- host CPU + launch + PLE is only ~0.26 ms/round.
+
+### What was captured
+
+- Draft chain D = 1..3: **one graph** per D (`capture_round`): `k_draft_prep` (trunk pos/hprev -> MTP
+  scratch, token staged by the host), D x (`mtp_enqueue(true)` draft head + MTP row), `k_hin_copy`
+  between chain steps, `k_save_int` saving each draft to `draft_dev`.
+- Verify/accept/commit/catch-up R = 2..4: **one graph** per R: verify rows as a captured child graph
+  (same `enqueue_rows<R>` shapes), `k_accept_round` computes n from `s.tok`/`s.pred` and sets a CUDA
+  conditional-switch handle; body n runs catch-up rows 1..n-1 (`k_mtp_catch_prep` + headless
+  `mtp_enqueue(false)`, so rejected rows are skipped) with the existing 21-kernel MTP shape; then
+  `gdn_commit` (reads device n), `k_round_pos_add`, `k_hprev_copy`.
+- **Not captured:** the host PLE gather for `[x, d1..dD]` between draft and verify. The PLE table is an
+  mmap page-cache file (11.52 GB IQ4_NL / 21.76 GB Q8_0), not device-mapped; drafts are computed on the
+  GPU so the host cannot stage their 16-hash rows before the draft graph finishes. The host therefore
+  launches the draft graph, waits, gathers PLE rows, launches the round graph, and waits once more (two
+  graph submissions/waits per round instead of 3-6 graph launches + kernel launches + ~15 copies).
+- `capture_round()` is wired into both `q4 spec` and `q4 serve`; the serve-mode `--dh-lo` hook is intact;
+  sampled decoding keeps the legacy pieces. The graph catch-up also removes the legacy `hpin` reuse race
+  in the catch-up loop, so MTP draft/acceptance trajectories differ slightly from legacy auto runs while
+  greedy output is still check-IDENTICAL.
+
+### Measurements (Swift Q4_K_XL, 256 greedy tokens, MAXN + `jetson_clocks`, `--dh-lo screen`)
+
+| prompt | mode | before tok/s | before round ms | after tok/s | after round ms | check |
+|---|---|---|---|---|---|---|
+| p1k | fixed 3 | 81.04 (71 rounds) | 44.32 | **82.23** (70 rounds) / gate 82.43 | 44.30 | IDENTICAL 256/256 |
+| p1k | auto | 77.09 (82 rounds) | 40.34 | **80.39** (79 rounds) | 40.15 | IDENTICAL 256/256 |
+| p8k | fixed 3 | 56.62 (99 rounds) | 45.50 | **56.63** (99 rounds) | 45.49 | IDENTICAL 256/256 |
+| p8k | auto | 59.83 (121 rounds)* | 35.22* | **56.92** (138 rounds) | 32.47 | IDENTICAL 256/256 |
+
+`*` legacy auto is non-deterministic because of the catch-up `hpin` race (the quoted current state was
+56.5); the graph path fixes the MTP catch-up rows and the fixed-3 round time is unchanged (host CPU is
+only ~0.3 ms), so the capture itself is neutral on this GPU-bound round; adaptive stop (I) is the lever
+that pays. `q4 vtest` 27/27 PASS; 1k/8k fixed-3, auto and adaptive all IDENTICAL 256/256.
+
+## I. Adaptive stop (2026-12-14, `544d66a`)
+
+`--mode adaptive` (alias `adapt`): each round drafts one token at a time with a captured first-step or
+continuation-step graph (`mtp_adapt_step`), computes the draft head's log-probability for the drafted
+token over the scored table (`k_draft_lp`; full vocab, or ranked subset via `dh_inv`), accumulates
+`P_k = prod p_i`, and stops drafting when `P_k < --adapt-thr` (default 0.46 = `(draft step 2.29 +
+marginal verify row 3.6) / ~13 ms token value`), still verifying the drafts already made with the
+existing R=D+1 round graph. DMAX=3 remains the cap; output is unchanged because verification is intact.
+
+| prompt | mode | tok/s | mean drafted/round | acc 1/2/3 (%) | tokens/round | depth rounds (1/2/3) |
+|---|---|---|---|---|---|---|
+| 1k | fixed 3 | 82.23 | 3.00 | 95.7 / 92.5 / 90.3 | 3.64 | — |
+| 1k | auto | 80.39 | 2.42 | 96.2 / 93.3 / 96.8 | 3.23 | — |
+| 1k | **adaptive** | **82.03** | 2.81 | 94.4 / 92.4 / 94.8 | 3.56 | 5 / 4 / 63 |
+| 8k | fixed 3 | 56.63 | 3.00 | 72.7 / 72.2 / 63.5 | 2.59 | — |
+| 8k | auto | 56.92 | 1.28 | 71.7 / 72.7 / 80.0 | 1.86 | — |
+| 8k | **adaptive** | **61.45** | 1.97 | 70.6 / 82.3 / 60.0 | 2.34 | 39 / 34 / 36 |
+
+Adaptive: **+8.0 % vs auto / +8.5 % vs fixed-3 at 8k**, parity with fixed-3 (+2.0 % vs auto) at 1k;
+`spec --check` IDENTICAL 256/256 on both prompts; `q4 vtest` 27/27 PASS.
+

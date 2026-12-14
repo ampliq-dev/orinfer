@@ -189,12 +189,15 @@ struct Sampler {
 
 struct Spec {
     static constexpr int DMAX = RMAX - 1;
+    static constexpr int ADAPT = -2;   // per-round adaptive stop by the draft head's token probability
     Engine& e;
     Sampler smp;
     int mode = -1;               // -1 auto (gate), 0..DMAX fixed
     double t_plain = 0, t_ver[RMAX + 1] = {}, t_draft = 0, t_catch = 0, t_commit = 0;   // ms
     double acc[DMAX + 1] = {0, 0.75, 0.6, 0.5};   // running conditional acceptance per chain position
+    double adapt_thr = 0.46;    // stop when P_k = prod(draft head token probs) < (draft step + verify row) / token value
     long rounds = 0, drafted = 0, accepted = 0, plain_steps = 0, emitted = 0;
+    long adapt_hist[DMAX + 1] = {};   // adaptive rounds by number of drafts made
     long pos_att[DMAX + 1] = {}, pos_acc[DMAX + 1] = {};   // exact per-chain-position attempts / accepts
     float* hl = nullptr;         // pinned [RMAX][VOCAB] logits rows (sampled mode)
     std::vector<std::pair<float, int>> dd, dr[RMAX];
@@ -289,7 +292,36 @@ struct Spec {
 
     // after the prompt: x = first token to feed (the prompt's prediction / sample), hprev and the MTP rows set by the
     // chunk path. One round: appends the emitted tokens to out, updates x.
+    void round_adaptive(int& x, std::vector<int>& out) {
+        const int p = (int) e.seq.size();
+        ++rounds;
+        int d[DMAX], tok = 0, D = 0;
+        float lp = 0.f;
+        double logp = 0.0;
+        e.mtp_adapt_step(true, x, &tok, &lp);
+        for (;;) {
+            d[D++] = tok;
+            logp += lp;
+            if (D == DMAX || exp(logp) < adapt_thr) break;
+            e.mtp_adapt_step(false, 0, &tok, &lp);
+        }
+        ++adapt_hist[D];
+        int toks[RMAX] = {x};
+        for (int k = 0; k < D; ++k) toks[k + 1] = d[k];
+        const int R = D + 1;
+        int y[RMAX], n = 1;
+        e.round_graph(toks, R, y, &n);
+        int nh = 1;
+        while (nh <= D && d[nh - 1] == y[nh - 1]) { observe(nh, true); ++pos_att[nh]; ++pos_acc[nh]; ++nh; }
+        if (nh <= D) { observe(nh, false); ++pos_att[nh]; }
+        if (nh != n) { fprintf(stderr, "adaptive round: host accepted %d != device %d\n", nh, n); exit(1); }
+        drafted += D; accepted += n - 1;
+        for (int k = 0; k < n; ++k) out.push_back(y[k]);
+        emitted += n;
+        x = y[n - 1];
+    }
     void round(int& x, std::vector<int>& out) {
+        if (mode == ADAPT) { round_adaptive(x, out); return; }
         const int p = (int) e.seq.size();
         int D = choose(p);
         // every 16th round probe the longest chain: the gate can only learn acc[DMAX] from rounds that try it,

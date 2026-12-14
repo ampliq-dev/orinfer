@@ -1308,6 +1308,37 @@ __global__ void k_mtp_catch_prep(int* smpos, int* smrpos, int* smtok, const floa
     for (int i = threadIdx.x; i < HCD; i += blockDim.x) dst[i] = src[i];
 }
 __global__ void k_round_pos_add(int* pos, int* rpos, const int* n) { *pos += *n; *rpos += *n; }
+// log-probability of the drafted token (pred[0]) under the draft head's logits l[0..n): softmax over the table the
+// head actually scored (full vocab, or the ranked subset; inv maps global token id -> row, null when full).
+__global__ void __launch_bounds__(1024) k_draft_lp(const float* __restrict__ l, int n, const int* __restrict__ inv,
+                                                   const int* __restrict__ tok, float* out) {
+    __shared__ float sh[32];
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    float m = -INFINITY;
+    for (int i = threadIdx.x; i < n; i += 1024) m = fmaxf(m, l[i]);
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
+    if (lane == 0) sh[wid] = m;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float bm = -INFINITY;
+        for (int w = 0; w < 32; ++w) bm = fmaxf(bm, sh[w]);
+        sh[0] = bm;
+    }
+    __syncthreads();
+    const float mx = sh[0];
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n; i += 1024) s += expf(l[i] - mx);
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+    if (lane == 0) sh[wid] = s;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float bs = 0.f;
+        for (int w = 0; w < 32; ++w) bs += sh[w];
+        const int id = tok[0];
+        const int idx = inv ? inv[id] : id;
+        *out = (idx >= 0 && idx < n) ? (l[idx] - mx) - logf(bs) : -1e30f;
+    }
+}
 __global__ void k_hprev_copy(const float* X, int stride, const int* n, float* hprev) {
     const float* src = X + (size_t) (*n - 1) * stride;
     for (int i = threadIdx.x; i < HCD; i += blockDim.x) hprev[i] = src[i];

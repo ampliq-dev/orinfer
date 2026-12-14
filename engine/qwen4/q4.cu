@@ -220,6 +220,8 @@ struct Engine {
             draft_dev = dalloc<int>(RMAX);
             CK(cudaHostAlloc(&draft_pin, RMAX * sizeof(int), cudaHostAllocDefault));
             CK(cudaHostAlloc(&round_pin, (RMAX + 1) * sizeof(int), cudaHostAllocDefault));
+            lp_dev = dalloc<float>(1);
+            CK(cudaHostAlloc(&lp_pin, sizeof(float), cudaHostAllocDefault));
         }
         printf("state: %.1f MB (max_ctx %d)%s\n", state / 1e6, max_ctx, mtp_on ? ", MTP block loaded" : "");
         check_formats();
@@ -493,6 +495,10 @@ struct Engine {
     int* draft_dev = nullptr;  // device: drafted tokens [RMAX]
     int* draft_pin = nullptr;  // pinned host: same
     int* round_pin = nullptr;  // pinned host: verify preds [RMAX] + accepted row count at [4]
+    cudaGraphExec_t dgraph_step = nullptr, dgraph_cont = nullptr;   // adaptive draft: first / continuation step (+ head lp)
+    float* lp_dev = nullptr;   // device: log probability of the drafted token
+    float* lp_pin = nullptr;   // pinned host: same
+    int* dh_inv = nullptr;     // ranked draft head: global token id -> row of dh.logits
     int dh_n = 0; WQ dh{}; int* dh_map = nullptr;   // draft head: Q6_K rows of the dh_n top-ranked tokens
     void make_draft_head(const std::string& rank_file, int n) {
         if (m.head.fmt != F_Q6_K) { fprintf(stderr, "draft head: the ranked-row gather is Q6_K only (head is %s)\n", fmt_name(m.head.fmt)); exit(1); }
@@ -500,6 +506,11 @@ struct Engine {
         if ((long) r.size() != (long) VOCAB * 4 || n <= 0 || n > VOCAB) { fprintf(stderr, "draft head: bad rank file / size\n"); exit(1); }
         dh_map = dalloc<int>(n);
         CK(cudaMemcpy(dh_map, r.data(), (size_t) n * 4, cudaMemcpyHostToDevice));
+        std::vector<int> inv(VOCAB, -1);
+        const int* map = (const int*) r.data();
+        for (int i = 0; i < n; ++i) inv[map[i]] = i;
+        dh_inv = dalloc<int>(VOCAB);
+        CK(cudaMemcpy(dh_inv, inv.data(), (size_t) VOCAB * 4, cudaMemcpyHostToDevice));
         dh = m.head;
         const size_t sz[4] = {E / 2, E / 4, E / 16, E / 256 * 2};
         for (int p = 0; p < 4; ++p) dh.p[p] = dalloc<uint8_t>((size_t) n * sz[p]);
@@ -679,6 +690,20 @@ struct Engine {
             CK(cudaGraphDestroy(g));
             CK(cudaGraphDestroy(gv));
         }
+        const int nlog = dh_n ? dh_n : VOCAB;
+        const int* inv = dh_n ? dh_inv : nullptr;
+        for (int cont = 0; cont < 2; ++cont) {
+            cudaGraph_t g;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            if (!cont) k_draft_prep<<<1, 256, 0, st>>>(sm.pos, sm.rpos, s.pos, s.rpos, hprev, hin);
+            else k_hin_copy<<<1, 256, 0, st>>>(hin, sm.X);
+            mtp_enqueue(true);
+            k_draft_lp<<<1, 1024, 0, st>>>(sm.logits, nlog, inv, sm.pred, lp_dev);
+            CK(cudaGetLastError());
+            CK(cudaStreamEndCapture(st, &g));
+            CK(cudaGraphInstantiate(cont ? &dgraph_cont : &dgraph_step, g, 0));
+            CK(cudaGraphDestroy(g));
+        }
     }
     // greedy draft chain: D chained drafts from x at the current trunk position/hidden; result d[0..D)
     void mtp_draft_graph(int x, int D, int* d) {
@@ -688,6 +713,22 @@ struct Engine {
         CK(cudaMemcpyAsync(draft_pin, draft_dev, (size_t) D * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
         for (int k = 0; k < D; ++k) d[k] = draft_pin[k];
+    }
+    // adaptive draft step: first one starts from (x at the current trunk position, hprev), later ones continue the
+    // MTP chain from sm; returns the drafted token and its head log-probability (one graph launch + one wait).
+    void mtp_adapt_step(bool first, int x, int* tok, float* lp) {
+        if (first) {
+            hpin[1] = x;
+            CK(cudaMemcpyAsync(sm.tok, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+            CK(cudaGraphLaunch(dgraph_step, st));
+        } else {
+            CK(cudaGraphLaunch(dgraph_cont, st));
+        }
+        CK(cudaMemcpyAsync(draft_pin, sm.pred, 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(lp_pin, lp_dev, 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        *tok = draft_pin[0];
+        *lp = lp_pin[0];
     }
     // greedy verify + acceptance + catch-up + commit graph; PLE rows are staged by the host (ple.gather) first.
     // toks[0..R) are at the next R positions; y[0..R) receive the row argmax, *n_out the accepted rows (1..R).
@@ -1307,6 +1348,7 @@ static int cmd_spec(const Args& a) {
     e.capture_mtp();
     e.capture_round();
     Spec sp(e);
+    if (a.has("adapt-thr")) sp.adapt_thr = atof(a.str("adapt-thr").c_str());
     sp.calibrate();
     if (a.has("dstudy")) {   // task B: plain greedy with a 6-token MTP draft chain at every position (no R=6 verify)
         std::vector<int> out(1);
@@ -1327,7 +1369,7 @@ static int cmd_spec(const Args& a) {
         sp.smp.temp = temp; sp.smp.top_k = (int) a.num("top-k", 0); sp.smp.top_p = (float) atof(a.str("top-p", "1").c_str());
         sp.smp.rng.seed((uint64_t) a.num("seed", 11));
         sp.rounds = sp.drafted = sp.accepted = sp.plain_steps = sp.emitted = 0;
-        for (int i = 0; i <= Spec::DMAX; ++i) sp.pos_att[i] = sp.pos_acc[i] = 0;
+        for (int i = 0; i <= Spec::DMAX; ++i) { sp.pos_att[i] = sp.pos_acc[i] = 0; sp.adapt_hist[i] = 0; }
         auto tt0 = std::chrono::steady_clock::now();
         e.reset();
         for (int p = 0; p < (int) toks.size();) { const int L = std::min((int) toks.size() - p, pf::PF_TMAX); e.prefill(toks.data() + p, L, true); p += L; }
@@ -1348,7 +1390,7 @@ static int cmd_spec(const Args& a) {
         printf("plain: %.2f tok/s, TTFT %.0f ms\n", tps, ttft * 1e3);
     }
     if (md != "plain") {
-        const int mode = md == "auto" ? -1 : atoi(md.c_str());
+        const int mode = md == "auto" ? -1 : (md == "adaptive" || md == "adapt") ? Spec::ADAPT : atoi(md.c_str());
         const double tps = run(mode, outv);
         printf("spec %s: %.2f tok/s, TTFT %.0f ms; rounds %ld (plain %ld), drafted %ld, accepted %ld (%.1f %%), tokens/round %.2f; acc est %.2f %.2f %.2f\n",
                md.c_str(), tps, ttft * 1e3, sp.rounds, sp.plain_steps, sp.drafted, sp.accepted, 100.0 * sp.accepted / std::max(1L, sp.drafted),
@@ -1358,6 +1400,10 @@ static int cmd_spec(const Args& a) {
                100.0 * sp.pos_acc[2] / std::max(1L, sp.pos_att[2]), sp.pos_acc[2], sp.pos_att[2],
                100.0 * sp.pos_acc[3] / std::max(1L, sp.pos_att[3]), sp.pos_acc[3], sp.pos_att[3],
                (double) sp.emitted / std::max(1L, sp.rounds));
+        if (mode == Spec::ADAPT)
+            printf("adaptive: mean drafted %.2f/round, thr %.3f, depth rounds 1=%ld 2=%ld 3=%ld\n",
+                   (double) sp.drafted / std::max(1L, sp.rounds), sp.adapt_thr,
+                   sp.adapt_hist[1], sp.adapt_hist[2], sp.adapt_hist[3]);
         if (a.has("check")) {
             int same = 0;
             while (same < N && ref[same] == outv[same]) ++same;

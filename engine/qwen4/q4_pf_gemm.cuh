@@ -48,7 +48,7 @@ using namespace ink;  // F_* formats
 constexpr int BM = 128, BK = 64, LDS = BK + 8;  // smem row stride in halves (144 B: ldmatrix conflict-free)
 constexpr int GT_ = 256;                        // GEMM threads (8 warps)
 constexpr size_t gemm_smem(int bn) { return 2 * (BM + bn) * LDS * sizeof(half); }
-enum { EPI_F32 = 0, EPI_SWIGLU = 1, EPI_F32H = 3, EPI_H16 = 4, EPI_GATE = 5 };
+enum { EPI_F32 = 0, EPI_SWIGLU = 1, EPI_F32H = 3, EPI_H16 = 4, EPI_GATE = 5, EPI_SWIGLU_F32 = 6 };
 // EPI_F32H: f32 rows Y and an f16 copy Yh (same ld). EPI_H16: Yh[n][col(m)] = f16(scale v), col(m) = (m / ogrp) * ostride
 // + m % ogrp (ogrp 0: m). EPI_GATE: Yh[n][m] = f16(v sigmoid(gate[n][m])) (+ f32 Y if non-null).
 
@@ -215,13 +215,16 @@ __device__ __forceinline__ void w_store2(const typename GW<FMT, K>::R& r, int kt
 
 // epilogue of one accumulator quad: rows m (hf = 0) and m + 8 (hf = 1) of the tile at token columns n, n + 1
 __device__ __forceinline__ void epi_quad(const GemmP& p, int m0, int rloc, int n, int cnt, int outp0, const float (&a)[4]) {
-    if (p.epi == EPI_SWIGLU) {
+    if (p.epi == EPI_SWIGLU || p.epi == EPI_SWIGLU_F32) {
         // rloc = tile row of the gate value (multiple-of-16 base + gid); up value = rloc + 8 (same thread: a[2], a[3])
         const int i = (m0 >> 1) + (rloc >> 4) * 8 + (rloc & 7);
         if (i >= (p.M >> 1)) return;
 #pragma unroll
         for (int c = 0; c < 2; ++c)
-            if (n + c < cnt) p.act[(long) (outp0 + n + c) * p.ldact + i] = __float2half(swiglu(a[c], a[2 + c]));
+            if (n + c < cnt) {
+                if (p.epi == EPI_SWIGLU) p.act[(long) (outp0 + n + c) * p.ldact + i] = __float2half(swiglu(a[c], a[2 + c]));
+                else p.Y[(long) (outp0 + n + c) * p.ldy + i] = swiglu(a[c], a[2 + c]);
+            }
         return;
     }
 #pragma unroll

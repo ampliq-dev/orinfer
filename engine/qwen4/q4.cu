@@ -217,6 +217,9 @@ struct Engine {
             alloc_scr(sm);
             hin = dalloc<float>(HCD); hprev = dalloc<float>(HCD); mact = dalloc<int8_t>(HC * ACT_2E);
             CK(cudaHostAlloc(&hpin, 64 * sizeof(int), cudaHostAllocDefault));
+            draft_dev = dalloc<int>(RMAX);
+            CK(cudaHostAlloc(&draft_pin, RMAX * sizeof(int), cudaHostAllocDefault));
+            CK(cudaHostAlloc(&round_pin, (RMAX + 1) * sizeof(int), cudaHostAllocDefault));
         }
         printf("state: %.1f MB (max_ctx %d)%s\n", state / 1e6, max_ctx, mtp_on ? ", MTP block loaded" : "");
         check_formats();
@@ -485,6 +488,11 @@ struct Engine {
     int8_t* mact = nullptr;    // [HC][ACT_2E]
     int* hpin = nullptr;       // pinned host ints (positions, tokens)
     cudaGraphExec_t g_mdraft = nullptr, g_mcatch = nullptr;
+    // one-graph speculative round: draft chain per depth D (1..DMAX) and verify+accept+commit+catch-up per R = D+1 (2..RMAX)
+    cudaGraphExec_t dgraph[RMAX + 1] = {}, rgraph[RMAX + 1] = {};
+    int* draft_dev = nullptr;  // device: drafted tokens [RMAX]
+    int* draft_pin = nullptr;  // pinned host: same
+    int* round_pin = nullptr;  // pinned host: verify preds [RMAX] + accepted row count at [4]
     int dh_n = 0; WQ dh{}; int* dh_map = nullptr;   // draft head: Q6_K rows of the dh_n top-ranked tokens
     void make_draft_head(const std::string& rank_file, int n) {
         if (m.head.fmt != F_Q6_K) { fprintf(stderr, "draft head: the ranked-row gather is Q6_K only (head is %s)\n", fmt_name(m.head.fmt)); exit(1); }
@@ -590,6 +598,111 @@ struct Engine {
             CK(cudaGraphInstantiate(h ? &g_mdraft : &g_mcatch, g, 0));
             CK(cudaGraphDestroy(g));
         }
+    }
+    // ---- one graph per phase of a speculative round (PLE rows stay host-side between the draft and verify graphs):
+    // draft chain D = 1..DMAX: prep + D x (MTP row + draft head) + hidden/DFT copies, drafts saved to draft_dev;
+    // verify graph R = D + 1: verify rows, device acceptance, conditional catch-up rows 1..n-1, GDN commit, pos/hprev update.
+    void capture_round() {
+        if (!mtp_on) return;
+        for (int D = 1; D <= RMAX - 1; ++D) {
+            cudaGraph_t g;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            k_draft_prep<<<1, 256, 0, st>>>(sm.pos, sm.rpos, s.pos, s.rpos, hprev, hin);
+            for (int k = 0; k < D; ++k) {
+                if (k > 0) k_hin_copy<<<1, 256, 0, st>>>(hin, sm.X);
+                mtp_enqueue(true);
+                k_save_int<<<1, 1, 0, st>>>(draft_dev + k, sm.pred);
+            }
+            CK(cudaGetLastError());
+            CK(cudaStreamEndCapture(st, &g));
+            CK(cudaGraphInstantiate(&dgraph[D], g, 0));
+            CK(cudaGraphDestroy(g));
+        }
+        for (int R = 2; R <= RMAX; ++R) {
+            cudaGraph_t gv;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            switch (R) { case 2: enqueue_rows<2>(0); break; case 3: enqueue_rows<3>(0); break; default: enqueue_rows<4>(0); }
+            CK(cudaStreamEndCapture(st, &gv));
+            cudaGraph_t g;
+            CK(cudaGraphCreate(&g, 0));
+            cudaGraphNode_t verNode;
+            CK(cudaGraphAddChildGraphNode(&verNode, g, nullptr, 0, gv));
+            cudaGraphConditionalHandle h = 0;
+            CK(cudaGraphConditionalHandleCreate(&h, g, 0, cudaGraphCondAssignDefault));
+            cudaGraphNode_t accNode;
+            Scr sarg = s; int Darg = R - 1; int* narg = d_commit; cudaGraphConditionalHandle harg = h;
+            void* aargs[] = {&sarg, &Darg, &narg, &harg};
+            cudaKernelNodeParams akp = {};
+            akp.func = (void*) k_accept_round; akp.gridDim = dim3(1); akp.blockDim = dim3(1); akp.kernelParams = aargs;
+            CK(cudaGraphAddKernelNode(&accNode, g, &verNode, 1, &akp));
+            cudaGraphNode_t condNode;
+            cudaGraphNodeParams np = {};
+            np.type = cudaGraphNodeTypeConditional;
+            np.conditional.handle = h; np.conditional.type = cudaGraphCondTypeSwitch; np.conditional.size = R + 1;
+            CK(cudaGraphAddNode(&condNode, g, &accNode, nullptr, 1, &np));
+            cudaGraph_t* bodies = np.conditional.phGraph_out;
+            for (int n = 1; n <= R; ++n) {
+                cudaGraph_t bg = bodies[n];
+                if (n <= 1) continue;   // n = 1: no accepted draft, empty catch-up body
+                CK(cudaStreamBeginCaptureToGraph(st, bg, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+                for (int k = 1; k < n; ++k) {
+                    k_mtp_catch_prep<<<1, 256, 0, st>>>(sm.pos, sm.rpos, sm.tok, s.X, s.pos, s.rpos, s.tok, k, hin);
+                    mtp_enqueue(false);
+                }
+                CK(cudaGetLastError());
+                cudaGraph_t got;
+                CK(cudaStreamEndCapture(st, &got));
+            }
+            gdn::CommitP cp = {};
+            for (int i = 0; i < n_gdn; ++i) {
+                cp.S[i] = gdn_layers[i]->S; cp.ring[i] = gdn_layers[i]->conv; cp.spec[i] = (const char*) gdn_layers[i]->spec;
+            }
+            cp.rmax = RMAX; cp.n = d_commit;
+            cudaGraphNode_t commitNode;
+            void* cargs[] = {&cp};
+            cudaKernelNodeParams ckp = {};
+            ckp.func = (void*) gdn::k_gdn_commit; ckp.gridDim = dim3(GDN_NV, n_gdn); ckp.blockDim = dim3(gdn::NT); ckp.kernelParams = cargs;
+            CK(cudaGraphAddKernelNode(&commitNode, g, &condNode, 1, &ckp));
+            cudaGraphNode_t posNode;
+            int* spos = s.pos; int* srpos = s.rpos; const int* cn = d_commit;
+            void* pargs[] = {&spos, &srpos, &cn};
+            cudaKernelNodeParams pkp = {};
+            pkp.func = (void*) k_round_pos_add; pkp.gridDim = dim3(1); pkp.blockDim = dim3(1); pkp.kernelParams = pargs;
+            CK(cudaGraphAddKernelNode(&posNode, g, &commitNode, 1, &pkp));
+            cudaGraphNode_t hnode;
+            const float* hX = s.X; int hstride = S_X; float* hdst = hprev;
+            void* hargs[] = {&hX, &hstride, &cn, &hdst};
+            cudaKernelNodeParams hkp = {};
+            hkp.func = (void*) k_hprev_copy; hkp.gridDim = dim3(1); hkp.blockDim = dim3(256); hkp.kernelParams = hargs;
+            CK(cudaGraphAddKernelNode(&hnode, g, &posNode, 1, &hkp));
+            CK(cudaGraphInstantiate(&rgraph[R], g, 0));
+            CK(cudaGraphDestroy(g));
+            CK(cudaGraphDestroy(gv));
+        }
+    }
+    // greedy draft chain: D chained drafts from x at the current trunk position/hidden; result d[0..D)
+    void mtp_draft_graph(int x, int D, int* d) {
+        hpin[1] = x;
+        CK(cudaMemcpyAsync(sm.tok, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+        CK(cudaGraphLaunch(dgraph[D], st));
+        CK(cudaMemcpyAsync(draft_pin, draft_dev, (size_t) D * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        for (int k = 0; k < D; ++k) d[k] = draft_pin[k];
+    }
+    // greedy verify + acceptance + catch-up + commit graph; PLE rows are staged by the host (ple.gather) first.
+    // toks[0..R) are at the next R positions; y[0..R) receive the row argmax, *n_out the accepted rows (1..R).
+    void round_graph(const int* toks, int R, int* y, int* n_out) {
+        const int p0 = (int) seq.size();
+        seq.insert(seq.end(), toks, toks + R);
+        ple.gather(seq.data(), p0, R, ple_host);
+        CK(cudaMemcpyAsync(s.tok, toks, (size_t) R * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaGraphLaunch(rgraph[R], st));
+        CK(cudaMemcpyAsync(round_pin, s.pred, (size_t) R * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(round_pin + 4, d_commit, 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        for (int r = 0; r < R; ++r) y[r] = round_pin[r];
+        *n_out = round_pin[4];
+        seq.resize(seq.size() - (R - *n_out));
     }
     // MTP row at position q: token y, hidden from src (device [HCD]); with head: the draft lands in sm.pred / sm.tok
     void mtp_row(int q, int y, const float* src, bool head) {
@@ -1192,6 +1305,7 @@ static int cmd_spec(const Args& a) {
         else { fprintf(stderr, "dh-lo: nv4|screen\n"); return 1; }
     }
     e.capture_mtp();
+    e.capture_round();
     Spec sp(e);
     sp.calibrate();
     if (a.has("dstudy")) {   // task B: plain greedy with a 6-token MTP draft chain at every position (no R=6 verify)

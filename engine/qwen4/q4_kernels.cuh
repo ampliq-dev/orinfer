@@ -1280,5 +1280,37 @@ __global__ void __launch_bounds__(1024) k_argmax_map(Scr s, const int* map, int 
         *s.pred = id; *s.tok = id; *s.pos += 1; *s.rpos += 1;
     }
 }
+// ---- one-graph speculative round helpers (q4_spec.h)
+// greedy acceptance count from the verify rows' argmax (pred) and the staged tokens [x, d1..dD] (tok):
+// n = 1 + number of leading drafts that equal the previous row's prediction; also sets the graph switch value.
+__global__ void k_accept_round(Scr s, int D, int* n_out, cudaGraphConditionalHandle handle) {
+    if (threadIdx.x) return;
+    int n = 1;
+    while (n <= D && s.tok[n] == s.pred[n - 1]) ++n;
+    *n_out = n;
+    cudaGraphSetConditional(handle, (unsigned) n);
+}
+// draft-chain entry: copy trunk position / hidden into the MTP scratch; the token s.tok is staged by the host.
+__global__ void k_draft_prep(int* smpos, int* smrpos, const int* tpos, const int* trpos, const float* src, float* dst) {
+    if (threadIdx.x == 0) { smpos[0] = tpos[0]; smrpos[0] = trpos[0]; }
+    for (int i = threadIdx.x; i < HCD; i += blockDim.x) dst[i] = src[i];
+}
+__global__ void k_hin_copy(float* dst, const float* src) {
+    for (int i = threadIdx.x; i < HCD; i += blockDim.x) dst[i] = src[i];
+}
+__global__ void k_save_int(int* dst, const int* src) { if (threadIdx.x == 0) *dst = *src; }
+// catch-up entry for chain position k (1..DMAX): MTP row at the old trunk position + k, token tok[k],
+// hidden = verify row k-1 (row stride S_X).
+__global__ void k_mtp_catch_prep(int* smpos, int* smrpos, int* smtok, const float* trX, const int* tpos,
+                                 const int* trpos, const int* ttok, int k, float* dst) {
+    if (threadIdx.x == 0) { smpos[0] = tpos[0] + k; smrpos[0] = trpos[0] + k; smtok[0] = ttok[k]; }
+    const float* src = trX + (size_t) (k - 1) * S_X;
+    for (int i = threadIdx.x; i < HCD; i += blockDim.x) dst[i] = src[i];
+}
+__global__ void k_round_pos_add(int* pos, int* rpos, const int* n) { *pos += *n; *rpos += *n; }
+__global__ void k_hprev_copy(const float* X, int stride, const int* n, float* hprev) {
+    const float* src = X + (size_t) (*n - 1) * stride;
+    for (int i = threadIdx.x; i < HCD; i += blockDim.x) hprev[i] = src[i];
+}
 }  // namespace dec
 }  // namespace qw

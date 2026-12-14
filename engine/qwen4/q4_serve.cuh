@@ -459,6 +459,7 @@ static int cmd_serve(const Args& a) {
             else { fprintf(stderr, "dh-lo: nv4|screen\n"); return 1; }
         }
         e.capture_mtp();
+        e.capture_round();
         sp = new Spec(e);
         sp->calibrate();
     }

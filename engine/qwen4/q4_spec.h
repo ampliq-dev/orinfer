@@ -318,13 +318,28 @@ struct Spec {
             return;
         }
         int d[DMAX];
-        e.mtp_draft(p, x, D, d);
         int toks[RMAX] = {x};
-        for (int k = 0; k < D; ++k) toks[k + 1] = d[k];
         const int R = D + 1;
-        e.verify(toks, R);
         int y[RMAX];
         int n = 1;   // accepted rows (row 0 always)
+        if (smp.temp <= 0.f && e.rgraph[R]) {
+            // greedy round graphs: draft chain (one graph) -> host PLE rows -> verify/accept/commit/catch-up (one graph)
+            e.mtp_draft_graph(x, D, d);
+            for (int k = 0; k < D; ++k) toks[k + 1] = d[k];
+            e.round_graph(toks, R, y, &n);
+            int nh = 1;
+            while (nh <= D && d[nh - 1] == y[nh - 1]) { observe(nh, true); ++pos_att[nh]; ++pos_acc[nh]; ++nh; }
+            if (nh <= D) { observe(nh, false); ++pos_att[nh]; }
+            if (nh != n) { fprintf(stderr, "round graph: host accepted %d != device %d\n", nh, n); exit(1); }
+            drafted += D; accepted += n - 1;
+            for (int k = 0; k < n; ++k) out.push_back(y[k]);
+            emitted += n;
+            x = y[n - 1];
+            return;
+        }
+        e.mtp_draft(p, x, D, d);
+        for (int k = 0; k < D; ++k) toks[k + 1] = d[k];
+        e.verify(toks, R);
         if (smp.temp <= 0.f) {
             CK(cudaMemcpyAsync(y, e.s.pred, R * 4, cudaMemcpyDeviceToHost, e.st));
             CK(cudaStreamSynchronize(e.st));
@@ -350,6 +365,7 @@ struct Spec {
         for (int k = 0; k < n; ++k) out.push_back(y[k]);
         emitted += n;
         x = y[n - 1];
+
     }
 
     // Draft-depth study (task B): a plain greedy run that, at every trunk position p, drafts DS = 6 tokens with

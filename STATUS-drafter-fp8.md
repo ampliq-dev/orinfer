@@ -615,3 +615,76 @@ lose; at 8k R=5/6/7 lose 9 / 19 / 29 %. The best 8k config remains adaptive R<=4
 Gates on `43c89cc`: `q4 vtest` **81/81 PASS** on Swift (old R=2..4 27/27 plus R=5..7), `q4 spec
 --check` IDENTICAL 256/256 on p1k fixed 3/4/5/6, p1k adaptive default and `--dmax 6`, p8k fixed 3,
 p8k adaptive default.
+
+## L. Plain decode slow kernels: combine, ffn_gu1, rejected router/hc/dn variants (2026-12-15, `3a192e9`, `81ea190`)
+
+Work on the plain R = 1 step only (verify/spec shapes, serve path and draft head untouched).
+Baseline at `43c89cc` on the B1 pack (`qwen4-b1/Qwen4-35B-A3B-B1-Q6K-00001-of-00002.gguf`,
+MAXN + `jetson_clocks`, exclusive GPU), nsys `--cuda-graph-trace=node`, 64 tokens at depth 1024;
+`tools/q4/prof_budget.py` against the tensor table:
+
+| kernel | before ms/tok (GB/s) | after ms/tok (GB/s) | delta |
+|---|---|---|---|
+| k_out_comb | 2.068 (133.1) | 1.921 (143.3) | **-0.147** |
+| k_ffn_dn | 2.072 (145.8) | 1.994 (151.5) | **-0.078** |
+| k_ffn_gu1 | 3.172 (157.7) | 3.076 (162.6) | **-0.096** |
+| k_hc_fused | 2.885 (126.1) | 2.884 (126.1) | 0.000 |
+| k_router | 0.556 (76.0) | 0.552 (76.0) | -0.004 |
+| all kernels busy | 19.463 | 19.145 | **-0.318** |
+
+Graph alone 19.421 -> 19.084 ms (-0.337 ms; the per-kernel sum matches to 0.02 ms run noise).
+Plain B1: 1k 51.35 -> **52.29 tok/s** (host 19.475 -> 19.125 ms/tok), 8k 49.55 -> **50.79 tok/s**
+(host 20.181 -> 19.691 ms/tok, graph 19.920 -> 19.632 ms). The 8k host delta includes a warmer PLE
+page cache in this session (graph delta -0.288 ms).
+
+Swift Q4_K_XL, `spec --mode adaptive --dh-lo screen --check`, 256 greedy tokens:
+1k **82.04 -> 84.23 tok/s** (plain 45.80 -> 46.68) and 8k **61.57 -> 62.84 tok/s** (plain 44.68 ->
+45.36), both `check: IDENTICAL (256/256)`.
+
+**Kept**
+
+- `3a192e9` — `combine_rows` fast paths for RPW = 1 and 2 (out_comb and ffn_dn): the four streams
+  run in parallel on lanes 0..3 / 0..7 (one `sigm` and one X load/store per lane instead of serial on
+  lane 0), the warp partial is computed without the five-shuffle `warp_sum` over zero lanes, and the
+  per-stream block sum keeps the same sequential order over rows and warps. Bit-identical logits:
+  B1 p1k first 16 + 16 greedy tokens match the old `412656f` binary byte for byte (`--logits` md5
+  `0d33c95e219baef03483d1a98d18f968`, `--pred` md5 `2433a996bf333ad3f25a0dcc35be9c42`).
+  out_comb excess 0.51 -> 0.375 ms, ffn_dn excess 0.38 -> 0.297 ms.
+- `81ea190` — `k_ffn_gu1` (plain only): schedule the shared-expert slot first (largest tile, Q8 vs
+  routed Q4/Q5 -> LPT order makes the last 4.5-wave tail a routed tile instead of the shared one)
+  and load each matrix's tile immediately before its dot (one live tile instead of two, R = 1 only;
+  verify rows still use `k_ffn_gu`). Arithmetic unchanged; ffn_gu1 3.172 -> 3.076 ms, excess
+  0.36 -> 0.266 ms.
+
+**Tried, not kept (all measured on real weights, reverted)**
+
+- Router fused into the second `k_hc_fused` launch: router weights staged into the freed W_up shared
+  tile with cp.async, xnf staged into shared with a bank-conflict-free swizzle, grid barrier 3
+  before the dots, last-block ticket/top-8 copied verbatim. Even with the swizzle the fused launch
+  took 55.4 us/layer vs 36.1 (hc plain) + 13.3 (router) = 49.4 us; the extra grid barrier and
+  shared staging outweighed the removed launch. Removing the 40 launches was -0.24 ms total time
+  slower, so the standalone kernel stays. The 0.32 ms excess is largely the 8 KB xnf read per row
+  plus the dependent top-8/ticket tail, not just the 1 MB burst.
+- `k_hc_fused` W_di -> W_up handshake: starting the W_up cp.async stream right after barrier 1
+  (warp 4, concurrent with W_di) was +0.34 ms slower overall (it delays W_di dots and barrier 2);
+  releasing warp 4 right after W_di loads are issued instead of after the W_di dot was +0.19 ms
+  slower (the MOVE instantiation spilled 80 B stack vs 40 B). Both reverted; hc_fused stays at 0.84 ms.
+- `k_ffn_dn` cp.async double-buffered expert-tile staging in shared memory (NB = 2 ring, Q5_K/Q6_K
+  raw field copies, exact `F::load` reconstruction): shared staging/reconstruction plus the Q6_K
+  instantiation's 5-blocks/SM occupancy made ffn_dn 1.999 -> 2.153 ms (+0.154 ms); reverted. NB = 4/8
+  spilling was already known; the 0.30 ms excess remains a short-burst/latency cost of the 720 KB
+  random expert tiles.
+- GDN state L2/store policies left unchanged (earlier evict_first store was slower, and the
+  2 MB/30-layer writeback is required DRAM traffic already counted in the 0.75 ms state floor).
+
+**What still remains in the slow-weight excess** (now 2.26 ms, was 2.64 ms): `k_hc_fused` 0.84,
+`k_out_comb` 0.375, `k_router` 0.32, `k_ffn_dn` 0.297, `k_ffn_gu1` 0.266, `mv_seg` 0.13 + `idx` 0.03.
+Outside that bucket: GDN above ceiling 0.20, attention+QSA glue 0.47, sampler/embed/PLE 0.05, host
+0.05; the floor is still 15.43 + 0.75 = 16.18 ms (61.8 tok/s). A per-layer megakernel
+(out_comb -> hc -> router -> gu -> dn behind grid barriers) was not implemented in this pass: the
+single-kernel fusions above showed that the grid barrier + shared staging overhead is comparable to
+the launch/tail saved unless the whole chain is restructured, which needs a larger rewrite.
+
+Gates: `q4 vtest` B1 p1k **81/81 PASS, 0 FAIL** (R = 2..7; the old R = 2..4 set is 27/27 inside it);
+`q4 spec --check` Swift adaptive screen p1k/p8k IDENTICAL 256/256; B1 plain logits and greedy
+continuation byte-identical to the `412656f` binary (16 prompt + 16 generated tokens above).

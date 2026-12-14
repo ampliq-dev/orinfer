@@ -543,41 +543,90 @@ __global__ void __launch_bounds__(HCF_NW * 32, HCF_MINB) k_hc_fused(const float*
 
 // ------------------------------------------------------------------------------------------ combine
 // rows of a producer: m[r] = v; X_s[r] += v * 2 sigmoid(inj[s]); per-stream partials of X_s^2 (block sums)
-template <int NW>
-__device__ __forceinline__ void combine_rows(float v, bool own, int row, float* __restrict__ m, float* __restrict__ X, const float* inj,
+// Fast paths for RPW = 1 and 2: the 4 streams are done in parallel by lanes 0..3 / 0..7 (same expressions and
+// same sequential sums over rows and warps as before, bit-identical); no warp_sum over mostly-zero lanes.
+template <int NW, int RPW = 1>
+__device__ __forceinline__ void combine_rows(float v, int row0, float* __restrict__ m, float* __restrict__ X, const float* inj,
                                              float* parts) {
-    // All four streams' warp partials are staged in shared memory and reduced by one thread after a single barrier:
-    // the reduction is the same sequential sum over the NW warp partials that block_sum<NW> did, so the partials are
-    // bit-identical, but the block no longer pays 2 * HC barriers on the dependent tail of the kernel.
     __shared__ float sh[HC][NW];
-    float p[HC];
-#pragma unroll
-    for (int st = 0; st < HC; ++st) p[st] = 0.f;
-    if (own) {
-        m[row] = v;
-#pragma unroll
-        for (int st = 0; st < HC; ++st) {
-            const float w = 2.f * sigm(inj[st]);
-            const float xn = X[st * E + row] + v * w;
-            X[st * E + row] = xn;
-            p[st] = xn * xn;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if constexpr (RPW == 1) {
+        const float vv = __shfl_sync(0xffffffffu, v, 0);
+        if (lane == 0) m[row0] = vv;
+        float sq = 0.f;
+        if (lane < HC) {
+            const float w = 2.f * sigm(inj[lane]);
+            const float xn = X[lane * E + row0] + vv * w;
+            X[lane * E + row0] = xn;
+            sq = xn * xn;
         }
-    }
-#pragma unroll
-    for (int st = 0; st < HC; ++st) p[st] = warp_sum(p[st]);   // every lane: a shuffle needs the whole warp
-    __syncthreads();          // the previous call's sh[] has been read
-    if ((threadIdx.x & 31) == 0)
-#pragma unroll
-        for (int st = 0; st < HC; ++st) sh[st][threadIdx.x >> 5] = p[st];
-    __syncthreads();
-    if (threadIdx.x == 0)
-#pragma unroll
-        for (int st = 0; st < HC; ++st) {
+        __syncthreads();
+        if (lane < HC) sh[lane][warp] = sq;
+        __syncthreads();
+        if (threadIdx.x < HC) {
+            const int st = threadIdx.x;
             float b = sh[st][0];
 #pragma unroll
             for (int w = 1; w < NW; ++w) b += sh[st][w];
             parts[st * PSTRIDE + blockIdx.x] = b;
         }
+    } else if constexpr (RPW == 2) {
+        const float vv0 = __shfl_sync(0xffffffffu, v, 0);
+        const float vv1 = __shfl_sync(0xffffffffu, v, 1);
+        if (lane == 0) m[row0] = vv0;
+        if (lane == 1) m[row0 + 1] = vv1;
+        const int ri = lane >> 2, sti = lane & 3;
+        float sq = 0.f;
+        if (lane < 2 * HC) {
+            const float vv = ri ? vv1 : vv0;
+            const float w = 2.f * sigm(inj[sti]);
+            const float xn = X[sti * E + row0 + ri] + vv * w;
+            X[sti * E + row0 + ri] = xn;
+            sq = xn * xn;
+        }
+        __syncthreads();
+        const float sq1 = __shfl_sync(0xffffffffu, sq, (lane & 3) + 4);
+        if (lane < HC) sh[lane][warp] = __fadd_rn(sq, sq1);
+        __syncthreads();
+        if (threadIdx.x < HC) {
+            const int st = threadIdx.x;
+            float b = sh[st][0];
+#pragma unroll
+            for (int w = 1; w < NW; ++w) b += sh[st][w];
+            parts[st * PSTRIDE + blockIdx.x] = b;
+        }
+    } else {
+        float p[HC];
+#pragma unroll
+        for (int st = 0; st < HC; ++st) p[st] = 0.f;
+        const bool own = lane < RPW;
+        if (own) {
+            const int row = row0 + lane;
+            m[row] = v;
+#pragma unroll
+            for (int st = 0; st < HC; ++st) {
+                const float w = 2.f * sigm(inj[st]);
+                const float xn = X[st * E + row] + v * w;
+                X[st * E + row] = xn;
+                p[st] = xn * xn;
+            }
+        }
+#pragma unroll
+        for (int st = 0; st < HC; ++st) p[st] = warp_sum(p[st]);
+        __syncthreads();
+        if ((threadIdx.x & 31) == 0)
+#pragma unroll
+            for (int st = 0; st < HC; ++st) sh[st][threadIdx.x >> 5] = p[st];
+        __syncthreads();
+        if (threadIdx.x == 0)
+#pragma unroll
+            for (int st = 0; st < HC; ++st) {
+                float b = sh[st][0];
+#pragma unroll
+                for (int w = 1; w < NW; ++w) b += sh[st][w];
+                parts[st * PSTRIDE + blockIdx.x] = b;
+            }
+    }
 }
 
 // output projection (E rows, K inputs, q8_1 activation) + combine
@@ -601,7 +650,7 @@ __global__ void __launch_bounds__(NW * 32) k_out_comb(F f, const int8_t* a, cons
     }
 #pragma unroll
     for (int r = 0; r < R; ++r)
-        combine_rows<NW>(v[r], lane < RPW, row0 + lane, m + r * E, X + r * S_X, inj + r * S_LO, parts + r * S_PARTS);
+        combine_rows<NW, RPW>(v[r], row0, m + r * E, X + r * S_X, inj + r * S_LO, parts + r * S_PARTS);
 }
 
 // ------------------------------------------------------------------------------------------ projections
@@ -1063,7 +1112,7 @@ __global__ void __launch_bounds__(NW * 32, MINB) k_ffn_dn(F d, FS ds, const int8
         float v = 0.f;
 #pragma unroll
         for (int i = 0; i < RPW; ++i) if (lane == i) v = acc[i];
-        combine_rows<NW>(v, lane < RPW, row0 + lane, m + rr * E, X + rr * S_X, inj + rr * S_LO, parts + rr * S_PARTS);
+        combine_rows<NW, RPW>(v, row0, m + rr * E, X + rr * S_X, inj + rr * S_LO, parts + rr * S_PARTS);
     }
 }
 

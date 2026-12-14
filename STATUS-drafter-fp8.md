@@ -524,3 +524,94 @@ flags only.
 Gates on this commit: `q4 vtest` 27/27 PASS; `spec --check` IDENTICAL 256/256 for p1k adaptive screen2,
 p1k adaptive screen3, p8k adaptive screen, and p1k auto screen. Legacy `auto`/fixed paths unchanged.
 
+
+## K. Row-sharing verify R=4..7: overlap measurement and RMAX=7 behind `--dmax` (2026-12-15, `43c89cc`)
+
+Task: measure expert routing overlap in a verify window, attempt row-sharing/tensor-core batched
+verify for R=4..7, stop and report if the slope does not drop. Setup: Swift Q4_K_XL, `--dh-lo screen`,
+MAXN + `jetson_clocks`, exclusive GPU via `gpu-run bench`, greedy 256 tokens.
+
+### Overlap (actual verify windows, fixed mode 3 / R=4)
+
+A temporary diagnostic in `k_router` logged `s.ids` for all 4 verify rows per layer (70 / 99 / 91
+windows on p1k / p8k / c1k, i.e. every round of `q4 spec --mode 3`). No routing change; removed after
+measurement. Union = distinct expert ids of the 4 rows per layer; sum = 4 x 8 = 32.
+
+| prompt | mean union/32 | dup fraction | layer-0 dup | min/max-union layer | new experts row 2 / 3 / 4 | union bytes R=4 vs sum 2674 MB |
+|---|---|---|---|---|---|---|
+| p1k | 21.94 | 31.4 % | 16.4 % (26.74) | L19 18.87 / L0 26.74 | 5.53 / 4.52 / 3.89 | 1833 MB (-840.5 MB) |
+| p8k | 19.87 | 37.9 % | 14.2 % (27.44) | L19 15.02 / L0 27.44 | 4.51 / 3.88 / 3.48 | 1660 MB (-1013.5 MB) |
+| c1k | 19.73 | 38.3 % | 15.7 % (26.99) | L19 14.84 / L0 26.99 | 4.52 / 3.87 / 3.34 | 1649 MB (-1024.9 MB) |
+
+Per-layer duplicate % (layers 0..39):
+- p1k: 16,33,33,36,29,40,41,36,33,39,26,31,32,31,25,36,33,27,27,41,37,27,31,28,38,32,27,33,27,32,30,34,34,31,33,25,27,31,31,24
+- p8k: 14,34,30,37,29,38,48,40,38,39,35,41,37,37,25,45,43,36,31,53,49,42,39,34,52,45,34,44,42,36,39,43,44,40,39,32,40,35,33,26
+- c1k: 16,32,25,43,30,37,47,44,37,42,36,38,33,35,22,48,42,30,27,54,53,40,35,37,51,45,34,47,45,41,40,47,51,43,42,32,37,39,29,28
+
+Routed expert bytes per token row on this file (from its GGUF tensor table): gate/up 411.0 MB +
+down 257.4 MB = **668.4 MB/row**. The 4-row union therefore already saves ~0.84-1.02 GB of routed
+expert reads (4.7-5.7 ms at 178 GB/s), i.e. overlap is meaningful. The *incremental* union bytes per
+added row are 325 / 378 / 462 MB at p1k row 4/3/2 -> **1.8 / 2.1 / 2.6 ms/row at 178 GB/s**
+(p8k and c1k: 1.6 / 1.8 / 2.1) before any compute. A 1 ms/row slope is therefore physically
+impossible with this overlap.
+
+Important: the current tree **already dedups the union weights across verify rows** (commit
+`cf5839c`: `k_router`, `expert_unit`/`k_ffn_gu`, `k_ffn_dn`; all per-row unique experts loaded once).
+The old 3.7 ms/row slope was therefore not "8 experts read per row": it is union bytes (~1.6-2.6
+ms/row at R=4) plus per-row dense/expert compute. nsys on verify R=4 (from `spec_base.sqlite`):
+`k_ffn_gu` 7.9 ms + `k_ffn_dn` 5.0 ms = 12.9 ms for ~1.65-1.83 GB of union expert bytes (floor
+9.3-10.3 ms at 178 GB/s), so a tensor-core rewrite of the expert GEMMs has at most ~3 ms total
+(~0.8 ms/row at R=4) of headroom; the remaining dense kernels (`k_mv_seg` 6.3, `k_out_comb` 3.6,
+`k_hc_*` 4.2, `k_head_r` 2.4, `k_router` 0.8 ms) and the union memory floor keep the slope well
+above 1 ms/row. Per the task's stop rule no tensor-core rebuild was forced: only the RMAX extension
+(bit-identical arithmetic) was implemented and measured.
+
+### Code change (`43c89cc`)
+
+- `RMAX = 7`; verify/draft/round graph shapes for R=5..7 compiled and captured.
+- Dedup extended for up to R*TOPK=56 slots (two warp halves in `expert_unit` and `k_ffn_dn`); R<=4
+  paths unchanged. `k_hc_mix_f` tail now loops `q = warp; q < R; q += 4` (its 4-warp block skipped
+  rows >=4); `round_pin` accepted count moved from slot 4 to slot `RMAX` (slot 4 collided with y[4]).
+- Runtime depth cap `Spec::dmax` (default **3**, so R<=4 behavior is unchanged); `--dmax N` (up to 6)
+  enables R>4 for fixed modes/adaptive/auto. Fixed mode > dmax errors unless `--dmax` is given.
+- Tie-breaking unchanged: router top-8 ties go to the lower expert id, argmax ties to the lower token
+  id, acceptance is exact token-id equality (`s.tok[n] == s.pred[n-1]`), same `k_accept_round` for
+  all R.
+
+### Verify cost (ms) and slope, `q4 spec` calibrate, p1k/p8k
+
+| R | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|---|---|
+| verify ms (p1k) | 25.05 | 29.04 | 32.66 | 36.88 | 41.30 | 47.55 |
+| verify ms (p8k) | 25.06 | 29.07 | 32.68 | 36.87 | 41.29 | 47.59 |
+| slope ms/row | 4.0 | 3.6 | 4.2 | 4.4 | 6.2 | — |
+
+No meaningful drop; the slope rises (R=7 has register spills in the larger template instances).
+Plain step 21.0 ms; draft 2.28-2.29, catch-up 0.45, commit 0.84-0.86 ms.
+
+### Effective tok/s / acceptance (Swift, `--dh-lo screen`, 256 greedy tokens)
+
+| prompt | mode (R) | tok/s | tokens/round | acc per draft 1/2/3/4/5/6 (%) | check |
+|---|---|---|---|---|---|
+| p1k | fixed 3 (R=4) | 82.24 | 3.64 | 95.7 / 92.5 / 90.3 | IDENTICAL |
+| p1k | fixed 4 (R=5) | **84.51** | 4.40 | 93.1 / 90.7 / 95.9 / 100.0 | IDENTICAL |
+| p1k | fixed 5 (R=6) | 81.49 | 4.92 | 94.2 / 89.8 / 97.7 / 93.0 / 70.0 | IDENTICAL |
+| p1k | fixed 6 (R=7) | 76.29 | 5.33 | 93.8 / 86.7 / 92.3 / 91.7 / 90.9 / 83.3 | IDENTICAL |
+| p1k | adaptive default (R<=4) | 82.19 | 3.56 | 94.4 / 92.4 / 94.8 | IDENTICAL |
+| p1k | adaptive `--dmax 6` | 83.58 | 5.12 | 94.0 / 84.4 / 94.4 / 97.1 / 90.9 / 80.0 | IDENTICAL |
+| p8k | fixed 3 (R=4) | 56.84 | 2.59 | 72.7 / 72.2 / 63.5 | IDENTICAL |
+| p8k | fixed 4 (R=5) | 51.64 | 2.80 | 73.9 / 72.1 / 61.2 / 63.3 | — |
+| p8k | fixed 5 (R=6) | 45.99 | 2.89 | 74.4 / 71.6 / 60.4 / 62.1 / 44.4 | — |
+| p8k | fixed 6 (R=7) | 40.50 | 2.90 | 73.9 / 69.2 / 60.0 / 63.0 / 41.2 / 85.7 | — |
+| p8k | adaptive default (R<=4) | **61.57** | 2.34 | 70.6 / 82.3 / 60.0 | IDENTICAL |
+| p8k | adaptive `--dmax 6` | 60.97 | 2.43 | 69.5 / 84.5 / 57.1 / 80.0 / 60.0 / 100.0 | — |
+
+R>4 does not pay: at 1k only fixed R=5 is +2.8 % (84.51 vs 82.24, close to run spread) while R=6/7
+lose; at 8k R=5/6/7 lose 9 / 19 / 29 %. The best 8k config remains adaptive R<=4 (61.57 tok/s vs
+56.84 fixed-3). Adaptive with `--dmax 6` picks depth 6 on 1k (P_k stays >=0.46) and is still only
+83.58, below fixed R=5; at 8k it is 60.97 < 61.57. **Default stays `dmax=3` / RMAX graphs behind
+`--dmax`; no R>4 policy is enabled by default.**
+
+Gates on `43c89cc`: `q4 vtest` **81/81 PASS** on Swift (old R=2..4 27/27 plus R=5..7), `q4 spec
+--check` IDENTICAL 256/256 on p1k fixed 3/4/5/6, p1k adaptive default and `--dmax 6`, p8k fixed 3,
+p8k adaptive default.

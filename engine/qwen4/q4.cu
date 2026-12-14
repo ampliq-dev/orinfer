@@ -43,6 +43,7 @@ namespace qw { using namespace dec; }
 
 namespace qw {
 #include "q4_dhlow.cuh"
+#include "q4_tc_verify.cuh"
 
 static const char* DEF_MODEL = "/data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
 
@@ -138,6 +139,12 @@ struct Engine {
     unsigned long long* hcf_bar = nullptr;   // grid-barrier counter of k_hc_fused
     bool hcf_on = false;                     // fused hc mix usable (occupancy, formats); Q4_HCF=0 disables
     bool hcf_rows = false;                   // also for verify rows (Q4_HCF=3)
+    // tensor-core batched verify expert path (--tc-verify / Q4_TC_VERIFY=1; default = bit-identical row kernels)
+    bool tc_verify = false, tc_prewarmed = false;
+    int4* tc_jobs = nullptr; int* tc_njobs = nullptr; int* tc_perm = nullptr; int* tc_pidx = nullptr;
+    int* tc_rowf = nullptr; int* tc_slotf = nullptr; half* tc_actX = nullptr; float* tc_actY = nullptr;
+    half* tc_actD = nullptr; float* tc_downY = nullptr;
+    int tc_sh_gu[NL + 1] = {}, tc_sh_down[NL + 1] = {};
     int* d_commit = nullptr;          // device: rows to commit
     int* commit_pin = nullptr;        // pinned staging of the same
     float* iq = nullptr;
@@ -162,12 +169,23 @@ struct Engine {
     void init(const char* path, int max_ctx_, const std::string& ple_path = "") {
         max_ctx = (max_ctx_ + KPOOL - 1) / KPOOL * KPOOL;
         if (max_ctx > qsa::MAX_SEL_CTX) { fprintf(stderr, "max_ctx %d > %d (engine context limit)\n", max_ctx, qsa::MAX_SEL_CTX); exit(1); }
+        { const char* e = getenv("Q4_TC_VERIFY"); tc_verify = e && e[0] == '1'; }
         load_model(path, m, load_mask, true);
         const std::string p2 = ple_path.empty() ? split2_of(path) : ple_path;
         if (p2.empty() || !exists(p2)) { fprintf(stderr, "PLE table file not found (%s); give --ple\n", p2.c_str()); exit(1); }
         ple.open(path, p2);
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         alloc_scr(s);
+        if (tc_verify) {
+            tc_jobs = dalloc<int4>(NEXP); tc_njobs = dalloc<int>(2);
+            tc_perm = dalloc<int>(RMAX * TOPK); tc_pidx = dalloc<int>(RMAX * TOPK);
+            tc_rowf = dalloc<int>(RMAX * NSLOT); tc_slotf = dalloc<int>(RMAX * NSLOT);
+            tc_actX = dalloc<half>(RMAX * E);
+            tc_actY = dalloc<float>(RMAX * NSLOT * FF);
+            tc_actD = dalloc<half>(RMAX * NSLOT * FF);
+            tc_downY = dalloc<float>(RMAX * NSLOT * E);
+            printf("verify experts: tensor-core batched path enabled (--tc-verify)\n");
+        }
         CK(cudaHostAlloc(&ple_host, (size_t) RMAX * Ple::TOKB_MAX, cudaHostAllocMapped));
         { void* dp; CK(cudaHostGetDevicePointer(&dp, ple_host, 0)); s.ple_rows = (const uint8_t*) dp; }
         iq = dalloc<float>(RMAX * IDX_H * IDX_D);
@@ -225,6 +243,7 @@ struct Engine {
         }
         printf("state: %.1f MB (max_ctx %d)%s\n", state / 1e6, max_ctx, mtp_on ? ", MTP block loaded" : "");
         check_formats();
+        if (tc_verify) tc_prewarm();
         CK(cudaDeviceSynchronize());
     }
     // per-token buffers for RMAX rows (strides S_* of q4_kernels.cuh)
@@ -289,6 +308,61 @@ struct Engine {
         CK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
         CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, k_hc_fused<ROWS, R>, HCF_NW * 32, 0));
         return nb * nsm >= HCF_NB;
+    }
+    // ---------------------------------------------------------------------------------- tensor-core verify experts
+    void tc_prewarm() {
+        if (tc_prewarmed) return;
+        tc_prewarmed = true;
+        for (int il = 0; il < NL; ++il) {
+            const Layer& L = m.L[il];
+            tc_sh_gu[il] = std::min(pfg::wshift(L.sh_gate, E), pfg::wshift(L.sh_up, E));
+            tc_sh_down[il] = pfg::wshift(L.sh_down, FF);
+        }
+        pfg::gemm_attr<F_Q4_K, E>(); pfg::gemm_attr<F_Q5_K, E>(); pfg::gemm_attr<F_Q6_K, E>(); pfg::gemm_attr<F_Q8_0, E>();
+        pfg::gemm_attr<F_Q5_K, FF>(); pfg::gemm_attr<F_Q6_K, FF>(); pfg::gemm_attr<F_Q8_0, FF>();
+        CK(cudaGetLastError());
+    }
+    template <int R>
+    void tc_ffn_layer(int il) {
+        const Layer& L = m.L[il];
+        tc_prewarm();
+        pf::k_group<<<1, pf::GRP_T, 0, st>>>(s.ids, R, 16, 0, tc_perm, tc_pidx, tc_jobs, tc_njobs, tc_jobs);
+        tc::k_map_rows_slots<R><<<1, 256, 0, st>>>(tc_pidx, tc_rowf, tc_slotf);
+        tc::k_deq_rows<E><<<(R * E + 255) / 256, 256, 0, st>>>(s.actE, S_ACTE, R, tc_actX);
+        {   // routed gate/up: grouped fit, one weight read per union expert, all rows routed to it
+            pfg::GemmP g{};
+            g.w = pfg::planes(L.gate); g.u = pfg::planes(L.up); g.dual = 1; g.row0 = 0; g.M = 2 * FF;
+            g.X = tc_actX; g.ldx = E; g.gather = tc_perm; g.T = R;
+            g.Y = tc_actY; g.ldy = FF; g.epi = pfg::EPI_SWIGLU_F32;
+            g.jobs = tc_jobs; g.njobs = tc_njobs; g.rows_per_exp = FF; g.shift = 0;
+            pfg::gemm_any(E, L.gate.fmt, g, R * TOPK, 16, st);
+        }
+        {   // shared gate/up: dense dual GEMM over the R rows, appended after the routed positions
+            pfg::GemmP g{};
+            g.w = pfg::planes(L.sh_gate); g.u = pfg::planes(L.sh_up); g.dual = 1; g.row0 = 0; g.M = 2 * FF;
+            g.X = tc_actX; g.ldx = E; g.T = R;
+            g.Y = tc_actY + (size_t) R * TOPK * FF; g.ldy = FF; g.epi = pfg::EPI_SWIGLU_F32;
+            g.shift = tc_sh_gu[il];
+            pfg::gemm_any(E, L.sh_gate.fmt, g, 1, 16, st);
+        }
+        tc::k_quant_flat<FF><<<(R * NSLOT * (FF / 32) + 7) / 8, 256, 0, st>>>(tc_actY, tc_rowf, tc_slotf, R * NSLOT, s.actD);
+        tc::k_deq_flat<FF><<<(R * NSLOT * FF + 255) / 256, 256, 0, st>>>(s.actD, tc_rowf, tc_slotf, R * NSLOT, tc_actD);
+        {   // routed down: grouped GEMM, compact input/output rows
+            pfg::GemmP g{};
+            g.w = pfg::planes(L.down); g.M = E; g.X = tc_actD; g.ldx = FF; g.T = R;
+            g.Y = tc_downY; g.ldy = E; g.epi = pfg::EPI_F32;
+            g.jobs = tc_jobs; g.njobs = tc_njobs; g.rows_per_exp = E; g.shift = 0;
+            pfg::gemm_any(FF, L.down.fmt, g, R * TOPK, 16, st);
+        }
+        {   // shared down: dense GEMM over the R rows
+            pfg::GemmP g{};
+            g.w = pfg::planes(L.sh_down); g.M = E; g.X = tc_actD + (size_t) R * TOPK * FF; g.ldx = FF; g.T = R;
+            g.Y = tc_downY + (size_t) R * TOPK * E; g.ldy = E; g.epi = pfg::EPI_F32;
+            g.shift = tc_sh_down[il];
+            pfg::gemm_any(FF, L.sh_down.fmt, g, 1, 16, st);
+        }
+        tc::k_combine<R><<<E / (8 * 2), 256, 0, st>>>(tc_downY, tc_pidx, s.wts, s.lo + HC_LR, s.m, s.X, s.parts);
+        CK(cudaGetLastError());
     }
     void hcf_init() {
         hcf_bar = dalloc<unsigned long long>(2);
@@ -393,25 +467,30 @@ struct Engine {
         k_router<R><<<RT_BLOCKS, RT_NW * 32, 0, st>>>(s, L.router, L.sh_gate_inp, il);
         CK(cudaGetLastError());
         if (D) { dump("router_logits", il, s.logit_r, NEXP); D->puti("topk", il, s.ids, TOPK, st); dump("topk_w", il, s.wts, NSLOT); }
-        with_fmt_e<E>(L.gate, [&](auto g) {
-            with_fmt_s<E>(L.sh_gate, [&](auto gs) {
-                using F = decltype(g); using FS = decltype(gs);
-                const F u = F::mk(L.up.p[0], L.up.p[1], L.up.p[2], L.up.p[3]);
-                const FS us = FS::mk(L.sh_up.p[0], L.sh_up.p[1], L.sh_up.p[2], L.sh_up.p[3]);
-                if (R == 1) k_ffn_gu1<F, FS><<<dim3(FF / 32, NSLOT, 1), GU_NW * 32, 0, st>>>(g, u, gs, us, s.actE, s.ids, s.actD);
-                else k_ffn_gu<F, FS, R><<<dim3(FF / 32, R * TOPK + 1), GU_NW * 32, 0, st>>>(g, u, gs, us, s.actE, s.ids, s.actD);
+        if (tc_verify && R > 1) {
+            tc_ffn_layer<R>(il);
+            np = E / (8 * 2);
+        } else {
+            with_fmt_e<E>(L.gate, [&](auto g) {
+                with_fmt_s<E>(L.sh_gate, [&](auto gs) {
+                    using F = decltype(g); using FS = decltype(gs);
+                    const F u = F::mk(L.up.p[0], L.up.p[1], L.up.p[2], L.up.p[3]);
+                    const FS us = FS::mk(L.sh_up.p[0], L.sh_up.p[1], L.sh_up.p[2], L.sh_up.p[3]);
+                    if (R == 1) k_ffn_gu1<F, FS><<<dim3(FF / 32, NSLOT, 1), GU_NW * 32, 0, st>>>(g, u, gs, us, s.actE, s.ids, s.actD);
+                    else k_ffn_gu<F, FS, R><<<dim3(FF / 32, R * TOPK + 1), GU_NW * 32, 0, st>>>(g, u, gs, us, s.actE, s.ids, s.actD);
+                });
             });
-        });
-        CK(cudaGetLastError());
-        with_fmt_e<FF>(L.down, [&](auto d) {
-            with_fmt_s<FF>(L.sh_down, [&](auto ds) {
-                using F = decltype(d); using FS = decltype(ds);
-                constexpr int RPW = dn_rpw<F, FS>();
-                np = E / (8 * RPW);
-                k_ffn_dn<F, FS, 8, R><<<np, 256, 0, st>>>(d, ds, s.actD, s.ids, s.wts, s.lo + HC_LR, s.m, s.X, s.parts);
+            CK(cudaGetLastError());
+            with_fmt_e<FF>(L.down, [&](auto d) {
+                with_fmt_s<FF>(L.sh_down, [&](auto ds) {
+                    using F = decltype(d); using FS = decltype(ds);
+                    constexpr int RPW = dn_rpw<F, FS>();
+                    np = E / (8 * RPW);
+                    k_ffn_dn<F, FS, 8, R><<<np, 256, 0, st>>>(d, ds, s.actD, s.ids, s.wts, s.lo + HC_LR, s.m, s.X, s.parts);
+                });
             });
-        });
-        CK(cudaGetLastError());
+            CK(cudaGetLastError());
+        }
         dump("ffn_out", il, s.m, E);
         dump("l_out", il, s.X, HCD);
     }
@@ -923,7 +1002,11 @@ struct Args {
     long num(const char* k, long d) const { auto it = kv.find(k); return it == kv.end() ? d : atol(it->second.c_str()); }
 };
 
-static void apply_flags(const Args& a) { attn_version() = (int) a.num("att", attn_version()); }
+static void apply_flags(const Args& a) {
+    attn_version() = (int) a.num("att", attn_version());
+    if (a.has("tc-verify")) setenv("Q4_TC_VERIFY", "1", 1);
+    if (a.has("no-tc-verify")) setenv("Q4_TC_VERIFY", "0", 1);
+}
 
 static std::vector<int> read_i32(const std::string& p) {
     auto v = read_file(p);

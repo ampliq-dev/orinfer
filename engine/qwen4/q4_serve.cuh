@@ -79,7 +79,7 @@ struct LineQueue {
 
 struct Server {
     Engine& e; Spec* sp; FILE* out; LineQueue lq;
-    std::string spec_mode;       // --spec: none (MTP not loaded) | off | auto (the request default)
+    std::string spec_mode;       // --spec: none (MTP not loaded) | off | auto | adaptive (the request default)
     Sampler own;                 // sampler of plain steps
     float* hl = nullptr;         // pinned [VOCAB] logits (sampled plain steps)
     std::vector<std::pair<float, int>> dd;
@@ -106,7 +106,8 @@ struct Server {
     int ctx() const { return e.max_ctx; }
     std::string spec_info() const {
         if (!sp) return "{\"default\":\"off\"}";
-        return spec_mode == "auto" ? "{\"default\":\"auto\",\"drafter\":\"mtp\"}" : "{\"default\":\"off\",\"drafter\":\"mtp\"}";
+        return spec_mode == "auto" ? "{\"default\":\"auto\",\"drafter\":\"mtp\"}" :
+               spec_mode == "adaptive" ? "{\"default\":\"adaptive\",\"drafter\":\"mtp\"}" : "{\"default\":\"off\",\"drafter\":\"mtp\"}";
     }
     void emit(const std::string& s) { fputs(s.c_str(), out); fputc('\n', out); fflush(out); }
     void error(const std::string& idk, const std::string& id, const char* code, const std::string& msg) {
@@ -278,7 +279,8 @@ struct Server {
         if (!input_ids(r.get("input"), ids, err, &spans)) { error("id", id, "bad_request", err); return; }
         if (ids.empty()) { error("id", id, "bad_request", "empty input"); return; }
         if ((int) ids.size() >= ctx()) { error("id", id, "context_overflow", "prompt of " + std::to_string(ids.size()) + " tokens exceeds ctx"); return; }
-        const std::string spec_req = r.str("speculation", spec_mode == "auto" ? "auto" : "off");
+        const std::string default_spec = spec_mode == "auto" ? "auto" : spec_mode == "adaptive" ? "adaptive" : "off";
+        const std::string spec_req = r.str("speculation", default_spec);
         const bool use_spec = sp && spec_req != "off";
         // the prompt as a mixed sequence; image rows of spans outside the reused prefix from the cache / the tower
         // (before touching the state, so a bad image leaves it as it was)
@@ -357,7 +359,8 @@ struct Server {
         int x = first_token(smp);
         bool go = maxn > 0 && handle(x);
         if (use_spec) {
-            sp->mode = spec_req == "auto" ? -1 : (spec_req.size() == 2 && spec_req[0] == 'k' && spec_req[1] >= '0' && spec_req[1] <= '3') ? spec_req[1] - '0' : -1;
+            sp->mode = spec_req == "auto" ? -1 : spec_req == "adaptive" ? Spec::ADAPT :
+                (spec_req.size() == 2 && spec_req[0] == 'k' && spec_req[1] >= '0' && spec_req[1] <= '3') ? spec_req[1] - '0' : -1;
             const int mode_req = sp->mode;
             sp->rounds = sp->drafted = sp->accepted = sp->plain_steps = sp->emitted = 0;
             // the gate learns acceptance only from drafting rounds: once it chooses plain steps it stays there, so
@@ -431,7 +434,7 @@ struct Server {
     }
 };
 
-// q4 serve --model M [--ctx N (32768, <= 262144)] [--spec none|off|auto] [--dh-rank F [--dh-n 65536]] [--dh-lo nv4|screen] [--ple F]
+// q4 serve --model M [--ctx N (32768, <= 262144)] [--spec none|off|auto|adaptive] [--dh-rank F [--dh-n 65536]] [--dh-lo nv4|screen|screen2|screen3] [--ple F]
 //          [--mmproj F [--image-max-tokens N (0 = 4096)] [--image-cache-mb N (512)] [--image-max-mpix N (50)]]
 static int cmd_serve(const Args& a) {
     const int proto = dup(1);   // the protocol owns stdout: everything else goes to stderr
@@ -440,7 +443,7 @@ static int cmd_serve(const Args& a) {
     auto t0 = std::chrono::steady_clock::now();
     apply_flags(a);
     const std::string model = a.str("model", DEF_MODEL), mode = a.str("spec", "none");
-    if (mode != "none" && mode != "off" && mode != "auto") { fprintf(stderr, "--spec: none | off | auto\n"); return 1; }
+    if (mode != "none" && mode != "off" && mode != "auto" && mode != "adaptive") { fprintf(stderr, "--spec: none | off | auto | adaptive\n"); return 1; }
     if (!qwfe::init(model.c_str())) { fprintf(stderr, "tokenizer: cannot load %s\n", model.c_str()); return 1; }
     const int ctx = (int) a.num("ctx", 32768);
     if (ctx < 256 || ctx > qsa::MAX_SEL_CTX) { fprintf(stderr, "--ctx: 256 .. %d\n", qsa::MAX_SEL_CTX); return 1; }
@@ -456,12 +459,17 @@ static int cmd_serve(const Args& a) {
             const std::string lo = a.str("dh-lo");
             if (lo == "nv4") e.make_lo_head(1, 0);
             else if (lo == "screen") e.make_lo_head(2, (int) a.num("dh-cap", 512));
-            else { fprintf(stderr, "dh-lo: nv4|screen\n"); return 1; }
+            else if (lo == "screen2") e.make_lo_head(3, (int) a.num("dh-cap", 512));
+            else if (lo == "screen3") e.make_lo_head(4, (int) a.num("dh-cap", 512));
+            else { fprintf(stderr, "dh-lo: nv4|screen|screen2|screen3\n"); return 1; }
         }
         e.capture_mtp();
         e.capture_round();
         sp = new Spec(e);
+        if (a.has("adapt-thr")) sp->adapt_thr = atof(a.str("adapt-thr").c_str());
         sp->calibrate();
+        if (mode == "adaptive") fprintf(stderr, "serve: speculation adaptive (per-round draft stop, thr %.3f, DMAX %d)\n",
+                                        sp->adapt_thr, Spec::DMAX);
     }
     e.reset();
     Server srv(e, sp, out, mode);

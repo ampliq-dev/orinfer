@@ -452,7 +452,8 @@ struct Spec {
         }
         double pacc[DS + 1] = {};
         printf("dstudy: %d positions, %d tokens, %s head, greedy\n", (int) recs.size(), T,
-               e.dh_lo == 2 ? "nvfp4-screen" : e.dh_lo == 1 ? "nvfp4" : e.dh_n ? "ranked" : "full");
+               e.dh_lo == 2 ? "nvfp4-screen" : e.dh_lo == 3 ? "nv2-screen" : e.dh_lo == 4 ? "nv3-screen" :
+               e.dh_lo == 1 ? "nvfp4" : e.dh_n ? "ranked" : "full");
         for (int k = 1; k <= DS; ++k) {
             pacc[k] = att[k] ? (double) acc[k] / att[k] : 0.0;
             printf("  depth %d: %5.1f%% (%ld/%ld)\n", k, 100.0 * pacc[k], acc[k], att[k]);

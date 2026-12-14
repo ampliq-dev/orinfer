@@ -6,9 +6,10 @@
 // Q6_K 0.82 (31 % fewer bytes). The target still verifies every drafted token, so the served output stays
 // exact; only the drafted tokens change.
 //   nv4   : the table as NVFP4 (4-bit E2M1 codes, one UE4M3 scale per 16 values), argmax as the Q6_K path does.
-//   screen: the nv4 pass keeps every row whose low-bit logit is within `tol` of the low-bit max (the nv4 argmax
-//           row is always kept), then those rows are rescored EXACTLY on the Q6_K rows — the drafted token is
-//           then today's argmax at 4-bit read cost.
+//   screen: the low-bit pass keeps the top-k rows of the low-bit logits (the low-bit argmax row is always kept),
+//           then those rows are rescored EXACTLY on the Q6_K rows — the drafted token is then today's argmax.
+//   screen2/screen3: the same screen + exact rescore with a 2-bit / 3-bit side table instead of NVFP4 (smaller
+//           table, slower kernel in practice on Orin: see STATUS-drafter-fp8.md section J).
 #pragma once
 
 namespace dec {
@@ -164,6 +165,187 @@ __global__ void __launch_bounds__(1024) k_pick_cand(Scr s, const int* cand, cons
         if (stat) { atomicAdd((unsigned long long*) &stat[0], (unsigned long long) n);
                     atomicAdd((unsigned long long*) &stat[1], (unsigned long long) (bid != map[cand[0]])); }
     }
+}
+
+// ---------------------------------------------------------------------------------------------- 2/3-bit screens
+// Same Q6_K rows, same per-16 UE4M3 block scale, but codes at 2 or 3 bits per weight:
+//   bits=2: 16 values -> 4 code bytes + 1 scale byte; codes map to int8 levels {+1,+3,-1,-3}
+//   bits=3: 32 values -> 12 code bytes (8 x 12-bit groups of 4 codes) + 2 scale bytes; codes map to
+//           {+1,+3,+5,+7,-1,-3,-5,-7}
+// The low-bit logits only feed the top-384 screen; the candidates are rescored exactly on the Q6_K rows.
+__device__ __forceinline__ unsigned lo2_code(float v, float E) {
+    if (!(E > 0.f)) return 0u;
+    const float t = fabsf(v) / E;
+    int idx = (int) (t * 0.5f);
+    if (idx > 1) idx = 1;
+    return (v < 0.f ? 2u : 0u) | (unsigned) idx;
+}
+__device__ __forceinline__ unsigned lo3_code(float v, float E) {
+    if (!(E > 0.f)) return 0u;
+    const float t = fabsf(v) / E;
+    int idx = (int) (t * 0.5f);
+    if (idx > 3) idx = 3;
+    return (v < 0.f ? 4u : 0u) | (unsigned) idx;
+}
+// qs: [rows][E/4] bytes (2-bit), sc: [rows][E/16] bytes (one UE4M3 per 16 values)
+__global__ void __launch_bounds__(256) k_lo_quant2(WQ src, uint8_t* qs, uint8_t* sc, float* err, int n) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const long row = (long) blockIdx.x * 8 + warp;
+    if (row >= n) return;
+    const auto f = mv::FQ6K<E>::mk(src.p[0], src.p[1], src.p[2], src.p[3]);
+    uint8_t* qrow = qs + (size_t) row * (E / 4);
+    unsigned short* srow = reinterpret_cast<unsigned short*>(sc + (size_t) row * (E / 16));
+    float e2 = 0.f, n2 = 0.f;
+#pragma unroll
+    for (int it = 0; it < E / 32 / 32; ++it) {
+        const int kc = lane + 32 * it;
+        typename mv::FQ6K<E>::R r;
+        f.load(row, kc, r);
+        float w[32];
+        mv::FQ6K<E>::deq32(r, kc, w);
+        unsigned sb0, sb1;
+        uint32_t h[2];
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            float am = 0.f;
+            for (int j = 0; j < 16; ++j) am = fmaxf(am, fabsf(w[16 * hh + j]));
+            const unsigned sb = ue4m3_enc(am / 3.f);
+            const float E = ue4m3_std(sb);
+            (hh ? sb1 : sb0) = sb;
+            uint32_t pack = 0;
+            for (int j = 0; j < 16; ++j) {
+                const unsigned c = lo2_code(w[16 * hh + j], E) & 3u;
+                pack |= c << (2 * j);
+                const float q = (c & 2u ? -1.f : 1.f) * ue4m3_std(sb) * (float) (2 * (int) (c & 1u) + 1);
+                const float d = w[16 * hh + j] - q;
+                e2 += d * d; n2 += w[16 * hh + j] * w[16 * hh + j];
+            }
+            h[hh] = pack;
+        }
+        // bytes 0..3 = values 0..15 (2-bit codes, 4 per byte); bytes 4..7 = values 16..31
+        reinterpret_cast<uint32_t*>(qrow + kc * 8)[0] = h[0];
+        reinterpret_cast<uint32_t*>(qrow + kc * 8)[1] = h[1];
+        srow[kc] = (unsigned short) (sb0 | (sb1 << 8));
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        e2 += __shfl_xor_sync(0xffffffffu, e2, o);
+        n2 += __shfl_xor_sync(0xffffffffu, n2, o);
+    }
+    if (lane == 0) err[row] = sqrtf(e2 / fmaxf(n2, 1e-30f));
+}
+// qs: [rows][E*3/8] bytes (3-bit codes: 8 x 12-bit groups of 4 codes per 32 values), sc: [rows][E/16]
+__global__ void __launch_bounds__(256) k_lo_quant3(WQ src, uint8_t* qs, uint8_t* sc, float* err, int n) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const long row = (long) blockIdx.x * 8 + warp;
+    if (row >= n) return;
+    const auto f = mv::FQ6K<E>::mk(src.p[0], src.p[1], src.p[2], src.p[3]);
+    uint8_t* qrow = qs + (size_t) row * (E * 3 / 8);
+    unsigned short* srow = reinterpret_cast<unsigned short*>(sc + (size_t) row * (E / 16));
+    float e2 = 0.f, n2 = 0.f;
+#pragma unroll
+    for (int it = 0; it < E / 32 / 32; ++it) {
+        const int kc = lane + 32 * it;
+        typename mv::FQ6K<E>::R r;
+        f.load(row, kc, r);
+        float w[32];
+        mv::FQ6K<E>::deq32(r, kc, w);
+        uint8_t cw[32];
+        unsigned sb0 = 0, sb1 = 0;
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            float am = 0.f;
+            for (int j = 0; j < 16; ++j) am = fmaxf(am, fabsf(w[16 * hh + j]));
+            const unsigned sb = ue4m3_enc(am / 7.f);
+            const float E = ue4m3_std(sb);
+            if (hh) sb1 = sb; else sb0 = sb;
+            for (int j = 0; j < 16; ++j) {
+                const unsigned c = lo3_code(w[16 * hh + j], E) & 7u;
+                cw[16 * hh + j] = (uint8_t) c;
+                const int mag = 2 * (int) (c & 3u) + 1;
+                const float q = (c & 4u ? -1.f : 1.f) * E * (float) mag;
+                const float d = w[16 * hh + j] - q;
+                e2 += d * d; n2 += w[16 * hh + j] * w[16 * hh + j];
+            }
+        }
+        uint32_t words[3] = {0, 0, 0};
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const unsigned grp = (unsigned) cw[4 * g] | ((unsigned) cw[4 * g + 1] << 3) |
+                                 ((unsigned) cw[4 * g + 2] << 6) | ((unsigned) cw[4 * g + 3] << 9);
+            const int bit = 12 * g, wi = bit >> 5, off = bit & 31;
+            words[wi] |= grp << off;
+            if (off + 12 > 32) words[wi + 1] |= grp >> (32 - off);
+        }
+        uint32_t* out = reinterpret_cast<uint32_t*>(qrow + kc * 12);
+        out[0] = words[0]; out[1] = words[1]; out[2] = words[2];
+        srow[kc] = (unsigned short) (sb0 | (sb1 << 8));
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        e2 += __shfl_xor_sync(0xffffffffu, e2, o);
+        n2 += __shfl_xor_sync(0xffffffffu, n2, o);
+    }
+    if (lane == 0) err[row] = sqrtf(e2 / fmaxf(n2, 1e-30f));
+}
+// decode helpers: byte of 4 2-bit codes -> 4 int8 levels; 12-bit group of 4 3-bit codes -> 4 int8 levels
+__device__ __forceinline__ unsigned lo2_dec(unsigned b) {
+    // spread 4 x 2-bit codes into 4 nibbles (2 pair-shuffles instead of 4 mask/shift pairs)
+    const unsigned t = (b & 0x0Fu) | ((b & 0xF0u) << 4);
+    const unsigned sel = (t & 0x0303u) | ((t & 0x0C0Cu) << 2);
+    return __byte_perm(0xFDFF0301u, 0u, sel);   // bytes: +1, +3, -1, -3
+}
+__device__ __forceinline__ unsigned lo3_dec(unsigned grp) {
+    const unsigned sel = (grp & 7u) | ((grp & 0x38u) << 1) | ((grp & 0x1C0u) << 2) | ((grp & 0xE00u) << 3);
+    return __byte_perm(0x07050301u, 0xF9FBFDFFu, sel);   // bytes: +1,+3,+5,+7,-1,-3,-5,-7
+}
+// low-bit draft head logits: one warp per row, lanes take 2 chunks of 32 weights (like k_head_r<FNV4>)
+template <int BITS>
+__global__ void __launch_bounds__(HEAD_NW * 32) k_head_low_r(const uint8_t* __restrict__ qs, const uint8_t* __restrict__ sc,
+                                                             const int8_t* __restrict__ a, float* __restrict__ y, int nrows) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const long row = (long) blockIdx.x * HEAD_NW + warp;
+    if (row >= nrows) return;
+    constexpr int CPR = E / 32;
+    const uint8_t* qrow = qs + (size_t) row * (BITS == 2 ? E / 4 : E * 3 / 8);
+    const uint8_t* srow = sc + (size_t) row * (E / 16);
+    const int* ap = reinterpret_cast<const int*>(a);
+    const half2* ads = reinterpret_cast<const half2*>(a + E);
+    float acc = 0.f;
+#pragma unroll
+    for (int it = 0; it < CPR / 32; ++it) {
+        const int kc = lane + 32 * it;
+        const int* x = ap + kc * 8;
+        int d0 = 0, d1 = 0;
+        if constexpr (BITS == 2) {
+            const uint2 q = mv::ldg_side(reinterpret_cast<const uint2*>(qrow + kc * 8));
+            d0 = mv::dp4a((int) lo2_dec((unsigned) (q.x & 0xFFu)), x[0], d0);
+            d0 = mv::dp4a((int) lo2_dec((unsigned) ((q.x >> 8) & 0xFFu)), x[1], d0);
+            d0 = mv::dp4a((int) lo2_dec((unsigned) ((q.x >> 16) & 0xFFu)), x[2], d0);
+            d0 = mv::dp4a((int) lo2_dec((unsigned) (q.x >> 24)), x[3], d0);
+            d1 = mv::dp4a((int) lo2_dec((unsigned) (q.y & 0xFFu)), x[4], d1);
+            d1 = mv::dp4a((int) lo2_dec((unsigned) ((q.y >> 8) & 0xFFu)), x[5], d1);
+            d1 = mv::dp4a((int) lo2_dec((unsigned) ((q.y >> 16) & 0xFFu)), x[6], d1);
+            d1 = mv::dp4a((int) lo2_dec((unsigned) (q.y >> 24)), x[7], d1);
+        } else {
+            const uint32_t* wp = reinterpret_cast<const uint32_t*>(qrow + kc * 12);
+            const uint32_t w0 = mv::ldg_side(wp), w1 = mv::ldg_side(wp + 1), w2 = mv::ldg_side(wp + 2);
+            const uint32_t g0 = w0 & 0xFFFu, g1 = (w0 >> 12) & 0xFFFu;
+            const uint32_t g2 = ((w0 >> 24) | (w1 << 8)) & 0xFFFu, g3 = (w1 >> 4) & 0xFFFu;
+            const uint32_t g4 = (w1 >> 16) & 0xFFFu, g5 = ((w1 >> 28) | (w2 << 4)) & 0xFFFu;
+            const uint32_t g6 = (w2 >> 8) & 0xFFFu, g7 = (w2 >> 20) & 0xFFFu;
+            d0 = mv::dp4a((int) lo3_dec(g0), x[0], d0); d0 = mv::dp4a((int) lo3_dec(g1), x[1], d0);
+            d0 = mv::dp4a((int) lo3_dec(g2), x[2], d0); d0 = mv::dp4a((int) lo3_dec(g3), x[3], d0);
+            d1 = mv::dp4a((int) lo3_dec(g4), x[4], d1); d1 = mv::dp4a((int) lo3_dec(g5), x[5], d1);
+            d1 = mv::dp4a((int) lo3_dec(g6), x[6], d1); d1 = mv::dp4a((int) lo3_dec(g7), x[7], d1);
+        }
+        const unsigned short s = mv::ldg_side(reinterpret_cast<const unsigned short*>(srow) + kc);
+        const float as = __low2float(ads[kc]);
+        acc += as * (ue4m3_std(s & 0xFFu) * (float) d0 + ue4m3_std(s >> 8) * (float) d1);
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[row] = acc;
 }
 
 }  // namespace dec

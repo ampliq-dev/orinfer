@@ -522,8 +522,9 @@ struct Engine {
     }
     // ---- low-bit draft head (q4_dhlow.cuh): a 4-bit side copy of the same Q6_K rows, built at load. dh_lo 0 = off
     // (Q6_K rows, unchanged path), 1 = NVFP4 argmax, 2 = NVFP4 screen + exact Q6_K rescore of the candidates.
-    int dh_lo = 0, dh_cap = 512;
-    WQ dhl{};                   // NVFP4 (qs, sc) rows of the same table
+    int dh_lo = 0, dh_cap = 512;   // 0 off, 1 nv4, 2 nv4 screen, 3 2-bit screen, 4 3-bit screen
+    WQ dhl{};                   // NVFP4 (qs, sc) rows of the same table (modes 1/2)
+    uint8_t* dhl_q = nullptr; uint8_t* dhl_s = nullptr;   // 2/3-bit screen tables (modes 3/4)
     int* dh_cand = nullptr; int* dh_cnt = nullptr; float* dh_clog = nullptr; long* dh_stat = nullptr;
     void make_lo_head(int mode, int cap) {
         const int n = dh_n ? dh_n : VOCAB;
@@ -536,12 +537,24 @@ struct Engine {
         }
         const WQ src = dh_n ? dh : m.head;   // rows 0..n of the table the MTP step reads
         dhl = src;
-        dhl.p[0] = dalloc<uint8_t>((size_t) n * (E / 2));
-        dhl.p[1] = dalloc<uint8_t>((size_t) n * (E / 16));
-        dhl.p[2] = dhl.p[3] = nullptr;
-        dhl.rows = n;
+        const bool nv4 = mode == 1 || mode == 2;
+        const bool bits3 = mode == 4;
+        const double rowb = nv4 ? E / 2 + E / 16 : bits3 ? E * 3 / 8 + E / 16 : E / 4 + E / 16;
+        if (nv4) {
+            dhl.p[0] = dalloc<uint8_t>((size_t) n * (E / 2));
+            dhl.p[1] = dalloc<uint8_t>((size_t) n * (E / 16));
+            dhl.p[2] = dhl.p[3] = nullptr;
+            dhl.rows = n;
+        } else {
+            const size_t qb = bits3 ? (size_t) E * 3 / 8 : (size_t) E / 4;
+            dhl_q = dalloc<uint8_t>((size_t) n * qb);
+            dhl_s = dalloc<uint8_t>((size_t) n * (E / 16));
+            dhl.p[0] = dhl_q; dhl.p[1] = dhl_s; dhl.p[2] = dhl.p[3] = nullptr; dhl.rows = n;
+        }
         float* err = dalloc<float>(n);
-        k_lo_quant<<<(n + 7) / 8, 256>>>(src, (uint8_t*) dhl.p[0], (uint8_t*) dhl.p[1], err, n);
+        if (mode == 1 || mode == 2) k_lo_quant<<<(n + 7) / 8, 256>>>(src, (uint8_t*) dhl.p[0], (uint8_t*) dhl.p[1], err, n);
+        else if (mode == 3) k_lo_quant2<<<(n + 7) / 8, 256>>>(src, dhl_q, dhl_s, err, n);
+        else k_lo_quant3<<<(n + 7) / 8, 256>>>(src, dhl_q, dhl_s, err, n);
         CK(cudaDeviceSynchronize());
         CK(cudaGetLastError());
         std::vector<float> e(n);
@@ -550,15 +563,16 @@ struct Engine {
         double sum = 0; float mx = 0;
         for (float v : e) { sum += v; mx = std::max(mx, v); }
         dh_lo = mode; dh_cap = cap > 0 ? std::min(cap, 512) : 512;
-        if (mode == 2) {
+        if (mode >= 2) {
             dh_cand = dalloc<int>(dh_cap); dh_cnt = dalloc<int>(1); dh_clog = dalloc<float>(dh_cap);
             dh_stat = dalloc<long>(2);
         }
+        const char* tag = mode == 1 ? "nvfp4" : mode == 2 ? "nvfp4+screen" : mode == 3 ? "nv2+screen" : "nv3+screen";
         printf("draft head: %s %d rows (%.1f MB), Q6_K %.1f MB, weight rel err mean %.3f %% max %.3f %%\n",
-               mode == 2 ? "nvfp4+screen" : "nvfp4", n, n * (E / 2 + E / 16) / 1e6,
+               tag, n, n * rowb / 1e6,
                n * (E / 2 + E / 4 + E / 16 + E / 256 * 2) / 1e6, 100.0 * sum / n, 100.0 * mx);
-        if (mode == 2) printf("draft head: screen top-%d of the nv4 logits, up to %d exact rescored rows/step\n",
-                              dh_cap * 3 / 4, dh_cap);
+        if (mode >= 2) printf("draft head: screen top-%d of the %d-bit logits, up to %d exact rescored rows/step\n",
+                              dh_cap * 3 / 4, mode == 3 ? 2 : mode == 4 ? 3 : 4, dh_cap);
     }
     void mtp_enqueue(bool head) {
         std::swap(s, sm);
@@ -573,12 +587,19 @@ struct Engine {
         });
         CK(cudaGetLastError());
         layer_rows<1>(MTP_LAYER, np);
-        if (head && dh_lo) {   // low-bit draft head: NVFP4 rows of the same table, optionally screened + rescored
+        if (head && dh_lo) {   // low-bit draft head: side copy of the same table, optionally screened + rescored
             hc_mix<1>(m.mtp_hc, np, false);
             const int hn = dh_n ? dh_n : VOCAB;
-            const int rpb = HEAD_NW * mv::rpw_for(E / 32);
-            auto f = mv::FNV4<E>::mk(dhl.p[0], dhl.p[1], nullptr, nullptr);
-            k_head_r<mv::FNV4<E>, 1><<<(hn + rpb - 1) / rpb, HEAD_NW * 32, 0, st>>>(f, s.actE, s.logits, hn);
+            if (dh_lo <= 2) {
+                const int rpb = HEAD_NW * mv::rpw_for(E / 32);
+                auto f = mv::FNV4<E>::mk(dhl.p[0], dhl.p[1], nullptr, nullptr);
+                k_head_r<mv::FNV4<E>, 1><<<(hn + rpb - 1) / rpb, HEAD_NW * 32, 0, st>>>(f, s.actE, s.logits, hn);
+            } else {
+                const int rpb = HEAD_NW;
+                const int nb = (hn + rpb - 1) / rpb;
+                if (dh_lo == 3) k_head_low_r<2><<<nb, HEAD_NW * 32, 0, st>>>(dhl_q, dhl_s, s.actE, s.logits, hn);
+                else k_head_low_r<3><<<nb, HEAD_NW * 32, 0, st>>>(dhl_q, dhl_s, s.actE, s.logits, hn);
+            }
             if (dh_lo == 1) k_argmax_map<<<1, 1024, 0, st>>>(s, dh_map, hn);
             else {
                 const WQ q6 = dh_n ? dh : m.head;
@@ -1343,7 +1364,9 @@ static int cmd_spec(const Args& a) {
         const std::string lo = a.str("dh-lo");
         if (lo == "nv4") e.make_lo_head(1, 0);
         else if (lo == "screen") e.make_lo_head(2, (int) a.num("dh-cap", 512));
-        else { fprintf(stderr, "dh-lo: nv4|screen\n"); return 1; }
+        else if (lo == "screen2") e.make_lo_head(3, (int) a.num("dh-cap", 512));
+        else if (lo == "screen3") e.make_lo_head(4, (int) a.num("dh-cap", 512));
+        else { fprintf(stderr, "dh-lo: nv4|screen|screen2|screen3\n"); return 1; }
     }
     e.capture_mtp();
     e.capture_round();

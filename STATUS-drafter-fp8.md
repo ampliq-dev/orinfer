@@ -688,3 +688,66 @@ the launch/tail saved unless the whole chain is restructured, which needs a larg
 Gates: `q4 vtest` B1 p1k **81/81 PASS, 0 FAIL** (R = 2..7; the old R = 2..4 set is 27/27 inside it);
 `q4 spec --check` Swift adaptive screen p1k/p8k IDENTICAL 256/256; B1 plain logits and greedy
 continuation byte-identical to the `412656f` binary (16 prompt + 16 generated tokens above).
+
+## M. Tensor-core batched verify expert prototype (2026-12-15, `0a77fee`, `a8542ba`)
+
+Task: prototype the verify expert stage (R > 1) as a batched (R-column) tensor-core GEMM over the union
+experts, one read of each expert gate/up and down matrix applied to all routing rows; stop if the verify
+slope does not fall below ~1.5 ms/row. Swift Q4_K_XL, `--dh-lo screen`, MAXN + `jetson_clocks`, exclusive
+GPU via `gpu-run bench`, greedy 256 tokens.
+
+### Prototype (`--tc-verify` / `Q4_TC_VERIFY=1`)
+
+- `k_group` (prefill grouping, T = R, jb = 16) builds the per-layer union-expert job list and
+  perm/pidx pair maps from the R router rows; `q8_1` activations are widened to f16.
+- Routed gate/up uses the existing grouped prefill GEMM (`q4_pf_gemm.cuh`, dual f16 mma.m16n8k16; Q4_K via
+  `k_gemm_fd`, Q5_K via `k_gemm`) with a new f32 SwiGLU epilogue (`EPI_SWIGLU_F32`, `0a77fee`); shared
+  gate/up uses the dense dual GEMM over the R rows. The f32 SwiGLU rows are re-quantized with the decode
+  `q8_group` into `actD`, widened to f16, then routed/shared down use the same grouped/dense GEMM path
+  (`EPI_F32`), and the down outputs are summed in slot order + `combine_rows` (grid 128x256 as `k_ffn_dn`).
+- Old row-wise `k_ffn_gu`/`k_ffn_dn` remain the default path; `--no-tc-verify` is the explicit fallback
+  (also the default). Only verify `R > 1` is replaced; serve, draft head, fixed-3/auto/adaptive semantics
+  and plain decode are untouched.
+
+### Bit identity
+
+- Default path: `q4 vtest` **81/81 PASS** on Swift; `q4 spec --check` p1k and p8k adaptive screen
+  **IDENTICAL 256/256**.
+- TC path is **not bit-identical**: f16 weight/activation rounding and mma accumulation order replace the
+  int8 q8_1 dp4a row dot. `q4 vtest --tc-verify` logit max abs diff 0.34..1.62 over R=2..7 rows;
+  greedy p1k adaptive `--check` **DIFFERENT (46 / 256 identical)**, so it stays behind the flag.
+
+### Verify cost (ms) and slope, p1k calibrate
+
+| R | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|---|---|
+| verify ms default (R=1 path) | 24.75 | 28.30 | 31.60 | 35.54 | 40.01 | 45.45 |
+| verify ms `--tc-verify` | 35.47 | 39.68 | 43.46 | 46.83 | 51.38 | 56.27 |
+| default slope ms/row | 3.54 | 3.32 | 3.92 | 4.47 | 5.44 | — |
+| TC slope ms/row | 4.21 | 3.78 | 3.37 | 4.55 | 4.89 | — |
+
+The TC path is slower at every R (p1k adaptive screen 256: 54.25 vs 83.84 tok/s) and its slope is not
+below ~1.5 ms/row; stopped per the rule. nsys (`--cuda-graph-trace=node`) at R=4 attributes the TC expert
+stage to ~21.1 ms vs 12.9 ms row-wise: routed gate/up Q5_K 6.43 ms (16 layers, ~79 GB/s) + Q4_K `k_gemm_fd`
+6.03 ms (24 layers, ~103 GB/s), routed down Q6_K 4.18 ms (24 layers, ~108 GB/s) + Q5_K 2.17 ms (16 layers,
+~114 GB/s), shared gate/up dense 1.80 ms (40 calls, 8 blocks, ~52 GB/s) + shared down ~0.3 ms. Limit: the
+prefill f16 GEMM is tuned for large token tiles; for 1..7 routed rows it pays f16 dequant-to-smem/fragment
+ALU and 16-column padding, and the shared dense call only fills 8 of 16 SMs; it reaches 79..114 GB/s vs the
+178 GB/s read ceiling. MMA/accumulation arithmetic is not the limit (compute is far below memory). Even a
+zero-excess expert stage cannot bring the overall verify slope below ~1.5 ms/row: the union expert bytes
+alone are ~1.6..2.6 ms/row incremental at R=4 (section K), plus dense/glue kernels. A next attempt would
+need int8 tensor cores over raw Q4_K/Q5_K/Q6_K codes with per-group scale/min in the epilogue and
+full-row coalesced loads (like `mv.cuh`), not the f16 prefill GEMM.
+
+### Default effective tok/s / acceptance (Swift, `--dh-lo screen`, 256 greedy)
+
+| prompt | mode | tok/s | tokens/round | acc per draft (%) |
+|---|---|---|---|---|
+| p1k | fixed 3 | 84.04 | 3.64 | 95.7 / 92.5 / 90.3 |
+| p1k | adaptive | 83.84 | 3.56 | 94.4 / 92.4 / 94.8 |
+| p8k | fixed 3 | 57.91 | 2.59 | 72.7 / 72.2 / 63.5 |
+| p8k | adaptive | **62.61** | 2.34 | 70.6 / 82.3 / 60.0 |
+
+Best remains default adaptive R<=4 at 8k (62.61) and fixed-3/adaptive at 1k (84.04/83.84); R=5..7 (`--dmax`)
+are still slower (default curve above), and the TC path did not change the conclusion. Gates on the tree:
+`q4 vtest` 81/81 PASS, `q4 spec --check` IDENTICAL 256/256 on p1k adaptive and p8k adaptive.

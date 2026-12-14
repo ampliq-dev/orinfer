@@ -193,8 +193,9 @@ struct Spec {
     Engine& e;
     Sampler smp;
     int mode = -1;               // -1 auto (gate), 0..DMAX fixed
+    int dmax = 3;                // runtime depth cap (R = dmax + 1; default 3 keeps R<=4 unless --dmax is given)
     double t_plain = 0, t_ver[RMAX + 1] = {}, t_draft = 0, t_catch = 0, t_commit = 0;   // ms
-    double acc[DMAX + 1] = {0, 0.75, 0.6, 0.5};   // running conditional acceptance per chain position
+    double acc[DMAX + 1] = {0, 0.75, 0.6, 0.5, 0.5, 0.5, 0.5};   // running conditional acceptance per chain position
     double adapt_thr = 0.46;    // stop when P_k = prod(draft head token probs) < (draft step + verify row) / token value
     long rounds = 0, drafted = 0, accepted = 0, plain_steps = 0, emitted = 0;
     long adapt_hist[DMAX + 1] = {};   // adaptive rounds by number of drafts made
@@ -281,7 +282,7 @@ struct Spec {
         double best = 1.0 / (t_plain + dl + t_catch + sl);
         int bd = 0;
         double pr = 1, en = 1;
-        for (int D = 1; D <= DMAX; ++D) {
+        for (int D = 1; D <= dmax; ++D) {
             pr *= acc[D]; en += pr;
             const double tm = D * (t_draft + sl) + t_ver[D + 1] + (D + 1) * dl + t_commit + (en - 1) * (t_catch + sl);
             if (en / tm > best) { best = en / tm; bd = D; }
@@ -302,7 +303,7 @@ struct Spec {
         for (;;) {
             d[D++] = tok;
             logp += lp;
-            if (D == DMAX || exp(logp) < adapt_thr) break;
+            if (D == dmax || exp(logp) < adapt_thr) break;
             e.mtp_adapt_step(false, 0, &tok, &lp);
         }
         ++adapt_hist[D];
@@ -326,7 +327,7 @@ struct Spec {
         int D = choose(p);
         // every 16th round probe the longest chain: the gate can only learn acc[DMAX] from rounds that try it,
         // and the old head's 0.16 initialisation otherwise keeps DMAX from ever being chosen with the new one
-        if (mode < 0 && rounds % 16 == 0) D = DMAX;
+        if (mode < 0 && rounds % 16 == 0) D = dmax;
         ++rounds;
         if (D == 0) {
             // every 8th plain step also runs the draft head on the catch-up row: its guess for the next token is

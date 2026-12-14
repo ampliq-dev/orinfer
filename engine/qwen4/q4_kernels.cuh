@@ -52,7 +52,7 @@ __device__ __forceinline__ void q8_group(int8_t* dst, int K, int grp, float v) {
 // Rows: verify passes run R <= RMAX tokens at once; every per-token buffer is allocated RMAX times with the strides
 // below (row r of a buffer = base + r * stride). The weight-streaming kernels take R as a template parameter, load each
 // weight tile once and run row r's arithmetic exactly as the one-row instance does (R = 1 is the plain decode step).
-constexpr int RMAX = 4;
+constexpr int RMAX = 7;
 constexpr int S_X = HCD, S_PARTS = HC * PSTRIDE, S_ACTN = ACT_N, S_LO = HC_DI, S_ACTE = ACT_E, S_PROJ = PROJ_MAX,
               S_ACTV = ACT_V, S_ACTD = NSLOT * ACT_D, S_IDS = TOPK, S_WTS = NSLOT;
 struct Scr {
@@ -305,8 +305,7 @@ __global__ void __launch_bounds__(128) k_hc_mix_f(const int8_t* __restrict__ cod
 #pragma unroll
     for (int q = 0; q < R; ++q) v[q][warp][lane] = xn[q * S_X + warp * E + i0 + lane] * sigm(gv[q]);
     __syncthreads();
-    if (warp < R) {
-        const int q = warp;
+    for (int q = warp; q < R; q += 4) {   // 4 warps per block: rows 4..RMAX-1 need a second pass
         const float mx = (((v[q][0][lane] + v[q][1][lane]) + v[q][2][lane]) + v[q][3][lane]) * (1.f / HC);
         xnf[q * E + i0 + lane] = mx;
         q8_group(actE + q * S_ACTE, E, blockIdx.x, mx);
@@ -797,24 +796,55 @@ constexpr int GU_NW = 16;
 // slot t; on return ue = id of unit u (or -1 past the last unit), uk[r] = row r's slot of that id (or -1).
 template <int R>
 __device__ __forceinline__ void expert_unit(const int* __restrict__ ids, int u, int* ue, int* uk) {
-    static_assert(R * TOPK <= 32, "one warp holds every slot");
+    static_assert(R * TOPK <= 56, "two warp halves hold every slot");
     const int lane = threadIdx.x & 31;
     if (threadIdx.x < 32) {
         const int n = R * TOPK;
-        const int id = lane < n ? ids[(lane / TOPK) * S_IDS + lane % TOPK] : -1;
-        bool first = lane < n;
-        for (int j = 0; j < n; ++j) {   // an earlier slot with the same id?
-            const int o = __shfl_sync(0xffffffffu, id, j);
-            if (j < lane && o == id) first = false;
+        if constexpr (R * TOPK <= 32) {
+            const int id = lane < n ? ids[(lane / TOPK) * S_IDS + lane % TOPK] : -1;
+            bool first = lane < n;
+            for (int j = 0; j < n; ++j) {   // an earlier slot with the same id?
+                const int o = __shfl_sync(0xffffffffu, id, j);
+                if (j < lane && o == id) first = false;
+            }
+            const unsigned fm = __ballot_sync(0xffffffffu, first);
+            const unsigned hit = __ballot_sync(0xffffffffu, first && __popc(fm & ((1u << lane) - 1u)) == u);
+            int e = __shfl_sync(0xffffffffu, id, hit ? __ffs(hit) - 1 : 0);
+            if (!hit) e = -1;
+            if (lane < R) uk[lane] = -1;
+            __syncwarp();
+            if (lane < n && id == e && e >= 0) uk[lane / TOPK] = lane % TOPK;
+            if (lane == 0) *ue = e;
+        } else {
+            const int l = lane;
+            const int id0 = l < n ? ids[(l / TOPK) * S_IDS + l % TOPK] : -1;
+            const int id1 = (l + 32) < n ? ids[((l + 32) / TOPK) * S_IDS + (l + 32) % TOPK] : -1;
+            bool f0 = l < n, f1 = (l + 32) < n;
+            for (int j = 0; j < 32; ++j) {
+                const int o0 = __shfl_sync(0xffffffffu, id0, j);
+                const int o1 = __shfl_sync(0xffffffffu, id1, j);
+                if (j < l && o0 == id0) f0 = false;
+                if (o0 == id1) f1 = false;
+                if (j < l && o1 == id1) f1 = false;
+            }
+            const unsigned m0 = __ballot_sync(0xffffffffu, f0), m1 = __ballot_sync(0xffffffffu, f1);
+            const int n0 = __popc(m0);
+            const int r0 = f0 ? __popc(m0 & ((1u << l) - 1u)) : -1;
+            const int r1 = f1 ? n0 + __popc(m1 & ((1u << l) - 1u)) : -1;
+            const unsigned h0 = __ballot_sync(0xffffffffu, r0 == u);
+            const unsigned h1 = __ballot_sync(0xffffffffu, r1 == u);
+            const int src = h0 ? __ffs(h0) - 1 : (h1 ? __ffs(h1) - 1 : 0);
+            const int e0 = __shfl_sync(0xffffffffu, id0, src);
+            const int e1 = __shfl_sync(0xffffffffu, id1, src);
+            const int e = h0 ? e0 : (h1 ? e1 : -1);
+            if (lane == 0) *ue = e;
+            if (l < R) {
+                int sl = -1;
+                if (e >= 0)
+                    for (int k = 0; k < TOPK; ++k) if (ids[l * S_IDS + k] == e) sl = k;
+                uk[l] = sl;
+            }
         }
-        const unsigned fm = __ballot_sync(0xffffffffu, first);
-        const unsigned hit = __ballot_sync(0xffffffffu, first && __popc(fm & ((1u << lane) - 1u)) == u);
-        int e = __shfl_sync(0xffffffffu, id, hit ? __ffs(hit) - 1 : 0);
-        if (!hit) e = -1;
-        if (lane < R) uk[lane] = -1;
-        __syncwarp();
-        if (lane < n && id == e && e >= 0) uk[lane / TOPK] = lane % TOPK;
-        if (lane == 0) *ue = e;
     }
     __syncthreads();
 }
@@ -920,7 +950,7 @@ __global__ void __launch_bounds__(NW * 32, MINB) k_ffn_dn(F d, FS ds, const int8
                                                           float* __restrict__ m, float* __restrict__ X, float* parts) {
     constexpr int RPW = RPW_ ? RPW_ : dn_rpw<F, FS>();
     constexpr int NS = R * TOPK;
-    static_assert(NS <= 32, "one warp holds every slot");
+    static_assert(NS <= 56, "two warp halves hold every slot");
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * NW + warp) * RPW;
     constexpr int RS = mv::rpw_for(FS::CPR);
@@ -932,21 +962,56 @@ __global__ void __launch_bounds__(NW * 32, MINB) k_ffn_dn(F d, FS ds, const int8
 #pragma unroll
     for (int k = 0; k < RPW / RS; ++k) mv::tile_load<FS, FF, RS>(ds, row0 + k * RS, tsh[k]);
     if (threadIdx.x < 32) {
-        const int id = lane < NS ? ids[(lane / TOPK) * S_IDS + lane % TOPK] : -1;
-        int fl = lane;   // first slot holding this id
-        for (int j = NS - 1; j >= 0; --j) {
-            const int o = __shfl_sync(0xffffffffu, id, j);
-            if (j < lane && o == id) fl = j;
+        if constexpr (NS <= 32) {
+            const int id = lane < NS ? ids[(lane / TOPK) * S_IDS + lane % TOPK] : -1;
+            int fl = lane;   // first slot holding this id
+            for (int j = NS - 1; j >= 0; --j) {
+                const int o = __shfl_sync(0xffffffffu, id, j);
+                if (j < lane && o == id) fl = j;
+            }
+            const unsigned fm = __ballot_sync(0xffffffffu, lane < NS && fl == lane);
+            for (int i = lane; i < NS * R; i += 32) (&uk[0][0])[i] = -1;
+            __syncwarp();
+            if (lane < NS) {
+                const int un = __popc(fm & ((1u << fl) - 1u));
+                if (fl == lane) uid[un] = id;
+                uk[un][lane / TOPK] = (signed char) (lane % TOPK);
+            }
+            if (lane == 0) nu = __popc(fm);
+        } else {
+            const int l = lane;
+            const int id0 = l < NS ? ids[(l / TOPK) * S_IDS + l % TOPK] : -1;
+            const int id1 = (l + 32) < NS ? ids[((l + 32) / TOPK) * S_IDS + (l + 32) % TOPK] : -1;
+            int e0 = l, e1 = l + 32;   // earliest slot holding this id
+            for (int j = 0; j < 32; ++j) {
+                const int o0 = __shfl_sync(0xffffffffu, id0, j);
+                const int o1 = __shfl_sync(0xffffffffu, id1, j);
+                if (j < l && o0 == id0 && j < e0) e0 = j;
+                if (o0 == id1 && j < e1) e1 = j;
+                if (j < l && o1 == id1 && 32 + j < e1) e1 = 32 + j;
+            }
+            const bool f0 = l < NS && e0 == l;
+            const bool f1 = (l + 32) < NS && e1 == l + 32;
+            const unsigned m0 = __ballot_sync(0xffffffffu, f0);
+            const unsigned m1 = __ballot_sync(0xffffffffu, f1);
+            const int n0 = __popc(m0);
+            auto rank_of = [&](int e) {
+                return e < 32 ? __popc(m0 & ((1u << e) - 1u)) : n0 + __popc(m1 & ((1u << (e - 32)) - 1u));
+            };
+            const int un0 = l < NS ? (f0 ? __popc(m0 & ((1u << l) - 1u)) : rank_of(e0)) : -1;
+            const int un1 = (l + 32) < NS ? (f1 ? n0 + __popc(m1 & ((1u << l) - 1u)) : rank_of(e1)) : -1;
+            for (int i = l; i < NS * R; i += 32) (&uk[0][0])[i] = -1;
+            __syncwarp();
+            if (l < NS) {
+                if (f0) uid[un0] = id0;
+                uk[un0][l / TOPK] = (signed char) (l % TOPK);
+            }
+            if (l + 32 < NS) {
+                if (f1) uid[un1] = id1;
+                uk[un1][(l + 32) / TOPK] = (signed char) ((l + 32) % TOPK);
+            }
+            if (l == 0) nu = n0 + __popc(m1);
         }
-        const unsigned fm = __ballot_sync(0xffffffffu, lane < NS && fl == lane);
-        for (int i = lane; i < NS * R; i += 32) (&uk[0][0])[i] = -1;
-        __syncwarp();
-        if (lane < NS) {
-            const int un = __popc(fm & ((1u << fl) - 1u));
-            if (fl == lane) uid[un] = id;
-            uk[un][lane / TOPK] = (signed char) (lane % TOPK);
-        }
-        if (lane == 0) nu = __popc(fm);
     }
     __syncthreads();
     const int U = nu;

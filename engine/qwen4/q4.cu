@@ -306,13 +306,15 @@ struct Engine {
     // hc mix: one k_hc_fused launch (plain step, Q8_0 W_di / W_up), else k_hc_norm + k_hc_di + k_hc_mix*
     template <int R>
     void hc_mix(const HcW& h, int np, bool inject) {
-        if (hcf_on && hcf_fmt(h) && (R == 1 || hcf_rows)) {
-            const auto fdi = mv::FQ8<HCD>::mk(h.di.p[0], h.di.p[1], nullptr, nullptr);
-            const int8_t* uc = (const int8_t*) h.up.p[0]; const half* us = (const half*) h.up.p[1];
-            auto go = [&](auto kern) { kern<<<HCF_NB, HCF_NW * 32, 0, st>>>(s.X, s.parts, np, h.norm, s.xn, s.actN, fdi, s.lo, uc, us, s.actE, s.xnf, hcf_bar); };
-            if (inject) go(k_hc_fused<HC_DI, R>); else go(k_hc_fused<HC_LR, R>);
-            CK(cudaGetLastError());
-            return;
+        if constexpr (R <= 4) {
+            if (hcf_on && hcf_fmt(h) && (R == 1 || hcf_rows)) {
+                const auto fdi = mv::FQ8<HCD>::mk(h.di.p[0], h.di.p[1], nullptr, nullptr);
+                const int8_t* uc = (const int8_t*) h.up.p[0]; const half* us = (const half*) h.up.p[1];
+                auto go = [&](auto kern) { kern<<<HCF_NB, HCF_NW * 32, 0, st>>>(s.X, s.parts, np, h.norm, s.xn, s.actN, fdi, s.lo, uc, us, s.actE, s.xnf, hcf_bar); };
+                if (inject) go(k_hc_fused<HC_DI, R>); else go(k_hc_fused<HC_LR, R>);
+                CK(cudaGetLastError());
+                return;
+            }
         }
         k_hc_norm<<<dim3(HCD / NT_N, R), NT_N, 0, st>>>(s.X, s.parts, np, h.norm, s.xn, s.actN);
         with_fmt_s<HCD>(h.di, [&](auto f) {
@@ -464,7 +466,7 @@ struct Engine {
         for (int R = 2; R <= RMAX; ++R) {
             cudaGraph_t g;
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-            switch (R) { case 2: enqueue_rows<2>(0); break; case 3: enqueue_rows<3>(0); break; default: enqueue_rows<4>(0); }
+            switch (R) { case 2: enqueue_rows<2>(0); break; case 3: enqueue_rows<3>(0); break; case 4: enqueue_rows<4>(0); break; case 5: enqueue_rows<5>(0); break; case 6: enqueue_rows<6>(0); break; default: enqueue_rows<7>(0); }
             CK(cudaStreamEndCapture(st, &g));
             CK(cudaGraphInstantiate(&vgraph[R], g, 0));
             CK(cudaGraphDestroy(g));
@@ -494,7 +496,7 @@ struct Engine {
     cudaGraphExec_t dgraph[RMAX + 1] = {}, rgraph[RMAX + 1] = {};
     int* draft_dev = nullptr;  // device: drafted tokens [RMAX]
     int* draft_pin = nullptr;  // pinned host: same
-    int* round_pin = nullptr;  // pinned host: verify preds [RMAX] + accepted row count at [4]
+    int* round_pin = nullptr;  // pinned host: verify preds [RMAX] + accepted row count at [RMAX]
     cudaGraphExec_t dgraph_step = nullptr, dgraph_cont = nullptr;   // adaptive draft: first / continuation step (+ head lp)
     float* lp_dev = nullptr;   // device: log probability of the drafted token
     float* lp_pin = nullptr;   // pinned host: same
@@ -653,7 +655,7 @@ struct Engine {
         for (int R = 2; R <= RMAX; ++R) {
             cudaGraph_t gv;
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-            switch (R) { case 2: enqueue_rows<2>(0); break; case 3: enqueue_rows<3>(0); break; default: enqueue_rows<4>(0); }
+            switch (R) { case 2: enqueue_rows<2>(0); break; case 3: enqueue_rows<3>(0); break; case 4: enqueue_rows<4>(0); break; case 5: enqueue_rows<5>(0); break; case 6: enqueue_rows<6>(0); break; default: enqueue_rows<7>(0); }
             CK(cudaStreamEndCapture(st, &gv));
             cudaGraph_t g;
             CK(cudaGraphCreate(&g, 0));
@@ -760,10 +762,10 @@ struct Engine {
         CK(cudaMemcpyAsync(s.tok, toks, (size_t) R * 4, cudaMemcpyHostToDevice, st));
         CK(cudaGraphLaunch(rgraph[R], st));
         CK(cudaMemcpyAsync(round_pin, s.pred, (size_t) R * 4, cudaMemcpyDeviceToHost, st));
-        CK(cudaMemcpyAsync(round_pin + 4, d_commit, 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(round_pin + RMAX, d_commit, 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
         for (int r = 0; r < R; ++r) y[r] = round_pin[r];
-        *n_out = round_pin[4];
+        *n_out = round_pin[RMAX];
         seq.resize(seq.size() - (R - *n_out));
     }
     // MTP row at position q: token y, hidden from src (device [HCD]); with head: the draft lands in sm.pred / sm.tok
@@ -1371,6 +1373,7 @@ static int cmd_spec(const Args& a) {
     e.capture_mtp();
     e.capture_round();
     Spec sp(e);
+    if (a.has("dmax")) sp.dmax = (int) std::max(0L, std::min<long>(RMAX - 1, a.num("dmax", 3)));
     if (a.has("adapt-thr")) sp.adapt_thr = atof(a.str("adapt-thr").c_str());
     sp.calibrate();
     if (a.has("dstudy")) {   // task B: plain greedy with a 6-token MTP draft chain at every position (no R=6 verify)
@@ -1414,19 +1417,20 @@ static int cmd_spec(const Args& a) {
     }
     if (md != "plain") {
         const int mode = md == "auto" ? -1 : (md == "adaptive" || md == "adapt") ? Spec::ADAPT : atoi(md.c_str());
+        if (mode > sp.dmax) { fprintf(stderr, "mode %d > dmax %d (use --dmax N to enable R>4)\n", mode, sp.dmax); return 1; }
         const double tps = run(mode, outv);
-        printf("spec %s: %.2f tok/s, TTFT %.0f ms; rounds %ld (plain %ld), drafted %ld, accepted %ld (%.1f %%), tokens/round %.2f; acc est %.2f %.2f %.2f\n",
+        printf("spec %s: %.2f tok/s, TTFT %.0f ms; rounds %ld (plain %ld), drafted %ld, accepted %ld (%.1f %%), tokens/round %.2f; acc est",
                md.c_str(), tps, ttft * 1e3, sp.rounds, sp.plain_steps, sp.drafted, sp.accepted, 100.0 * sp.accepted / std::max(1L, sp.drafted),
-               (double) sp.emitted / std::max(1L, sp.rounds), sp.acc[1], sp.acc[2], sp.acc[3]);
-        printf("acc per draft: 1 %.1f%% (%ld/%ld), 2 %.1f%% (%ld/%ld), 3 %.1f%% (%ld/%ld); mean accepted %.2f tokens/round\n",
-               100.0 * sp.pos_acc[1] / std::max(1L, sp.pos_att[1]), sp.pos_acc[1], sp.pos_att[1],
-               100.0 * sp.pos_acc[2] / std::max(1L, sp.pos_att[2]), sp.pos_acc[2], sp.pos_att[2],
-               100.0 * sp.pos_acc[3] / std::max(1L, sp.pos_att[3]), sp.pos_acc[3], sp.pos_att[3],
                (double) sp.emitted / std::max(1L, sp.rounds));
-        if (mode == Spec::ADAPT)
-            printf("adaptive: mean drafted %.2f/round, thr %.3f, depth rounds 1=%ld 2=%ld 3=%ld\n",
-                   (double) sp.drafted / std::max(1L, sp.rounds), sp.adapt_thr,
-                   sp.adapt_hist[1], sp.adapt_hist[2], sp.adapt_hist[3]);
+        for (int i = 1; i <= sp.dmax; ++i) printf(" %.2f", sp.acc[i]);
+        printf("\nacc per draft:");
+        for (int i = 1; i <= sp.dmax; ++i) printf(" %d %.1f%% (%ld/%ld),", i, 100.0 * sp.pos_acc[i] / std::max(1L, sp.pos_att[i]), sp.pos_acc[i], sp.pos_att[i]);
+        printf(" mean accepted %.2f tokens/round\n", (double) sp.emitted / std::max(1L, sp.rounds));
+        if (mode == Spec::ADAPT) {
+            printf("adaptive: mean drafted %.2f/round, thr %.3f, depth rounds", (double) sp.drafted / std::max(1L, sp.rounds), sp.adapt_thr);
+            for (int i = 1; i <= sp.dmax; ++i) printf(" %d=%ld", i, sp.adapt_hist[i]);
+            printf("\n");
+        }
         if (a.has("check")) {
             int same = 0;
             while (same < N && ref[same] == outv[same]) ++same;

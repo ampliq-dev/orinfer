@@ -398,7 +398,7 @@ struct Engine {
                 using F = decltype(g); using FS = decltype(gs);
                 const F u = F::mk(L.up.p[0], L.up.p[1], L.up.p[2], L.up.p[3]);
                 const FS us = FS::mk(L.sh_up.p[0], L.sh_up.p[1], L.sh_up.p[2], L.sh_up.p[3]);
-                if (R == 1) k_ffn_gu1<F, FS, 1><<<dim3(FF / 32, NSLOT, 1), GU_NW * 32, 0, st>>>(g, u, gs, us, s.actE, s.ids, s.actD);
+                if (R == 1) k_ffn_gu1<F, FS><<<dim3(FF / 32, NSLOT, 1), GU_NW * 32, 0, st>>>(g, u, gs, us, s.actE, s.ids, s.actD);
                 else k_ffn_gu<F, FS, R><<<dim3(FF / 32, R * TOPK + 1), GU_NW * 32, 0, st>>>(g, u, gs, us, s.actE, s.ids, s.actD);
             });
         });

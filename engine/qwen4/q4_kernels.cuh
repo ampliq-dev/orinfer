@@ -899,39 +899,36 @@ __device__ __forceinline__ void expert_unit(const int* __restrict__ ids, int u, 
 }
 
 // grid (FF / 32, R * TOPK + 1): y < R * TOPK = unit (routed expert), y = R * TOPK the shared expert (all rows)
-// verify rows keep both tiles across the row loop: one block per SM so that they fit in registers
-template <class F, class FS, int R = 1, int NW = GU_NW, int RPW = 2, int MINB = 2>
-__global__ void __launch_bounds__(NW * 32, MINB) k_ffn_gu1(F g, F u, FS gs, FS us, const int8_t* a, const int* ids, int8_t* actD) {
-    static_assert(NW * RPW == 32, "a block covers 32 gate/up rows");
+// Plain step only (R == 1). The shared expert's y slot is scheduled first (largest tile, Q8 vs routed Q4/Q5: LPT),
+// and each matrix's tile is loaded right before its dot (one live tile instead of two). Arithmetic unchanged.
+template <class F, class FS, int R = 1>
+__global__ void __launch_bounds__(GU_NW * 32, 2) k_ffn_gu1(F g, F u, FS gs, FS us, const int8_t* a, const int* ids, int8_t* actD) {
+    static_assert(R == 1, "k_ffn_gu1 is the plain step kernel");
+    constexpr int RPW = 2;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int slot = blockIdx.y;
+    const int slot = blockIdx.y == 0 ? TOPK : (int) blockIdx.y - 1;
     __shared__ float v[32];
     float og[RPW], ou[RPW];
     if (slot == TOPK) {
         if (blockIdx.z) return;
         const long row0 = blockIdx.x * 32 + warp * RPW;
-        mv::Tile<FS, RPW> tg, tu;
-        mv::tile_load<FS, E, RPW>(gs, row0, tg);
-        mv::tile_load<FS, E, RPW>(us, row0, tu);
-#pragma unroll 1
-        for (int r = 0; r < R; ++r) {
-            mv::tile_dot<FS, E, RPW>(gs, tg, mv::Act<E>{a + r * S_ACTE}, og);
-            mv::tile_dot<FS, E, RPW>(us, tu, mv::Act<E>{a + r * S_ACTE}, ou);
-            if (lane < RPW) v[warp * RPW + lane] = silu(og[lane]) * ou[lane];
-            __syncthreads();
-            if (warp == 0) q8_group(actD + r * S_ACTD + slot * ACT_D, FF, blockIdx.x, v[lane]);
-            __syncthreads();
-        }
+        mv::Tile<FS, RPW> t;
+        mv::tile_load<FS, E, RPW>(gs, row0, t);
+        mv::tile_dot<FS, E, RPW>(gs, t, mv::Act<E>{a}, og);
+        mv::tile_load<FS, E, RPW>(us, row0, t);
+        mv::tile_dot<FS, E, RPW>(us, t, mv::Act<E>{a}, ou);
+        if (lane < RPW) v[warp * RPW + lane] = silu(og[lane]) * ou[lane];
+        __syncthreads();
+        if (warp == 0) q8_group(actD + slot * ACT_D, FF, blockIdx.x, v[lane]);
         return;
-    } else {
-        a += blockIdx.z * S_ACTE; ids += blockIdx.z * S_IDS; actD += blockIdx.z * S_ACTD;
-        const long row0 = (long) ids[slot] * FF + blockIdx.x * 32 + warp * RPW;
-        mv::Tile<F, RPW> tg, tu;
-        mv::tile_load<F, E, RPW>(g, row0, tg);
-        mv::tile_load<F, E, RPW>(u, row0, tu);
-        mv::tile_dot<F, E, RPW>(g, tg, mv::Act<E>{a}, og);
-        mv::tile_dot<F, E, RPW>(u, tu, mv::Act<E>{a}, ou);
     }
+    a += blockIdx.z * S_ACTE; ids += blockIdx.z * S_IDS; actD += blockIdx.z * S_ACTD;
+    const long row0 = (long) ids[slot] * FF + blockIdx.x * 32 + warp * RPW;
+    mv::Tile<F, RPW> t;
+    mv::tile_load<F, E, RPW>(g, row0, t);
+    mv::tile_dot<F, E, RPW>(g, t, mv::Act<E>{a}, og);
+    mv::tile_load<F, E, RPW>(u, row0, t);
+    mv::tile_dot<F, E, RPW>(u, t, mv::Act<E>{a}, ou);
     if (lane < RPW) v[warp * RPW + lane] = silu(og[lane]) * ou[lane];
     __syncthreads();
     if (warp == 0) q8_group(actD + slot * ACT_D, FF, blockIdx.x, v[lane]);

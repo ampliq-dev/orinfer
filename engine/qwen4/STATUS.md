@@ -244,7 +244,10 @@ rows); every miss is inside the reference top-5, mostly at margins < 0.2. Chunk 
 status / reset / cancel / quit), `--ctx N` (<= 262144), `--spec none|off|auto`, `--dh-rank F` (draft head, 65,536 rows).
 Per request `speculation`: `off` = plain steps, `auto` = MTP rounds with the gate (prior restored per request); greedy
 output identical in both. Sampling: temperature / top_k / top_p / seed (host sampler); min_p, penalties, logit_bias
-ignored. A prompt that strictly extends the live sequence continues it, otherwise reset + chunk prefill (no checkpoints).
+ignored. A prompt that strictly extends the live sequence continues it, otherwise reset + chunk prefill; with
+`--prefix-memory-gib G` (default 2.0 GiB) an in-process prefix cache (`q4_prefix.h`) restores the longest matching
+prefix (block hashes every 256 tokens) and prefills only the suffix, with LRU eviction, multiple sessions and an
+optional `--prefix-warm FILE`; `q4 prefixcheck` tests exactness. See STATUS-drafter-fp8.md section O.
 HTTP: the gigachat4-serve server with the `qwen4` profile (`tools/q4/serve/`: qwen4.py, Qwen4.jinja, run_server.py,
 q4serve.json; reasoning efforts off / low / high / xhigh). Bundle: `bash tools/q4/make_bundle.sh` ->
 `/data/orinfer-qwen4-out/bundles/<rev>-q4/`; start `python3 BUNDLE/serve/run_server.py --config BUNDLE/q4serve.json`

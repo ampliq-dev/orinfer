@@ -84,6 +84,7 @@ struct Server {
     float* hl = nullptr;         // pinned [VOCAB] logits (sampled plain steps)
     std::vector<std::pair<float, int>> dd;
     bool mtp_ok = true;          // MTP rows + hprev cover the live sequence
+    PrefixCache* pc = nullptr;   // in-process prefix cache (--prefix-memory-gib; nullptr = off)
     std::string cur_id; int cur_gen = 0; long long served = 0;
     std::deque<sj::Value> pending;
     bool cancel_cur = false;
@@ -99,7 +100,7 @@ struct Server {
     long n_encoded_total = 0;
     std::vector<int> pkeys;             // keys of the live prompt (e.seq beyond it: generated tokens)
     int live_key(size_t i) const { return i < pkeys.size() ? pkeys[i] : e.seq[i]; }
-    Server(Engine& en, Spec* s, FILE* o, const std::string& mode) : e(en), sp(s), out(o), spec_mode(mode) {
+    Server(Engine& en, Spec* s, FILE* o, const std::string& mode, PrefixCache* p = nullptr) : e(en), sp(s), out(o), spec_mode(mode), pc(p) {
         CK(cudaHostAlloc(&hl, (size_t) VOCAB * 4, cudaHostAllocDefault));
         if (sp) std::copy(sp->acc, sp->acc + Spec::DMAX + 1, acc0);
     }
@@ -198,10 +199,11 @@ struct Server {
     }
     void status(const std::string& rid) {
         size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
+        const std::string pcj = pc ? pc->json() : "null";
         emit(sj::Obj().str("ev", "status").str("rid", rid).boolean("busy", !cur_id.empty()).str("current", cur_id).integer("gen_tokens", cur_gen)
                  .integer("pos", (long long) e.seq.size()).integer("ctx", ctx()).integer("queued", (long long) pending.size())
                  .integer("served", served).num("gpu_free_mib", fr / 1048576.0).num("gpu_total_mib", tot / 1048576.0).boolean("vision", vision)
-                 .raw("image_cache", cache_json()).raw("speculation", spec_info()).raw("checkpoints", "[]").done());
+                 .raw("image_cache", cache_json()).raw("speculation", spec_info()).raw("checkpoints", "[]").raw("prefix_cache", pcj).done());
     }
     bool immediate(const sj::Value& r) {
         const std::string op = r.str("op");
@@ -248,23 +250,67 @@ struct Server {
     }
     // the state holds keys (logits / pred of the last position on the device); returns the reused positions. On cancel
     // the state holds a prefix of keys. S: the prompt with its rope positions and image rows (q4_mm.h).
-    int prefill(const std::vector<int>& keys, const q4mm::Seq& S, int reuse, bool with_mtp, const char*& src) {
+    int prefill(const std::vector<int>& keys, const q4mm::Seq& S, int reuse, bool with_mtp, const char*& src, PrefixEntry* from = nullptr) {
         const size_t n = keys.size();
-        src = reuse ? "live" : "cold";
-        if (!reuse) reset();
-        pkeys = keys;
-        e.mtp_prompt = with_mtp;
-        if (e.mtp_on && !with_mtp) mtp_ok = false;
-        while (e.seq.size() < n) {
-            poll();
-            if (cancel_cur) break;
-            const size_t i = e.seq.size();
-            const int T = (int) std::min(n - i, (size_t) pf::PF_TMAX);
-            if (!e.prefill_handles((int) i, T)) { fprintf(stderr, "prefill: chunk %d at %zu refused\n", T, i); exit(1); }
-            e.prefill_seq(S, (int) i, T, i + T == n);
+        const bool restored = from != nullptr;
+        bool from_has_mtp = false;
+        src = restored ? "prefix" : (reuse ? "live" : "cold");
+        if (restored) {
+            from_has_mtp = from->has_mtp;
+            if (from->len != reuse) { fprintf(stderr, "prefill: prefix cache length mismatch\n"); exit(1); }
+            pc->restore(from);
+            from = nullptr;   // restore may be followed by begin(), which can evict entries
+            pkeys = keys;
+            e.mtp_prompt = with_mtp;
+            mtp_ok = e.mtp_on ? (with_mtp && from_has_mtp) : true;
+        } else {
+            if (!reuse) reset();
+            pkeys = keys;
+            e.mtp_prompt = with_mtp;
+            if (e.mtp_on && !with_mtp) mtp_ok = false;
         }
+        if (e.seq.size() < n) {
+            PrefixPlan plan;
+            if (pc && pc->cap) {
+                const int hint = pc->lcp_hint(keys, (int) e.seq.size());
+                plan = pc->begin(keys, S.toks, (int) e.seq.size(), (int) n, with_mtp, hint);
+            }
+            while (e.seq.size() < n) {
+                poll();
+                if (cancel_cur) break;
+                const size_t i = e.seq.size();
+                int T = (int) std::min(n - i, (size_t) pf::PF_TMAX);
+                if (plan.active()) {
+                    const int nc = pc->next_ckpt(plan, (int) i);
+                    if (nc < (int) i + T) T = nc - (int) i;
+                }
+                if (T <= 0) { fprintf(stderr, "prefill: bad chunk %d at %zu\n", T, i); exit(1); }
+                bool want_logits = i + T == n;
+                if (plan.active() && pc->at_ckpt(plan, (int) (i + T))) want_logits = true;
+                if (!e.prefill_handles((int) i, T)) { fprintf(stderr, "prefill: chunk %d at %zu refused\n", T, i); exit(1); }
+                e.prefill_seq(S, (int) i, T, want_logits);
+                if (plan.active()) pc->after_chunk(plan, (int) i, (int) (i + T));
+            }
+            if (plan.active()) pc->abort(plan);
+        }
+        if (restored && e.seq.size() == n) e.head_from_saved();
         e.mtp_prompt = true;
         return reuse;
+    }
+    // optional server-start warmup (--prefix-warm FILE): prefill a saved prompt into the cache and leave its state
+    // parked in the engine (the next prompt that extends it can reuse the live state; any other matches the cache)
+    bool warmup_tokens(const std::vector<int>& ids) {
+        if (ids.empty()) { fprintf(stderr, "serve: --prefix-warm: empty token file\n"); return false; }
+        if ((int) ids.size() >= ctx()) { fprintf(stderr, "serve: --prefix-warm: %zu tokens >= ctx %d\n", ids.size(), ctx()); return false; }
+        q4mm::Seq S;
+        S.add_tokens(ids);
+        const bool with_mtp = e.mtp_on && sp != nullptr;
+        const char* src = "cold";
+        auto t0 = std::chrono::steady_clock::now();
+        prefill(ids, S, 0, with_mtp, src, nullptr);
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        fprintf(stderr, "serve: warmup %zu tokens in %.2f s, source %s, %s\n", ids.size(), s, src, pc ? pc->json().c_str() : "prefix cache off");
+        return true;
     }
     int first_token(Sampler& smp) {
         int x;
@@ -284,7 +330,17 @@ struct Server {
         const bool use_spec = sp && spec_req != "off";
         // the prompt as a mixed sequence; image rows of spans outside the reused prefix from the cache / the tower
         // (before touching the state, so a bad image leaves it as it was)
-        const int reuse = reusable(ids, r.boolean("cache", true), use_spec);
+        const bool allow_cache = r.boolean("cache", true);
+        const int live_reuse = reusable(ids, allow_cache, use_spec);
+        PrefixEntry* from = nullptr;
+        int pc_reuse = 0;
+        if (pc && allow_cache) {
+            from = pc->find(ids, use_spec && e.mtp_on);
+            if (from) pc_reuse = from->len;
+        }
+        const bool from_prefix = pc_reuse > live_reuse;
+        const int reuse = from_prefix ? pc_reuse : live_reuse;
+        if (!from_prefix) from = nullptr;
         q4mm::Seq S;
         std::vector<std::shared_ptr<q4vis::Image>> held;
         int n_enc = 0, n_hit = 0, n_inprefix = 0; long long img_tokens = 0;
@@ -329,7 +385,8 @@ struct Server {
         cur_id = id; cur_gen = 0; cancel_cur = false;
         auto t0 = std::chrono::steady_clock::now();
         const char* src = "cold";
-        const int reused = prefill(ids, S, reuse, use_spec, src);
+        const int reused = prefill(ids, S, reuse, use_spec, src, from);
+        if (pc && allow_cache && !from_prefix) ++pc->misses;
         auto t1 = std::chrono::steady_clock::now();
         const double pf_s = std::chrono::duration<double>(t1 - t0).count();
         if (e.seq.size() < ids.size()) {   // cancelled during the prompt
@@ -414,7 +471,8 @@ struct Server {
         emit(sj::Obj().str("ev", "ready").str("model", "qwen4").integer("ctx", ctx()).integer("vocab", VOCAB).num("load_s", load_s)
                  .raw("eog", sj::int_array(qwfe::eog_ids())).integer("pid", getpid()).integer("prefill_chunk", pf::PF_TMAX).boolean("vision", vision)
                  .integer("image_max_tokens", vision ? q4vis::token_cap() : 0).num("image_cache_mib", icache_cap / 1048576.0)
-                 .num("image_max_mpix", max_mpix).boolean("add_bos", false).raw("speculation", spec_info()).done());
+                 .num("image_max_mpix", max_mpix).boolean("add_bos", false).raw("speculation", spec_info())
+                 .num("prefix_cache_mib", pc ? pc->cap / 1048576.0 : 0.0).done());
         for (;;) {
             sj::Value r;
             if (!pending.empty()) { r = pending.front(); pending.pop_front(); }
@@ -435,6 +493,7 @@ struct Server {
 };
 
 // q4 serve --model M [--ctx N (32768, <= 262144)] [--spec none|off|auto|adaptive] [--dh-rank F [--dh-n 65536]] [--dh-lo nv4|screen|screen2|screen3] [--ple F]
+//          [--prefix-memory-gib G (2.0; 0 = off)] [--prefix-warm FILE.i32]
 //          [--mmproj F [--image-max-tokens N (0 = 4096)] [--image-cache-mb N (512)] [--image-max-mpix N (50)]]
 static int cmd_serve(const Args& a) {
     const int proto = dup(1);   // the protocol owns stdout: everything else goes to stderr
@@ -472,7 +531,17 @@ static int cmd_serve(const Args& a) {
                                         sp->adapt_thr, Spec::DMAX);
     }
     e.reset();
-    Server srv(e, sp, out, mode);
+    const double pfx_gib = atof(a.str("prefix-memory-gib", "2.0").c_str());
+    if (!(pfx_gib >= 0.0)) { fprintf(stderr, "--prefix-memory-gib: must be >= 0\n"); return 1; }
+    std::unique_ptr<PrefixCache> pfx;
+    if (pfx_gib > 0) pfx = std::make_unique<PrefixCache>(e, (size_t) (pfx_gib * 1073741824.0));
+    if (pfx) fprintf(stderr, "serve: prefix cache %.2f GiB (%.1f MiB per interval checkpoint, block %d tokens)\n",
+                     pfx_gib, pfx->entry_bytes / 1048576.0, PFX_BLOCK);
+    Server srv(e, sp, out, mode, pfx.get());
+    if (a.has("prefix-warm")) {
+        auto wt = read_i32(a.str("prefix-warm"));
+        if (!srv.warmup_tokens(wt)) return 1;
+    }
     if (a.has("mmproj") && a.str("mmproj") != "none") {
         if (!q4vis::init(a.str("mmproj").c_str(), (int) a.num("image-max-tokens", 0))) return 1;
         srv.vision = true;

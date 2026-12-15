@@ -751,3 +751,60 @@ full-row coalesced loads (like `mv.cuh`), not the f16 prefill GEMM.
 Best remains default adaptive R<=4 at 8k (62.61) and fixed-3/adaptive at 1k (84.04/83.84); R=5..7 (`--dmax`)
 are still slower (default curve above), and the TC path did not change the conclusion. Gates on the tree:
 `q4 vtest` 81/81 PASS, `q4 spec --check` IDENTICAL 256/256 on p1k adaptive and p8k adaptive.
+
+## N. Swift selective dense-mixer conversion: Q6_K pack, 14/130 tensors (2026-12-15)
+
+Task: reduce Swift-Qwen4-35B-A3B Q4_K_XL from 3063.7 MB/token with a KLD-gated selective Q8_0 -> Q6_K
+conversion of the 130 dense trunk mixer tensors. No engine or converter code change was needed: the existing
+`tools/q4/gguf_requant.cpp --to Q6_K:REGEX` already accepts arbitrary subsets. Original Swift files untouched.
+
+### Full-conversion KLD re-check (same protocol as B1: README + DESIGN + q4_kernels.cuh, 32 tokens each,
+top-64 KL against the FP64 reference in `/mnt/ssd/models/qwen4-swift-b1/kld/`)
+
+Re-ran engine logits for both files: byte-identical to the Dec 14 logits (md5 equal), so the +0.019 is a property
+of the Swift model, not a harness slip.
+
+| file | mean KL | med | max | top-1 | added vs base (mean / med / max) |
+|---|---|---|---|---|---|
+| Swift Q4_K_XL (base) | 0.01794 | 0.00376 | 0.4233 | 91/96 | — |
+| Swift full B1 Q6_K (all 130) | 0.03698 | 0.00856 | 0.7914 | 90/96 | **+0.01905 / +0.00237 / +0.37605** (worst DESIGN) |
+
+### Sensitivity (all-130 role groups, 3 docs; qkv per-layer on DESIGN only; proxy in `proxy_rank.json`)
+
+`proxy_rank.json` gives for each tensor the relative Q6-vs-Q8 output error on the dumped FP64 reference
+activations (mix_in; ssm_out/attn_output lack non-essential dumps, so those use weight rel-error):
+lowest output rel error: attn_q (median 0.0066), qkv_gate (0.0092), ssm_beta_alpha (0.0085), attn_k/v (~0.016).
+Real KLD role groups (added mean over 96 rows): ssm_out **+0.03981**, attn_v **+0.02424**, attn_output
+**+0.02145**, attn_k **+0.01643**, ssm_beta_alpha **+0.01190**, attn_qkv_gate **+0.01147**, attn_q **+0.00213**
+(only attn_q alone passes the gate). Per-layer `attn_qkv_gate` DESIGN added mean (sorted; these rows are noisy
+because DESIGN rows 24-27/31 have large base KL): L01 -0.0197 L21 -0.0114 L25 -0.0107 L28 -0.0097 L08 -0.0087
+L22 -0.0053 L14 -0.0046 L32 -0.0033 L34 -0.0025 L33 -0.0018 L17 -0.0013 L29 -0.0010 L30 -0.0007 L36 -0.0001
+L26 +0.0004 L38 +0.0004 L06 +0.0004 L16 +0.0008 L00 +0.0013 L37 +0.0015 L20 +0.0015 L13 +0.0023 L24 +0.0026
+L18 +0.0053 L10 +0.0103 L12 +0.0108 L09 +0.0221 L05 +0.0407 L02 +0.0628 L04 +0.0673.
+Full per-group log: `/mnt/ssd/models/qwen4-swift-sel/kld_summary_all.txt`.
+
+### Selected subset and pack
+
+**all 10 `blk.{3,7,11,15,19,23,27,31,35,39}.attn_q.weight` + `blk.{29,33,34,36}.attn_qkv_gate.weight`**
+(14 of 130 dense tensors; 10 attn_q + 4 qkv_gate). Saving 65.019 MB (mixer projections 1386.1 -> 1321.1 MB) ->
+**2998.7 MB/token** (q4 bytes; base 3063.7, full B1 2752.9). Pack:
+`/mnt/ssd/models/qwen4-swift-sel/Qwen4-35B-A3B-Swift-Sel-Q6K-00001-of-00002.gguf` (24,654,094,304 B,
+sha256 `396b485e7c81e82f5a97feb8186081e58c7be77f97f89799f0deacdee5b5665d`); split 2 is a symlink to the
+unchanged Swift PLE split. Build:
+`gguf_requant $BASE $OUT --to 'Q6_K:^(blk\.[0-9]+\.attn_q\.weight|blk\.(29|33|34|36)\.attn_qkv_gate\.weight)$'`.
+
+KLD gate (same 3 docs x 32): final mean 0.01969 (med 0.00270, max 0.23991, top-1 93/96) vs base 0.01794:
+**added mean +0.00176, med +0.00000, max +0.23074 (CODE:16), 0.00324 below the 0.005 gate**. Full B1 fails
+(+0.01905), and all single-role groups except attn_q fail; the 14-tensor subset is the largest tested that passes
+with margin (C2 = attn_q + qkv 29/34/36, 13 tensors, 58.9 MB, added +0.00109; adding L8/L25/L14/L22/L32 as a
+5th qkv layer fails or leaves no margin; E_l28 +0.00486, +28/threshold).
+
+### Gates and speed (MAXN + `jetson_clocks`, exclusive `gpu-run bench`, 256 greedy)
+
+- `q4 vtest`: **81 PASS, 0 FAIL** (R=2..7; original R=2..4 27/27 all PASS).
+- `q4 spec --tokens p1k/p8k -n 256 --mode adaptive --dh-lo screen --check`: **IDENTICAL 256/256** at both.
+- Greedy p1k continuation 256 tokens byte-identical to Swift Q4_K_XL (`--prefill 2048`), pred file md5 same;
+  p8k 256 differs at token 36 (even single-tensor Q6 conversions flip that near-tie; p1k is the prefill check).
+- Speed (plain / adaptive): 1k **47.30 / 84.18** tok/s, 8k **45.89 / 63.01** tok/s. Swift Q4_K_XL §L was
+  84.2 / 62.8 (plain 46.68/45.36); Swift-B1 was 71.1 at 1k.
+- Pi server on :8107 was stopped with `/mnt/ssd/pi-agx/stop-qwen4.sh` before benchmarks and left stopped.

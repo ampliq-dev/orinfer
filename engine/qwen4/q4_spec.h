@@ -187,6 +187,68 @@ struct Sampler {
     double uni() { return std::uniform_real_distribution<double>(0, 1)(rng); }
 };
 
+// Host suffix / n-gram proposer: indexes 8-grams of the committed sequence in a direct-mapped table (latest
+// occurrence per bucket) and, at each round, looks up the 8-gram ending at the current token (seq + x). A match of
+// at least suffix_min tokens proposes up to 4 continuation tokens without touching the MTP draft head; the target
+// still verifies them, so greedy output is unchanged.
+struct Ngram {
+    static constexpr int K = 8, LOG = 19, SZ = 1 << LOG;
+    uint64_t keys[SZ];
+    int pos[SZ];
+    size_t ng_len = 0;
+    int first_tok = -1, last_tok = -1;
+    Ngram() { memset(keys, 0, sizeof keys); memset(pos, 0, sizeof pos); }
+    void clear() { memset(keys, 0, sizeof keys); ng_len = 0; first_tok = last_tok = -1; }
+    static uint64_t hash_ctx(const int* a, int end, int x, int L) {
+        // tokens [end-K+1 .. end] of context (a[0..L-1], ctx[L]=x)
+        uint64_t h = 1469598103934665603ull;
+        for (int i = end - K + 1; i <= end; ++i) {
+            const uint32_t v = (uint32_t) ((i == L) ? x : a[i]);
+            h ^= (uint64_t) v + 0x9e3779b97f4a7c15ull;
+            h *= 1099511628211ull;
+            h ^= h >> 29;
+        }
+        return h ? h : 1;
+    }
+    void update(const std::vector<int>& seq) {
+        const size_t L = seq.size();
+        if (L < ng_len || (ng_len && (seq[ng_len - 1] != last_tok || seq[0] != first_tok))) clear();
+        size_t j0 = std::max<size_t>(ng_len, (size_t) K - 1);
+        for (size_t j = j0; j < L; ++j) {
+            uint64_t h = hash_ctx(seq.data(), (int) j, 0, (int) L);   // i == L never hit here (end <= L-1)
+            const size_t b = h & (SZ - 1);
+            keys[b] = h; pos[b] = (int) j;
+        }
+        ng_len = L;
+        if (L) { first_tok = seq[0]; last_tok = seq[L - 1]; }
+    }
+    int propose(const std::vector<int>& seq, int x, int* out, int maxn, int min_len, int* mlen, int* dout = nullptr) {
+        const int L = (int) seq.size();
+        if (L + 1 < K) return 0;
+        const uint64_t h = hash_ctx(seq.data(), L, x, L);
+        const size_t b = h & (SZ - 1);
+        if (keys[b] != h) return 0;
+        const int j = pos[b];
+        if (j < 0 || j >= L) return 0;
+        int match = 0;
+        const int lim = std::min(j + 1, 256);
+        while (match < lim) {
+            const int c = (L - match == L) ? x : seq[L - match];
+            if (c != seq[j - match]) break;
+            ++match;
+        }
+        if (match < min_len) return 0;
+        if (mlen) *mlen = match;
+        const int d = L - j;   // period / distance between the two occurrences (>= 1)
+        if (dout) *dout = d;
+        for (int k = 0; k < maxn; ++k) {
+            int src = j + (k % d) + 1;
+            out[k] = (src == L) ? x : seq[src];
+        }
+        return maxn;
+    }
+};
+
 struct Spec {
     static constexpr int DMAX = RMAX - 1;
     static constexpr int ADAPT = -2;   // per-round adaptive stop by the draft head's token probability
@@ -200,6 +262,12 @@ struct Spec {
     long rounds = 0, drafted = 0, accepted = 0, plain_steps = 0, emitted = 0;
     long adapt_hist[DMAX + 1] = {};   // adaptive rounds by number of drafts made
     long pos_att[DMAX + 1] = {}, pos_acc[DMAX + 1] = {};   // exact per-chain-position attempts / accepts
+    // suffix/n-gram proposer (greedy only): replaces an MTP draft chain when a long context match exists
+    int suffix_min = 16, suffix_max = 4;
+    Ngram ng;
+    long suf_calls = 0, suf_rounds = 0, suf_drafted = 0, suf_accepted = 0;
+    long suf_att[5] = {}, suf_acc[5] = {}, suf_depth[5] = {}, suf_len[4] = {};
+    double suf_prop_s = 0;
     float* hl = nullptr;         // pinned [RMAX][VOCAB] logits rows (sampled mode)
     std::vector<std::pair<float, int>> dd, dr[RMAX];
     explicit Spec(Engine& en) : e(en) { CK(cudaHostAlloc(&hl, (size_t) RMAX * VOCAB * 4, cudaHostAllocDefault)); }
@@ -321,13 +389,75 @@ struct Spec {
 
     // after the prompt: x = first token to feed (the prompt's prediction / sample), hprev and the MTP rows set by the
     // chunk path. One round: appends the emitted tokens to out, updates x.
+    // try the suffix proposer for a greedy round; true: handled (verified via the round graph, MTP row p headless)
+    bool suffix_round(int& x, std::vector<int>& out) {
+        if (suffix_min <= 0 || suffix_max <= 0 || smp.temp > 0.f) return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        ng.update(e.seq);
+        int s[4]; int mlen = 0, md = 0;
+        const int nprop = ng.propose(e.seq, x, s, std::min(suffix_max, 4), suffix_min, &mlen, &md);
+        suf_prop_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        ++suf_calls;
+        if (nprop <= 0) return false;
+        ++suf_rounds;
+        ++rounds;
+        suf_len[mlen < 16 ? 0 : mlen < 32 ? 1 : mlen < 64 ? 2 : 3]++;
+        int toks[RMAX]; toks[0] = x;
+        for (int k = 0; k < nprop; ++k) toks[k + 1] = s[k];
+        const int R = nprop + 1;
+        const int p = (int) e.seq.size();
+        // keep the MTP cache complete: row p for x with the trunk hidden of p-1, no head (stream-ordered with verify)
+        e.mtp_row(p, x, e.hprev, false);
+        int y[RMAX], n = 1;
+        e.round_graph(toks, R, y, &n);
+        if (getenv("Q4_SUF_LOG")) fprintf(stderr, "SUF mlen=%d d=%d prop=%d n=%d p=%d\n", mlen, md, nprop, n, p);
+        drafted += nprop; accepted += n - 1;
+        suf_drafted += nprop; suf_accepted += n - 1;
+        for (int k = 1; k <= std::min(n, nprop); ++k) {
+            ++suf_att[k];
+            if (k < n) ++suf_acc[k];
+        }
+        ++suf_depth[std::min(n - 1, 4)];
+        for (int k = 0; k < n; ++k) out.push_back(y[k]);
+        emitted += n;
+        x = y[n - 1];
+        return true;
+    }
     void round_adaptive(int& x, std::vector<int>& out) {
         const int p = (int) e.seq.size();
+        // suffix proposal: checked against the first MTP draft token; if both agree, the suffix takes over as a
+        // high-confidence multi-token proposer (the MTP row p was already written by the first draft step)
+        int s[4], nprop = 0, mlen = 0, md = 0;
+        if (smp.temp <= 0.f && suffix_min > 0 && suffix_max > 0) {
+            const auto t0 = std::chrono::steady_clock::now();
+            ng.update(e.seq);
+            nprop = ng.propose(e.seq, x, s, std::min(suffix_max, 4), suffix_min, &mlen, &md);
+            suf_prop_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            ++suf_calls;
+        }
         ++rounds;
         int d[DMAX], tok = 0, D = 0;
         float lp = 0.f;
         double logp = 0.0;
         e.mtp_adapt_step(true, x, &tok, &lp);
+        if (nprop > 0 && tok == s[0]) {
+            int toks[RMAX]; toks[0] = x;
+            for (int k = 0; k < nprop; ++k) toks[k + 1] = s[k];
+            const int R = nprop + 1;
+            int y[RMAX], n = 1;
+            e.round_graph(toks, R, y, &n);
+            if (getenv("Q4_SUF_LOG")) fprintf(stderr, "SUF-h mlen=%d d=%d n=%d p=%d\n", mlen, md, n, p);
+            ++suf_rounds;
+            suf_len[mlen < 16 ? 0 : mlen < 32 ? 1 : mlen < 64 ? 2 : 3]++;
+            drafted += nprop; accepted += n - 1;
+            suf_drafted += nprop; suf_accepted += n - 1;
+            for (int k = 1; k <= std::min(n, nprop); ++k) { ++suf_att[k]; if (k < n) ++suf_acc[k]; }
+            ++suf_depth[std::min(n - 1, 4)];
+            for (int k = 0; k < n; ++k) out.push_back(y[k]);
+            emitted += n;
+            x = y[n - 1];
+            return;
+        }
         for (;;) {
             d[D++] = tok;
             logp += lp;
@@ -339,7 +469,33 @@ struct Spec {
         for (int k = 0; k < D; ++k) toks[k + 1] = d[k];
         const int R = D + 1;
         int y[RMAX], n = 1;
-        e.round_graph(toks, R, y, &n);
+        if (smp.temp > 0.f) {
+            // sampled round: same lossless rejection sampling as the fixed/auto paths (point-mass drafts)
+            e.verify(toks, R);
+            smp.dists(e.s.logits, R, e.st, hl, dr);
+            for (int i = 0; i < R; ++i) {
+                auto& dd = dr[i];
+                if (i == D) { y[i] = smp.draw(dd); break; }
+                float pd = 0;
+                for (auto& c : dd) if (c.second == d[i]) pd = c.first;
+                if (smp.uni() < pd) { y[i] = d[i]; observe(i + 1, true); ++pos_att[i + 1]; ++pos_acc[i + 1]; ++n; continue; }
+                observe(i + 1, false); ++pos_att[i + 1];
+                y[i] = smp.draw(dd, d[i]);
+                break;
+            }
+        } else {
+            e.round_graph(toks, R, y, &n);
+        }
+        if (smp.temp > 0.f) {
+            drafted += D; accepted += n - 1;
+            e.commit(n, R);
+            for (int k = 1; k < n; ++k) e.mtp_row(p + k, toks[k], e.row(k - 1).X, false);
+            CK(cudaMemcpyAsync(e.hprev, e.row(n - 1).X, HCD * 4, cudaMemcpyDeviceToDevice, e.st));
+            for (int k = 0; k < n; ++k) out.push_back(y[k]);
+            emitted += n;
+            x = y[n - 1];
+            return;
+        }
         int nh = 1;
         while (nh <= D && d[nh - 1] == y[nh - 1]) { observe(nh, true); ++pos_att[nh]; ++pos_acc[nh]; ++nh; }
         if (nh <= D) { observe(nh, false); ++pos_att[nh]; }
@@ -350,6 +506,7 @@ struct Spec {
         x = y[n - 1];
     }
     void round(int& x, std::vector<int>& out) {
+        if (mode != 0 && mode != ADAPT && suffix_round(x, out)) return;
         if (mode == ADAPT) { round_adaptive(x, out); return; }
         const int p = (int) e.seq.size();
         int D = choose(p);

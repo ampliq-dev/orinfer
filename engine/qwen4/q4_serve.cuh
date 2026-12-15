@@ -492,7 +492,7 @@ struct Server {
     }
 };
 
-// q4 serve --model M [--ctx N (32768, <= 1048576)] [--kv f16|fp8|i8|q3|q2 [--kv-idx fmt]] [--spec none|off|auto|adaptive] [--dh-rank F [--dh-n 65536]] [--dh-lo nv4|screen|screen2|screen3] [--ple F]
+// q4 serve --model M [--ctx N (32768, <= 1048576)] [--kv f16|fp8|i8|q3|q2 [--kv-idx fmt]] [--spec none|off|auto|adaptive] [--dh-rank F [--dh-n 65536]] [--dh-lo nv4|screen|screen2|screen3|screen4] [--ple F]
 //          [--prefix-memory-gib G (2.0; 0 = off)] [--prefix-warm FILE.i32]
 //          [--mmproj F [--image-max-tokens N (0 = 4096)] [--image-cache-mb N (512)] [--image-max-mpix N (50)]]
 static int cmd_serve(const Args& a) {
@@ -515,13 +515,13 @@ static int cmd_serve(const Args& a) {
     if (mode != "none") {
         e.capture_verify();
         if (a.has("dh-rank")) e.make_draft_head(a.str("dh-rank"), (int) a.num("dh-n", 65536));
-        if (a.has("dh-lo")) {   // low-bit head for the MTP draft step: nv4 (4-bit argmax) | screen (4-bit screen, exact rescore)
+        if (a.has("dh-lo")) {   // low-bit head for the MTP draft step: nv4 (4-bit argmax) | screen (2-bit screen, exact rescore)
             const std::string lo = a.str("dh-lo");
             if (lo == "nv4") e.make_lo_head(1, 0);
-            else if (lo == "screen") e.make_lo_head(2, (int) a.num("dh-cap", 512));
-            else if (lo == "screen2") e.make_lo_head(3, (int) a.num("dh-cap", 512));
+            else if (lo == "screen" || lo == "screen2") e.make_lo_head(3, (int) a.num("dh-cap", 512));
             else if (lo == "screen3") e.make_lo_head(4, (int) a.num("dh-cap", 512));
-            else { fprintf(stderr, "dh-lo: nv4|screen|screen2|screen3\n"); return 1; }
+            else if (lo == "screen4") e.make_lo_head(2, (int) a.num("dh-cap", 512));
+            else { fprintf(stderr, "dh-lo: nv4|screen|screen2|screen3|screen4\n"); return 1; }
         }
         e.capture_mtp();
         e.capture_round();

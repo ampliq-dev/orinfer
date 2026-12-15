@@ -5,7 +5,7 @@
 //   q4 bench --model M [--tg N] [--depth D]
 //   q4 deqcheck --model M --out F          (dequantization hashes of every tensor, against tools/q4/deq_hash.py)
 //   q4 bytes --model M                     (weight bytes read per decoded token)
-//   q4 spec  --model M -p TEXT [--check] [--dh-rank F [--dh-n N] [--dh-lo nv4|screen]]   (MTP speculative decoding, q4_spec.h)
+//   q4 spec  --model M -p TEXT [--check] [--dh-rank F [--dh-n N] [--dh-lo nv4|screen|screen2|screen3|screen4]]   (MTP speculative decoding, q4_spec.h)
 //   q4 serve --model M [--ctx N] [--spec none|off|auto] [--dh-rank F] [--mmproj F] [--prefix-memory-gib G] [--prefix-warm F]
 //            (JSON-lines engine protocol, q4_serve.cuh)
 //   q4 prefixcheck --model M --tokens T.i32 [--split N] [--prefix-memory-gib G] [--mtp]  (cache exactness vs cold)
@@ -643,6 +643,7 @@ struct Engine {
     WQ dhl{};                   // NVFP4 (qs, sc) rows of the same table (modes 1/2)
     uint8_t* dhl_q = nullptr; uint8_t* dhl_s = nullptr;   // 2/3-bit screen tables (modes 3/4)
     int* dh_cand = nullptr; int* dh_cnt = nullptr; float* dh_clog = nullptr; long* dh_stat = nullptr;
+    float* dh_bmax = nullptr; int* dh_barg = nullptr; int* dh_hist = nullptr; int* dh_thr = nullptr; float* dh_mx = nullptr;
     void make_lo_head(int mode, int cap) {
         const int n = dh_n ? dh_n : VOCAB;
         if (m.head.fmt != F_Q6_K) { fprintf(stderr, "low-bit draft head: the head is %s, Q6_K only\n", fmt_name(m.head.fmt)); exit(1); }
@@ -683,6 +684,8 @@ struct Engine {
         if (mode >= 2) {
             dh_cand = dalloc<int>(dh_cap); dh_cnt = dalloc<int>(1); dh_clog = dalloc<float>(dh_cap);
             dh_stat = dalloc<long>(2);
+            dh_bmax = dalloc<float>(DH_SEL_B); dh_barg = dalloc<int>(DH_SEL_B);
+            dh_hist = dalloc<int>(DHS_BINS); dh_thr = dalloc<int>(1); dh_mx = dalloc<float>(1);
         }
         const char* tag = mode == 1 ? "nvfp4" : mode == 2 ? "nvfp4+screen" : mode == 3 ? "nv2+screen" : "nv3+screen";
         printf("draft head: %s %d rows (%.1f MB), Q6_K %.1f MB, weight rel err mean %.3f %% max %.3f %%\n",
@@ -714,13 +717,18 @@ struct Engine {
             } else {
                 const int rpb = HEAD_NW;
                 const int nb = (hn + rpb - 1) / rpb;
-                if (dh_lo == 3) k_head_low_r<2><<<nb, HEAD_NW * 32, 0, st>>>(dhl_q, dhl_s, s.actE, s.logits, hn);
-                else k_head_low_r<3><<<nb, HEAD_NW * 32, 0, st>>>(dhl_q, dhl_s, s.actE, s.logits, hn);
+                if (dh_lo == 3) {
+                    constexpr int ROWS = 4;
+                    k_head_low2_rows<ROWS><<<(hn + HEAD_NW * ROWS - 1) / (HEAD_NW * ROWS), HEAD_NW * 32, 0, st>>>(dhl_q, dhl_s, s.actE, s.logits, hn);
+                } else k_head_low_r<3><<<nb, HEAD_NW * 32, 0, st>>>(dhl_q, dhl_s, s.actE, s.logits, hn);
             }
             if (dh_lo == 1) k_argmax_map<<<1, 1024, 0, st>>>(s, dh_map, hn);
             else {
                 const WQ q6 = dh_n ? dh : m.head;
-                k_dh_select<<<1, 1024, 0, st>>>(s.logits, hn, dh_cap * 3 / 4, dh_cand, dh_cnt, dh_cap);
+                k_dh_max_grid<<<DH_SEL_B, 256, 0, st>>>(s.logits, hn, dh_bmax, dh_barg, dh_hist);
+                k_dh_hist_grid<<<DH_SEL_B, 256, 0, st>>>(s.logits, hn, DH_SEL_B, dh_bmax, dh_barg, dh_hist, dh_cand, dh_cnt, dh_cap, dh_mx);
+                k_dh_thr_hist<<<1, 256, 0, st>>>(dh_hist, dh_cap * 3 / 4, dh_thr);
+                k_dh_filt_grid<<<DH_SEL_B, 256, 0, st>>>(s.logits, hn, dh_mx, dh_thr, dh_cand, dh_cnt, dh_cap);
                 k_head_cand<<<(dh_cap + 7) / 8, 256, 0, st>>>(q6, dh_cand, dh_cnt, dh_cap, dh_clog, s.actE);
                 k_pick_cand<<<1, 1024, 0, st>>>(s, dh_cand, dh_clog, dh_cnt, dh_cap, dh_map, dh_stat);
             }
@@ -1749,20 +1757,70 @@ static int cmd_spec(const Args& a) {
     e.capture(0);
     e.capture_verify();
     if (a.has("dh-rank")) e.make_draft_head(a.str("dh-rank"), (int) a.num("dh-n", 32768));
-    if (a.has("dh-lo")) {   // low-bit draft head built at load: nv4 (4-bit argmax) | screen (4-bit screen, exact rescore)
+    if (a.has("dh-lo")) {   // low-bit draft head built at load: nv4 (4-bit argmax) | screen (2-bit screen, exact rescore)
         const std::string lo = a.str("dh-lo");
         if (lo == "nv4") e.make_lo_head(1, 0);
-        else if (lo == "screen") e.make_lo_head(2, (int) a.num("dh-cap", 512));
-        else if (lo == "screen2") e.make_lo_head(3, (int) a.num("dh-cap", 512));
+        else if (lo == "screen" || lo == "screen2") e.make_lo_head(3, (int) a.num("dh-cap", 512));
         else if (lo == "screen3") e.make_lo_head(4, (int) a.num("dh-cap", 512));
-        else { fprintf(stderr, "dh-lo: nv4|screen|screen2|screen3\n"); return 1; }
+        else if (lo == "screen4") e.make_lo_head(2, (int) a.num("dh-cap", 512));
+        else { fprintf(stderr, "dh-lo: nv4|screen|screen2|screen3|screen4\n"); return 1; }
     }
     e.capture_mtp();
     e.capture_round();
     Spec sp(e);
     if (a.has("dmax")) sp.dmax = (int) std::max(0L, std::min<long>(RMAX - 1, a.num("dmax", 3)));
     if (a.has("adapt-thr")) sp.adapt_thr = atof(a.str("adapt-thr").c_str());
+    if (a.has("suffix-min")) sp.suffix_min = (int) a.num("suffix-min", 16);
+    if (a.has("suffix-max")) sp.suffix_max = (int) std::max(0L, std::min<long>(4, a.num("suffix-max", 4)));
     sp.calibrate();
+    if (a.has("smpcheck")) {
+        // statistical check of the sampled path: real target distributions of R rows at a fixed prefix, then
+        // Monte Carlo of the host rejection step for each row against the exact target distribution
+        const float temp = (float) atof(a.str("temp", "1").c_str());
+        sp.smp.temp = temp; sp.smp.top_k = (int) a.num("top-k", 0);
+        sp.smp.top_p = (float) atof(a.str("top-p", "1").c_str());
+        e.reset();
+        for (int p = 0; p < (int) toks.size();) { const int L = std::min((int) toks.size() - p, pf::PF_TMAX); e.prefill(toks.data() + p, L, true); p += L; }
+        int x; CK(cudaMemcpy(&x, e.s.pred, 4, cudaMemcpyDeviceToHost));
+        const int DD = 3;
+        int d[Spec::DMAX]; e.mtp_draft((int) toks.size(), x, DD, d);
+        int toksR[RMAX]; toksR[0] = x; for (int k = 0; k < DD; ++k) toksR[k + 1] = d[k];
+        const int R = DD + 1;
+        e.verify(toksR, R);
+        sp.smp.dists(e.s.logits, R, e.st, sp.hl, sp.dr);
+        const long trials = a.num("reps", 200000);
+        Sampler sim; sim.temp = temp; sim.top_k = sp.smp.top_k; sim.top_p = sp.smp.top_p; sim.rng.seed(987654321);
+        double sum_err = 0;
+        for (int i = 0; i < R; ++i) {
+            const auto& dd = sp.dr[i];
+            double ps = 0; for (auto& c : dd) ps += c.first;
+            sum_err = std::max(sum_err, fabs(ps - 1.0));
+            std::map<int, long long> cnt;
+            for (long t = 0; t < trials; ++t) {
+                int tok;
+                if (i < DD) {
+                    float pd = 0; for (auto& c : dd) if (c.second == d[i]) pd = c.first;
+                    if (sim.uni() < pd) tok = d[i]; else tok = sim.draw(dd, d[i]);
+                } else tok = sim.draw(dd);
+                ++cnt[tok];
+            }
+            std::map<int, double> theo;
+            for (auto& c : dd) theo[c.second] = c.first;
+            double tv = 0, md = 0;
+            for (auto& c : dd) {
+                const double pe = (double) (cnt.count(c.second) ? cnt[c.second] : 0) / (double) trials;
+                tv += fabs(pe - c.first);
+                md = std::max(md, fabs(pe - c.first));
+            }
+            for (auto& kv : cnt) if (!theo.count(kv.first)) tv += (double) kv.second / (double) trials;
+            tv *= 0.5;
+            printf("smpcheck row %d: proposal %d p=%.4f, %zu candidates, TV %.5f max|dP| %.5f over %ld samples\n",
+                   i, i < DD ? d[i] : -1, i < DD ? [&] { for (auto& c : dd) if (c.second == d[i]) return (double) c.first; return 0.0; }() : 0.0,
+                   dd.size(), tv, md, trials);
+        }
+        printf("smpcheck: max |sum p - 1| = %.3g, temp %.2f top-k %d top-p %.3f, R=%d\n", sum_err, temp, sp.smp.top_k, sp.smp.top_p, R);
+        return 0;
+    }
     if (a.has("dstudy")) {   // task B: plain greedy with a 6-token MTP draft chain at every position (no R=6 verify)
         std::vector<int> out(1);
         e.reset();
@@ -1783,6 +1841,10 @@ static int cmd_spec(const Args& a) {
         sp.smp.rng.seed((uint64_t) a.num("seed", 11));
         sp.rounds = sp.drafted = sp.accepted = sp.plain_steps = sp.emitted = 0;
         for (int i = 0; i <= Spec::DMAX; ++i) { sp.pos_att[i] = sp.pos_acc[i] = 0; sp.adapt_hist[i] = 0; }
+        sp.suf_calls = sp.suf_rounds = sp.suf_drafted = sp.suf_accepted = 0;
+        for (int i = 0; i < 5; ++i) { sp.suf_att[i] = sp.suf_acc[i] = sp.suf_depth[i] = 0; }
+        for (int i = 0; i < 4; ++i) sp.suf_len[i] = 0;
+        sp.suf_prop_s = 0; sp.ng.clear();
         auto tt0 = std::chrono::steady_clock::now();
         e.reset();
         for (int p = 0; p < (int) toks.size();) { const int L = std::min((int) toks.size() - p, pf::PF_TMAX); e.prefill(toks.data() + p, L, true); p += L; }
@@ -1817,6 +1879,16 @@ static int cmd_spec(const Args& a) {
             printf("adaptive: mean drafted %.2f/round, thr %.3f, depth rounds", (double) sp.drafted / std::max(1L, sp.rounds), sp.adapt_thr);
             for (int i = 1; i <= sp.dmax; ++i) printf(" %d=%ld", i, sp.adapt_hist[i]);
             printf("\n");
+        }
+        if (sp.suffix_min > 0 && temp <= 0.f && mode != 0) {
+            printf("suffix: %ld/%ld rounds (len 8-15/16-31/32-63/64+ %ld/%ld/%ld/%ld), drafted %ld, accepted %ld (%.1f%%), tokens/round %.2f, per depth",
+                   sp.suf_rounds, sp.suf_calls, sp.suf_len[0], sp.suf_len[1], sp.suf_len[2], sp.suf_len[3],
+                   sp.suf_drafted, sp.suf_accepted, 100.0 * sp.suf_accepted / std::max(1L, sp.suf_drafted),
+                   (double) (sp.suf_accepted + sp.suf_rounds) / std::max(1L, sp.suf_rounds));
+            for (int k = 1; k <= 4; ++k) printf(" %d:%ld/%ld", k, sp.suf_acc[k], sp.suf_att[k]);
+            printf(" accept hist %ld/%ld/%ld/%ld/%ld; propose %.3f ms/round\n",
+                   sp.suf_depth[0], sp.suf_depth[1], sp.suf_depth[2], sp.suf_depth[3], sp.suf_depth[4],
+                   1e3 * sp.suf_prop_s / std::max(1L, sp.suf_calls));
         }
         if (a.has("check")) {
             int same = 0;

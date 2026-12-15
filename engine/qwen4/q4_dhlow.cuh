@@ -142,6 +142,100 @@ __global__ void __launch_bounds__(1024) k_dh_select(const float* __restrict__ l,
         if (p < cap) cand[p] = i;
     }
 }
+// ---- multi-block screen selection (same candidate set as k_dh_select, parallel across SMs) ----
+constexpr int DH_SEL_B = 64;
+// block maxima/argmax and zero of the global histogram
+__global__ void __launch_bounds__(256) k_dh_max_grid(const float* __restrict__ l, int n, float* bmax, int* barg, int* hist) {
+    const int t = threadIdx.x, stride = gridDim.x * blockDim.x;
+    float bv = -INFINITY; int bi = 1 << 30;
+    for (int i = blockIdx.x * blockDim.x + t; i < n; i += stride) {
+        const float v = l[i];
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o); const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float sv[8]; __shared__ int si[8];
+    if ((t & 31) == 0) { sv[t >> 5] = bv; si[t >> 5] = bi; }
+    __syncthreads();
+    if (t == 0) {
+        for (int w = 1; w < 8; ++w) if (sv[w] > bv || (sv[w] == bv && si[w] < bi)) { bv = sv[w]; bi = si[w]; }
+        bmax[blockIdx.x] = bv; barg[blockIdx.x] = bi;
+    }
+    for (int i = blockIdx.x * blockDim.x + t; i < DHS_BINS; i += stride) hist[i] = 0;
+}
+// global histogram: each block accumulates shared, then adds to the global 2048 bins; block 0 also stages cand[0]/cnt=1
+__global__ void __launch_bounds__(256) k_dh_hist_grid(const float* __restrict__ l, int n, int nblk, const float* bmax,
+                                                      const int* barg, int* hist, int* cand, int* cnt, int cap, float* mx_out) {
+    const int t = threadIdx.x;
+    float bv = -INFINITY; int bi = 1 << 30;
+    for (int i = t; i < nblk; i += blockDim.x) {
+        const float v = bmax[i]; const int id = barg[i];
+        if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o); const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float sv[8]; __shared__ int si[8]; __shared__ float smx; __shared__ int sarg;
+    if ((t & 31) == 0) { sv[t >> 5] = bv; si[t >> 5] = bi; }
+    __syncthreads();
+    if (t == 0) {
+        for (int w = 1; w < 8; ++w) if (sv[w] > bv || (sv[w] == bv && si[w] < bi)) { bv = sv[w]; bi = si[w]; }
+        smx = bv; sarg = bi;
+    }
+    __syncthreads();
+    const float mx = smx;
+    if (blockIdx.x == 0 && t == 0) { *mx_out = mx; cand[0] = sarg; cnt[0] = 1; }
+    __shared__ int h[DHS_BINS];
+    for (int b = t; b < DHS_BINS; b += blockDim.x) h[b] = 0;
+    __syncthreads();
+    const float inv = (float) DHS_BINS / 24.f;
+    const int stride = gridDim.x * blockDim.x;
+    for (int i = blockIdx.x * blockDim.x + t; i < n; i += stride) {
+        const int b = (int) ((mx - l[i]) * inv);
+        if ((unsigned) b < (unsigned) DHS_BINS) atomicAdd(&h[b], 1);
+    }
+    __syncthreads();
+    for (int b = t; b < DHS_BINS; b += blockDim.x) if (h[b]) atomicAdd(&hist[b], h[b]);
+}
+// threshold bin: the smallest bin whose cumulative count from 0 reaches k (2047 if none)
+__global__ void __launch_bounds__(256) k_dh_thr_hist(const int* __restrict__ hist, int k, int* out) {
+    __shared__ int sums[256];
+    const int t = threadIdx.x;
+    int s = 0;
+    for (int j = 0; j < 8; ++j) s += hist[t * 8 + j];
+    sums[t] = s;
+    __syncthreads();
+    if (t == 0) {
+        int c = 0, bin = DHS_BINS - 1, done = 0;
+        for (int q = 0; q < 256 && !done; ++q) {
+            if (c + sums[q] >= k) {
+                const int base = q * 8;
+                for (int j = 0; j < 8; ++j) { c += hist[base + j]; if (c >= k) { bin = base + j; done = 1; break; } }
+            } else c += sums[q];
+        }
+        *out = bin;
+    }
+}
+// collect candidates (all rows with bin <= threshold, except the argmax already at cand[0])
+__global__ void __launch_bounds__(256) k_dh_filt_grid(const float* __restrict__ l, int n, const float* mx_in, const int* thr_in,
+                                                      int* cand, int* cnt, int cap) {
+    const float mx = *mx_in; const int bt = *thr_in;
+    const int arg = cand[0];
+    const float inv = (float) DHS_BINS / 24.f;
+    const int stride = gridDim.x * blockDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        if (i == arg) continue;
+        const int b = (int) ((mx - l[i]) * inv);
+        if (b < 0 || b > bt) continue;
+        const int p = atomicAdd(cnt, 1);
+        if (p < cap) cand[p] = i;
+    }
+}
 // argmax over the exact candidate logits (ties: lower token id) -> pred, tok, pos += 1; one block (cap <= 512)
 __global__ void __launch_bounds__(1024) k_pick_cand(Scr s, const int* cand, const float* clog, const int* cnt, int cap, const int* map,
                                                    long* stat) {
@@ -299,6 +393,51 @@ __device__ __forceinline__ unsigned lo3_dec(unsigned grp) {
     const unsigned sel = (grp & 7u) | ((grp & 0x38u) << 1) | ((grp & 0x1C0u) << 2) | ((grp & 0xE00u) << 3);
     return __byte_perm(0x07050301u, 0xF9FBFDFFu, sel);   // bytes: +1,+3,+5,+7,-1,-3,-5,-7
 }
+// 2-bit draft head logits: one warp per row, each lane owns 64 contiguous weights (16 code bytes + 4 scale bytes),
+// so the per-row weight stream is two coalesced warp loads: codes 512 B (uint4/lane) and scales 128 B (uint/lane).
+// The activation chunks (64 B per lane, 2 q8_1 groups) are loaded once and reused across ROWS rows.
+template <int ROWS>
+__global__ void __launch_bounds__(HEAD_NW * 32) k_head_low2_rows(const uint8_t* __restrict__ qs, const uint8_t* __restrict__ sc,
+                                                                  const int8_t* __restrict__ a, float* __restrict__ y, int nrows) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int4* ap = reinterpret_cast<const int4*>(a);
+    const int4 x0 = ap[4 * lane + 0], x1 = ap[4 * lane + 1], x2 = ap[4 * lane + 2], x3 = ap[4 * lane + 3];
+    const half2* ads = reinterpret_cast<const half2*>(a + E);
+    const float as0 = __low2float(ads[2 * lane]), as1 = __low2float(ads[2 * lane + 1]);
+    const long row0 = (long) (blockIdx.x * HEAD_NW + warp) * ROWS;
+#pragma unroll
+    for (int rr = 0; rr < ROWS; ++rr) {
+        const long row = row0 + rr;
+        if (row >= nrows) break;
+        const uint8_t* qrow = qs + (size_t) row * (E / 4);
+        const uint8_t* srow = sc + (size_t) row * (E / 16);
+        const uint4 q = mv::ldg_side(reinterpret_cast<const uint4*>(qrow) + lane);
+        const unsigned ss = mv::ldg_side(reinterpret_cast<const unsigned*>(srow) + lane);
+        int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+        d0 = mv::dp4a((int) lo2_dec((unsigned) (q.x & 0xFFu)), x0.x, d0);
+        d0 = mv::dp4a((int) lo2_dec((unsigned) ((q.x >> 8) & 0xFFu)), x0.y, d0);
+        d0 = mv::dp4a((int) lo2_dec((unsigned) ((q.x >> 16) & 0xFFu)), x0.z, d0);
+        d0 = mv::dp4a((int) lo2_dec((unsigned) (q.x >> 24)), x0.w, d0);
+        d1 = mv::dp4a((int) lo2_dec((unsigned) (q.y & 0xFFu)), x1.x, d1);
+        d1 = mv::dp4a((int) lo2_dec((unsigned) ((q.y >> 8) & 0xFFu)), x1.y, d1);
+        d1 = mv::dp4a((int) lo2_dec((unsigned) ((q.y >> 16) & 0xFFu)), x1.z, d1);
+        d1 = mv::dp4a((int) lo2_dec((unsigned) (q.y >> 24)), x1.w, d1);
+        d2 = mv::dp4a((int) lo2_dec((unsigned) (q.z & 0xFFu)), x2.x, d2);
+        d2 = mv::dp4a((int) lo2_dec((unsigned) ((q.z >> 8) & 0xFFu)), x2.y, d2);
+        d2 = mv::dp4a((int) lo2_dec((unsigned) ((q.z >> 16) & 0xFFu)), x2.z, d2);
+        d2 = mv::dp4a((int) lo2_dec((unsigned) (q.z >> 24)), x2.w, d2);
+        d3 = mv::dp4a((int) lo2_dec((unsigned) (q.w & 0xFFu)), x3.x, d3);
+        d3 = mv::dp4a((int) lo2_dec((unsigned) ((q.w >> 8) & 0xFFu)), x3.y, d3);
+        d3 = mv::dp4a((int) lo2_dec((unsigned) ((q.w >> 16) & 0xFFu)), x3.z, d3);
+        d3 = mv::dp4a((int) lo2_dec((unsigned) (q.w >> 24)), x3.w, d3);
+        float acc = as0 * (ue4m3_std(ss & 0xFFu) * (float) d0 + ue4m3_std((ss >> 8) & 0xFFu) * (float) d1)
+                  + as1 * (ue4m3_std((ss >> 16) & 0xFFu) * (float) d2 + ue4m3_std(ss >> 24) * (float) d3);
+#pragma unroll
+        for (int o = 16; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        if (lane == 0) y[row] = acc;
+    }
+}
+
 // low-bit draft head logits: one warp per row, lanes take 2 chunks of 32 weights (like k_head_r<FNV4>)
 template <int BITS>
 __global__ void __launch_bounds__(HEAD_NW * 32) k_head_low_r(const uint8_t* __restrict__ qs, const uint8_t* __restrict__ sc,
@@ -315,7 +454,9 @@ __global__ void __launch_bounds__(HEAD_NW * 32) k_head_low_r(const uint8_t* __re
 #pragma unroll
     for (int it = 0; it < CPR / 32; ++it) {
         const int kc = lane + 32 * it;
-        const int* x = ap + kc * 8;
+        const int4* xp = reinterpret_cast<const int4*>(ap + kc * 8);
+        const int4 xa = xp[0], xb = xp[1];
+        const int x[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
         int d0 = 0, d1 = 0;
         if constexpr (BITS == 2) {
             const uint2 q = mv::ldg_side(reinterpret_cast<const uint2*>(qrow + kc * 8));

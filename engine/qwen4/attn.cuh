@@ -22,6 +22,8 @@
 #pragma once
 #include "q4_cfg.h"
 #include "q4_qsa.cuh"
+#include "q4_kvq.cuh"
+#include <type_traits>
 
 namespace qw {
 namespace att {
@@ -139,6 +141,98 @@ __global__ void __launch_bounds__(IDX_D) k_idx_pre(AttW w, AttState st, const in
     }
     if (b < IDX_H) iq[b * IDX_D + t] = v;
     else st.ikp[(size_t) (pos / KPOOL) * IDX_D + t] = v;
+}
+
+// ------------------------------------------------------------------------------------------ compressed cache (opt-in)
+// Same arithmetic as k_att_pre / k_idx_pre, but writes codes + scales through kvq::store_row (quantize on write).
+template <int FMT>
+__global__ void __launch_bounds__(NT) k_att_pre_q(AttW w, AttState st, const int* pos_p, const int* rpos_p, const float* __restrict__ proj,
+                                                  Scratch* sc) {
+    const int b = blockIdx.x, t = threadIdx.x;
+    const bool isq = b < ATT_H;
+    const int j = b - ATT_H;
+    const float raw = isq ? proj[ATT_P_Q + b * 2 * ATT_D + t] : proj[ATT_P_K + j * ATT_D + t];
+    __shared__ float red[NT / 32];
+    __shared__ float y[ATT_D];
+    __shared__ float cs[ATT_ROT / 2][2];
+    __shared__ uint8_t qsh[ATT_D];
+    const float ss = wsum(raw * raw);
+    if ((t & 31) == 0) red[t >> 5] = ss;
+    const int rpos = *rpos_p;
+    if (t < ATT_ROT / 2) {
+        double a = (double) rpos * w.inv_freq[t];
+        a -= 6.283185307179586 * rint(a / 6.283185307179586);
+        double s, c;
+        sincos(a, &s, &c);
+        cs[t][0] = (float) c; cs[t][1] = (float) s;
+    }
+    __syncthreads();
+    float tot = 0.f;
+#pragma unroll
+    for (int k = 0; k < NT / 32; ++k) tot += red[k];
+    const float rs = rsqrtf(tot / (float) ATT_D + EPS);
+    y[t] = raw * rs * (isq ? w.q_norm[t] : w.k_norm[t]);
+    __syncthreads();
+    float v = y[t];
+    if (t < ATT_ROT) {
+        const int i = t & (ATT_ROT / 2 - 1);
+        const float c = cs[i][0], s = cs[i][1];
+        v = t < ATT_ROT / 2 ? y[t] * c - y[t + ATT_ROT / 2] * s : y[t] * c + y[t - ATT_ROT / 2] * s;
+    }
+    if (isq) {
+        sc->q[b][t] = v * 0.0625f;
+    } else {
+        const long row = (long) *pos_p * ATT_KV + j;
+        kvq::store_row<FMT, ATT_D>(v, t, st.q.k, st.q.ksc, row, red, qsh);
+        kvq::store_row<FMT, ATT_D>(proj[ATT_P_V + j * ATT_D + t], t, st.q.v, st.q.vsc, row, red, qsh);
+    }
+}
+
+template <int FMT>
+__global__ void __launch_bounds__(IDX_D) k_idx_pre_q(AttW w, AttState st, const int* pos_p, const int* rpos_p, const float* __restrict__ ip,
+                                                     float* __restrict__ iq) {
+    const int b = blockIdx.x, t = threadIdx.x;
+    const int pos = *pos_p, rpos = *rpos_p;
+    __shared__ float red[IDX_D / 32];
+    __shared__ float y[IDX_D];
+    __shared__ float cs[ATT_ROT / 2][2];
+    __shared__ uint8_t qsh[IDX_D];
+    float raw;
+    int4 rp;
+    if (b < IDX_H) { raw = ip[b * IDX_D + t]; rp = make_int4(rpos, rpos, rpos, 0); }
+    else {
+        const float kr = ip[IDX_H * IDX_D + t];
+        kvq::store_row<FMT, IDX_D>(kr, t, st.q.ikr, st.q.ikrsc, (long) pos, red, qsh);
+        if (t == 0) st.rpt[pos] = make_int4(rpos, rpos, rpos, 0);
+        if ((pos & (KPOOL - 1)) != KPOOL - 1) return;
+        const int p0 = pos - (KPOOL - 1);
+        float a = 0.f;
+        for (int k = 0; k < KPOOL; ++k) a += kvq::get_elem(st.q.ikr, st.q.ikrsc, (long) (p0 + k), t, IDX_D, FMT);
+        raw = a * (1.f / KPOOL);
+        rp = st.rpt[p0];
+    }
+    const float ss = wsum(raw * raw);
+    if ((t & 31) == 0) red[t >> 5] = ss;
+    if (t < ATT_ROT / 2) {
+        double a = (double) mrope_pos(rp, t) * w.inv_freq[t];
+        a -= 6.283185307179586 * rint(a / 6.283185307179586);
+        double sn, c;
+        sincos(a, &sn, &c);
+        cs[t][0] = (float) c; cs[t][1] = (float) sn;
+    }
+    __syncthreads();
+    const float tot = (red[0] + red[1]) + (red[2] + red[3]);
+    const float rs = rsqrtf(tot / (float) IDX_D + EPS);
+    y[t] = raw * rs * (b < IDX_H ? w.iq_norm[t] : w.ik_norm[t]);
+    __syncthreads();
+    float v = y[t];
+    if (t < ATT_ROT) {
+        const int i = t & (ATT_ROT / 2 - 1);
+        const float c = cs[i][0], sn = cs[i][1];
+        v = t < ATT_ROT / 2 ? y[t] * c - y[t + ATT_ROT / 2] * sn : y[t] * c + y[t - ATT_ROT / 2] * sn;
+    }
+    if (b < IDX_H) iq[b * IDX_D + t] = v;
+    else kvq::store_row<FMT, IDX_D>(v, t, st.q.ikp, st.q.ikpsc, (long) (pos / KPOOL), red, qsh);
 }
 
 // q8_1 of one 32-group held one value per lane
@@ -464,6 +558,101 @@ __global__ void __launch_bounds__(NT3) k_att3(AttState st, const int* pos_p, con
     }
 }
 
+__device__ __forceinline__ void kv_dots4_f(const float (&q)[4][8], const float (&k)[8], float (&s)[4]) {
+    float d[4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        float a = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) a += q[h][i] * k[i];
+        d[h] = a;
+    }
+    const int l = threadIdx.x & 31;
+    const bool b4 = l & 16, b3 = l & 8;
+    float e16[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float send = b4 ? d[i] : d[i + 2], keep = b4 ? d[i + 2] : d[i];
+        e16[i] = keep + __shfl_xor_sync(0xffffffffu, send, 16);
+    }
+    float e8;
+    {
+        const float send = b3 ? e16[0] : e16[1], keep = b3 ? e16[1] : e16[0];
+        e8 = keep + __shfl_xor_sync(0xffffffffu, send, 8);
+    }
+    e8 += __shfl_xor_sync(0xffffffffu, e8, 4);
+    e8 += __shfl_xor_sync(0xffffffffu, e8, 2);
+    e8 += __shfl_xor_sync(0xffffffffu, e8, 1);
+#pragma unroll
+    for (int h = 0; h < 4; ++h) s[h] = __shfl_sync(0xffffffffu, e8, 8 * h);
+}
+
+template <int FMT>
+__global__ void __launch_bounds__(NT3) k_att3q(AttState st, const int* pos_p, const Scratch* sc, Scratch2* s2, bool qsa) {
+    const int s = blockIdx.x, w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    const int j = w >> 1, h0 = (w & 1) * 4;
+    const int ns = qsa ? sc->nsel : -1;
+    const int* lst = ns >= 0 ? sc->list : nullptr;
+    const int n = ns >= 0 ? ns : *pos_p + 1;
+    auto P = [&](int i) { return lst ? lst[i] : i; };
+    const int per = (n + NS2 - 1) / NS2;
+    const int p0 = s * per, p1 = min(n, p0 + per);
+    float q[4][8];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const float4* qp = reinterpret_cast<const float4*>(sc->q[j * ATT_G + h0 + h] + l * 8);
+        const float4 a = qp[0], b = qp[1];
+        q[h][0] = a.x; q[h][1] = a.y; q[h][2] = a.z; q[h][3] = a.w; q[h][4] = b.x; q[h][5] = b.y; q[h][6] = b.z; q[h][7] = b.w;
+    }
+    float m[4], ls[4], o[4][8];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        m[h] = -INFINITY; ls[h] = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[h][i] = 0.f;
+    }
+    if (p0 < p1) {
+        const int last = p1 - 1, pA = min(p0 + 1, last);
+        kvq::Pack8 kr = kvq::fetch8<FMT>(st.q.k, st.q.ksc, (long) P(p0) * ATT_KV + j, l * 8, ATT_D);
+        kvq::Pack8 vr = kvq::fetch8<FMT>(st.q.v, st.q.vsc, (long) P(p0) * ATT_KV + j, l * 8, ATT_D);
+        kvq::Pack8 jr = kvq::fetch8<FMT>(st.q.k, st.q.ksc, (long) P(pA) * ATT_KV + j, l * 8, ATT_D);
+        kvq::Pack8 jv = kvq::fetch8<FMT>(st.q.v, st.q.vsc, (long) P(pA) * ATT_KV + j, l * 8, ATT_D);
+        for (int p = p0; p < p1; ++p) {
+            const int pn = min(p + 2, last);
+            const long row = (long) P(pn) * ATT_KV + j;
+            kvq::Pack8 nk = kvq::fetch8<FMT>(st.q.k, st.q.ksc, row, l * 8, ATT_D);
+            kvq::Pack8 nv = kvq::fetch8<FMT>(st.q.v, st.q.vsc, row, l * 8, ATT_D);
+            float kf[8], vf[8];
+            kvq::deq8<FMT>(kr, kf);
+            kvq::deq8<FMT>(vr, vf);
+            float sc4[4];
+            kv_dots4_f(q, kf, sc4);
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                if (sc4[h] > m[h]) {
+                    const float corr = __expf(m[h] - sc4[h]);
+                    ls[h] *= corr;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) o[h][i] *= corr;
+                    m[h] = sc4[h];
+                }
+                const float e = __expf(sc4[h] - m[h]);
+                ls[h] += e;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[h][i] = fmaf(e, vf[i], o[h][i]);
+            }
+            kr = jr; vr = jv; jr = nk; jv = nv;
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        float4* op = reinterpret_cast<float4*>(s2->po[j][s][h0 + h] + l * 8);
+        op[0] = make_float4(o[h][0], o[h][1], o[h][2], o[h][3]);
+        op[1] = make_float4(o[h][4], o[h][5], o[h][6], o[h][7]);
+        if (l == 0) { s2->pm[j][s][h0 + h] = m[h]; s2->pl[j][s][h0 + h] = ls[h]; }
+    }
+}
+
 __global__ void __launch_bounds__(ATT_D) k_att_merge(const Scratch2* s2, const float* __restrict__ proj, int8_t* out_q8, float* out_f32) {
     const int hq = blockIdx.x, j = hq / ATT_G, hh = hq % ATT_G, t = threadIdx.x;
     float M = -INFINITY;
@@ -494,17 +683,64 @@ inline size_t attn_scratch_bytes() { return sizeof(att::Scratch) + sizeof(att::S
 inline void attn_enqueue(const AttW& w, AttState& st, const AttIO& io, cudaStream_t s) {
     att::Scratch* sc = (att::Scratch*) io.scratch;
     if (io.iproj) {
-        att::k_idx_pre<<<IDX_H + 1, IDX_D, 0, s>>>(w, st, io.pos, io.rpos, io.iproj, io.iq);
-        qsa::k_sc_tok<<<qsa::TOK_SC_B, 256, 0, s>>>(io.iq, st.ikp, io.pos, qsa::tok_sc());
+        if (st.idx_fmt == 0) {
+            att::k_idx_pre<<<IDX_H + 1, IDX_D, 0, s>>>(w, st, io.pos, io.rpos, io.iproj, io.iq);
+            qsa::k_sc_tok<<<qsa::TOK_SC_B, 256, 0, s>>>(io.iq, st.ikp, io.pos, qsa::tok_sc());
+        } else {
+            auto launch_idx = [&](auto tag) {
+                constexpr int F = decltype(tag)::value;
+                att::k_idx_pre_q<F><<<IDX_H + 1, IDX_D, 0, s>>>(w, st, io.pos, io.rpos, io.iproj, io.iq);
+                qsa::k_sc_tok_q<F><<<qsa::TOK_SC_B, 256, 0, s>>>(io.iq, st.q.ikp, st.q.ikpsc, io.pos, qsa::tok_sc());
+            };
+            switch (st.idx_fmt) {
+                case KV_FP8: launch_idx(std::integral_constant<int, KV_FP8>{}); break;
+                case KV_I8: launch_idx(std::integral_constant<int, KV_I8>{}); break;
+                case KV_Q3: launch_idx(std::integral_constant<int, KV_Q3>{}); break;
+                case KV_Q2: launch_idx(std::integral_constant<int, KV_Q2>{}); break;
+                case KV_Q4: launch_idx(std::integral_constant<int, KV_Q4>{}); break;
+                default: fprintf(stderr, "bad idx_fmt %d\n", st.idx_fmt); exit(1);
+            }
+        }
         qsa::k_sel_tok<<<1, qsa::SEL_T, 0, s>>>(qsa::tok_sc(), io.pos, sc->list, &sc->nsel);
     }
-    att::k_att_pre<<<ATT_H + ATT_KV, att::NT, 0, s>>>(w, st, io.pos, io.rpos, io.proj, sc);
+    if (st.kv_fmt == 0) att::k_att_pre<<<ATT_H + ATT_KV, att::NT, 0, s>>>(w, st, io.pos, io.rpos, io.proj, sc);
+    else {
+        auto launch_pre = [&](auto tag) {
+            constexpr int F = decltype(tag)::value;
+            att::k_att_pre_q<F><<<ATT_H + ATT_KV, att::NT, 0, s>>>(w, st, io.pos, io.rpos, io.proj, sc);
+        };
+        switch (st.kv_fmt) {
+            case KV_FP8: launch_pre(std::integral_constant<int, KV_FP8>{}); break;
+            case KV_I8: launch_pre(std::integral_constant<int, KV_I8>{}); break;
+            case KV_Q3: launch_pre(std::integral_constant<int, KV_Q3>{}); break;
+            case KV_Q2: launch_pre(std::integral_constant<int, KV_Q2>{}); break;
+            case KV_Q4: launch_pre(std::integral_constant<int, KV_Q4>{}); break;
+            default: fprintf(stderr, "bad kv_fmt %d\n", st.kv_fmt); exit(1);
+        }
+        if (attn_version() != 3) { fprintf(stderr, "compressed KV requires --att 3\n"); exit(1); }
+    }
     if (attn_version() == 1) {   // versions 1 and 2: dense only (no QSA selection)
         att::k_att<<<dim3(att::NSPLIT, ATT_KV), att::NT, 0, s>>>(st, io.pos, io.proj, sc, io.out_q8, io.out_f32);
         return;
     }
     att::Scratch2* s2 = (att::Scratch2*) ((char*) io.scratch + sizeof(att::Scratch));
-    if (attn_version() == 3) att::k_att3<<<att::NS2, att::NT3, 0, s>>>(st, io.pos, sc, s2, io.iproj != nullptr);
+    if (attn_version() == 3) {
+        if (st.kv_fmt == 0) att::k_att3<<<att::NS2, att::NT3, 0, s>>>(st, io.pos, sc, s2, io.iproj != nullptr);
+        else {
+            auto launch_att = [&](auto tag) {
+                constexpr int F = decltype(tag)::value;
+                att::k_att3q<F><<<att::NS2, att::NT3, 0, s>>>(st, io.pos, sc, s2, io.iproj != nullptr);
+            };
+            switch (st.kv_fmt) {
+                case KV_FP8: launch_att(std::integral_constant<int, KV_FP8>{}); break;
+                case KV_I8: launch_att(std::integral_constant<int, KV_I8>{}); break;
+                case KV_Q3: launch_att(std::integral_constant<int, KV_Q3>{}); break;
+                case KV_Q2: launch_att(std::integral_constant<int, KV_Q2>{}); break;
+                case KV_Q4: launch_att(std::integral_constant<int, KV_Q4>{}); break;
+                default: fprintf(stderr, "bad kv_fmt %d\n", st.kv_fmt); exit(1);
+            }
+        }
+    }
     else att::k_att2<<<dim3(att::NS2, ATT_KV), att::NT2, 0, s>>>(st, io.pos, sc, s2);
     att::k_att_merge<<<ATT_H, ATT_D, 0, s>>>(s2, io.proj, io.out_q8, io.out_f32);
 }

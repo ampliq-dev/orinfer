@@ -123,6 +123,18 @@ struct Dumper {
     }
 };
 
+static int parse_kv_fmt(const std::string& s) {
+    if (s.empty() || s == "f16") return KV_F16;
+    if (s == "fp8" || s == "e4m3") return KV_FP8;
+    if (s == "i8" || s == "int8") return KV_I8;
+    if (s == "q3") return KV_Q3;
+    if (s == "q2") return KV_Q2;
+    if (s == "q4") return KV_Q4;
+    fprintf(stderr, "--kv: f16 | fp8 | i8 | q4 | q3 | q2 (got %s)\n", s.c_str());
+    exit(1);
+}
+static const char* kv_name(int f) { return f == KV_FP8 ? "fp8" : f == KV_I8 ? "i8" : f == KV_Q3 ? "q3" : f == KV_Q2 ? "q2" : f == KV_Q4 ? "q4" : "f16"; }
+
 #ifndef OC_NW
 #define OC_NW 4
 #endif
@@ -153,6 +165,7 @@ struct Engine {
     const uint8_t* ple_chunk_dev = nullptr;
     int* d_ptoks = nullptr;           // prefill chunk tokens
     int max_ctx = 4096;
+    int kv_fmt = KV_F16, idx_fmt = KV_F16;   // compressed cache format (opt-in; 0 = F16 default)
     Dumper* D = nullptr;
     cudaGraphExec_t graph = nullptr;  // full token (logits + argmax)
     uint64_t load_mask = TRUNK_LAYERS;
@@ -169,6 +182,11 @@ struct Engine {
     void init(const char* path, int max_ctx_, const std::string& ple_path = "") {
         max_ctx = (max_ctx_ + KPOOL - 1) / KPOOL * KPOOL;
         if (max_ctx > qsa::MAX_SEL_CTX) { fprintf(stderr, "max_ctx %d > %d (engine context limit)\n", max_ctx, qsa::MAX_SEL_CTX); exit(1); }
+        if (kv_fmt == KV_F16 && idx_fmt != KV_F16) { fprintf(stderr, "--kv-idx requires a compressed --kv\n"); exit(1); }
+        if (kv_fmt != KV_F16) {
+            if (idx_fmt == KV_F16) idx_fmt = kv_fmt;
+            if (attn_version() != 3) { fprintf(stderr, "compressed KV requires --att 3\n"); exit(1); }
+        }
         { const char* e = getenv("Q4_TC_VERIFY"); tc_verify = e && e[0] == '1'; }
         load_model(path, m, load_mask, true);
         const std::string p2 = ple_path.empty() ? split2_of(path) : ple_path;
@@ -215,12 +233,24 @@ struct Engine {
             if (!m.L[il].attn) {
                 gst[il].S = dalloc<float>(GDN_S_BYTES / 4); gst[il].conv = dalloc<float>(GDN_CONV_BYTES / 4);
                 state += GDN_S_BYTES + GDN_CONV_BYTES;
-            } else {
+            } else if (kv_fmt == KV_F16) {
                 ast[il].k = dalloc<half>((size_t) max_ctx * ATT_KV * ATT_D); ast[il].v = dalloc<half>((size_t) max_ctx * ATT_KV * ATT_D);
                 ast[il].ikr = dalloc<float>((size_t) max_ctx * IDX_D); ast[il].ikp = dalloc<float>((size_t) max_ctx / KPOOL * IDX_D);
                 ast[il].max_ctx = max_ctx;
                 ast[il].rpt = rpt;
                 state += (size_t) max_ctx * (ATT_KV * ATT_D * 2 * 2 + IDX_D * 4 + IDX_D);
+            } else {
+                AttState& a = ast[il];
+                a.kv_fmt = kv_fmt; a.idx_fmt = idx_fmt; a.max_ctx = max_ctx; a.rpt = rpt;
+                const size_t kcb = kvq::code_bytes(ATT_D, kv_fmt), ksn = kvq::scale_n(ATT_D, kv_fmt);
+                const size_t icb = kvq::code_bytes(IDX_D, idx_fmt), isn = kvq::scale_n(IDX_D, idx_fmt);
+                const size_t nkv = (size_t) max_ctx * ATT_KV;
+                const size_t nip = (size_t) max_ctx / KPOOL;
+                a.q.k = dalloc<uint8_t>(nkv * kcb + 16); a.q.ksc = dalloc<float2>(nkv * ksn);
+                a.q.v = dalloc<uint8_t>(nkv * kcb + 16); a.q.vsc = dalloc<float2>(nkv * ksn);
+                a.q.ikr = dalloc<uint8_t>((size_t) max_ctx * icb + 16); a.q.ikrsc = dalloc<float2>((size_t) max_ctx * isn);
+                a.q.ikp = dalloc<uint8_t>(nip * icb + 16); a.q.ikpsc = dalloc<float2>(nip * isn);
+                state += nkv * 2 * (kcb + ksn * 8) + (size_t) max_ctx * (icb + isn * 8) + nip * (icb + isn * 8);
             }
         }
         for (int il = 0; il < NL; ++il)
@@ -241,7 +271,8 @@ struct Engine {
             lp_dev = dalloc<float>(1);
             CK(cudaHostAlloc(&lp_pin, sizeof(float), cudaHostAllocDefault));
         }
-        printf("state: %.1f MB (max_ctx %d)%s\n", state / 1e6, max_ctx, mtp_on ? ", MTP block loaded" : "");
+        if (kv_fmt == KV_F16) printf("state: %.1f MB (max_ctx %d)%s\n", state / 1e6, max_ctx, mtp_on ? ", MTP block loaded" : "");
+        else printf("state: %.1f MB (max_ctx %d, kv %s, idx %s)%s\n", state / 1e6, max_ctx, kv_name(kv_fmt), kv_name(idx_fmt), mtp_on ? ", MTP block loaded" : "");
         check_formats();
         if (tc_verify) tc_prewarm();
         CK(cudaDeviceSynchronize());
@@ -1007,6 +1038,11 @@ static void apply_flags(const Args& a) {
     if (a.has("tc-verify")) setenv("Q4_TC_VERIFY", "1", 1);
     if (a.has("no-tc-verify")) setenv("Q4_TC_VERIFY", "0", 1);
 }
+static void set_kv(Engine& e, const Args& a) {
+    e.kv_fmt = parse_kv_fmt(a.str("kv", "f16"));
+    e.idx_fmt = a.has("kv-idx") ? parse_kv_fmt(a.str("kv-idx", "f16")) : e.kv_fmt;
+    if (e.kv_fmt == KV_F16 && e.idx_fmt != KV_F16) { fprintf(stderr, "--kv-idx requires a compressed --kv\n"); exit(1); }
+}
 
 static std::vector<int> read_i32(const std::string& p) {
     auto v = read_file(p);
@@ -1034,6 +1070,7 @@ static int cmd_run(const Args& a) {
     const int T = (int) std::min<long>(toks.size(), a.num("n", (long) toks.size()));
     const int G = (int) a.num("gen", 0);
     Engine e;
+    set_kv(e, a);
     e.init(a.str("model", DEF_MODEL).c_str(), (int) a.num("max-ctx", std::max(4096, T + G + 16)), a.str("ple"));
     if (a.has("force")) load_forced(e, a.str("force"), T + G);
     Dumper dmp;
@@ -1099,6 +1136,7 @@ static int cmd_gen(const Args& a) {
     auto toks = qwfe::tokenize(text, true);
     const int N = (int) a.num("n", 128);
     Engine e;
+    set_kv(e, a);
     e.init(model.c_str(), (int) a.num("max-ctx", (long) toks.size() + N + 64), a.str("ple"));
     e.capture(0);
     e.reset();
@@ -1201,6 +1239,7 @@ static int cmd_vgen(const Args& a, const std::vector<std::string>& paths) {
     }
     const int N = (int) a.num("n", 256), C = (int) std::min<long>(a.num("chunk", pf::PF_TMAX), pf::PF_TMAX);
     Engine e;
+    set_kv(e, a);
     e.init(model.c_str(), (int) a.num("max-ctx", (long) S.size() + N + 64), a.str("ple"));
     e.capture(0);
     e.reset();
@@ -1238,6 +1277,7 @@ static int cmd_bench(const Args& a) {
     apply_flags(a);
     const int tg = (int) a.num("tg", 128), depth = (int) a.num("depth", 0);
     Engine e;
+    set_kv(e, a);
     e.init(a.str("model", DEF_MODEL).c_str(), depth + tg + 64, a.str("ple"));
     e.capture(0);
     e.reset();
@@ -1345,12 +1385,53 @@ static int cmd_bench(const Args& a) {
     return 0;
 }
 
+// attention + QSA cost per token at a synthetic depth: all trunk attention layers on zero activations/cache; the
+// cache rows are never prefilled, only the position pointer is set, so the measurement is the attention kernels
+// (k_idx_pre, QSA scan/select, k_att_pre, k_att3/k_att3q, merge) for one token at `depth`.
+static int cmd_att(const Args& a) {
+    apply_flags(a);
+    const int depth = (int) a.num("depth", 1024);
+    const int reps = (int) a.num("reps", 16);
+    const int maxctx = (int) a.num("max-ctx", depth + 64);
+    Engine e;
+    set_kv(e, a);
+    e.init(a.str("model", DEF_MODEL).c_str(), maxctx, a.str("ple"));
+    e.reset();
+    const int p = depth - 1;
+    CK(cudaMemcpy(e.s.pos, &p, 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(e.s.rpos, &p, 4, cudaMemcpyHostToDevice));
+    int att_layers[NL], n_att = 0;
+    for (int il = 0; il < NL; ++il) if (e.m.L[il].attn) att_layers[n_att++] = il;
+    auto run_one = [&] {
+        for (int q = 0; q < n_att; ++q) {
+            const int il = att_layers[q];
+            AttIO io;
+            io.pos = e.s.pos; io.rpos = e.s.rpos; io.proj = e.s.proj; io.iproj = e.s.iproj; io.iq = e.iq;
+            io.out_q8 = e.s.actV; io.out_f32 = e.s.vf; io.scratch = e.att_scr; io.layer = il;
+            attn_enqueue(e.m.L[il].att, e.ast[il], io, e.st);
+        }
+    };
+    run_one();
+    CK(cudaStreamSynchronize(e.st));
+    cudaEvent_t a0, a1; CK(cudaEventCreate(&a0)); CK(cudaEventCreate(&a1));
+    CK(cudaEventRecord(a0, e.st));
+    for (int r = 0; r < reps; ++r) run_one();
+    CK(cudaEventRecord(a1, e.st));
+    CK(cudaEventSynchronize(a1));
+    float ms = 0; CK(cudaEventElapsedTime(&ms, a0, a1));
+    printf("att depth %d kv %s idx %s: %.3f ms/token over %d attention layers (%.3f ms/layer)\n", depth, kv_name(e.kv_fmt), kv_name(e.idx_fmt),
+           ms / reps, n_att, ms / reps / n_att);
+    print_mem("att end");
+    return 0;
+}
+
 // prefill timing: --pp N tokens (deterministic ids) through the chunk path, chunks of --chunk (default PF_TMAX);
 // --reps R runs (the first one also warms the PLE pages and the GEMM attributes); prints the best.
 static int cmd_pp(const Args& a) {
     apply_flags(a);
     const int N = (int) a.num("pp", 1024), C = (int) a.num("chunk", pf::PF_TMAX), R = (int) a.num("reps", 3);
     Engine e;
+    set_kv(e, a);
     e.init(a.str("model", DEF_MODEL).c_str(), N + 64, a.str("ple"));
     e.capture(0);
     std::vector<int> toks(N);
@@ -1382,6 +1463,7 @@ static int cmd_vtest(const Args& a) {
     auto toks = read_i32(a.str("tokens"));
     const int T = std::min<int>((int) toks.size(), 48);
     Engine e;
+    set_kv(e, a);
     e.init(a.str("model", DEF_MODEL).c_str(), 256, a.str("ple"));
     e.capture(0);
     e.capture_verify();
@@ -1440,6 +1522,7 @@ static int cmd_spec(const Args& a) {
     }
     const int N = (int) a.num("n", 256);
     Engine e;
+    set_kv(e, a);
     e.load_mask = ALL_LAYERS;
     e.init(model.c_str(), (int) a.num("max-ctx", (long) toks.size() + N + 64), a.str("ple"));
     e.capture(0);
@@ -1571,12 +1654,13 @@ static int cmd_bytes(const Args& a) {
 
 int main(int argc, char** argv) {
     using namespace qw;
-    if (argc < 2) { fprintf(stderr, "usage: q4 run|gen|bench|vtest|spec|serve|vision|vgen|deqcheck|bytes [options]\n"); return 1; }
+    if (argc < 2) { fprintf(stderr, "usage: q4 run|gen|bench|att|vtest|spec|serve|vision|vgen|deqcheck|bytes [options]\n"); return 1; }
     const std::string cmd = argv[1];
     Args a(argc, argv, 2);
     if (cmd == "run") return cmd_run(a);
     if (cmd == "gen") return cmd_gen(a);
     if (cmd == "bench") return cmd_bench(a);
+    if (cmd == "att") return cmd_att(a);
     if (cmd == "deqcheck") return cmd_deqcheck(a);
     if (cmd == "vtest") return cmd_vtest(a);
     if (cmd == "spec") return cmd_spec(a);

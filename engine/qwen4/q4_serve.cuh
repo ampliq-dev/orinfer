@@ -434,7 +434,7 @@ struct Server {
     }
 };
 
-// q4 serve --model M [--ctx N (32768, <= 262144)] [--spec none|off|auto|adaptive] [--dh-rank F [--dh-n 65536]] [--dh-lo nv4|screen|screen2|screen3] [--ple F]
+// q4 serve --model M [--ctx N (32768, <= 1048576)] [--kv f16|fp8|i8|q3|q2 [--kv-idx fmt]] [--spec none|off|auto|adaptive] [--dh-rank F [--dh-n 65536]] [--dh-lo nv4|screen|screen2|screen3] [--ple F]
 //          [--mmproj F [--image-max-tokens N (0 = 4096)] [--image-cache-mb N (512)] [--image-max-mpix N (50)]]
 static int cmd_serve(const Args& a) {
     const int proto = dup(1);   // the protocol owns stdout: everything else goes to stderr
@@ -448,6 +448,7 @@ static int cmd_serve(const Args& a) {
     const int ctx = (int) a.num("ctx", 32768);
     if (ctx < 256 || ctx > qsa::MAX_SEL_CTX) { fprintf(stderr, "--ctx: 256 .. %d\n", qsa::MAX_SEL_CTX); return 1; }
     Engine e;
+    set_kv(e, a);
     if (mode != "none") e.load_mask = ALL_LAYERS;
     e.init(model.c_str(), ctx, a.str("ple"));
     e.capture(0);

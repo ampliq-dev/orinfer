@@ -1090,3 +1090,127 @@ prefill path is slower; decode plain p8k 43.66 vs 45.22 tok/s).
   overflow buffer + arena load and serve with ~20 GiB free, and 512k already prefills in memory.
   Without compression F16 at 1M would need 28.9 GiB KV+indexer on top of 22.4 GiB arena and ~10.7 GiB
   PLE page cache -> does not fit; fp8 total is ~50 GiB with worst-case PLE cache.
+
+## R. Single-stream round time: fast 2-bit draft head, suffix proposer, sampled adaptive (2026-12-15)
+
+Worktree `/mnt/ssd/orinfer-drafter`, branch `drafter-fp8`. Engine commits `82a1a0a` (kernels) and
+`1d9fd0d` (wiring + suffix + sampled adaptive + smpcheck). Swift Q4_K_XL, MAXN + `jetson_clocks`,
+exclusive `gpu-run bench`, Pi server stopped with `/mnt/ssd/pi-agx/stop-qwen4.sh` (left stopped).
+Prompt files in `/mnt/ssd/models/qwen4-b1/prompts/`: `p1k`/`p8k` docs, `c1k` real code, plus new
+`a1k` (repetitive pytest agent prompt), `r2k` (repetitive JSONL agent prompt, 1024 tokens), `r1k`.
+
+### Draft-step profile (before / after)
+
+One draft step = MTP blk.40 forward + draft head + candidate selection/rescore + lp (adaptive) + host.
+The MTP block *file* is ~594 MB, but one MTP row reads only the routed 8/256 experts + dense =
+**56.4 MB/token** (floor 0.32 ms at 178 GB/s). The 4-bit screen table is 286.1 MB (floor 1.61 ms),
+the 2-bit table 158.9 MB (floor 0.89 ms); top-384 exact Q6_K rescore reads ~0.65 MB.
+
+| piece | before (`screen` 4-bit) | after (`screen` = 2-bit) | note |
+|---|---|---|---|
+| MTP forward | ~0.47 ms | ~0.47 ms | 56.4 MB floor 0.32; ~14 small kernels, hc x3 |
+| draft head read | 1.66 ms (286 MB) | **1.00 ms (159 MB)** | new kernel, 159 GB/s |
+| select + rescore + pick | 0.16 ms (single-block hist) | **0.035 ms** | 64-block max/hist/thr/filt, same top-384 |
+| adaptive lp (`k_draft_lp`) | 0.04 ms | 0.04 ms | single-block softmax over 248k logits |
+| host/launch + copy | ~0.05 ms | ~0.05 ms | one captured graph per tier |
+| **draft step (calibrate)** | **2.26 ms** | **1.54 ms** | dstudy marginal 1.53-1.56 ms/step |
+
+`k_head_low2_rows`: one warp per row, each lane owns 64 contiguous weights (16 B codes + 4 B scales),
+one 512 B codes + one 128 B scales coalesced warp load per row; q8_1 activation chunks loaded once
+and reused over 4 rows. `--dh-lo screen` now selects this 2-bit screen (+ exact Q6_K rescore of the
+same top-384), `screen2` is an alias, old 4-bit is `screen4`; `nv4`/`screen3` unchanged. Drafted-token
+hash on p1k N=64 equals the previous 2-bit screen (`524e244bbf6c0861`). Selection `k_dh_select` is
+kept unused for reference; old `k_head_low_r<2>` remains only as dead template code.
+
+**Floor:** head 0.89 + MTP 0.32 + select/rescore 0.02 + launch ~0.05 = **~1.28 ms/step**; measured
+1.54 ms, ~0.25 ms still recoverable from kernel tails/MTP glue, not from bytes unless the table shrinks
+below 2-bit or the vocabulary is restricted (32k ranked head loses ~12 pp top-1). The 4-bit screen
+cannot go below ~1.9 ms/step.
+
+### Suffix / n-gram proposer (`q4_spec.h`, `--suffix-min`, default 16; 0 = off)
+
+Host-only Ngram index: 8-grams of the committed sequence in a direct-mapped 2^19 table (latest
+occurrence per bucket), lookup of the 8-gram ending at (seq + current x), backward match up to 256,
+continuation extracted from the previous occurrence (periodic if overlapping), up to 4 tokens.
+Proposal cost **0.001-0.003 ms/round**. In adaptive greedy `round_adaptive`, the suffix proposal is
+checked against the first MTP draft token; only if both agree does it take over ("hybrid"): the MTP row
+p is already written by the first draft step, then `round_graph` verifies `[x, s1..s4]` (R=2..5) with
+catch-up/commit, so every token is target-verified and greedy output stays exact. Non-adaptive greedy
+modes use the pure suffix path (headless MTP row p first). Sampled mode does not use suffix (temp>0).
+
+| prompt (greedy, adaptive, `--dh-lo screen`, 256 tok) | suffix rounds | suffix acceptance | suffix tok/round | tok/s | check |
+|---|---|---|---|---|---|
+| p1k prose (docs) | 13/70 (18.6 %) | 49/52 drafts (94.2 %) | 4.77 | **91.75** | IDENTICAL 256/256 |
+| r2k repetitive JSONL agent (1024 tok) | 51/51 | 204/204 (100 %) | 5.00 | **118.78** | IDENTICAL 256/256 |
+| c1k real code (non-repetitive) | 0/95 | — | — | 75.36 | IDENTICAL 256/256 |
+| a1k synthetic pytest agent | 2/67 | 4/8 (50 %) | 3.00 | 93.21 | IDENTICAL 256/256 |
+
+MTP-only baselines on the same final build/options: p1k `--suffix-min 0` 89.6 tok/s / 3.54 tok/round
+(vs 91.75 / 3.64, +2.4 %); r2k `--suffix-min 0` 98.85 tok/s / 4.00 tok/round / 64 rounds (vs 118.78 /
+5.00 / 51 rounds: **-20.3 % rounds, +20.2 % tok/s**); a1k `--suffix-min 0` 94.29 (suffix16 -1.1 % on
+2 unlucky template matches; threshold 24/32 drops them and gives 94.16/93.2 while p1k is 90.5).
+Length 16-31 matches can be false on code templates where the next pointer varies; requiring the first
+MTP token to agree removes most but not all. Suffix round cost: R=5 verify 35.4 ms + ~1.8 ms catch-up
++ 0.85 commit + 0.5 host ≈ 40 ms for 5 tokens; MTP round ~40 ms for 3.5-4 tokens.
+
+### T = 1.0 sampling (primary non-greedy point: temp 1.0, top_p 0.95, top_k 20)
+
+`q4 spec --model M --tokens p1k/p8k -n 256 --temp 1 --top-p 0.95 --top-k 20 --seed 11`, 256 tokens.
+Adaptive sampled decoding was **broken before this session** (adaptive ignored temperature and emitted
+greedy tokens); it now uses the lossless rejection-sampling path (verify rows, per-row target
+distribution, accept draft with p_i(d), otherwise sample from p_i excluding d, last row sampled).
+Fixed-3 at T=1 is slower than plain (35.76 vs 41.04 at 1k) because acceptance is only ~31-48 %;
+adaptive chooses shorter depths.
+
+| prompt | mode | tok/s | tokens/round | drafts accepted | acc per draft | sampler (Q4_SMP_CHECK=1) |
+|---|---|---|---|---|---|---|
+| p1k | plain | 41.10 | — | — | — | 256 rows, 0 fallbacks, **0 mismatches** |
+| p1k | adaptive | **51.07** (+24.3 %) | 2.19 | 139/237 (58.6 %) | 63.2 / 69.0 / 80.6 % | 355 rows, 0 fallbacks, **0 mismatches** |
+| p8k | plain | 40.00 | — | — | — | 256 rows, 0 fallbacks, **0 mismatches** |
+| p8k | adaptive | **47.15** (+17.9 %) | 1.99 | 127/231 (55.0 %) | 58.6 / 66.7 / 53.8 % | 360 rows, 0 fallbacks, **0 mismatches** |
+
+Correctness verified for T>0 (a `--check` run only applies to greedy):
+- `Q4_SMP_CHECK=1`: for every sampled row the device candidate prefilter (`k_smp_max/hist/filt`) and
+  the full-row host path produce byte-identical candidate distributions — 0 mismatches on all rows
+  (plain and spec, 1k/8k, 355/360 spec rows include all verify rows); no full-row fallbacks.
+- `q4 spec --smpcheck --temp 1 --top-k 20 --top-p 0.95 --reps 100000` on p1k model logits: per row
+  host rejection sampling vs exact target distribution TV 0.0020-0.0048, max |dP| <= 0.0021 over
+  100k samples (sampling noise ~0.001-0.002), sum p = 1 within 8e-9; rows 0..3 include proposals
+  p=0.381/0.166/0.031/--. Adaptive/fixed/auto sampled paths all share the same `Sampler::dists/draw/uni`
+  and verify/commit/catch-up sequence; adaptive's stop heuristic still uses the draft head's lp and
+  does not consume target RNG.
+
+### Gates (final build, default flags)
+
+- `q4 vtest --model Swift --tokens p1k.i32`: **81 PASS, 0 FAIL**.
+- `q4 spec --tokens p1k.i32 -n 256 --mode adaptive --dh-lo screen --check`: **IDENTICAL 256/256**
+  (91.75 tok/s, 3.64 tok/round, plain 46.85). Also IDENTICAL p8k 256/256 (63.89 tok/s, 2.22 tok/round,
+  plain 45.54), and IDENTICAL on c1k/a1k/r2k.
+- `q4 spec --tokens p1k/p8k ... --check` final default screen2: p8k has 0 suffix rounds, gains from
+  draft step only (62.8 -> 63.89 tok/s).
+
+### Round breakdown before / after (measured, MAXN + jetson_clocks)
+
+| | 1k before (screen4) | 1k after (screen + suffix16) | 8k before (screen) | 8k after (screen) |
+|---|---|---|---|---|
+| tok/s, tokens/round | 84.2, 3.56 | **91.75, 3.64** | 62.8, 2.34 | **63.89, 2.22** |
+| round total | ~42.3 ms | **39.7 ms** | ~37.3 ms | **34.8 ms** |
+| draft phase | ~6.5-6.9 ms (2.81 x 2.31) | **~3.8 ms** (step 1.54; 13/70 suffix rounds; target <=4 met) | ~4.6 ms | **~3.0 ms** (1.78 x 1.59) |
+| verify R=4 (calib 64 pos) | 31.6 ms | 31.6 ms (actual ~34 at 1k) | 31.5 ms | avg ~27.4 (adaptive R=2..4; depth adds ~2) |
+| catch-up | 0.45 ms x ~1.16 avg rows | ~1.16 ms (2.64 accepted rows) | ~0.8 ms | ~0.54 ms (1.22 rows) |
+| commit | 0.85 ms | 0.84 ms | 0.85 ms | 0.84 ms |
+| host/PLE/launch/remainder | rest | ~2-3 ms (incl. verify depth extra) | rest | ~2 ms |
+
+### Honest ceilings
+
+- 1k: 90-92 tok/s reached; 95 needs round <=38.3 ms (save ~1.4 ms) or tokens/round >=3.77.
+  Draft head is at ~159 GB/s and the whole draft phase is now <=4 ms; remaining lever is the verify
+  window (~31.5 ms calib, ~34 ms actual at 1k, ~85 % of the round) and catch-up/commit/host
+  (~2.5-3 ms), not the draft step. Cutting the head to 1-bit/row-scaled 2-bit or a smaller context-
+  restricted table is the only way to shave the last ~0.25 ms/step in the draft.
+- 8k: 63.9 tok/s; acceptance-limited (71.6/81.1/65.2 %, 2.22 tokens/round) and verify-window-limited;
+  reaching 90 would need ~3.1 tokens/round or ~12 ms off the round (row-sharing verify / smaller
+  weights), neither is in the draft step (~3 ms).
+- Suffix is a large win only on genuinely repeated spans (r2k +20 %, 5 tokens/round); prose p1k has
+  18.6 % suffixed rounds (+2.4 %); non-repetitive code c1k does not trigger. Threshold 16 is the
+  default; false long-ish template matches can cost ~1 % on code (a1k), so 24/32 is a safe fallback.

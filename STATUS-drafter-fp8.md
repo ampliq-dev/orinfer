@@ -1214,3 +1214,98 @@ Correctness verified for T>0 (a `--check` run only applies to greedy):
 - Suffix is a large win only on genuinely repeated spans (r2k +20 %, 5 tokens/round); prose p1k has
   18.6 % suffixed rounds (+2.4 %); non-repetitive code c1k does not trigger. Threshold 16 is the
   default; false long-ish template matches can cost ~1 % on code (a1k), so 24/32 is a safe fallback.
+
+## S. Int8 tensor-core verify prototype, restricted draft head, 3-bit estimate (2026-12-16, `a5619e2`)
+
+Worktree `/mnt/ssd/orinfer-drafter`, branch `drafter-fp8`. Swift Q4_K_XL, MAXN + `jetson_clocks`,
+exclusive `gpu-run bench`; Pi server on :8107 stopped with `/mnt/ssd/pi-agx/stop-qwen4.sh` and left stopped.
+Opt-in path only: `--vi8 dense|expert|all` (or `Q4_VI8=1|2|3`), default path untouched and bit-identical.
+`--verify-logits R` writes per-window R-row verify logits (used for the 3-doc KLD); `Q4_VI8_MASK=1|2|4`
+ablation bits (hc mix / projections / out+combine).
+
+### Design (`engine/qwen4/q4_vi8.cuh` + wiring in `q4.cu`)
+
+- Dense: Q8_0 codes stay int8, activations are the existing decode q8_1 buffers (int8 codes + half2
+  `(d, d*sum)` per 32 values), `mma.sync m16n8k32 s8xs8->s32` per 32-group and per-group weight/activation
+  scales in the f32 epilogue (FMA, no int32 accumulation across groups). Weight tiles 64 rows x 128 k are
+  staged with 16-byte `cp.async` double buffering (padded LDS 144); W_di uses 8-way split-K + reduction;
+  W_up is staged once per block (4 streams x 32 rows x 256) and fused with the 4-stream sigmoid mix +
+  q8_1 requantization; shared-expert gate/up is a staged dual SwiGLU kernel; out projection + combine use
+  the dense kernel and a coalesced 16-block x R grid combine; shared down uses the dense kernel.
+- Experts: raw Q4_K/Q5_K/Q6_K planes staged with `cp.async` per 128-k stage, union-expert jobs (one read
+  per union expert, up to 8 row/slot columns), q8_1 activation staging with 8-column MMA tiles; Q4_K/Q5_K
+  apply the min correction via the q8_1 high half (`d*sum_q`), Q6_K uses two half16 MMAs with separate
+  scales; epilogue is f32 SwiGLU / f32 down; compact job maps are built in one small block
+  (`k_vi8_group`), and the slot weighted sum + combine is a coalesced E/128 x R grid kernel.
+- Shared q8_1 producers/consumers use the decode buffers directly; no activation requant kernel except
+  silu(W_di) for W_up. All kernels are graph-capturable and scratch is preallocated in `init`.
+
+### Verify cost (ms, `spec` calibrate, p1k)
+
+| R | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|---|---|
+| default (row-wise) | 24.73 | 28.27 | 31.58 | 35.50 | 40.08 | 45.40 |
+| int8 dense only | 25.69 | 27.90 | 30.95 | 34.43 | 37.67 | 40.39 |
+| int8 dense + experts | 26.87 | 28.32 | 30.62 | 32.63 | 35.16 | 36.70 |
+
+Dense alone saves only ~0.6 ms at R=4 and loses at R=2/3; routed-expert int8 is at the memory
+floor (~180 GB/s on the union bytes) and only pays from R>=5 (union savings); overheads
+(shared expert, compact quant, grouping, combine) make R=2/3 slower by 1.5/0.7 ms and R=4 neutral.
+R=4 profile (nsys graph-node): baseline 31.5 ms = dense 13.2 (mv_seg 6.14, out_comb 2.84, hc 4.19),
+experts 12.1 (ffn_gu 7.45, ffn_dn 4.61), head 2.39, glue ~3.4; int8 all 30.9 ms =
+dense ~12.5 (q8s proj+out+sh_down 9.05, hc_di split 1.35, hc_up 1.62, combine 0.49, hc_norm 0.40,
+reduce/quant 0.27), experts ~12.1 (k_vi8_e 10.24, dual shared gu 0.74, combine part, group 0.29,
+quant 0.11), head 2.40, glue ~3.2. The earlier f16-MMA verify (section M) was 35-56 ms for R=2..7;
+int8 is faster but still bounded by DRAM bytes, not MMA.
+
+### Gates / KLD
+
+- Default path: `q4 vtest` **81 PASS, 0 FAIL**; `q4 spec --check` adaptive screen p1k/p8k **IDENTICAL
+  256/256**.
+- Int8 path is NOT bit-identical: greedy p1k adaptive `--check` DIFFERENT (46/256 identical), p8k
+  DIFFERENT (14/256 identical). The arithmetic differs from the decode dp4a order (32-value MMA group vs
+  two 16-value dp4a chunks + lane-tree reduction); tiny rounding differences flip q8_1 bins and amplify
+  over 40 layers.
+- 3-doc KLD (README/DESIGN/CODE x 32 rows, top-64 KL vs FP64 ref, same protocol as section N):
+  base KL mean 0.01794 med 0.00376 max 0.42328 top1 91/96; int8 all KL mean 0.04509 med 0.00632
+  max 1.31507 top1 92/96; added int8-base mean **+0.02715** med +0.00109 max +1.19255 (worst DESIGN) —
+  fails the <=0.005 gate (~5x). Kept behind `--vi8`; not enabled by default.
+
+### 1k / 8k tok/s (adaptive + hybrid suffix, `--dh-lo screen`, greedy 256)
+
+- Default: p1k **91.65 tok/s**, 3.64 tok/round, round ~39.7 ms, `check IDENTICAL 256/256` (suffix 13/70
+  rounds, 4.77 tok/round); p8k **63.68 tok/s**, 2.22 tok/round, `check IDENTICAL 256/256` (0 suffix).
+  Round breakdown at 1k: verify ~30.9-31.6 ms (R=2/3/4 adaptive mix + suffix R=5), draft phase
+  ~3.6-3.8 ms (1.54 ms/step), catch-up ~1.16 ms, commit 0.85 ms, host/PLE/remainder ~2-3 ms.
+- Int8 all: p1k 87.10 tok/s, 3.54 tok/round, check 46/256; p8k 59.78 tok/s, 2.27 tok/round, check
+  14/256. Verify R=4 calibration is 0.9 ms faster but R=2/R=3 are slower, acceptance falls (p1k 86.7 %
+  vs 91.1 %; p8k depth mix shifts to R=4) and the net is slower at both depths. **100 tok/s at 1k is
+  not reached**; the verify's byte floor (~22.6 ms of actual weight/state traffic at R=4) leaves at most
+  ~5 ms of dense/expert excess, and this int8 path recovers ~0.6 ms of it (no byte reduction).
+
+### 2(a). Restricted MTP draft head (top 33,044 rows, `--dh-rank /data/orinfer-qwen4-out/soft_rank.i32 --dh-n 33044`)
+
+2-bit screen + top-384 exact rescore over the restricted table (21.1 MB vs 158.9 MB; Q6_K rows 55.5 MB
+vs 417.2 MB). Draft step **1.54 -> 0.65 ms** (-0.89 ms/step). Target check stays exact (default verify):
+`check IDENTICAL 256/256` at both prompts. But acceptance/tokens-per-round drop:
+
+| prompt | config | tok/s | tokens/round | acc pos1/2/3 | draft ms | suffix |
+|---|---|---|---|---|---|---|
+| p1k | full 248,320 | **91.65** | 3.64 | 91.2 / 91.8 / 92.9 % | 1.54 | 13/70 r, 4.77 t/r |
+| p1k | top 33,044 | 75.66 | 2.80 | 68.8 / 72.0 / 75.8 % | 0.65 | 14/91 r, 4.57 t/r |
+| p8k | full 248,320 | **63.68** | 2.22 | 71.6 / 81.1 / 65.2 % | 1.54 | 0 |
+| p8k | top 33,044 | 61.81 | 2.04 | 63.2 / 78.4 / 52.4 % | 0.65 | 0 |
+
+Does not pay on this model: the 33k ranking loses ~22 pp first-draft acceptance (large enough to cost
+tokens/round) despite the cheaper head; only keep full table.
+
+### 3. 3-bit expert bytes estimate (no pack built)
+
+Swift routed experts are 21.94 GB total (40 x 256 experts; 668.4 MB routed reads per token, 1.83 GB
+union at R=4). A ~3.2-bit IQ3_XXS-class pack (0.40 B/weight, Mantissa GSQ-RCO reports 11.3 GiB experts)
+would shrink experts ~42 %: ~390 MB/token routed, union at R=4 ~1.07 GB -> expert floor 10.3 -> 6.0 ms
+(-4.3 ms/verify) and plain weight floor 3.06 -> 2.79 GB/token (-9 %). Risk: quality (IQ3_XXS is
+calibration-dependent; our IQ3 prototype was lookup-compute-bound and llama.cpp IQ3 was 6 % slower
+than Q4 on Orin), so only revisit with a non-lookup 3-bit decode if a quality gate passes; int8 experts
+here are already at ~180 GB/s (~memory floor) and only ~0.6 ms total win at R=4, so bytes, not MMA, are
+the remaining lever.

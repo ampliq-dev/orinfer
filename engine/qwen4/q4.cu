@@ -243,6 +243,7 @@ struct Engine {
         }
         printf("state: %.1f MB (max_ctx %d)%s\n", state / 1e6, max_ctx, mtp_on ? ", MTP block loaded" : "");
         check_formats();
+        pfg::predequant_model(m);
         if (tc_verify) tc_prewarm();
         CK(cudaDeviceSynchronize());
     }
@@ -904,6 +905,7 @@ struct Engine {
         pf::run(c, d_ptoks, T, pf::PleIO{ple_chunk_dev, s.pring, ple.q8}, st, nimg ? d_erow : nullptr, d_emb);
         pf::dbg().dump = nullptr;
         if (want_logits) {
+            pf::ProfSpan ps(pf::PS_OTHER_HEAD, st);
             pf::k_last_parts<<<HCD / NT_N, NT_N, 0, st>>>(pf::buf().X + (size_t) (T - 1) * HCD, s.X, s.parts);
             enqueue_head<1>(N_B);
             k_argmax<<<AM_BLOCKS, 256, 0, st>>>(s, 0, 0);
@@ -925,6 +927,7 @@ struct Engine {
         }
         CK(cudaGetLastError());
         CK(cudaStreamSynchronize(st));   // ple_chunk / d_ptoks / rp_pin / the embedding rows are reused by the next chunk
+        pf::prof_flush();
     }
 
     // chunk [i, i + T) of a mixed prompt (the state holds S[0 .. i)): image rows staged contiguously
@@ -1006,6 +1009,9 @@ static void apply_flags(const Args& a) {
     attn_version() = (int) a.num("att", attn_version());
     if (a.has("tc-verify")) setenv("Q4_TC_VERIFY", "1", 1);
     if (a.has("no-tc-verify")) setenv("Q4_TC_VERIFY", "0", 1);
+    if (a.has("pf-prof")) setenv("Q4_PF_PROF", "1", 1);
+    if (a.has("prefill-int8")) setenv("Q4_PREFILL_INT8", "1", 1);
+    if (a.has("no-prefill-int8")) setenv("Q4_PREFILL_INT8", "0", 1);
 }
 
 static std::vector<int> read_i32(const std::string& p) {
@@ -1042,6 +1048,20 @@ static int cmd_run(const Args& a) {
     if (!eager) e.capture(0);
     if (a.has("dump")) e.D = &dmp;
     e.reset();
+    if (a.has("prefix-logits")) {   // logits of every prefix end through the chunk path (row p-1 = prefix length p)
+        FILE* pf = fopen(a.str("prefix-logits").c_str(), "wb");
+        if (!pf) { fprintf(stderr, "cannot write %s\n", a.str("prefix-logits").c_str()); return 1; }
+        std::vector<float> row(VOCAB);
+        for (int p = 1; p <= T; ++p) {
+            e.reset();
+            e.prefill(toks.data(), p, true);
+            CK(cudaMemcpyAsync(row.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaStreamSynchronize(e.st));
+            fwrite(row.data(), 4, VOCAB, pf);
+        }
+        fclose(pf);
+        return 0;
+    }
     FILE* lf = a.has("logits") ? fopen(a.str("logits").c_str(), "wb") : nullptr;
     FILE* hf = a.has("headin") ? fopen(a.str("headin").c_str(), "wb") : nullptr;   // the head's q8_1 input per token
     std::vector<int8_t> hin(ACT_E);
@@ -1349,29 +1369,40 @@ static int cmd_bench(const Args& a) {
 // --reps R runs (the first one also warms the PLE pages and the GEMM attributes); prints the best.
 static int cmd_pp(const Args& a) {
     apply_flags(a);
-    const int N = (int) a.num("pp", 1024), C = (int) a.num("chunk", pf::PF_TMAX), R = (int) a.num("reps", 3);
+    std::vector<int> Ns;
+    { const std::string sp = a.str("pp", "1024"); size_t i = 0;
+      while (i <= sp.size()) { size_t j = sp.find(',', i); if (j == std::string::npos) j = sp.size();
+          if (j > i) Ns.push_back(atoi(sp.substr(i, j - i).c_str())); i = j + 1; } }
+    if (Ns.empty()) { fprintf(stderr, "q4 bench --pp: no sizes\n"); return 1; }
+    int maxN = 0; for (int N : Ns) maxN = std::max(maxN, N);
+    const int C = (int) a.num("chunk", pf::PF_TMAX), R = (int) a.num("reps", 3);
     Engine e;
-    e.init(a.str("model", DEF_MODEL).c_str(), N + 64, a.str("ple"));
+    e.init(a.str("model", DEF_MODEL).c_str(), maxN + 64, a.str("ple"));
     e.capture(0);
-    std::vector<int> toks(N);
-    for (int i = 0; i < N; ++i) toks[i] = 1000 + (int) ((i * 7919L) % 100000);
-    double best = 1e9;
-    for (int r = 0; r < R; ++r) {
-        e.reset();
-        CK(cudaDeviceSynchronize());
-        const double g0 = e.ple.gather_s;
-        auto t0 = std::chrono::steady_clock::now();
-        for (int p = 0; p < N;) {
-            const int L = std::min(N - p, C);
-            if (!e.prefill_handles(p, L)) { fprintf(stderr, "chunk %d at %d beyond the dense range\n", L, p); return 1; }
-            e.prefill(toks.data() + p, L, p + L == N);
-            p += L;
+    std::vector<int> toks(maxN);
+    for (int i = 0; i < maxN; ++i) toks[i] = 1000 + (int) ((i * 7919L) % 100000);
+    const bool prof_on = getenv("Q4_PF_PROF") && getenv("Q4_PF_PROF")[0] && getenv("Q4_PF_PROF")[0] != '0';
+    for (int N : Ns) {
+        double best = 1e9;
+        for (int r = 0; r < R; ++r) {
+            e.reset();
+            CK(cudaDeviceSynchronize());
+            if (prof_on) pf::prof_reset();
+            const double g0 = e.ple.gather_s;
+            auto t0 = std::chrono::steady_clock::now();
+            for (int p = 0; p < N;) {
+                const int L = std::min(N - p, C);
+                if (!e.prefill_handles(p, L)) { fprintf(stderr, "chunk %d at %d beyond the dense range\n", L, p); return 1; }
+                e.prefill(toks.data() + p, L, p + L == N);
+                p += L;
+            }
+            const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            printf("pp%d (chunk %d) run %d: %.3f s = %.1f tok/s (ple gather %.1f ms)\n", N, C, r, dt, N / dt, 1e3 * (e.ple.gather_s - g0));
+            if (prof_on) { pf::prof_flush(); pf::prof().print(); }
+            best = std::min(best, dt);
         }
-        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        printf("pp%d (chunk %d) run %d: %.3f s = %.1f tok/s (ple gather %.1f ms)\n", N, C, r, dt, N / dt, 1e3 * (e.ple.gather_s - g0));
-        best = std::min(best, dt);
+        printf("pp%d best: %.1f tok/s\n", N, N / best);
     }
-    printf("pp%d best: %.1f tok/s\n", N, N / best);
     return 0;
 }
 

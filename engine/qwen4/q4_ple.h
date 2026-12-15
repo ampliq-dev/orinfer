@@ -105,11 +105,13 @@ struct Ple {
         std::vector<uint32_t> idx((size_t) n * PLE_NH);
         for (int k = 0; k < n; ++k) rows_at(seq, i0 + k, &idx[(size_t) k * PLE_NH]);
         const long pg = 4096;
-        for (uint32_t r : idx) {
-            const uint64_t a = data_off + (uint64_t) r * (uint64_t) rowb;
-            const uint64_t p0 = a & ~(uint64_t) (pg - 1), p1 = (a + rowb - 1) & ~(uint64_t) (pg - 1);
-            madvise((void*) (map + p0), (size_t) (p1 - p0 + pg), MADV_WILLNEED);
-        }
+        static const bool willneed = getenv("Q4_PLE_WILLNEED") && atoi(getenv("Q4_PLE_WILLNEED")) != 0;
+        if (willneed)
+            for (uint32_t r : idx) {
+                const uint64_t a = data_off + (uint64_t) r * (uint64_t) rowb;
+                const uint64_t p0 = a & ~(uint64_t) (pg - 1), p1 = (a + rowb - 1) & ~(uint64_t) (pg - 1);
+                madvise((void*) (map + p0), (size_t) (p1 - p0 + pg), MADV_WILLNEED);
+            }
         for (size_t k = 0; k < idx.size(); ++k) memcpy(dst + k * rowb, map + data_off + (uint64_t) idx[k] * (uint64_t) rowb, rowb);
         gather_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         gathered += n;

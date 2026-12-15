@@ -32,7 +32,10 @@
 //     max |w| * 2^shift <= 16384; dual GEMMs use the smaller shift of gate and up).
 #pragma once
 #include <map>
+#include <tuple>
 #include <utility>
+#include <vector>
+#include <chrono>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -48,7 +51,8 @@ using namespace ink;  // F_* formats
 constexpr int BM = 128, BK = 64, LDS = BK + 8;  // smem row stride in halves (144 B: ldmatrix conflict-free)
 constexpr int GT_ = 256;                        // GEMM threads (8 warps)
 constexpr size_t gemm_smem(int bn) { return 2 * (BM + bn) * LDS * sizeof(half); }
-enum { EPI_F32 = 0, EPI_SWIGLU = 1, EPI_F32H = 3, EPI_H16 = 4, EPI_GATE = 5, EPI_SWIGLU_F32 = 6 };
+enum { EPI_F32 = 0, EPI_SWIGLU = 1, EPI_F32H = 3, EPI_H16 = 4, EPI_GATE = 5, EPI_SWIGLU_F32 = 6, EPI_HCMIX = 7 };
+constexpr int PF_F16 = 11;   // internal pre-dequantized dense weight format (f16 planes, loaded before w_load2)
 // EPI_F32H: f32 rows Y and an f16 copy Yh (same ld). EPI_H16: Yh[n][col(m)] = f16(scale v), col(m) = (m / ogrp) * ostride
 // + m % ogrp (ogrp 0: m). EPI_GATE: Yh[n][m] = f16(v sigmoid(gate[n][m])) (+ f32 Y if non-null).
 
@@ -70,6 +74,9 @@ struct GemmP {
     const float* gate; int ldg;                  // EPI_GATE
     int xgrp, xcol;            // per-head activations: rows [g xgrp, (g+1) xgrp) read X columns from g xcol (0: off)
     int shift;                 // F_F8 / F_BF16 tiles: weights enter as f16(w * 2^shift); results x 2^-shift (0: none)
+    // opt-in int8 expert path: pre-quantized activation rows (codes [nrows][K], scales/sums [nrows][K/32])
+    int nrows = 0;
+    const int8_t* xq = nullptr; const float* xqs = nullptr; const float* xqsum = nullptr;
 };
 
 __device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const half* p) {
@@ -371,6 +378,21 @@ __global__ void __launch_bounds__(GT_) k_gemm(GemmP p) { gemm_body<FMT, K, BN_>(
 template <int FMT, int K>
 __global__ void __launch_bounds__(GT_, 1) k_gemm32(GemmP p) { gemm_body<FMT, K, 32>(p); }
 
+// Pre-dequantize a dense weight tensor into a row-major f16 plane with the exact conversion the GEMM uses
+// (w_load2 + w_store2 with the tensor's shift), so the f16 GEMM reads the same half values without dequant ALU.
+template <int FMT, int K>
+__global__ void __launch_bounds__(256) k_predequant(Planes w, long rows, half* dst, float wmul) {
+    constexpr int CH = K / 32;
+    const long idx = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * CH) return;
+    const long row = idx / CH;
+    const int ch = (int) (idx % CH);
+    const int kt = ch >> 1, part = ch & 1;
+    typename GW<FMT, K>::R r;
+    w_load2<FMT, K>(w, row, kt, part, r);
+    w_store2<FMT, K>(r, kt, part, dst + row * (long) K + (long) ch * 32, wmul);
+}
+
 // ------------------------------------------------------------------------------------------ fragment-direct (Q4_K)
 // Inkling's k_gemm_fd reduced to Q4_K: raw weight bytes go global -> shared with coalesced cp.async (NS-stage ring);
 // each warp dequantizes its mma A fragments from the raw bytes into registers; the f16 weight values and the mma
@@ -381,6 +403,163 @@ __device__ __forceinline__ void cp_async16(void* dst, const void* src, bool ok) 
     const unsigned a = (unsigned) __cvta_generic_to_shared(dst);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(src), "r"(ok ? 16 : 0));
 }
+
+// ------------------------------------------------------------------------------------------ pre-dequantized f16 GEMM
+// Same tile loop / mma order / epilogue arithmetic as k_gemm, but weights are already f16 (PF_F16 copies made at
+// load from the same w_load2+w_store2 conversion) and every k-tile (weights + activations) is staged into shared
+// memory with cp.async double buffering. Results are bit-identical to k_gemm on the original quantized weights.
+template <int K, int BM_, int BN_, int NW_>
+__device__ __forceinline__ void gemm_f16_body(const GemmP& p) {
+    constexpr int GT = NW_ * 32;
+    constexpr int WARPS_M = BN_ == 16 ? NW_ : ((BN_ >= 128 && BM_ == 64) ? 2 : (NW_ == 16 ? 8 : 4));
+    constexpr int WARPS_N = NW_ / WARPS_M;
+    constexpr int MT = BM_ / WARPS_M / 16, NT = BN_ / WARPS_N / 8;
+    static_assert(MT >= 1 && NT >= 2 && NT % 2 == 0, "f16 tile shape");
+    static_assert(BK == 64 && LDS == 72, "f16 tile assumes BK=64, LDS=72");
+    extern __shared__ __align__(16) half fsm[];
+    half* As = fsm;                              // [2][BM_][LDS]
+    half* Bs = fsm + 2 * BM_ * LDS;              // [2][BN_][LDS]
+    constexpr int KT = K / BK;
+    static_assert(K % BK == 0, "f16 K % 64");
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wm = warp % WARPS_M, wn = warp / WARPS_M;
+    long wrow0 = p.row0; int n0, cnt, outp0;
+    if (p.jobs) {
+        if ((int) blockIdx.x >= *p.njobs) return;
+        const int4 j = p.jobs[blockIdx.x];
+        wrow0 += (long) j.x * p.rows_per_exp; n0 = j.y; cnt = j.z; outp0 = j.y;
+    } else {
+        n0 = blockIdx.x * BN_; cnt = min(BN_, p.T - n0); outp0 = n0;
+    }
+    const int m0 = blockIdx.y * BM_;
+    const int wchunk = tid & 7;                  // 8 x 16B chunks per 64-half k-tile row
+    constexpr int RPASS = GT / 8;                // rows per cp.async pass
+    constexpr int WPT = (BM_ + RPASS - 1) / RPASS;
+    constexpr int BPT = (BN_ + RPASS - 1) / RPASS;
+    const half* wsrc[WPT];
+#pragma unroll
+    for (int j = 0; j < WPT; ++j) {
+        const int r = (tid >> 3) + j * RPASS;
+        if (r < BM_) {
+            bool up = false;
+            long v;
+            if (p.epi == EPI_HCMIX) {
+                // BM=128 / 8 warps / MT=2 layout: rows are (stream = (r>>3)&3, i = m0/4 + (r>>5)*8 + (r&7))
+                up = false;
+                v = (long) ((r >> 3) & 3) * E + (m0 >> 2) + ((r >> 5) * 8) + (r & 7);
+            } else v = tile_row(p, m0, r, up);
+            const half* pw = (const half*) (up ? p.u.p0 : p.w.p0);
+            wsrc[j] = pw + (wrow0 + v) * (long) K + wchunk * 8;
+        } else wsrc[j] = nullptr;
+    }
+    const half* bsrc[BPT]; unsigned bok[BPT];
+    const long xoff = p.xgrp ? (long) (m0 / p.xgrp) * p.xcol : 0;
+#pragma unroll
+    for (int j = 0; j < BPT; ++j) {
+        const int r = (tid >> 3) + j * RPASS;
+        if (r < BN_) {
+            const int src = p.gather ? p.gather[n0 + r] : n0 + r;
+            const bool ok = r < cnt;
+            bsrc[j] = p.X + (long) (ok ? src : 0) * p.ldx + xoff + wchunk * 8;
+            bok[j] = ok ? 1u : 0u;
+        } else { bsrc[j] = nullptr; bok[j] = 0u; }
+    }
+    auto issue = [&](int kt, int buf) {
+        half* Ad = As + (size_t) buf * BM_ * LDS;
+#pragma unroll
+        for (int j = 0; j < WPT; ++j)
+            if (wsrc[j]) cp_async16(Ad + ((tid >> 3) + j * RPASS) * LDS + wchunk * 8, wsrc[j] + kt * BK, true);
+        half* Bd = Bs + (size_t) buf * BN_ * LDS;
+#pragma unroll
+        for (int j = 0; j < BPT; ++j)
+            if (bsrc[j]) cp_async16(Bd + ((tid >> 3) + j * RPASS) * LDS + wchunk * 8, bsrc[j] + kt * BK, bok[j] != 0);
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    float acc[MT][NT][4];
+#pragma unroll
+    for (int a = 0; a < MT; ++a)
+#pragma unroll
+        for (int b = 0; b < NT; ++b)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[a][b][c] = 0.f;
+    auto compute = [&](int buf) {
+        const half* A = As + (size_t) buf * BM_ * LDS;
+        const half* B = Bs + (size_t) buf * BN_ * LDS;
+#pragma unroll
+        for (int k16 = 0; k16 < BK / 16; ++k16) {
+            unsigned a[MT][4];
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) ldsm_x4(a[mt], A + (wm * MT * 16 + mt * 16 + (lane & 15)) * LDS + k16 * 16 + (lane >> 4) * 8);
+#pragma unroll
+            for (int np = 0; np < NT / 2; ++np) {
+                unsigned r[4];
+                ldsm_x4(r, B + (wn * NT * 8 + np * 16 + (lane & 7) + (lane >> 4) * 8) * LDS + k16 * 16 + ((lane >> 3) & 1) * 8);
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    mma16816(acc[mt][2 * np], a[mt], r[0], r[1]);
+                    mma16816(acc[mt][2 * np + 1], a[mt], r[2], r[3]);
+                }
+            }
+        }
+    };
+    issue(0, 0);
+    if (KT > 1) issue(1, 1);
+#pragma unroll 1
+    for (int kt = 0; kt < KT; ++kt) {
+        if (kt + 1 < KT) asm volatile("cp.async.wait_group 1;" ::: "memory");
+        else asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        compute(kt & 1);
+        __syncthreads();
+        if (kt + 2 < KT) issue(kt + 2, kt & 1);
+    }
+    const int gid = lane >> 2, tig = lane & 3;
+    if (p.shift) {
+        const float inv = ldexpf(1.f, -p.shift);
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) acc[mt][nt][c] = __fmul_rn(acc[mt][nt][c], inv);
+    }
+    if (p.epi == EPI_HCMIX) {
+        if constexpr (MT >= 2) {
+            const int i = (m0 >> 2) + wm * 8 + gid;
+            const float* xn = p.gate;
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    const int n = wn * NT * 8 + nt * 8 + tig * 2 + c;
+                    if (n >= cnt) continue;
+                    const int t = outp0 + n;
+                    const float g0 = acc[0][nt][c], g1 = acc[0][nt][2 + c], g2 = acc[1][nt][c], g3 = acc[1][nt][2 + c];
+                    const float s0 = dec::sigm(g0), s1 = dec::sigm(g1), s2 = dec::sigm(g2), s3 = dec::sigm(g3);
+                    const float* xr = xn + (size_t) t * HCD + i;
+                    const float v1 = __fmul_rn(xr[1 * E], s1);
+                    float a = __fmaf_rn(xr[0 * E], s0, v1);
+                    a = __fmaf_rn(xr[2 * E], s2, a);
+                    a = __fmaf_rn(xr[3 * E], s3, a);
+                    a = __fmul_rn(a, 0.25f);
+                    p.Yh[(size_t) t * p.ldy + i] = __float2half_rn(a);
+                    p.Y[(size_t) t * p.ldy + i] = a;
+                }
+        }
+    } else {
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt)
+                epi_quad(p, m0, wm * MT * 16 + mt * 16 + gid, wn * NT * 8 + nt * 8 + tig * 2, cnt, outp0, acc[mt][nt]);
+    }
+}
+template <int K, int BM_, int BN_, int NW_>
+__global__ void __launch_bounds__(NW_ * 32, (NW_ == 8 && BM_ == 128 && BN_ == 128) ? 2 : 1) k_gemm_f16(GemmP p) {
+    gemm_f16_body<K, BM_, BN_, NW_>(p);
+}
+template <int BM_, int BN_>
+constexpr size_t f16_smem() { return (size_t) 2 * (BM_ + BN_) * LDS * sizeof(half); }
 __device__ __forceinline__ unsigned nib4(const uint8_t* blk, int h, int tig) {
     const int w0 = tig >> 1, p = (tig & 1) * 2;
     const unsigned W0 = *reinterpret_cast<const unsigned*>(blk + w0 * 4), W1 = *reinterpret_cast<const unsigned*>(blk + w0 * 4 + 8);
@@ -551,8 +730,11 @@ void gemm_launch(const GemmP& g, int gx, int bn, cudaStream_t s) {
 }
 // Qwen4 file: formats compiled per K (E: experts gate/up Q4_K / Q5_K, dense Q8_0, MTP Q5_K, PLE / indexer BF16;
 // GDN_VD, HCD, HC_LR: Q8_0 / Q5_K; FF: experts down Q5_K / Q6_K, shared Q8_0 / Q5_K)
+inline bool int8_exp_try(int K, int fmt, const GemmP& g, int gx, int bn, cudaStream_t s);
+
 template <int K>
 void gemm_fmt(int fmt, const GemmP& g, int gx, int bn, cudaStream_t s) {
+    if (g.xq && int8_exp_try(K, fmt, g, gx, bn, s)) return;
     constexpr bool kE = K == E, kF = K == FF;
     if (fmt == F_Q8_0) gemm_launch<F_Q8_0, K>(g, gx, bn, s);
     else if (fmt == F_Q5_K) gemm_launch<F_Q5_K, K>(g, gx, bn, s);
@@ -603,7 +785,8 @@ inline int wshift(const WQ& w, int K) {
     const auto key = std::make_pair(w.p[0], w.rows);
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
-    unsigned* d; CK(cudaMalloc(&d, 8));
+    static unsigned* d = nullptr;
+    if (!d) CK(cudaMalloc(&d, 8));
     const unsigned init[2] = {0u, 0x7f800000u};
     CK(cudaMemcpy(d, init, 8, cudaMemcpyHostToDevice));
     const long n = (long) w.rows * K;
@@ -611,7 +794,7 @@ inline int wshift(const WQ& w, int K) {
                             w.fmt == F_BF16 ? (const uint16_t*) w.p[0] : nullptr, w.fmt == F_Q8_0 ? (const int8_t*) w.p[0] : nullptr,
                             (const half*) w.p[1], n, K, d);
     CK(cudaGetLastError());
-    unsigned h[2]; CK(cudaMemcpy(h, d, 8, cudaMemcpyDeviceToHost)); CK(cudaFree(d));
+    unsigned h[2]; CK(cudaMemcpy(h, d, 8, cudaMemcpyDeviceToHost));
     float mx, mn; memcpy(&mx, &h[0], 4); memcpy(&mn, &h[1], 4);
     int sh = 0;
     const bool normal = wf8::gemm_shift(mx, mn, sh);
@@ -622,9 +805,157 @@ inline int wshift(const WQ& w, int K) {
     return sh;
 }
 
+// ------------------------------------------------------------------------------------------ pre-dequantized dense weights
+struct PreDense { WQ w; int shift = 0; };
+inline std::map<std::tuple<const void*, int, int>, PreDense>& pd_map() {
+    static std::map<std::tuple<const void*, int, int>, PreDense> m;
+    return m;
+}
+inline size_t& pd_bytes() { static size_t b = 0; return b; }
+inline PreDense* pd_find(const WQ& w, int K) {
+    auto& m = pd_map();
+    auto it = m.find(std::make_tuple(w.p[0], w.rows, K));
+    return it == m.end() ? nullptr : &it->second;
+}
+template <int K>
+void pd_launch_fmt(int fmt, Planes w, long rows, half* dst, float wmul) {
+    const long n = rows * (K / 32);
+    const int blocks = (int) ((n + 255) / 256);
+    if (fmt == F_Q8_0) k_predequant<F_Q8_0, K><<<blocks, 256>>>(w, rows, dst, wmul);
+    else if (fmt == F_Q6_K) k_predequant<F_Q6_K, K><<<blocks, 256>>>(w, rows, dst, wmul);
+    else if constexpr (K == E) { if (fmt == F_BF16) k_predequant<F_BF16, K><<<blocks, 256>>>(w, rows, dst, wmul); }
+    CK(cudaGetLastError());
+}
+inline void pd_launch(int K, int fmt, Planes w, long rows, half* dst, float wmul) {
+    switch (K) {
+        case E: pd_launch_fmt<E>(fmt, w, rows, dst, wmul); break;
+        case GDN_VD: pd_launch_fmt<GDN_VD>(fmt, w, rows, dst, wmul); break;
+        case FF: pd_launch_fmt<FF>(fmt, w, rows, dst, wmul); break;
+        case HCD: pd_launch_fmt<HCD>(fmt, w, rows, dst, wmul); break;
+        case HC_LR: pd_launch_fmt<HC_LR>(fmt, w, rows, dst, wmul); break;
+        default: fprintf(stderr, "pre-dequant: K %d not compiled\n", K); exit(1);
+    }
+}
+struct PdTask { WQ w; int K; int shift; };
+inline void pd_collect(PreDense*& out, std::vector<PdTask>& ts, const WQ& w, int K, int shift_override = -1) {
+    (void) out;
+    if (!w.p[0] || w.rows <= 0) return;
+    if (w.fmt != F_Q8_0 && w.fmt != F_Q6_K && !(w.fmt == F_BF16 && K == E)) return;
+    const int sh = shift_override >= 0 ? shift_override : wshift(w, K);
+    for (auto& t : ts) if (t.w.p[0] == w.p[0] && t.w.rows == w.rows && t.K == K) {
+        if (t.shift != sh) { fprintf(stderr, "pre-dequant: tensor %p rows %d K %d already listed with shift %d (want %d)\n",
+                                    w.p[0], w.rows, K, t.shift, sh); exit(1); }
+        return;
+    }
+    ts.push_back(PdTask{w, K, sh});
+}
+template <int K, int BM_, int BN_, int NW_>
+void f16_set_attr() {
+    CK(cudaFuncSetAttribute(k_gemm_f16<K, BM_, BN_, NW_>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) f16_smem<BM_, BN_>()));
+}
+template <int K>
+void f16_attr_k() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    f16_set_attr<K, 128, 16, 8>();
+    f16_set_attr<K, 128, 64, 8>();
+    f16_set_attr<K, 128, 128, 8>();
+    f16_set_attr<K, 64, 128, 8>();
+    f16_set_attr<K, 64, 256, 8>();
+}
+template <int K>
+void f16_launch_k(const GemmP& g, int bn, int bm, cudaStream_t s) {
+    f16_attr_k<K>();
+    const int gx = (g.T + bn - 1) / bn, gy = (g.M + bm - 1) / bm;
+    dim3 grid(gx, gy);
+    if (bm == 128 && bn == 16) k_gemm_f16<K, 128, 16, 8><<<grid, 256, f16_smem<128, 16>(), s>>>(g);
+    else if (bm == 128 && bn == 64) k_gemm_f16<K, 128, 64, 8><<<grid, 256, f16_smem<128, 64>(), s>>>(g);
+    else if (bm == 128 && bn == 128) k_gemm_f16<K, 128, 128, 8><<<grid, 256, f16_smem<128, 128>(), s>>>(g);
+    else if (bm == 64 && bn == 128) k_gemm_f16<K, 64, 128, 8><<<grid, 256, f16_smem<64, 128>(), s>>>(g);
+    else if (bm == 64 && bn == 256) k_gemm_f16<K, 64, 256, 8><<<grid, 256, f16_smem<64, 256>(), s>>>(g);
+    else { fprintf(stderr, "f16 GEMM: tile %dx%d not compiled\n", bm, bn); exit(1); }
+    CK(cudaGetLastError());
+}
+inline void f16_launch(int K, const GemmP& g, int bn, int bm, cudaStream_t s) {
+    switch (K) {
+        case E: f16_launch_k<E>(g, bn, bm, s); break;
+        case GDN_VD: f16_launch_k<GDN_VD>(g, bn, bm, s); break;
+        case FF: f16_launch_k<FF>(g, bn, bm, s); break;
+        case HCD: f16_launch_k<HCD>(g, bn, bm, s); break;
+        case HC_LR: f16_launch_k<HC_LR>(g, bn, bm, s); break;
+        default: fprintf(stderr, "f16 GEMM: K %d not compiled\n", K); exit(1);
+    }
+}
+inline int f16_bn(int T, int K) {
+    static const int o = getenv("Q4PF_F16_BN") ? atoi(getenv("Q4PF_F16_BN")) : 0;
+    if (o) return o;
+    if (T < 64) return 16;
+    return K <= 512 ? 64 : 128;
+}
+inline int f16_bm(int) {
+    static const int o = getenv("Q4PF_F16_BM") ? atoi(getenv("Q4PF_F16_BM")) : 0;
+    return o ? o : 128;
+}
+inline void predequant_model(Model& m) {
+    if (getenv("Q4_PREDENSE") && atoi(getenv("Q4_PREDENSE")) == 0) return;
+    if (!pd_map().empty()) return;
+    auto t0 = std::chrono::steady_clock::now();
+    std::vector<PdTask> ts;
+    PreDense* dummy = nullptr;
+    for (int il = 0; il <= NL; ++il) {
+        Layer& L = m.L[il];
+        pd_collect(dummy, ts, L.hca.di, HCD); pd_collect(dummy, ts, L.hca.up, HC_LR);
+        pd_collect(dummy, ts, L.hcf.di, HCD); pd_collect(dummy, ts, L.hcf.up, HC_LR);
+        for (int k = 0; k < L.nproj; ++k) pd_collect(dummy, ts, L.proj[k].w, E);
+        pd_collect(dummy, ts, L.out, GDN_VD);
+        if (L.attn) pd_collect(dummy, ts, L.idx, E);
+        if (L.sh_gate.rows > 0 && L.sh_up.rows > 0) {
+            const int sh = std::min(wshift(L.sh_gate, E), wshift(L.sh_up, E));
+            pd_collect(dummy, ts, L.sh_gate, E, sh); pd_collect(dummy, ts, L.sh_up, E, sh);
+        }
+        if (L.sh_down.rows > 0) pd_collect(dummy, ts, L.sh_down, FF);
+    }
+    pd_collect(dummy, ts, m.ple.kv, PLE_IN);
+    if (m.mtp_eh.rows > 0) pd_collect(dummy, ts, m.mtp_eh, 2 * E);
+    size_t total_el = 0;
+    for (auto& t : ts) total_el += (size_t) t.w.rows * t.K;
+    if (!ts.empty()) {
+        half* arena = nullptr;
+        CK(cudaMalloc(&arena, total_el * sizeof(half)));
+        size_t off = 0;
+        auto& mp = pd_map();
+        for (auto& t : ts) {
+            half* dst = arena + off;
+            pd_launch(t.K, t.w.fmt, planes(t.w), t.w.rows, dst, ldexpf(1.f, t.shift));
+            PreDense pd;
+            pd.w = t.w; pd.w.fmt = PF_F16; pd.w.p[0] = dst; pd.w.p[1] = pd.w.p[2] = pd.w.p[3] = nullptr; pd.w.rows = t.w.rows;
+            pd.shift = t.shift;
+            mp.emplace(std::make_tuple(t.w.p[0], t.w.rows, t.K), pd);
+            off += (size_t) t.w.rows * t.K;
+        }
+        pd_bytes() = total_el * sizeof(half);
+    }
+    CK(cudaDeviceSynchronize());
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    fprintf(stderr, "q4 prefill: dense f16 pre-dequant %.1f MB in %.2f s\n", pd_bytes() / 1e6, dt);
+}
+
+// int8 opt-in path (defined in q4_pf_int8.cuh, included below)
+inline bool dense_int8_try(const WQ& w, int K, const half* X, int ldx, int T, float* Y, int ldy, int epi, cudaStream_t s);
+inline bool pf_int8_fmt(int fmt);
+inline bool pf_int8_prepare(const half* X, int ldx, int rows, int K, cudaStream_t s, const int8_t** q, const float** qs, const float** qsum);
+inline bool int8_exp_try(int K, int fmt, const GemmP& g, int gx, int bn, cudaStream_t s);
+
 // Y[t][ycol + m] = W[m] . X[t] for m < w.rows (dense)
 inline void dense(const WQ& w, int K, const half* X, int ldx, int T, float* Y, int ldy, cudaStream_t s, int epi = EPI_F32) {
+    if (dense_int8_try(w, K, X, ldx, T, Y, ldy, epi, s)) return;
     GemmP g{};
+    if (const PreDense* pd = pd_find(w, K)) {
+        g.w = planes(pd->w); g.M = w.rows; g.X = X; g.ldx = ldx; g.T = T; g.Y = Y; g.ldy = ldy; g.epi = epi; g.shift = pd->shift;
+        f16_launch(K, g, f16_bn(T, K), f16_bm(T), s);
+        return;
+    }
     g.w = planes(w); g.M = w.rows; g.X = X; g.ldx = ldx; g.T = T; g.Y = Y; g.ldy = ldy; g.epi = epi; g.shift = wshift(w, K);
     const int bn = bn_dense(T);
     gemm_any(K, w.fmt, g, (T + bn - 1) / bn, bn, s);
@@ -633,11 +964,32 @@ inline void dense(const WQ& w, int K, const half* X, int ldx, int T, float* Y, i
 inline void dense_swiglu(const WQ& gate, const WQ& up, int FW, const half* X, int T, half* act, cudaStream_t s) {
     if (gate.fmt != up.fmt) { fprintf(stderr, "orn prefill: gate/up formats differ\n"); exit(1); }
     GemmP g{};
+    const PreDense* pg = pd_find(gate, E);
+    const PreDense* pu = pd_find(up, E);
+    if (pg && pu && pg->shift == pu->shift) {
+        g.w = planes(pg->w); g.u = planes(pu->w); g.dual = 1; g.M = 2 * FW; g.X = X; g.ldx = E; g.T = T; g.act = act; g.ldact = FW;
+        g.epi = EPI_SWIGLU; g.shift = pg->shift;
+        f16_launch(E, g, f16_bn(T, E), f16_bm(T), s);
+        return;
+    }
     g.w = planes(gate); g.u = planes(up); g.dual = 1; g.M = 2 * FW; g.X = X; g.ldx = E; g.T = T; g.act = act; g.ldact = FW; g.epi = EPI_SWIGLU;
     g.shift = std::min(wshift(gate, E), wshift(up, E));
     const int bn = bn_dense(T);
     gemm_any(E, gate.fmt, g, (T + bn - 1) / bn, bn, s);
 }
+// fused hc up projection + mix: gate = W_up * loh; ah/af = (sum_s xn_s sigmoid(gate_s))/HC
+inline void dense_hcmix(const WQ& w, const half* X, int T, const float* xn, half* ah, float* af, cudaStream_t s) {
+    const PreDense* pd = pd_find(w, HC_LR);
+    if (!pd) { fprintf(stderr, "dense_hcmix: no pre-dequantized tensor\n"); exit(1); }
+    static const int env_bn = getenv("Q4PF_HCMIX_BN") ? atoi(getenv("Q4PF_HCMIX_BN")) : 128;
+    const int bn = env_bn ? env_bn : 128;
+    GemmP g{};
+    g.w = planes(pd->w); g.M = HCD; g.X = X; g.ldx = HC_LR; g.T = T; g.Y = af; g.ldy = E;
+    g.Yh = ah; g.gate = xn; g.epi = EPI_HCMIX; g.shift = pd->shift;
+    f16_launch_k<HC_LR>(g, bn, 128, s);
+}
 
 }  // namespace pfg
 }  // namespace qw
+
+#include "q4_pf_int8.cuh"

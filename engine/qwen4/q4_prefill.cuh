@@ -70,6 +70,70 @@ struct Ctx {
     const int* forced;                // [pos][NL][TOPK] or nullptr
 };
 
+
+// ---- optional stage profiler (CUDA events, Q4_PF_PROF=1 --pf-prof): accumulates GPU ms per stage over chunks.
+enum ProfStage { PS_PLE_KERNEL = 0, PS_DENSE_PLE, PS_DENSE_HCDI, PS_DENSE_HCUP, PS_DENSE_PROJ, PS_DENSE_OUT,
+                 PS_DENSE_SHGU, PS_DENSE_SHDN, PS_DENSE_IDX, PS_ATTN, PS_GDN, PS_EXPERT, PS_ROUTER,
+                 PS_OTHER_HC, PS_OTHER_COMB, PS_OTHER_EMBED, PS_OTHER_HEAD, PS_NST };
+struct Prof {
+    static constexpr int MAXSPAN = 2048;
+    bool on = false;
+    cudaStream_t stream = nullptr;
+    struct Ev { cudaEvent_t a = nullptr, b = nullptr; int st = 0; };
+    Ev ev[MAXSPAN];
+    int n = 0;
+    double acc[PS_NST] = {};
+    long calls[PS_NST] = {};
+    void reset() {
+        n = 0;
+        for (int i = 0; i < PS_NST; ++i) { acc[i] = 0; calls[i] = 0; }
+    }
+    void begin(int st, cudaStream_t s) {
+        if (!on) return;
+        if (n >= MAXSPAN) { on = false; fprintf(stderr, "pf prof: span overflow\\n"); return; }
+        Ev& e = ev[n];
+        if (!e.a) { CK(cudaEventCreate(&e.a)); CK(cudaEventCreate(&e.b)); }
+        e.st = st; stream = s;
+        CK(cudaEventRecord(e.a, s));
+        ++n;
+    }
+    void end(cudaStream_t s) {
+        if (!on || n <= 0) return;
+        CK(cudaEventRecord(ev[n - 1].b, s));
+    }
+    void flush() {
+        if (!on) return;
+        for (int i = 0; i < n; ++i) {
+            float ms = 0.f;
+            CK(cudaEventElapsedTime(&ms, ev[i].a, ev[i].b));
+            acc[ev[i].st] += ms;
+            calls[ev[i].st] += 1;
+        }
+        n = 0;
+    }
+    void print(FILE* f = stderr) const {
+        static const char* nm[PS_NST] = {"plek", "dple", "hcdi", "hcup", "proj", "out", "shgu", "shdn", "idx",
+            "attn", "gdn", "expert", "router", "ohc", "ocomb", "oemb", "ohead"};
+        double tot = 0; for (int i = 0; i < PS_NST; ++i) tot += acc[i];
+        fprintf(f, "pfprof total %.3f ms:", tot);
+        for (int i = 0; i < PS_NST; ++i) fprintf(f, " %s %.3f(%.1f%%,%ld)", nm[i], acc[i], tot > 0 ? 100. * acc[i] / tot : 0., calls[i]);
+        fprintf(f, "\\n");
+    }
+};
+inline Prof& prof() { static Prof p; return p; }
+inline void prof_init() {
+    Prof& p = prof();
+    const char* e = getenv("Q4_PF_PROF");
+    p.on = e && e[0] && e[0] != '0';
+}
+struct ProfSpan {
+    int st;
+    explicit ProfSpan(int s_, cudaStream_t s) : st(s_) { if (prof().on) prof().begin(st, s); }
+    ~ProfSpan() { if (prof().on) prof().end(prof().stream); }
+};
+inline void prof_flush() { if (prof().on) prof().flush(); }
+inline void prof_reset() { if (prof().on) { prof().n = 0; for (int i = 0; i < PS_NST; ++i) { prof().acc[i] = 0; prof().calls[i] = 0; } } }
+
 // test hooks: per-layer dumps of T rows, projection override (unit tests feed reference projections)
 struct Dbg {
     std::function<void(const char* name, int il, const float* dev, int T, int n)> dump;
@@ -388,16 +452,18 @@ __global__ void __launch_bounds__(IDX_D) k_pf_ikp(AttW w, AttState st, const int
 // tokens; lane l sums the 8-value groups l + 32 i in order with an explicit fma chain (fixed order per (token,
 // expert) whatever the tile), then a butterfly.
 constexpr int RPT = 8, RPE = 16;
-__global__ void __launch_bounds__(128) k_router_t(const float* __restrict__ af, const uint16_t* __restrict__ W, float* rl, int T) {
-    const int t0 = blockIdx.x * RPT, e0 = blockIdx.y * RPE + (threadIdx.x >> 5) * 4, lane = threadIdx.x & 31;
-    const int nt = min(RPT, T - t0);
-    const float4* x[RPT];
+template <int RPT_, int NW_>
+__global__ void __launch_bounds__(NW_ * 32) k_router_t(const float* __restrict__ af, const uint16_t* __restrict__ W, float* rl, int T) {
+    constexpr int RPE_ = NW_ * 4;
+    const int t0 = blockIdx.x * RPT_, e0 = blockIdx.y * RPE_ + (threadIdx.x >> 5) * 4, lane = threadIdx.x & 31;
+    const int nt = min(RPT_, T - t0);
+    const float4* x[RPT_];
 #pragma unroll
-    for (int k = 0; k < RPT; ++k) x[k] = reinterpret_cast<const float4*>(af + (size_t) (t0 + min(k, nt - 1)) * E);
+    for (int k = 0; k < RPT_; ++k) x[k] = reinterpret_cast<const float4*>(af + (size_t) (t0 + min(k, nt - 1)) * E);
     const uint4* w[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) w[j] = reinterpret_cast<const uint4*>(W + (size_t) (e0 + j) * E);
-    float a[4][RPT] = {};
+    float a[4][RPT_] = {};
 #pragma unroll 2
     for (int i = 0; i < E / 8 / 32; ++i) {
         const int g = lane + 32 * i;
@@ -405,7 +471,7 @@ __global__ void __launch_bounds__(128) k_router_t(const float* __restrict__ af, 
 #pragma unroll
         for (int j = 0; j < 4; ++j) wv[j] = __ldg(w[j] + g);
 #pragma unroll
-        for (int k = 0; k < RPT; ++k) {
+        for (int k = 0; k < RPT_; ++k) {
             const float4 x0 = __ldg(x[k] + 2 * g), x1 = __ldg(x[k] + 2 * g + 1);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -422,10 +488,13 @@ __global__ void __launch_bounds__(128) k_router_t(const float* __restrict__ af, 
 #pragma unroll
     for (int j = 0; j < 4; ++j)
 #pragma unroll
-        for (int k = 0; k < RPT; ++k) {
+        for (int k = 0; k < RPT_; ++k) {
             const float z = dec::warp_sum(a[j][k]);
             if (lane == 0 && k < nt) rl[(size_t) (t0 + k) * NEXP + e0 + j] = z;
         }
+}
+inline void router_t_launch(const float* af, const uint16_t* W, float* rl, int T, cudaStream_t s) {
+    k_router_t<8, 4><<<dim3((T + 7) / 8, NEXP / 16), 128, 0, s>>>(af, W, rl, T);
 }
 // shared-expert gate logit (F32 2048-vector), one warp per token
 __global__ void __launch_bounds__(256) k_shgate(const float* __restrict__ af, const float* __restrict__ g, float* shl, int T) {
@@ -613,12 +682,17 @@ struct PleIO { const uint8_t* rows; float* ring; bool q8 = false; };
 
 // hc mix of the T rows of B.X -> B.ah / B.af (mixed), B.lo (down | inject, unscaled)
 inline void hc_mix(Buf& B, const HcW& h, int T, int di_rows, cudaStream_t s) {
-    k_pf_hc_norm<<<dim3(T, HC), RT, 0, s>>>(B.X, h.norm, B.xn, B.xnh);
-    pfg::dense(h.di, HCD, B.xnh, HCD, T, B.lo, HC_DI, s);
+    { ProfSpan ps(PS_OTHER_HC, s); k_pf_hc_norm<<<dim3(T, HC), RT, 0, s>>>(B.X, h.norm, B.xn, B.xnh); }
+    { ProfSpan ps(PS_DENSE_HCDI, s); pfg::dense(h.di, HCD, B.xnh, HCD, T, B.lo, HC_DI, s); }
     (void) di_rows;
-    k_pf_lo<<<T, HC_LR, 0, s>>>(B.lo, B.loh);
-    pfg::dense(h.up, HC_LR, B.loh, HC_LR, T, B.gate, HCD, s);
-    k_pf_mix<<<T, RT, 0, s>>>(B.xn, B.gate, B.ah, B.af);
+    { ProfSpan ps(PS_OTHER_HC, s); k_pf_lo<<<T, HC_LR, 0, s>>>(B.lo, B.loh); }
+    static const bool hcmix_fuse = !(getenv("Q4_HCMIX") && atoi(getenv("Q4_HCMIX")) == 0);
+    if (hcmix_fuse && T >= 64 && pfg::pd_find(h.up, HC_LR)) {
+        { ProfSpan ps(PS_DENSE_HCUP, s); pfg::dense_hcmix(h.up, B.loh, T, B.xn, B.ah, B.af, s); }
+    } else {
+        { ProfSpan ps(PS_DENSE_HCUP, s); pfg::dense(h.up, HC_LR, B.loh, HC_LR, T, B.gate, HCD, s); }
+        { ProfSpan ps(PS_OTHER_HC, s); k_pf_mix<<<T, RT, 0, s>>>(B.xn, B.gate, B.ah, B.af); }
+    }
     CK(cudaGetLastError());
 }
 
@@ -630,24 +704,33 @@ inline void layer(const Ctx& c, Buf& B, int il, int T, const PleIO& pio, cudaStr
     Dbg& D = dbg();
     auto dump = [&](const char* n, const float* d, int len) { if (D.dump) { CK(cudaStreamSynchronize(s)); D.dump(n, il, d, T, len); } };
     if (il == PLE_LAYER) {
-        if (pio.q8) k_pf_ple_emb<true><<<T, 256, 0, s>>>(pio.rows, B.pembh);
-        else k_pf_ple_emb<false><<<T, 256, 0, s>>>(pio.rows, B.pembh);
-        pfg::dense(M.ple.kv, PLE_IN, B.pembh, PLE_IN, T, B.pkv, HCD + E, s);
-        k_pf_ple1<<<T, 1024, 0, s>>>(B.X, B.pkv, M.ple, B.pn, B.pg);
-        k_pf_ple2<<<dim3(T, HCD / 256), 256, 0, s>>>(B.pkv, B.pn, B.pg, pio.ring, c.pos, M.ple, B.X);
-        k_pf_ple_ring<<<dim3(std::min(T, PLE_RING), HCD / 256), 256, 0, s>>>(B.pn, T, c.pos, pio.ring);
-        CK(cudaGetLastError());
+        {
+            ProfSpan ps(PS_PLE_KERNEL, s);
+            if (pio.q8) k_pf_ple_emb<true><<<T, 256, 0, s>>>(pio.rows, B.pembh);
+            else k_pf_ple_emb<false><<<T, 256, 0, s>>>(pio.rows, B.pembh);
+        }
+        { ProfSpan ps(PS_DENSE_PLE, s); pfg::dense(M.ple.kv, PLE_IN, B.pembh, PLE_IN, T, B.pkv, HCD + E, s); }
+        {
+            ProfSpan ps(PS_PLE_KERNEL, s);
+            k_pf_ple1<<<T, 1024, 0, s>>>(B.X, B.pkv, M.ple, B.pn, B.pg);
+            k_pf_ple2<<<dim3(T, HCD / 256), 256, 0, s>>>(B.pkv, B.pn, B.pg, pio.ring, c.pos, M.ple, B.X);
+            k_pf_ple_ring<<<dim3(std::min(T, PLE_RING), HCD / 256), 256, 0, s>>>(B.pn, T, c.pos, pio.ring);
+            CK(cudaGetLastError());
+        }
         dump("ple_out", B.X, HCD);
     }
     dump("l_in", B.X, HCD);
     hc_mix(B, L.hca, T, HC_DI, s);
     dump("attn_in", B.af, E);
-    for (int k = 0; k < L.nproj; ++k) pfg::dense(L.proj[k].w, E, B.ah, E, T, B.proj + L.proj[k].row0, ldp, s);
+    { ProfSpan ps(PS_DENSE_PROJ, s);
+      for (int k = 0; k < L.nproj; ++k) pfg::dense(L.proj[k].w, E, B.ah, E, T, B.proj + L.proj[k].row0, ldp, s);
+    }
     if (D.proj_in) CK(cudaMemcpyAsync(B.proj, D.proj_in, (size_t) T * ldp * 4, cudaMemcpyDeviceToDevice, s));
     float* vf = D.dump ? B.vf : nullptr;
-    if (!L.attn) pfgdn::gdn_chunk(L.gdn, c.gst[il], B.proj, ldp, T, c.pos, B.dout, B.graw, B.vh, vf, s);
+    if (!L.attn) { ProfSpan ps(PS_GDN, s); pfgdn::gdn_chunk(L.gdn, c.gst[il], B.proj, ldp, T, c.pos, B.dout, B.graw, B.vh, vf, s); }
     else {
-        pfg::dense(L.idx, E, B.ah, E, T, B.iproj, IDX_PROJ, s);
+        { ProfSpan ps(PS_DENSE_IDX, s); pfg::dense(L.idx, E, B.ah, E, T, B.iproj, IDX_PROJ, s); }
+        ProfSpan ps(PS_ATTN, s);
         k_pf_ikr<<<T, IDX_D, 0, s>>>(B.iproj, T, c.pos, c.ast[il].ikr);
         k_pf_ikp<<<T, IDX_D, 0, s>>>(L.att, c.ast[il], c.pos);
         const bool sel = (c.pos0 + T) / KPOOL > IDX_TOPB;   // the last row sees more than IDX_TOPB blocks
@@ -661,40 +744,51 @@ inline void layer(const Ctx& c, Buf& B, int il, int T, const PleIO& pio, cudaStr
         pfatt::attn_chunk(L.att, c.ast[il], B.proj, ldp, T, c.pos, c.rpos, B.Q, B.vh, vf, s, sel ? B.bits : nullptr, SEL_WPR);
     }
     dump("mix_out", B.vf, GDN_VD);
-    pfg::dense(L.out, GDN_VD, B.vh, GDN_VD, T, B.m, E, s);
+    { ProfSpan ps(PS_DENSE_OUT, s); pfg::dense(L.out, GDN_VD, B.vh, GDN_VD, T, B.m, E, s); }
     dump("attn_out", B.m, E);
-    k_pf_comb<false><<<T, RT, 0, s>>>(B.m, nullptr, nullptr, nullptr, B.lo, B.X);
+    { ProfSpan ps(PS_OTHER_COMB, s); k_pf_comb<false><<<T, RT, 0, s>>>(B.m, nullptr, nullptr, nullptr, B.lo, B.X); }
     CK(cudaGetLastError());
     hc_mix(B, L.hcf, T, HC_DI, s);
     dump("ffn_in", B.af, E);
-    k_router_t<<<dim3((T + RPT - 1) / RPT, NEXP / RPE), 128, 0, s>>>(B.af, L.router, B.rl, T);
-    k_shgate<<<(T + 7) / 8, 256, 0, s>>>(B.af, L.sh_gate_inp, B.shl, T);
-    k_topk8<<<(T + 7) / 8, 256, 0, s>>>(B.rl, B.shl, c.forced, c.pos, il, T, B.ids, B.wts);
-    CK(cudaGetLastError());
+    {
+        ProfSpan ps(PS_ROUTER, s);
+        router_t_launch(B.af, L.router, B.rl, T, s);
+        k_shgate<<<(T + 7) / 8, 256, 0, s>>>(B.af, L.sh_gate_inp, B.shl, T);
+        k_topk8<<<(T + 7) / 8, 256, 0, s>>>(B.rl, B.shl, c.forced, c.pos, il, T, B.ids, B.wts);
+        CK(cudaGetLastError());
+    }
     dump("router_logits", B.rl, NEXP);
     const int jb = pfg::bn_exp(T), jt = pfg::bn_tail(T) < jb ? pfg::bn_tail(T) : 0;
-    k_group<<<1, GRP_T, 0, s>>>(B.ids, T, jb, jt, B.perm, B.pidx, B.jobs, B.njobs, B.tjobs);
+    { ProfSpan ps(PS_ROUTER, s); k_group<<<1, GRP_T, 0, s>>>(B.ids, T, jb, jt, B.perm, B.pidx, B.jobs, B.njobs, B.tjobs); }
     CK(cudaGetLastError());
     const int gx = (T * TOPK + jb - 1) / jb + NEXP;
     {   // routed gate | up (SwiGLU) -> act [pair][FF]
+        ProfSpan ps(PS_EXPERT, s);
         pfg::GemmP g{};
         g.w = pfg::planes(L.gate); g.u = pfg::planes(L.up); g.dual = 1; g.M = 2 * FF; g.X = B.ah; g.ldx = E; g.gather = B.perm;
         g.jobs = B.jobs; g.njobs = B.njobs; g.rows_per_exp = FF; g.act = B.act; g.ldact = FF; g.epi = pfg::EPI_SWIGLU;
         g.shift = std::min(pfg::wshift(L.gate, E), pfg::wshift(L.up, E));
+        g.nrows = T;
+        const int8_t* qc = nullptr; const float* qs = nullptr; const float* qu = nullptr;
+        if (pfg::pf_int8_fmt(L.gate.fmt) && pfg::pf_int8_prepare(B.ah, E, T, E, s, &qc, &qs, &qu)) { g.xq = qc; g.xqs = qs; g.xqsum = qu; }
         pfg::gemm_any(E, L.gate.fmt, g, gx, jb, s);
         if (jt) { g.jobs = B.tjobs; g.njobs = B.njobs + 1; pfg::gemm_any(E, L.gate.fmt, g, NEXP, jt, s); }
     }
-    pfg::dense_swiglu(L.sh_gate, L.sh_up, FF, B.ah, T, B.acts, s);
+    { ProfSpan ps(PS_DENSE_SHGU, s); pfg::dense_swiglu(L.sh_gate, L.sh_up, FF, B.ah, T, B.acts, s); }
     {   // routed down -> dout [pair][E]
+        ProfSpan ps(PS_EXPERT, s);
         pfg::GemmP g{};
         g.w = pfg::planes(L.down); g.M = E; g.X = B.act; g.ldx = FF;
         g.jobs = B.jobs; g.njobs = B.njobs; g.rows_per_exp = E; g.Y = B.dout; g.ldy = E; g.epi = pfg::EPI_F32;
         g.shift = pfg::wshift(L.down, FF);
+        g.nrows = T * TOPK;
+        const int8_t* qc = nullptr; const float* qs = nullptr; const float* qu = nullptr;
+        if (pfg::pf_int8_fmt(L.down.fmt) && pfg::pf_int8_prepare(B.act, FF, T * TOPK, FF, s, &qc, &qs, &qu)) { g.xq = qc; g.xqs = qs; g.xqsum = qu; }
         pfg::gemm_any(FF, L.down.fmt, g, gx, jb, s);
         if (jt) { g.jobs = B.tjobs; g.njobs = B.njobs + 1; pfg::gemm_any(FF, L.down.fmt, g, NEXP, jt, s); }
     }
-    pfg::dense(L.sh_down, FF, B.acts, FF, T, B.m, E, s);
-    k_pf_comb<true><<<T, RT, 0, s>>>(B.m, B.dout, B.pidx, B.wts, B.lo, B.X);
+    { ProfSpan ps(PS_DENSE_SHDN, s); pfg::dense(L.sh_down, FF, B.acts, FF, T, B.m, E, s); }
+    { ProfSpan ps(PS_OTHER_COMB, s); k_pf_comb<true><<<T, RT, 0, s>>>(B.m, B.dout, B.pidx, B.wts, B.lo, B.X); }
     CK(cudaGetLastError());
     dump("l_out", B.X, HCD);
 }
@@ -704,12 +798,15 @@ inline void layer(const Ctx& c, Buf& B, int il, int T, const PleIO& pio, cudaStr
 // the rows are read from the AttState table rpt (the caller fills rpt[pos0 .. pos0 + T) first).
 inline void run(const Ctx& c, const int* d_toks, int T, const PleIO& pio, cudaStream_t s, const int* d_erow = nullptr,
                 const float* d_emb = nullptr) {
+    prof_init();
     Buf& B = buf();
     const Model& M = *c.m;
-    if (M.tok_embd.fmt == ink::F_Q8_0) k_pf_embed<true><<<T, RT, 0, s>>>(d_toks, M.tok_embd, B.X);
-    else k_pf_embed<false><<<T, RT, 0, s>>>(d_toks, M.tok_embd, B.X);
-    if (d_erow) k_pf_embed_rows<<<T, RT, 0, s>>>(d_erow, d_emb, B.X);
-    CK(cudaGetLastError());
+    { ProfSpan ps(PS_OTHER_EMBED, s);
+      if (M.tok_embd.fmt == ink::F_Q8_0) k_pf_embed<true><<<T, RT, 0, s>>>(d_toks, M.tok_embd, B.X);
+      else k_pf_embed<false><<<T, RT, 0, s>>>(d_toks, M.tok_embd, B.X);
+      if (d_erow) k_pf_embed_rows<<<T, RT, 0, s>>>(d_erow, d_emb, B.X);
+      CK(cudaGetLastError());
+    }
     for (int il = 0; il < NL; ++il) layer(c, B, il, T, pio, s);
 }
 

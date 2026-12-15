@@ -808,3 +808,84 @@ with margin (C2 = attn_q + qkv 29/34/36, 13 tensors, 58.9 MB, added +0.00109; ad
 - Speed (plain / adaptive): 1k **47.30 / 84.18** tok/s, 8k **45.89 / 63.01** tok/s. Swift Q4_K_XL §L was
   84.2 / 62.8 (plain 46.68/45.36); Swift-B1 was 71.1 at 1k.
 - Pi server on :8107 was stopped with `/mnt/ssd/pi-agx/stop-qwen4.sh` before benchmarks and left stopped.
+
+
+## O. In-process prefix cache for serve / run (`prefix-cache` branch, `8a36e0a`)
+
+Task: skip the repeated system-prompt prefill of the Pi/agent path with an exact in-process cache.
+
+### What is stored (new `engine/qwen4/q4_prefix.h`, `Engine::head_from_saved`, `q4_serve.cuh` hooks)
+
+- One `PrefixStore` per cached prompt (shared by its checkpoints): attention K/V `[0,Lmax)`, indexer raw keys
+  `ikr[0,Lmax)`, complete pooled keys `ikp[0,Lmax/4)`, the M-RoPE `rpt` table, and the prompt keys/seq token
+  vectors. The MTP layer (layer 40) rows are included when the prompt was prefilled with `mtp_prompt` (spec on).
+- One `PrefixEntry` per prefix boundary P: GDN S + conv ring of all 30 GDN layers (63.75 MiB), PLE ring (0.5 MiB),
+  the last trunk residual `s.X` + its squared partials `s.parts` (40 KiB, enough to recompute the prompt-end
+  logits with `head_from_saved`), `rdelta`, and whether MTP state is present. `hprev` equals `s.X` for a prompt-end
+  checkpoint, so the MTP draft state is restored from the same saved residual. Prefix identity is a block hash
+  chain every 256 tokens (`PFX_BLOCK`) plus a length-tagged tail; matching also compares the exact token prefix.
+- Size at 8k (11 attention layers): 241.9 MB attention store + 67.4 MB per checkpoint = ~291 MiB per cached 8k
+  prefix (0.23 GiB attention + 64 MiB GDN), matching the 0.30 GiB estimate.
+
+### Saving / restore policy
+
+- Checkpoints are planned within the global LRU budget (`--prefix-memory-gib`, serve default 2.0, 0 = off):
+  prompts whose end fits get a store of the full prompt; otherwise `Lmax` is clamped to the longest 256-block
+  boundary that fits (context-size bound <= ctx). Positions saved: every `PF_TMAX` (2048) boundary (natural chunk
+  boundaries, no extra chunk splitting), the early powers 256/512/1024, prompt end, and the longest common-prefix
+  boundary with any cached prompt store (floored to 256, one hint checkpoint on a shared-prefix miss). If the
+  budget is tight, the farthest-point fill keeps the end and the hint/early checkpoints.
+- Multiple prompts/sessions share the LRU pool; a prompt's checkpoints share one store; evicting the last entry of
+  a store frees it. `status` adds `prefix_cache`: entries, MiB, cap MiB, hits, misses, saves, evictions, block,
+  entry_mib; the ready event adds `prefix_cache_mib`.
+- Restore copies only the matched prefix's store rows, GDN/PLE/X/parts, sets `seq`, `rdelta`, device `pos/rpos`,
+  and (with MTP) `hprev`; the suffix goes through the normal chunk path; a suffix-0 hit recomputes logits/pred from
+  the saved X/parts. Spec requests only match entries with MTP state; non-spec requests can use either. `source`
+  is `"prefix"` (old `"cold"`/`"live"` unchanged); live reuse wins ties. `cache:false` bypasses prefix lookup.
+- Flags: serve `--prefix-memory-gib G` (default 2.0, 0 disables), `--prefix-warm FILE.i32` (optional: prefill a
+  prompt at server start, park it live and in the cache); `q4 run --prefix-memory-gib G`; test command
+  `q4 prefixcheck --model M --tokens T.i32 [--split N] [--prefix-memory-gib G] [--mtp]`; benchmark/replay harness
+  `bench/prefix_bench.py --mode bench|turns`. No disk persistence and no cross-slot page sharing (left open).
+
+### Exactness [M]
+
+- `q4 prefixcheck` p1k, split 1000 (plain): logits **BIT-IDENTICAL 0/248320 differ**, full state hash identical
+  (`fc1039cd…`); A 1024/1024 full hit 0.0042 s; B shared prefix reused 512 (cold B equal logits); C strict prefix
+  reused 768 (the hint checkpoint from B), 232 suffix tokens, equal logits. Same run: entries 6, 463.9 MiB.
+- `q4 prefixcheck --mtp` p8k, split 7000: logits **BIT-IDENTICAL 0/248320 differ**, full state hash incl. MTP
+  layer, GDN, PLE ring, rpt, X/parts, hprev identical (`0217dcc2…`); full hit 8192/8192 in 0.0066 s; B shared
+  prefix reused 6144 (suffix 2048, 2.27 s, equal logits); C strict prefix reused 6912 (hint), 88 suffix, equal.
+  entries 10, 1302.8 MiB.
+- Serve `--spec adaptive --dh-lo screen` p8k, 64 greedy tokens, cold vs warm: **64/64 tokens identical**, spec
+  stats identical (rounds 29, drafted 57, accepted 34, 2.172 tok/round); warm `source=prefix reused=8192`.
+- `q4 run --prefix-memory-gib 2` vs plain run p1k: logits md5 `b424f740…` **BIT-IDENTICAL**; cache line shows
+  `source cold reused 0/1024`, 3 entries 219.1 MiB.
+- Gates: `q4 vtest` **81 PASS, 0 FAIL**; `q4 spec --tokens p1k -n 256 --mode auto --check` **IDENTICAL
+  256/256** (77.63 tok/s adaptive, 46.65 plain; TTFT ~1.0 s). `--prefix-warm p8k.i32`: same prompt hit
+  `prefix 8192/8192` 0.0065 s, extension 8 tokens `live reused 8192` 0.16 s, changed tail `prefix reused 6144`.
+
+### TTFT / prompt tok/s, cold vs warm (`ctx 65536`, Swift Q4_K_XL, `--spec adaptive --dh-lo screen`,
+`--prefix-memory-gib 2`, exclusive `gpu-run bench`, max_tokens 1, prompts from the repo-doc token corpus)
+
+| case | cold prefill_s | cold tok/s | warm prefill_s | warm TTFT_s | reused | cache MiB / entries |
+|---|---|---|---|---|---|---|
+| 2048 | 2.3656 | 865.7 | 0.0048 | 0.0056 | 2048 | 315.0 / 4 |
+| 8192 | 8.6230 | 950.0 | 0.0063 | 0.0086 | 8192 | 996.2 / 11 |
+| 32768 | 35.5740 | 921.1 | 0.0141 | 0.0226 | 32768 | 2017.7 / 17 |
+| 8k sys + 128 suffix (different suffix B; cold B 8.3993 s) | 8.3993 | 990.6 | 0.2987 | 0.3012 | 8192 | 2037.2 / 10 |
+| 8k sys + 24k suffix (32k) | 35.0050 | 936.1 | 26.8536 | 26.8625 | 8192 | 1995.3 / 13 |
+
+- Cold/warm first tokens identical at every row; shared-sys B warm vs cold B first token identical (bench token check).
+  Warm full-hit prefill is only the restore + head (4.8–14.1 ms), within the 0.05–0.2 s target; 32k with an 8k
+  shared prefix cuts 35.0 → 26.85 s (saves 8.15 s; suffix 915 tok/s). Cache peak 2017.7 MiB of 2048 MiB; LRU
+  evicted 11 old entries on the 32k cold prompt and 49 by the final row; engine VmRSS/VmHWM 27.0 GB at 2k →
+  30.3 GB at 32k with the 2 GiB cache.
+- Typical Pi-like turns (`--mode turns`, same 8k system + 128-token suffix): t1 new session A cold 8.67 s
+  (749 MiB); t2 regenerate `prefix 8320/8320` 0.0064 s, same tokens; t3 new session B `prefix 8192/8320`,
+  128 suffix 0.339 s; t4 B follow-up `live 8321/8450`, 129 suffix 0.348 s; t5 changed system at token 4000
+  `prefix 2048/8320`, 6272 suffix 6.62 s (saves hint 3840 and new-system 8192 checkpoints); t6 same changed
+  system `prefix 8192/8320` 0.32 s, evict 3; t7 original system `prefix 8192/8320` 0.30 s, entries 10, evict 7.
+- Pi server on :8107 had no listener when checked before the benchmarks (stale pid file, last log shutdown
+  04:02); it was left stopped. Benchmarks ran on `/mnt/ssd/orinfer-prefix/build/q4/q4` only.
+- Remaining: disk persistence of the cache; cross-slot/shared-page prefix cache (concurrent-serve branch);
+  vision-input cache path not exercised.

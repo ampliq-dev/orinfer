@@ -48,6 +48,7 @@ namespace qw { using namespace dec; }
 namespace qw {
 #include "q4_dhlow.cuh"
 #include "q4_tc_verify.cuh"
+#include "q4_vi8.cuh"
 
 static const char* DEF_MODEL = "/data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
 
@@ -157,6 +158,8 @@ struct Engine {
     bool hcf_rows = false;                   // also for verify rows (Q4_HCF=3)
     // tensor-core batched verify expert path (--tc-verify / Q4_TC_VERIFY=1; default = bit-identical row kernels)
     bool tc_verify = false, tc_prewarmed = false;
+    int vi8_mode = 0;  // --vi8 / Q4_VI8: 1 dense, 2 expert, 3 both (opt-in, default 0)
+    int vi8_mask = 7;  // debug/ablation bits: 1 hc mix, 2 projections, 4 out projection+combine
     int4* tc_jobs = nullptr; int* tc_njobs = nullptr; int* tc_perm = nullptr; int* tc_pidx = nullptr;
     int* tc_rowf = nullptr; int* tc_slotf = nullptr; half* tc_actX = nullptr; float* tc_actY = nullptr;
     half* tc_actD = nullptr; float* tc_downY = nullptr;
@@ -192,20 +195,50 @@ struct Engine {
             if (attn_version() != 3) { fprintf(stderr, "compressed KV requires --att 3\n"); exit(1); }
         }
         { const char* e = getenv("Q4_TC_VERIFY"); tc_verify = e && e[0] == '1'; }
+        vi8_mode = 0;
+        if (const char* e = getenv("Q4_VI8")) {
+            if (!strcmp(e, "dense") || !strcmp(e, "1")) vi8_mode = 1;
+            else if (!strcmp(e, "expert") || !strcmp(e, "2")) vi8_mode = 2;
+            else if (!strcmp(e, "all") || !strcmp(e, "3")) vi8_mode = 3;
+        }
         load_model(path, m, load_mask, true);
         const std::string p2 = ple_path.empty() ? split2_of(path) : ple_path;
         if (p2.empty() || !exists(p2)) { fprintf(stderr, "PLE table file not found (%s); give --ple\n", p2.c_str()); exit(1); }
         ple.open(path, p2);
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         alloc_scr(s);
-        if (tc_verify) {
+        if (vi8_mode & 1) {
+            if (const char* e = getenv("Q4_VI8_MASK")) vi8_mask = atoi(e);
+            vi8::init_ctx();
+            printf("verify: int8 tensor-core dense path enabled (--vi8, mask %d)\n", vi8_mask);
+        }
+        if (vi8_mode & 2) {
+            bool ok = true;
+            for (int il = 0; il < NL && ok; ++il) {
+                const Layer& L = m.L[il];
+                auto ef = [](int f) { return f == F_Q4_K || f == F_Q5_K || f == F_Q6_K; };
+                if (!ef(L.gate.fmt) || !ef(L.up.fmt) || !ef(L.down.fmt) || L.sh_gate.fmt != F_Q8_0 || L.sh_up.fmt != F_Q8_0 || L.sh_down.fmt != F_Q8_0) ok = false;
+            }
+            if (!ok) { fprintf(stderr, "verify: --vi8 expert formats unsupported in this model, expert int8 disabled\n"); vi8_mode &= ~2; }
+        }
+        if (vi8_mode & 2) {
             tc_jobs = dalloc<int4>(NEXP); tc_njobs = dalloc<int>(2);
             tc_perm = dalloc<int>(RMAX * TOPK); tc_pidx = dalloc<int>(RMAX * TOPK);
             tc_rowf = dalloc<int>(RMAX * NSLOT); tc_slotf = dalloc<int>(RMAX * NSLOT);
-            tc_actX = dalloc<half>(RMAX * E);
             tc_actY = dalloc<float>(RMAX * NSLOT * FF);
-            tc_actD = dalloc<half>(RMAX * NSLOT * FF);
             tc_downY = dalloc<float>(RMAX * NSLOT * E);
+            printf("verify: int8 tensor-core expert path enabled (--vi8)\n");
+        }
+        if (tc_verify) {
+            if (!(vi8_mode & 2)) {
+                tc_jobs = dalloc<int4>(NEXP); tc_njobs = dalloc<int>(2);
+                tc_perm = dalloc<int>(RMAX * TOPK); tc_pidx = dalloc<int>(RMAX * TOPK);
+                tc_rowf = dalloc<int>(RMAX * NSLOT); tc_slotf = dalloc<int>(RMAX * NSLOT);
+                tc_actX = dalloc<half>(RMAX * E);
+                tc_actY = dalloc<float>(RMAX * NSLOT * FF);
+                tc_actD = dalloc<half>(RMAX * NSLOT * FF);
+                tc_downY = dalloc<float>(RMAX * NSLOT * E);
+            }
             printf("verify experts: tensor-core batched path enabled (--tc-verify)\n");
         }
         CK(cudaHostAlloc(&ple_host, (size_t) RMAX * Ple::TOKB_MAX, cudaHostAllocMapped));
@@ -362,8 +395,7 @@ struct Engine {
     void tc_ffn_layer(int il) {
         const Layer& L = m.L[il];
         tc_prewarm();
-        pf::k_group<<<1, pf::GRP_T, 0, st>>>(s.ids, R, 16, 0, tc_perm, tc_pidx, tc_jobs, tc_njobs, tc_jobs);
-        tc::k_map_rows_slots<R><<<1, 256, 0, st>>>(tc_pidx, tc_rowf, tc_slotf);
+        vi8::k_vi8_group<R><<<1, 256, 0, st>>>(s.ids, tc_perm, tc_pidx, tc_jobs, tc_njobs, tc_rowf, tc_slotf);
         tc::k_deq_rows<E><<<(R * E + 255) / 256, 256, 0, st>>>(s.actE, S_ACTE, R, tc_actX);
         {   // routed gate/up: grouped fit, one weight read per union expert, all rows routed to it
             pfg::GemmP g{};
@@ -416,6 +448,17 @@ struct Engine {
     // hc mix: one k_hc_fused launch (plain step, Q8_0 W_di / W_up), else k_hc_norm + k_hc_di + k_hc_mix*
     template <int R>
     void hc_mix(const HcW& h, int np, bool inject) {
+        if constexpr (R > 1) {
+            if ((vi8_mode & 1) && (vi8_mask & 1) && h.di.fmt == F_Q8_0 && h.up.fmt == F_Q8_0) {
+                k_hc_norm<<<dim3(HCD / NT_N, R), NT_N, 0, st>>>(s.X, s.parts, np, h.norm, s.xn, s.actN);
+                vi8::ActQ8 xa{s.actN, S_ACTN, reinterpret_cast<const half2*>(s.actN + HCD), S_ACTN / 4};
+                vi8::launch_q8_split<HCD, 8>(h.di, xa, h.di.rows, R, s.lo, S_LO, 1.f / HC, st);
+                vi8::k_vi8_quant_z<<<R, 256, 0, st>>>(s.lo, R, vi8::ctx().zq);
+                vi8::k_vi8_hc_up<<<E / 32, 128, 0, st>>>(h.up, vi8::ctx().zq, s.xn, s.xnf, s.actE, R);
+                CK(cudaGetLastError());
+                return;
+            }
+        }
         if constexpr (R <= 4) {
             if (hcf_on && hcf_fmt(h) && (R == 1 || hcf_rows)) {
                 const auto fdi = mv::FQ8<HCD>::mk(h.di.p[0], h.di.p[1], nullptr, nullptr);
@@ -438,6 +481,46 @@ struct Engine {
         }
         else if (R == 1) with_fmt_s<HC_LR>(h.up, [&](auto f) { k_hc_mix<decltype(f)><<<E / 32, 128, 0, st>>>(f, s.lo, s.xn, s.actE, s.xnf); });   // MTP block (Q5_K)
         else { fprintf(stderr, "hc up projection: Q8_0 expected for verify rows\n"); exit(1); }
+        CK(cudaGetLastError());
+    }
+
+    // int8 tensor-core FFN for R verify rows: routed union experts (one read per union expert, compact
+    // positions) + shared expert dense + down, all with q8_1 activations and f32 combine.
+    template <int R>
+    void vi8_ffn_layer(int il) {
+        const Layer& L = m.L[il];
+        vi8::k_vi8_group<R><<<1, 256, 0, st>>>(s.ids, tc_perm, tc_pidx, tc_jobs, tc_njobs, tc_rowf, tc_slotf);
+        auto pl = [](const WQ& w) { return pfg::Planes{w.p[0], w.p[1], w.p[2], w.p[3]}; };
+        {
+            vi8::E8P p{};
+            p.w = pl(L.gate); p.u = pl(L.up); p.dual = 1; p.M = 2 * FF; p.rows_per_exp = FF;
+            p.jobs = tc_jobs; p.njobs = tc_njobs;
+            p.xq = s.actE; p.xrow_stride = S_ACTE; p.xslot_stride = 0; p.gather = tc_perm;
+            p.Y = tc_actY; p.ldy = FF;
+            if (L.gate.fmt == F_Q4_K) vi8::launch_e8<F_Q4_K, E, true>(p, R * TOPK, st);
+            else if (L.gate.fmt == F_Q5_K) vi8::launch_e8<F_Q5_K, E, true>(p, R * TOPK, st);
+            else vi8::launch_e8<F_Q6_K, E, true>(p, R * TOPK, st);
+        }
+        {
+            vi8::ActQ8 xa{s.actE, S_ACTE, reinterpret_cast<const half2*>(s.actE + E), S_ACTE / 4};
+            vi8::launch_dual_swiglu<E>(L.sh_gate, L.sh_up, xa, FF, R, tc_actY, FF, R * TOPK, st);
+        }
+        tc::k_quant_flat<FF><<<(R * NSLOT * (FF / 32) + 7) / 8, 256, 0, st>>>(tc_actY, tc_rowf, tc_slotf, R * NSLOT, s.actD);
+        {
+            vi8::E8P p{};
+            p.w = pl(L.down); p.dual = 0; p.M = E; p.rows_per_exp = E;
+            p.jobs = tc_jobs; p.njobs = tc_njobs;
+            p.xq = s.actD; p.xrow_stride = S_ACTD; p.xslot_stride = ACT_D; p.rowf = tc_rowf; p.slotf = tc_slotf;
+            p.Y = tc_downY; p.ldy = E;
+            if (L.down.fmt == F_Q4_K) vi8::launch_e8<F_Q4_K, FF, false>(p, R * TOPK, st);
+            else if (L.down.fmt == F_Q5_K) vi8::launch_e8<F_Q5_K, FF, false>(p, R * TOPK, st);
+            else vi8::launch_e8<F_Q6_K, FF, false>(p, R * TOPK, st);
+        }
+        {
+            vi8::ActQ8 xa{s.actD + TOPK * ACT_D, S_ACTD, reinterpret_cast<const half2*>(s.actD + TOPK * ACT_D + FF), S_ACTD / 4};
+            vi8::launch_q8<FF>(L.sh_down, xa, E, R, tc_downY + (size_t) R * TOPK * E, E, 1.f, st);
+        }
+        vi8::k_vi8_combine_fast<R, true><<<dim3(E / 128, R), 128, 0, st>>>(tc_downY, tc_pidx, s.wts, s.lo + HC_LR, s.m, s.X, s.parts);
         CK(cudaGetLastError());
     }
 
@@ -465,11 +548,19 @@ struct Engine {
         hc_mix<R>(L.hca, np, true);
         dump("attn_in", il, s.xnf, E);
         {
-            SegP P{}; P.nseg = L.nproj; P.a = s.actE; P.y = s.proj;
-            int nb = 0;
-            for (int k = 0; k < L.nproj; ++k) { P.blk0[k] = nb; P.row0[k] = L.proj[k].row0; P.w[k] = L.proj[k].w; nb += seg_blocks(L.proj[k].w); }
-            P.blk0[L.nproj] = nb;
-            k_mv_seg<R><<<nb, SEG_NW * 32, 0, st>>>(P);
+            bool vi8_ok = (vi8_mode & 1) && (vi8_mask & 2) && R > 1 && L.nproj > 0;
+            for (int k = 0; k < L.nproj; ++k) vi8_ok = vi8_ok && L.proj[k].w.fmt == F_Q8_0;
+            if (vi8_ok) {
+                vi8::ActQ8 xa{s.actE, S_ACTE, reinterpret_cast<const half2*>(s.actE + E), S_ACTE / 4};
+                for (int k = 0; k < L.nproj; ++k)
+                    vi8::launch_q8<E>(L.proj[k].w, xa, L.proj[k].w.rows, R, s.proj + L.proj[k].row0, S_PROJ, 1.f, st);
+            } else {
+                SegP P{}; P.nseg = L.nproj; P.a = s.actE; P.y = s.proj;
+                int nb = 0;
+                for (int k = 0; k < L.nproj; ++k) { P.blk0[k] = nb; P.row0[k] = L.proj[k].row0; P.w[k] = L.proj[k].w; nb += seg_blocks(L.proj[k].w); }
+                P.blk0[L.nproj] = nb;
+                k_mv_seg<R><<<nb, SEG_NW * 32, 0, st>>>(P);
+            }
         }
         CK(cudaGetLastError());
         if (!L.attn) {
@@ -490,12 +581,19 @@ struct Engine {
         }
         CK(cudaGetLastError());
         dump("mix_out", il, s.vf, GDN_VD);
-        with_fmt_s<GDN_VD>(L.out, [&](auto f) {
-            using F = decltype(f);
-            constexpr int RPW = mv::rpw_for(F::CPR);
-            np = E / (OC_NW * RPW);
-            k_out_comb<F, GDN_VD, OC_NW, R><<<np, OC_NW * 32, 0, st>>>(f, s.actV, s.lo + HC_LR, s.m, s.X, s.parts);
-        });
+        if (R > 1 && (vi8_mode & 1) && (vi8_mask & 4) && L.out.fmt == F_Q8_0) {
+            vi8::ActQ8 xa{s.actV, S_ACTV, reinterpret_cast<const half2*>(s.actV + GDN_VD), S_ACTV / 4};
+            vi8::launch_q8<GDN_VD>(L.out, xa, E, R, s.m, E, 1.f, st);
+            np = E / 128;
+            vi8::k_vi8_combine_fast<R, false><<<dim3(np, R), 128, 0, st>>>(s.m, nullptr, nullptr, s.lo + HC_LR, s.m, s.X, s.parts);
+        } else {
+            with_fmt_s<GDN_VD>(L.out, [&](auto f) {
+                using F = decltype(f);
+                constexpr int RPW = mv::rpw_for(F::CPR);
+                np = E / (OC_NW * RPW);
+                k_out_comb<F, GDN_VD, OC_NW, R><<<np, OC_NW * 32, 0, st>>>(f, s.actV, s.lo + HC_LR, s.m, s.X, s.parts);
+            });
+        }
         CK(cudaGetLastError());
         dump("attn_out", il, s.m, E);
         hc_mix<R>(L.hcf, np, true);
@@ -503,7 +601,10 @@ struct Engine {
         k_router<R><<<RT_BLOCKS, RT_NW * 32, 0, st>>>(s, L.router, L.sh_gate_inp, il);
         CK(cudaGetLastError());
         if (D) { dump("router_logits", il, s.logit_r, NEXP); D->puti("topk", il, s.ids, TOPK, st); dump("topk_w", il, s.wts, NSLOT); }
-        if (tc_verify && R > 1) {
+        if (R > 1 && (vi8_mode & 2)) {
+            vi8_ffn_layer<R>(il);
+            np = E / 128;
+        } else if (tc_verify && R > 1) {
             tc_ffn_layer<R>(il);
             np = E / (8 * 2);
         } else {
@@ -1063,6 +1164,13 @@ static void apply_flags(const Args& a) {
     if (a.has("pf-prof")) setenv("Q4_PF_PROF", "1", 1);
     if (a.has("prefill-int8")) setenv("Q4_PREFILL_INT8", "1", 1);
     if (a.has("no-prefill-int8")) setenv("Q4_PREFILL_INT8", "0", 1);
+    if (a.has("vi8")) {
+        const std::string v = a.str("vi8", "all");
+        const char* m = v == "dense" ? "1" : v == "expert" ? "2" : v == "all" ? "3" : v.c_str();
+        setenv("Q4_VI8", m, 1);
+    }
+    if (a.has("verify-int8")) setenv("Q4_VI8", "3", 1);
+    if (a.has("no-vi8")) setenv("Q4_VI8", "0", 1);
 }
 static void set_kv(Engine& e, const Args& a) {
     e.kv_fmt = parse_kv_fmt(a.str("kv", "f16"));
@@ -1109,6 +1217,27 @@ static int cmd_run(const Args& a) {
     std::unique_ptr<PrefixCache> pfx;
     if (pfx_gib > 0) pfx = std::make_unique<PrefixCache>(e, (size_t) (pfx_gib * 1073741824.0));
     e.reset();
+    if (a.has("verify-logits")) {
+        const int Rv = (int) a.num("verify-logits", 4);
+        if (Rv < 2 || Rv > RMAX) { fprintf(stderr, "verify-logits: R must be 2..%d\n", RMAX); return 1; }
+        e.capture_verify();
+        FILE* vf = fopen(a.str("logits", "verify_logits.f32").c_str(), "wb");
+        if (!vf) { fprintf(stderr, "verify-logits: cannot open output\n"); return 1; }
+        std::vector<float> row(VOCAB);
+        for (int p = 0; p < T;) {
+            const int n = std::min(Rv, T - p);
+            e.verify(toks.data() + p, n);
+            CK(cudaStreamSynchronize(e.st));
+            for (int r = 0; r < n; ++r) {
+                CK(cudaMemcpy(row.data(), e.s.logits + (size_t) r * VOCAB, VOCAB * 4, cudaMemcpyDeviceToHost));
+                fwrite(row.data(), 4, VOCAB, vf);
+            }
+            e.commit(n, n);
+            p += n;
+        }
+        fclose(vf);
+        return 0;
+    }
     if (a.has("prefix-logits")) {   // logits of every prefix end through the chunk path (row p-1 = prefix length p)
         FILE* pf = fopen(a.str("prefix-logits").c_str(), "wb");
         if (!pf) { fprintf(stderr, "cannot write %s\n", a.str("prefix-logits").c_str()); return 1; }

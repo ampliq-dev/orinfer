@@ -11,6 +11,7 @@
 // the first `need` blocks equal to it.
 #pragma once
 #include "q4_cfg.h"
+#include "q4_kvq.cuh"
 
 #include <algorithm>
 
@@ -18,7 +19,7 @@ namespace qw {
 namespace qsa {
 
 constexpr int SEL_T = 1024, SEL_W = SEL_T / 32;
-constexpr int MAX_SEL_CTX = 262144;  // positions (cache size limit of the engine)
+constexpr int MAX_SEL_CTX = 1048576;  // positions (cache size limit of the engine; 1M with compressed KV)
 constexpr int SMEM_SC = 32768;       // scores kept in shared memory (128 KB)
 inline size_t sel_smem(int max_ctx) { return (size_t) std::min(max_ctx / KPOOL, SMEM_SC) * 4; }
 // global overflow slots: row slot r at ovf() + r * ovf_stride() (floats), rows of a chunk up to PF_TMAX
@@ -108,6 +109,60 @@ __device__ __forceinline__ void scores8(const float* __restrict__ iq, const floa
     }
 }
 
+// compressed pooled keys: same score arithmetic as scores8, key rows decoded from codes + block/row scales
+template <int FMT>
+__device__ __forceinline__ void scores8_q(const float* __restrict__ iq, const uint8_t* __restrict__ ikpc, const float2* __restrict__ ikps,
+                                          int nvis, const Sc& sc, int gw, int nw) {
+    const int l = threadIdx.x & 31;
+    float q[IDX_H][4];
+#pragma unroll
+    for (int h = 0; h < IDX_H; ++h) {
+        const float4 v = reinterpret_cast<const float4*>(iq + h * IDX_D)[l];
+        q[h][0] = v.x; q[h][1] = v.y; q[h][2] = v.z; q[h][3] = v.w;
+    }
+    const bool b4 = l & 16, b3 = l & 8, b2 = l & 4;
+    for (int b0 = gw * 8; b0 < nvis; b0 += nw * 8) {
+        float4 k[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (b0 + j < nvis) {
+                float kk[4];
+                kvq::load4(FMT, ikpc, ikps, (long) (b0 + j), l * 4, IDX_D, kk);
+                k[j] = make_float4(kk[0], kk[1], kk[2], kk[3]);
+            } else k[j] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        float s = 0.f;
+#pragma unroll
+        for (int h = 0; h < IDX_H; ++h) {
+            float v[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = q[h][0] * k[j].x + q[h][1] * k[j].y + q[h][2] * k[j].z + q[h][3] * k[j].w;
+            float u[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float keep = b4 ? v[4 + j] : v[j], send = b4 ? v[j] : v[4 + j];
+                u[j] = keep + __shfl_xor_sync(0xffffffffu, send, 16);
+            }
+            float w2[2];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float keep = b3 ? u[2 + j] : u[j], send = b3 ? u[j] : u[2 + j];
+                w2[j] = keep + __shfl_xor_sync(0xffffffffu, send, 8);
+            }
+            float d;
+            {
+                const float keep = b2 ? w2[1] : w2[0], send = b2 ? w2[0] : w2[1];
+                d = keep + __shfl_xor_sync(0xffffffffu, send, 4);
+            }
+            d += __shfl_xor_sync(0xffffffffu, d, 2);
+            d += __shfl_xor_sync(0xffffffffu, d, 1);
+            s += fmaxf(d, 0.f);
+        }
+        const int b = b0 + (b4 ? 4 : 0) + (b3 ? 2 : 0) + (b2 ? 1 : 0);
+        if ((l & 3) == 0 && b < nvis) sc[b] = s;
+    }
+}
+
 // threshold bits of the K-th largest of sc[0, n) and the number of entries strictly above it
 __device__ __forceinline__ void kth(const Sc& sc, int n, int K, unsigned& thr, int& above) {
     __shared__ int hist[256];
@@ -183,6 +238,13 @@ __global__ void __launch_bounds__(256) k_sc_tok(const float* __restrict__ iq, co
     if (nvis <= IDX_TOPB) return;
     scores8(iq, ikp, nvis, Sc{gsc, gsc + SMEM_SC}, blockIdx.x * 8 + (threadIdx.x >> 5), TOK_SC_B * 8);
 }
+template <int FMT>
+__global__ void __launch_bounds__(256) k_sc_tok_q(const float* __restrict__ iq, const uint8_t* __restrict__ ikpc, const float2* __restrict__ ikps,
+                                                  const int* pos_p, float* gsc) {
+    const int nvis = (*pos_p + 1) / KPOOL;
+    if (nvis <= IDX_TOPB) return;
+    scores8_q<FMT>(iq, ikpc, ikps, nvis, Sc{gsc, gsc + SMEM_SC}, blockIdx.x * 8 + (threadIdx.x >> 5), TOK_SC_B * 8);
+}
 // fill pooled-key rows [b0, b1) with deterministic pseudo-random values (gate calibration at synthetic depths; only
 // rows beyond the cached positions, which the cache writes before any read)
 __global__ void k_fill_ikp(float* ikp, int b0, int b1) {
@@ -190,6 +252,19 @@ __global__ void k_fill_ikp(float* ikp, int b0, int b1) {
     for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
         unsigned h = (unsigned) (i * 2654435761u) ^ 0x9E3779B9u; h ^= h >> 15; h *= 0x85EBCA6Bu; h ^= h >> 13;
         ikp[(size_t) b0 * IDX_D + i] = (float) (h & 0xFFFF) * (1.f / 65536.f) - 0.5f;
+    }
+}
+
+template <int FMT>
+__global__ void __launch_bounds__(IDX_D) k_fill_ikp_q(uint8_t* ikpc, float2* ikps, int b0, int b1) {
+    __shared__ float red[IDX_D / 32];
+    __shared__ uint8_t qsh[IDX_D];
+    const int tid = threadIdx.x;
+    for (int b = b0 + blockIdx.x; b < b1; b += gridDim.x) {
+        const long i = (long) (b - b0) * IDX_D + tid;
+        unsigned h = (unsigned) (i * 2654435761u) ^ 0x9E3779B9u; h ^= h >> 15; h *= 0x85EBCA6Bu; h ^= h >> 13;
+        const float v = (float) (h & 0xFFFF) * (1.f / 65536.f) - 0.5f;
+        kvq::store_row<FMT, IDX_D>(v, tid, ikpc, ikps, b, red, qsh);
     }
 }
 
@@ -220,6 +295,22 @@ __global__ void __launch_bounds__(SEL_T) k_sel_rows(const float* __restrict__ iq
     unsigned* row = bits + (size_t) t * wpr;
     for (int i = threadIdx.x; i < wpr; i += SEL_T) row[i] = 0u;
     scores8(iq + (size_t) t * IDX_H * IDX_D, ikp, nvis, sc, threadIdx.x >> 5, SEL_W);
+    __syncthreads();
+    unsigned thr; int above;
+    kth(sc, nvis, IDX_TOPB, thr, above);
+    select_pass(sc, nvis, thr, IDX_TOPB - above, [&](int b, int) { atomicOr(&row[b >> 5], 1u << (b & 31)); });
+}
+
+template <int FMT>
+__global__ void __launch_bounds__(SEL_T) k_sel_rows_q(const float* __restrict__ iq, const uint8_t* __restrict__ ikpc, const float2* __restrict__ ikps,
+                                                      const int* pos0_p, int wpr, unsigned* bits, float* ovf, size_t ovf_stride) {
+    extern __shared__ float sh[];
+    const int t = blockIdx.x, p = *pos0_p + t, nvis = (p + 1) / KPOOL;
+    const Sc sc{sh, ovf ? ovf + (size_t) t * ovf_stride : nullptr};
+    if (nvis <= IDX_TOPB) return;
+    unsigned* row = bits + (size_t) t * wpr;
+    for (int i = threadIdx.x; i < wpr; i += SEL_T) row[i] = 0u;
+    scores8_q<FMT>(iq + (size_t) t * IDX_H * IDX_D, ikpc, ikps, nvis, sc, threadIdx.x >> 5, SEL_W);
     __syncthreads();
     unsigned thr; int above;
     kth(sc, nvis, IDX_TOPB, thr, above);

@@ -112,11 +112,22 @@ struct AttW {
 };
 // KV cache of one layer, f16: k [max_ctx][2][256] (normed + roped), v [max_ctx][2][256];
 // indexer: raw keys [max_ctx][128] f32, pooled keys [max_ctx / 4][128] f32 (normed + roped)
+// Opt-in compressed cache (--kv): codes + per-row/per-block scales in KvQState, see q4_kvq.cuh.
+enum KvFormat { KV_F16 = 0, KV_FP8 = 1, KV_I8 = 2, KV_Q3 = 3, KV_Q2 = 4, KV_Q4 = 5 };
+struct KvQState {
+    uint8_t* k = nullptr; uint8_t* v = nullptr;       // K/V code rows [max_ctx][ATT_KV]
+    uint8_t* ikr = nullptr; uint8_t* ikp = nullptr;   // indexer code rows [max_ctx] / [max_ctx/4]
+    float2* ksc = nullptr; float2* vsc = nullptr;     // scales (x = scale, y = min for Q2/Q3)
+    float2* ikrsc = nullptr; float2* ikpsc = nullptr;
+};
 struct AttState {
     half* k = nullptr;
     half* v = nullptr;
     float* ikr = nullptr;
     float* ikp = nullptr;
+    int kv_fmt = 0;                  // 0 = F16 (default); otherwise KvFormat for K/V
+    int idx_fmt = 0;                 // 0 = F16; otherwise KvFormat for raw/pooled indexer keys
+    KvQState q;
     int max_ctx = 0;
     int4* rpt = nullptr;             // [max_ctx] M-RoPE position (t, h, w, -) of every cache index (shared by all layers)
 };

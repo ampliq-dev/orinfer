@@ -238,7 +238,7 @@ struct Spec {
     // visible blocks (k_sc_tok + k_sel_tok, the only per-row cost that grows with depth: attention reads 2048 + tail
     // keys). Timed here at synthetic depths (pooled-key rows beyond the prompt filled with pseudo-random values) and
     // interpolated: a plain step adds NATT x sel(p), a verify pass of R rows R x NATT x sel(p), an MTP row sel(p).
-    static constexpr int NSELP = 6;
+    static constexpr int NSELP = 8;
     int n_sel = 0, sel_pos[NSELP] = {}, n_att = 0;
     double sel_ms[NSELP] = {};
     void calibrate_sel() {
@@ -253,15 +253,43 @@ struct Spec {
         for (int i = 0; i < IDX_H * IDX_D; ++i) hq[i] = (float) ((i * 7919) % 1000) / 1000.f - 0.3f;
         CK(cudaMemcpy(d_iq, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice));
         const int nfill = a.max_ctx / KPOOL, b0 = (int) (e.seq.size() / KPOOL) + 1;
-        if (nfill > b0) qsa::k_fill_ikp<<<256, 256, 0, e.st>>>(a.ikp, b0, nfill);
-        const int pts[NSELP] = {4096, 16384, 32768, 65536, 131072, 262144};
+        if (nfill > b0) {
+            if (a.idx_fmt == 0) qsa::k_fill_ikp<<<256, 256, 0, e.st>>>(a.ikp, b0, nfill);
+            else {
+                auto fill = [&](auto tag) {
+                    constexpr int F = decltype(tag)::value;
+                    qsa::k_fill_ikp_q<F><<<256, IDX_D, 0, e.st>>>(a.q.ikp, a.q.ikpsc, b0, nfill);
+                };
+                switch (a.idx_fmt) {
+                    case KV_FP8: fill(std::integral_constant<int, KV_FP8>{}); break;
+                    case KV_I8: fill(std::integral_constant<int, KV_I8>{}); break;
+                    case KV_Q3: fill(std::integral_constant<int, KV_Q3>{}); break;
+                    case KV_Q2: fill(std::integral_constant<int, KV_Q2>{}); break;
+                    case KV_Q4: fill(std::integral_constant<int, KV_Q4>{}); break;
+                }
+            }
+        }
+        const int pts[NSELP] = {4096, 16384, 32768, 65536, 131072, 262144, 524288, 1048576};
         n_sel = 0;
         for (int k = 0; k < NSELP; ++k) {
             const int p = std::min(pts[k], a.max_ctx) - 1;
             if (k > 0 && p + 1 <= sel_pos[n_sel - 1]) break;
             CK(cudaMemcpyAsync(d_pos, &p, 4, cudaMemcpyHostToDevice, e.st));
             sel_ms[n_sel] = time_ms(4, [&] {
-                qsa::k_sc_tok<<<qsa::TOK_SC_B, 256, 0, e.st>>>(d_iq, a.ikp, d_pos, qsa::tok_sc());
+                if (a.idx_fmt == 0) qsa::k_sc_tok<<<qsa::TOK_SC_B, 256, 0, e.st>>>(d_iq, a.ikp, d_pos, qsa::tok_sc());
+                else {
+                    auto scan = [&](auto tag) {
+                        constexpr int F = decltype(tag)::value;
+                        qsa::k_sc_tok_q<F><<<qsa::TOK_SC_B, 256, 0, e.st>>>(d_iq, a.q.ikp, a.q.ikpsc, d_pos, qsa::tok_sc());
+                    };
+                    switch (a.idx_fmt) {
+                        case KV_FP8: scan(std::integral_constant<int, KV_FP8>{}); break;
+                        case KV_I8: scan(std::integral_constant<int, KV_I8>{}); break;
+                        case KV_Q3: scan(std::integral_constant<int, KV_Q3>{}); break;
+                        case KV_Q2: scan(std::integral_constant<int, KV_Q2>{}); break;
+                        case KV_Q4: scan(std::integral_constant<int, KV_Q4>{}); break;
+                    }
+                }
                 qsa::k_sel_tok<<<1, qsa::SEL_T, 0, e.st>>>(qsa::tok_sc(), d_pos, d_list, d_nsel);
             });
             sel_pos[n_sel++] = p + 1;

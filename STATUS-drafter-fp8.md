@@ -993,3 +993,100 @@ Task: skip the repeated system-prompt prefill of the Pi/agent path with an exact
   04:02); it was left stopped. Benchmarks ran on `/mnt/ssd/orinfer-prefix/build/q4/q4` only.
 - Remaining: disk persistence of the cache; cross-slot/shared-page prefix cache (concurrent-serve branch);
   vision-input cache path not exercised.
+## Q. Compressed KV + indexer cache, 1M context (branch `kv-compress` from `7adee06`)
+
+Worktree `/mnt/ssd/orinfer-kv`, branch `kv-compress` from `drafter-fp8` tip `7adee06`.
+`/mnt/ssd/orinfer-drafter` was not touched. Opt-in formats (default `--kv f16` is untouched):
+
+- `--kv fp8` (E4M3): per-row (per layer, KV head, position) float scale for K/V; per-row scale for raw
+  and pooled indexer keys.
+- `--kv i8`: int8 symmetric per-row scale (outlier-sensitive with a single absmax scale; fails the gate).
+- `--kv q4|q3|q2`: blockwise 32-value asymmetric codes (4/3/2 bit) with a float2 (min, step) per block,
+  for K/V and for raw/pooled indexer keys.
+- `--kv-idx fmt` allows a separate indexer format (e.g. `--kv q4 --kv-idx fp8`); not needed for the
+  passing configuration.
+
+Implementation: new `engine/qwen4/q4_kvq.cuh` holds formats, quantize-on-write `store_row` and inline
+dequant helpers. `attn.cuh`: `k_att_pre_q`, `k_idx_pre_q`, `k_att3q<FMT>`; `q4_pf_attn.cuh`:
+`k_pf_att_pre_q`, `k_pf_attn_q<FMT>` (synchronous dequant tile in shared; no f16 cache copy);
+`q4_prefill.cuh`: `k_pf_ikr_q`, `k_pf_ikp_q`; `q4_qsa.cuh`: `scores8_q`, `k_sc_tok_q`, `k_sel_rows_q`,
+`k_fill_ikp_q`. GDN state and weights unchanged; compressed requires `--att 3`.
+
+1M context support: `qsa::MAX_SEL_CTX` 262144 -> 1048576; `tok_sc` covers MAX_SEL_CTX/KPOOL;
+`pfatt::TM_WORDS` covers 1M; prefill bitmap is 8192 words/row. At 1M the QSA global overflow buffer
+(`qsa::ovf`) is 1.75 GiB (`PF_TMAX=2048 * 229376 floats`) and `rpt` is 16 MiB; these are allocated at
+init when max_ctx needs them. No elastic/grow-on-demand KV was needed for fp8: the 1M reservation plus
+empty `ovf` and arena loads and serves with ~20 GiB free (`serve --ctx 1048576 --kv fp8 --spec off`
+ready, state 14225.4 MB for 11 attention layers incl. MTP, arena 22.971 GiB). Default F16 at 1M would
+reserve 28.9 GiB KV+indexer and not fit safely with the 22.4 GiB arena + PLE page cache.
+
+### KLD gate (Swift Q4_K_XL, README/DESIGN/CODE x 32 tokens, top-64 KL vs FP64 ref in
+`/mnt/ssd/models/qwen4-b1/kld` / `qwen4-swift-b1/kld`, paired against the same binary's F16-KV logits;
+`tools/q4/kld_kvq.py`)
+
+| kv | mean KL | med | max | top-1 vs ref | added mean / med / max vs F16 |
+|---|---|---|---|---|---|
+| f16 | 0.01794 | 0.00376 | 0.42328 | 91/96 | — |
+| **fp8** | **0.01805** | 0.00506 | 0.33086 | **93/96** | **+0.00011 / +0.00011 / +0.32170** |
+| i8 | 0.05764 | 0.00561 | 3.02425 | 93/96 | +0.03971 / +0.00236 / +2.84623 (fail) |
+| q4 | 0.05232 | 0.00798 | 1.95988 | 87/96 | +0.03439 / +0.00214 / +1.83736 (fail) |
+| q3 | 0.05980 | 0.01417 | 1.12993 | 86/96 | +0.04186 / +0.00810 / +0.95190 (fail) |
+| q2 | 0.19294 | 0.03603 | 4.12511 | 80/96 | +0.17500 / +0.02794 / +3.94708 (fail) |
+
+fp8 passes the <=0.005 gate (+0.00011 mean; top-1 93/96 vs base 91/96; top-1 vs F16 90/96). The
+blockwise low-bit formats are implemented and measured but fail the KLD gate on the mean (median q4
+passes, max outliers on DESIGN rows dominate); they stay behind flags and are not the enabled mode.
+per-row i8 is worse than fp8 because a single absmax scale lets one outlier degrade the whole row.
+
+### Gates
+
+- Default F16: `q4 vtest` **81 PASS, 0 FAIL**; `q4 spec --tokens p1k/p8k -n 256 --mode adaptive
+  --dh-lo screen --check` **IDENTICAL 256/256** at both; F16 logits of README/DESIGN/CODE md5-equal to
+  the prior `base_*.f32` files.
+- Compressed fp8: `q4 vtest` **81 PASS, 0 FAIL**; `q4 spec --tokens p1k/p8k -n 256 --mode adaptive
+  --dh-lo screen --check --kv fp8` **IDENTICAL 256/256** at both (prefill chunk path + sparse QSA on
+  p8k + MTP layer compressed). Compressed spec runs have different greedy tokens from F16 (expected),
+  so acceptance numbers differ (p1k 71.1 % vs 91.1 %; p8k 71.8 % vs 67.9 %).
+
+### Memory (KV + indexer cache, GiB; 11 attention layers incl. MTP for serve/spec; GDN 0.078 GiB extra)
+
+| format | 131k | 262k | 512k | 1M |
+|---|---|---|---|---|
+| F16 | 3.61 | 7.22 | 14.44 | 28.88 |
+| fp8 / i8 | 1.65 | 3.29 | 6.59 | 13.17 |
+| q4 | 1.19 | 2.39 | 4.77 | 9.54 |
+| q3 | 1.07 | 2.13 | 4.26 | 8.52 |
+| q2 | 0.80 | 1.59 | 3.18 | 6.36 |
+
+Measured engine state (10 trunk attention layers + 84.3 MB GDN, MB decimal):
+fp8 1691.2 / 3298.2 / 6512.0 / 12939.8; q4 1248.2 / 2412.1 / 4740.0 / 9395.6; q2 860.2 / 1636.2 /
+3188.1 / 6291.8 at max_ctx 131072 / 262144 / 524288 / 1048576. VmHWM at 1M load (trunk): fp8 38.28 GB,
+q4 34.82 GB, q2 31.79 GB (arena 22.419 GiB + state + 1.75 GiB QSA overflow + small buffers).
+`serve --ctx 1048576 --kv fp8 --spec off`: ready, state 14225.4 MB (11 layers), QSA selection calibration
+per attention row at 1024k = 2.079 ms.
+
+### Speed (q4 att: all trunk attention layers on synthetic zero cache, includes indexer pre + QSA scan/select)
+
+| depth | F16 | fp8 | q4 | q2 |
+|---|---|---|---|---|
+| 1,024 | 0.505 ms/token | 0.580 | 0.535 | 0.535 |
+| 131,072 | 2.774 ms/token | 2.507 | 2.327 | 2.265 |
+
+At 131k fp8 attention+QSA is 9.6 % faster than F16 (q4 -16 %, q2 -18 %) because the indexer scan reads
+1/2 (fp8) to 1/4 (q2) the bytes; at 1k fp8 is 15 % slower (E4M3 decode) while q4/q2 are +6 %. Full model
+on Swift Q4_K_XL at 1k: plain 45.45 vs 46.61 tok/s (-2.5 %), p8k TTFT 9.02 vs 7.78 s (compressed
+prefill path is slower; decode plain p8k 43.66 vs 45.22 tok/s).
+
+### 1M context load / prefill
+
+- `--ctx 1048576` (serve, `--kv fp8`, `--spec off`, MTP block loaded): ready; state 14225.4 MB
+  (11 attention layers), arena 22.971 GiB, `gpu_free_mib` 20659 (~20 GiB free), QSA selection
+  calibration at 1024k = 2.079 ms per attention row. Load 17.0 s.
+- 512k prefill at `max_ctx 1048576`, `--kv fp8` (trunk, 10 attention layers; repeated p8k token
+  prompt): completed **524288 tokens in 2341.07 s** (224 tok/s, `ple gather 0.014 ms/token`),
+  VmHWM 39,939,680 kB (38.1 GiB), state 12939.8 MB, arena 22.419 GiB, `q4 prefill` scratch 940.4 MB,
+  QSA overflow active for positions >131072. This is ~39 min because QSA prefill selection is
+  O(T^2); a full 1M prefill was not run (would be ~2.5 h at the same rate), but the 1M state + QSA
+  overflow buffer + arena load and serve with ~20 GiB free, and 512k already prefills in memory.
+  Without compression F16 at 1M would need 28.9 GiB KV+indexer on top of 22.4 GiB arena and ~10.7 GiB
+  PLE page cache -> does not fit; fp8 total is ~50 GiB with worst-case PLE cache.

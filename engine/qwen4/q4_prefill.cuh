@@ -13,6 +13,7 @@
 // Every per-row computation depends only on the row's inputs and the state (chunk-size independence).
 #pragma once
 #include <functional>
+#include <type_traits>
 
 #include "q4_kernels.cuh"
 #include "q4_pf_gemm.cuh"
@@ -448,6 +449,50 @@ __global__ void __launch_bounds__(IDX_D) k_pf_ikp(AttW w, AttState st, const int
     st.ikp[(size_t) (pos / KPOOL) * IDX_D + tid] = v;
 }
 
+template <int FMT>
+__global__ void __launch_bounds__(IDX_D) k_pf_ikr_q(const float* iproj, int T, const int* pos0p, uint8_t* codes, float2* scs) {
+    __shared__ float red[IDX_D / 32];
+    __shared__ uint8_t qsh[IDX_D];
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const float v = iproj[(size_t) t * IDX_PROJ + IDX_H * IDX_D + tid];
+    kvq::store_row<FMT, IDX_D>(v, tid, codes, scs, (long) (*pos0p + t), red, qsh);
+}
+
+template <int FMT>
+__global__ void __launch_bounds__(IDX_D) k_pf_ikp_q(AttW w, AttState st, const int* pos0p) {
+    const int pos = *pos0p + blockIdx.x, tid = threadIdx.x;
+    if ((pos & (KPOOL - 1)) != KPOOL - 1) return;
+    const int p0 = pos - (KPOOL - 1);
+    const int4 rp = st.rpt[p0];
+    __shared__ float red[IDX_D / 32];
+    __shared__ float y[IDX_D];
+    __shared__ float cs[ATT_ROT / 2][2];
+    __shared__ uint8_t qsh[IDX_D];
+    float a = 0.f;
+    for (int k = 0; k < KPOOL; ++k) a += kvq::get_elem(st.q.ikr, st.q.ikrsc, (long) (p0 + k), tid, IDX_D, FMT);
+    const float raw = a * (1.f / KPOOL);
+    const float ss = dec::warp_sum(raw * raw);
+    if ((tid & 31) == 0) red[tid >> 5] = ss;
+    if (tid < ATT_ROT / 2) {
+        double an = (double) mrope_pos(rp, tid) * w.inv_freq[tid];
+        an -= 6.283185307179586 * rint(an / 6.283185307179586);
+        double sn, c;
+        sincos(an, &sn, &c);
+        cs[tid][0] = (float) c; cs[tid][1] = (float) sn;
+    }
+    __syncthreads();
+    const float rs = rsqrtf(((red[0] + red[1]) + (red[2] + red[3])) / (float) IDX_D + EPS);
+    y[tid] = raw * rs * w.ik_norm[tid];
+    __syncthreads();
+    float v = y[tid];
+    if (tid < ATT_ROT) {
+        const int i = tid & (ATT_ROT / 2 - 1);
+        const float c = cs[i][0], sn = cs[i][1];
+        v = tid < ATT_ROT / 2 ? y[tid] * c - y[tid + ATT_ROT / 2] * sn : y[tid] * c + y[tid - ATT_ROT / 2] * sn;
+    }
+    kvq::store_row<FMT, IDX_D>(v, tid, st.q.ikp, st.q.ikpsc, (long) (pos / KPOOL), red, qsh);
+}
+
 // ---- router: logits = W[e] . af[t] (W bf16 [256][2048], f32 rows). Block 8 tokens x 16 experts, warp 4 experts x 8
 // tokens; lane l sums the 8-value groups l + 32 i in order with an explicit fma chain (fixed order per (token,
 // expert) whatever the tile), then a butterfly.
@@ -731,17 +776,51 @@ inline void layer(const Ctx& c, Buf& B, int il, int T, const PleIO& pio, cudaStr
     else {
         { ProfSpan ps(PS_DENSE_IDX, s); pfg::dense(L.idx, E, B.ah, E, T, B.iproj, IDX_PROJ, s); }
         ProfSpan ps(PS_ATTN, s);
-        k_pf_ikr<<<T, IDX_D, 0, s>>>(B.iproj, T, c.pos, c.ast[il].ikr);
-        k_pf_ikp<<<T, IDX_D, 0, s>>>(L.att, c.ast[il], c.pos);
+        AttState& as = c.ast[il];
+        if (as.idx_fmt == 0) {
+            k_pf_ikr<<<T, IDX_D, 0, s>>>(B.iproj, T, c.pos, as.ikr);
+            k_pf_ikp<<<T, IDX_D, 0, s>>>(L.att, as, c.pos);
+        } else {
+            auto go_idx = [&](auto tag) {
+                constexpr int F = decltype(tag)::value;
+                k_pf_ikr_q<F><<<T, IDX_D, 0, s>>>(B.iproj, T, c.pos, as.q.ikr, as.q.ikrsc);
+                k_pf_ikp_q<F><<<T, IDX_D, 0, s>>>(L.att, as, c.pos);
+            };
+            switch (as.idx_fmt) {
+                case KV_FP8: go_idx(std::integral_constant<int, KV_FP8>{}); break;
+                case KV_I8: go_idx(std::integral_constant<int, KV_I8>{}); break;
+                case KV_Q3: go_idx(std::integral_constant<int, KV_Q3>{}); break;
+                case KV_Q2: go_idx(std::integral_constant<int, KV_Q2>{}); break;
+                case KV_Q4: go_idx(std::integral_constant<int, KV_Q4>{}); break;
+                default: fprintf(stderr, "bad idx_fmt %d\n", as.idx_fmt); exit(1);
+            }
+        }
         const bool sel = (c.pos0 + T) / KPOOL > IDX_TOPB;   // the last row sees more than IDX_TOPB blocks
         if (sel) {
             static bool attr = false;
-            if (!attr) { CK(cudaFuncSetAttribute(qsa::k_sel_rows, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) qsa::sel_smem(qsa::MAX_SEL_CTX))); attr = true; }
-            k_pf_iq<<<dim3(T, IDX_H), IDX_D, 0, s>>>(L.att, B.iproj, c.ast[il].rpt, c.pos, B.iq);
-            qsa::k_sel_rows<<<T, qsa::SEL_T, qsa::sel_smem(c.ast[il].max_ctx), s>>>(B.iq, c.ast[il].ikp, c.pos, SEL_WPR, B.bits, qsa::ovf(), qsa::ovf_stride());
+            if (!attr && as.idx_fmt == 0) { CK(cudaFuncSetAttribute(qsa::k_sel_rows, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) qsa::sel_smem(qsa::MAX_SEL_CTX))); attr = true; }
+            k_pf_iq<<<dim3(T, IDX_H), IDX_D, 0, s>>>(L.att, B.iproj, as.rpt, c.pos, B.iq);
+            if (as.idx_fmt == 0) {
+                qsa::k_sel_rows<<<T, qsa::SEL_T, qsa::sel_smem(as.max_ctx), s>>>(B.iq, as.ikp, c.pos, SEL_WPR, B.bits, qsa::ovf(), qsa::ovf_stride());
+            } else {
+                auto go_sel = [&](auto tag) {
+                    constexpr int F = decltype(tag)::value;
+                    static bool a = false;
+                    if (!a) { CK(cudaFuncSetAttribute(qsa::k_sel_rows_q<F>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) qsa::sel_smem(qsa::MAX_SEL_CTX))); a = true; }
+                    qsa::k_sel_rows_q<F><<<T, qsa::SEL_T, qsa::sel_smem(as.max_ctx), s>>>(B.iq, as.q.ikp, as.q.ikpsc, c.pos, SEL_WPR, B.bits, qsa::ovf(), qsa::ovf_stride());
+                };
+                switch (as.idx_fmt) {
+                    case KV_FP8: go_sel(std::integral_constant<int, KV_FP8>{}); break;
+                    case KV_I8: go_sel(std::integral_constant<int, KV_I8>{}); break;
+                    case KV_Q3: go_sel(std::integral_constant<int, KV_Q3>{}); break;
+                    case KV_Q2: go_sel(std::integral_constant<int, KV_Q2>{}); break;
+                    case KV_Q4: go_sel(std::integral_constant<int, KV_Q4>{}); break;
+                    default: fprintf(stderr, "bad idx_fmt %d\n", as.idx_fmt); exit(1);
+                }
+            }
             CK(cudaGetLastError());
         }
-        pfatt::attn_chunk(L.att, c.ast[il], B.proj, ldp, T, c.pos, c.rpos, B.Q, B.vh, vf, s, sel ? B.bits : nullptr, SEL_WPR);
+        pfatt::attn_chunk(L.att, as, B.proj, ldp, T, c.pos, c.rpos, B.Q, B.vh, vf, s, sel ? B.bits : nullptr, SEL_WPR);
     }
     dump("mix_out", B.vf, GDN_VD);
     { ProfSpan ps(PS_DENSE_OUT, s); pfg::dense(L.out, GDN_VD, B.vh, GDN_VD, T, B.m, E, s); }

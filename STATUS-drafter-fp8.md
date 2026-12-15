@@ -808,3 +808,108 @@ with margin (C2 = attn_q + qkv 29/34/36, 13 tensors, 58.9 MB, added +0.00109; ad
 - Speed (plain / adaptive): 1k **47.30 / 84.18** tok/s, 8k **45.89 / 63.01** tok/s. Swift Q4_K_XL §L was
   84.2 / 62.8 (plain 46.68/45.36); Swift-B1 was 71.1 at 1k.
 - Pi server on :8107 was stopped with `/mnt/ssd/pi-agx/stop-qwen4.sh` before benchmarks and left stopped.
+
+## O. Prefill throughput (Swift Q4_K_XL, 16 SM sm_87, pp1024/2048/8192)
+
+Engine commit: `43b37e7`.
+
+Work in `/mnt/ssd/orinfer-drafter`, branch `drafter-fp8`. Model:
+`/mnt/ssd/models/qwen4-swift-q4/Q4_K_XL/Swift-Qwen4-35B-A3B-Q4_K_XL-00001-of-00002.gguf`
+(3,063.7 MB/token). All measurements MAXN + `sudo jetson_clocks`, exclusive `gpu-run bench`, warm PLE page
+cache, Pi server on :8107 stopped with `/mnt/ssd/pi-agx/stop-qwen4.sh` before benchmarks and left stopped.
+Default path stays bit-identical.
+
+### Stage profile (CUDA-event profiler `--pf-prof`/`Q4_PF_PROF=1`; ms, % of profiled GPU time)
+
+| stage | pp1024 before -> after | pp2048 before -> after | pp8192 before -> after |
+|---|---|---|---|
+| dense GEMM (hc di/up, proj, out, shared gu/dn) | 290.9 -> 229.2 (27.9%) | 567.2 -> 462.4 (31.9%) | 2270.5 -> 1847.9 (29.3%) |
+| routed experts (grouped gate/up + down) | 291.4 -> 327.6 (39.8%) | 460.0 -> 459.4 (31.7%) | 1805.8 -> 1806.3 (28.6%) |
+| attention + indexer (incl. idx GEMM) | 22.6 -> 22.1 (2.7%) | 55.5 -> 54.7 (3.8%) | 781.3 -> 777.8 (12.3%) |
+| DeltaNet (rec/scan/out/ring) | 103.5 -> 103.2 (12.5%) | 206.4 -> 205.0 (14.2%) | 825.3 -> 819.9 (13.0%) |
+| PE/embedding/PLE (incl. PLE kv GEMM) | 4.9 -> 4.6 (0.6%) | 9.7 -> 8.6 (0.6%) | 38.6 -> 34.5 (0.5%) |
+| router | 44.8 -> 45.7 (5.6%) | 83.1 -> 86.8 (6.0%) | 334.7 -> 347.3 (5.5%) |
+| other (hc norm/lo, combine, head) | 121.8 -> 90.5 (11.0%) | 238.7 -> 171.7 (11.9%) | 946.3 -> 680.0 (10.8%) |
+| total profiled | 879.9 -> 822.9 | 1620.6 -> 1448.5 | 7002.5 -> 6313.8 |
+
+Note: the routed-expert kernel SASS and launch grids are unchanged; the ~294 ms baseline measured right after
+7adee06 vs ~328 ms in the final build is an anomaly tied to the resident f16 dense arena (a single-alloc arena
+or a dummy allocation alone change it; same SASS/grid/job ids), left open in "still on the table".
+
+Rates after (pp1024 unless noted):
+- dense GEMM: 3.58 TFLOP / 229 ms = 15.6 TFLOP/s (15.5 at 2k/8k); global loads ~58 GB/chunk (f16 weights
+  ~28.6 GB + activations ~29.3 GB) => ~253 GB/s L2/DRAM. cuBLAS f16 4096^3 on this box: 30-34 TFLOP/s.
+  Gap: 128x128 tile AI=64 FLOP/B capped by 128 regs / 2 blocks per SM and L2 traffic; hcdi M=260 has 3 y-tiles.
+- routed experts: useful 2.06 TFLOP /328 ms = 6.3 TFLOP/s (9.0 at 2k/8k), ~9.4 TFLOP/s including the 1.5x
+  token-job padding; weight stream ~21.4 GB/chunk => ~65 GB/s, + ~24 GB activations (~139 GB/s total).
+  Gap: all 256 experts streamed per chunk, dequant ALU (Q5_K slowest) and per-expert job padding (BN32/64).
+- attention+indexer: ~113 GFLOP /22 ms = 5.1 TFLOP/s (3.4 at 8k with QSA sparse scans); driver is the 8k
+  778 ms (12.3%) block: QSA select + sparse flash attention.
+- DeltaNet: ~2.46 GFLOP /103 ms = 24 GFLOP/s; sequential T-row recurrence per value head (32 blocks) is
+  latency-bound, not bandwidth/TC-bound.
+- PLE kv GEMM 42.9 GFLOP /2.2 ms = 20 TFLOP/s; PLE row+ping-pong+embed ~2.4 ms; host PLE gather now
+  1.5 / 2.8 / 11.4 ms warm at 1k/2k/8k (was 17.5 / 32 / 131 ms with 16k madvise syscalls/chunk).
+- router: 42.9 GFLOP /45.7 ms = 0.94 TFLOP/s f32-fma chain, L2 traffic bound; other ohc/comb at 170-183 GB/s
+  (DRAM ceiling). Dense GEMM and experts together are 68% of pp1k after.
+
+### Changes kept (all default-path exact)
+
+- Dense f16 pre-dequant at load: one 3,562.5 MB cudaMalloc arena, exact `w_load2+w_store2` conversion with
+  per-tensor f16 shift, Q8_0/Q6_K/BF16 dense (Swift/B1/selected packs); +0.43 s load; `Q4_PREDENSE=0` off.
+  Bit-identical logits at p1k/p8k, layer dumps identical.
+- cp.async double-buffered f16 dense GEMM (`k_gemm_f16`, 8 warps): 128x128 tile for K>512, 128x64 for K<=512,
+  128x16 for T<64; single-buffer fallbacks kept for edge shapes. 20-21 TFLOP/s on large shapes vs 14 baseline.
+- Fused hyper-connection `hc_up` + mix epilogue (`EPI_HCMIX`, BN128, exact `fx0`/FMA contraction order
+  `v1=mul(x1,s1); fma(x0,s0,v1); fma(x2,s2,..); fma(x3,s3,..); *0.25`): removes `gate` f32 write/read and the
+  `k_pf_mix` kernel (other 121.8 -> 90.5 ms pp1k).
+- PLE gather skips per-row `madvise(MADV_WILLNEED)` by default (`Q4_PLE_WILLNEED=1` restores; cold first run
+  slower, warm gather 17.5 -> 1.5 ms pp1k).
+- `--pf-prof` stage profiler and `--prefix-logits FILE` (all-prefix logits through the chunk path for KLD).
+- Chunk size sweep: chunk 1024/2048/4096 (code compiled with PF_TMAX 4096 for test; reverted to 2048):
+  pp2048 1321 / 1414 / 1407, pp8192 1220 / 1299 / 1254 tok/s; **keep 2048**.
+- Router tiling (RPT16, 8-warp), fdq raw-fragment Q4/Q5/Q6 expert GEMM, BM256 16-warp f16/raw expert,
+  GDN scan occupancy change: measured and **not kept** (no gain / slower / spills; fdq removed).
+- Opt-in int8 path behind `--prefill-int8` / `Q4_PREFILL_INT8=1`: mma.sync m16n8k32 s8xs8->s32 with per-32
+  group scales in the epilogue; dense Q8_0 (native codes/scales + per-32 activation quant) and routed
+  Q4_K/Q5_K/Q6_K experts (raw nibble/high-bit/scale extraction, min correction via sum_q, Q6 two half16 mma);
+  int8 dense GEMM 128x64 tile; int8 experts 128-row warp layout; benchmarked and kept only behind the flag.
+
+### Before/after speed (Swift Q4_K_XL)
+
+| | before (facts / measured) | after (reps3/2 best) | delta |
+|---|---|---|---|
+| pp1024 (chunk 2048) | 1148 / 1144.5 tok/s | **1311.0 tok/s** | +14.2% |
+| pp2048 (chunk 2048) | 1241 / 1240.5 tok/s | **1414.8 tok/s** | +14.0% |
+| pp8192 (chunk 2048) | 1146 / 1145.6 tok/s | **1299.1 tok/s** | +13.3% |
+
+### Opt-in int8 results (--prefill-int8)
+
+- Speed: pp1024 **1123.5 tok/s**, pp2048 **1206.5 tok/s** (vs 1311 / 1415 default, ~-14% slower).
+  Stage pp1k: hcdi 36.9 -> 76.9 ms, proj 99.0 -> 136.4, out 32.5 -> 54.2 (per-group32 epilogue fma issue
+  overhead + activation quant kernel 45.7 ms/chunk over 200 dense calls; int8 expert stage 322.4 -> 324.9 ms
+  incl. quant, gemm ~3% faster). Not worth it in this per-group32 form.
+- Quality vs FP64 reference and default prefill, 3 documents x 32 rows (README/DESIGN/CODE, prefix logits):
+  default prefill KL(ref||base) mean 0.00523 med 0.00134 max 0.18817, top1 91/96;
+  int8 KL(ref||i8) mean **0.05081** med 0.00863 max 1.07287, top1 90/96 (README 31/32, DESIGN 30/32, CODE 29/32);
+  added int8-base mean +0.04558 med +0.00601 max +1.06695; KL(base||i8) mean 0.04851 med 0.01149.
+  Fails the <=0.005-class quality gate by ~9x; together with the speed regression it is not worth keeping on.
+
+### Gates (final default build, Swift Q4_K_XL)
+
+- Prefill logits md5 identical to 7adee06: p1k `b424f740...` and p8k `fdb06375...` (bit-identical).
+- `q4 vtest`: **81 PASS, 0 FAIL**.
+- `q4 spec --tokens p1k|p8k -n 256 --mode adaptive --dh-lo screen --check`: **IDENTICAL 256/256** both
+  (plain 46.10 / 44.09 tok/s, adaptive 83.37 / 61.84 tok/s; prefill TTFT 883 ms / 6.90 s).
+
+### Still on the table
+
+- Routed experts 328 ms (40% at 1k): expert kernels unchanged; job padding 1.5x -> bin counts into smaller BN
+  buckets (16/24/32/48/64), unroll/specialize Q5_K/Q6_K fragment math, warp-specialized dequant or cp.async raw
+  staging; resolve the resident-f16-arena expert slowdown anomaly.
+- Dense 15.6 TFLOP/s vs cuBLAS 30-34 TFLOP/s: larger CTA tile/register reduction, better L2 reuse/eviction,
+  hcdi M=260 padding.
+- Attention/QSA at 8k (778 ms, 12%): faster `k_sel_rows` and sparse flash attention; was 781 ms baseline, only
+  0.5% recovered so far.
+- DeltaNet scan 104 ms sequential; router 45 ms f32 L2-bound; hc norm/comb already at DRAM ceiling.
+- Int8: per-group 128/256 pre-quantized dense copies (or per-row scale) to amortize epilogue scaling, and
+  group128 requantized expert path, need quality re-gate; int8 activation quant fusion into producers.

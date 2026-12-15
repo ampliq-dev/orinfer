@@ -1,11 +1,14 @@
 // q4.cu — Qwen4-35B-A3B decode engine, program `q4`:
 //   q4 run   --model M --tokens T.i32 [--n N] [--gen G] [--dump DIR] [--logits F] [--pred F] [--eager] [--force DIR]
+//            [--prefix-memory-gib G]
 //   q4 gen   --model M -p TEXT [-n N] [--raw] [--think]
 //   q4 bench --model M [--tg N] [--depth D]
 //   q4 deqcheck --model M --out F          (dequantization hashes of every tensor, against tools/q4/deq_hash.py)
 //   q4 bytes --model M                     (weight bytes read per decoded token)
 //   q4 spec  --model M -p TEXT [--check] [--dh-rank F [--dh-n N] [--dh-lo nv4|screen]]   (MTP speculative decoding, q4_spec.h)
-//   q4 serve --model M [--ctx N] [--spec none|off|auto] [--dh-rank F] [--mmproj F]   (JSON-lines engine protocol, q4_serve.cuh)
+//   q4 serve --model M [--ctx N] [--spec none|off|auto] [--dh-rank F] [--mmproj F] [--prefix-memory-gib G] [--prefix-warm F]
+//            (JSON-lines engine protocol, q4_serve.cuh)
+//   q4 prefixcheck --model M --tokens T.i32 [--split N] [--prefix-memory-gib G] [--mtp]  (cache exactness vs cold)
 //   q4 vision --mmproj F --image P [--out F]   (vision tower only: grid, timing, embedding rows)
 //   q4 vgen --model M --mmproj F --image P -p TEXT [-n N]   (greedy answer about an image)
 // The PLE table is read from the second split next to the model (…-00002-of-00002.gguf) unless --ple F is given.
@@ -28,6 +31,7 @@ namespace qw { using namespace dec; }
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <climits>
 #include <condition_variable>
 #include <deque>
 #include <list>
@@ -968,6 +972,13 @@ struct Engine {
         return ex;
     }
     void capture(int feed) { graph = capture_one(feed, true); }
+    // logits/pred of the current state from s.X + s.parts computed by the chunk path (prefix-cache full-hit restore)
+    void head_from_saved() {
+        enqueue_head<1>(N_B);
+        k_argmax<<<AM_BLOCKS, 256, 0, st>>>(s, 0, 0);
+        CK(cudaGetLastError());
+        CK(cudaStreamSynchronize(st));
+    }
     // token tok at the next position: stage its PLE rows, run the step
     void step_tok(int tok) {
         CK(cudaStreamSynchronize(st));   // the previous step may still read ple_host (layer 1)
@@ -979,6 +990,7 @@ struct Engine {
     }
 };
 
+#include "q4_prefix.h"
 #include "q4_spec.h"
 
 // ------------------------------------------------------------------------------------------ CLI
@@ -1041,6 +1053,10 @@ static int cmd_run(const Args& a) {
     const bool eager = a.has("eager") || a.has("dump");
     if (!eager) e.capture(0);
     if (a.has("dump")) e.D = &dmp;
+    const double pfx_gib = atof(a.str("prefix-memory-gib", "0").c_str());
+    if (!(pfx_gib >= 0.0)) { fprintf(stderr, "--prefix-memory-gib: must be >= 0\n"); return 1; }
+    std::unique_ptr<PrefixCache> pfx;
+    if (pfx_gib > 0) pfx = std::make_unique<PrefixCache>(e, (size_t) (pfx_gib * 1073741824.0));
     e.reset();
     FILE* lf = a.has("logits") ? fopen(a.str("logits").c_str(), "wb") : nullptr;
     FILE* hf = a.has("headin") ? fopen(a.str("headin").c_str(), "wb") : nullptr;   // the head's q8_1 input per token
@@ -1051,18 +1067,42 @@ static int cmd_run(const Args& a) {
     int next = 0;
     int t_begin = 0;
     if (a.has("prefill")) {   // the prompt through the chunk path, chunks of --prefill N tokens
+        std::vector<int> prompt(toks.begin(), toks.begin() + T);
+        int reuse = 0;
+        const char* src = "cold";
+        if (pfx) {
+            PrefixEntry* from = pfx->find(prompt, false);
+            if (from) { reuse = from->len; src = "prefix"; pfx->restore(from); }
+            else ++pfx->misses;
+        }
+        PrefixPlan plan;
+        if (pfx && T > reuse) {
+            const int hint = pfx->lcp_hint(prompt, reuse);
+            plan = pfx->begin(prompt, prompt, reuse, T, false, hint);
+        }
         const int L0 = (int) a.num("prefill", 2048);
-        for (int p = 0; p < T;) {
-            const int L = std::min(T - p, L0);
+        for (int p = reuse; p < T;) {
+            int L = std::min(T - p, L0);
+            if (plan.active()) {
+                const int nc = pfx->next_ckpt(plan, p);
+                if (nc < p + L) L = nc - p;
+            }
+            if (L <= 0) { fprintf(stderr, "chunk %d at %d refused\n", L, p); return 1; }
+            bool want = p + L == T;
+            if (plan.active() && pfx->at_ckpt(plan, p + L)) want = true;
             if (!e.prefill_handles(p, L)) { fprintf(stderr, "chunk %d at %d refused\n", L, p); return 1; }
-            e.prefill(toks.data() + p, L, true);
+            e.prefill(toks.data() + p, L, want);
+            if (plan.active()) pfx->after_chunk(plan, p, p + L);
             p += L;
         }
+        if (plan.active()) pfx->abort(plan);
+        if (reuse == T && reuse > 0) e.head_from_saved();
         CK(cudaMemcpy(&next, e.s.pred, 4, cudaMemcpyDeviceToHost));
         if (lf) { CK(cudaMemcpy(lg.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost)); fwrite(lg.data(), 4, VOCAB, lf); }
         for (int r = 0; r < T - 1; ++r) preds.push_back(-1);
         preds.push_back(next);
         t_begin = T;
+        if (pfx) fprintf(stderr, "prefix: source %s reused %d/%d, cache %s\n", src, reuse, T, pfx->json().c_str());
     }
     for (int t = t_begin; t < T + G; ++t) {
         const int tok = t < T ? toks[t] : next;
@@ -1088,6 +1128,156 @@ static int cmd_run(const Args& a) {
     if (e.D) { dmp.write(); printf("dumps in %s\n", dmp.dir.c_str()); }
     print_mem("run end");
     return 0;
+}
+
+// exactness check of the prefix cache in one process: same prompt (full hit), a shared-prefix + different-suffix
+// prompt, and a strict prefix prompt, each restored from the cache vs a cold prefill of the same tokens; all logits
+// must be bit-identical. --mtp loads the MTP block and also compares the complete saved state hash (including MTP
+// KV/rows and hprev).
+static uint64_t hash_dev(const void* p, size_t bytes, cudaStream_t st) {
+    uint64_t h = 1469598103934665603ULL;
+    std::vector<uint8_t> buf(1u << 20);
+    const uint8_t* q = reinterpret_cast<const uint8_t*>(p);
+    while (bytes) {
+        const size_t n = std::min(bytes, buf.size());
+        CK(cudaMemcpyAsync(buf.data(), q, n, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        for (size_t i = 0; i < n; ++i) { h ^= buf[i]; h *= 1099511628211ULL; }
+        q += n; bytes -= n;
+    }
+    return h;
+}
+static uint64_t pfx_state_hash(Engine& e, int len) {
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+    const int nl = e.mtp_on ? NL + 1 : NL;
+    for (int il = 0; il < nl; ++il) {
+        if (e.m.L[il].attn && e.ast[il].k) {
+            mix(hash_dev(e.ast[il].k, (size_t) len * ATT_KV * ATT_D * sizeof(half), e.st));
+            mix(hash_dev(e.ast[il].v, (size_t) len * ATT_KV * ATT_D * sizeof(half), e.st));
+            mix(hash_dev(e.ast[il].ikr, (size_t) len * IDX_D * sizeof(float), e.st));
+            mix(hash_dev(e.ast[il].ikp, (size_t) (len / KPOOL) * IDX_D * sizeof(float), e.st));
+        }
+        if (e.gst[il].S) {
+            mix(hash_dev(e.gst[il].S, GDN_S_BYTES, e.st));
+            mix(hash_dev(e.gst[il].conv, GDN_CONV_BYTES, e.st));
+        }
+    }
+    mix(hash_dev(e.rpt, (size_t) len * sizeof(int4), e.st));
+    mix(hash_dev(e.s.pring, (size_t) PLE_RING * HCD * 4, e.st));
+    mix(hash_dev(e.s.X, (size_t) HCD * 4, e.st));
+    mix(hash_dev(e.s.parts, (size_t) HC * PSTRIDE * 4, e.st));
+    if (e.mtp_on) mix(hash_dev(e.hprev, (size_t) HCD * 4, e.st));
+    return h;
+}
+static int cmd_pcache(const Args& a) {
+    apply_flags(a);
+    auto toks = read_i32(a.str("tokens"));
+    const int nA = (int) std::min<long>(toks.size(), a.num("n", (long) toks.size()));
+    toks.resize(nA);
+    if (nA < 64) { fprintf(stderr, "pcache: need >= 64 prompt tokens\n"); return 1; }
+    const int split = (int) std::min<long>(nA, a.num("split", nA * 2 / 3));
+    std::vector<int> A = toks, B(A.begin(), A.begin() + split), C(A.begin(), A.begin() + split);
+    const int tail = std::min(nA - split, std::max(1, nA - split));
+    for (int i = 0; i < tail; ++i) {
+        int v = (A[split + i] + 7919 * (i + 1) + 13) % VOCAB;
+        if (v < 0) v += VOCAB;
+        if (v == A[split + i]) v = (v + 1) % VOCAB;
+        B.push_back(v);
+    }
+    const int G = (int) a.num("gen", 0);
+    Engine e;
+    if (a.has("mtp")) e.load_mask = ALL_LAYERS;
+    const int maxn = std::max({(int) A.size(), (int) B.size(), (int) C.size()}) + G + 64;
+    e.init(a.str("model", DEF_MODEL).c_str(), (int) a.num("ctx", maxn), a.str("ple"));
+    const double mem_gib = atof(a.str("prefix-memory-gib", "2.0").c_str());
+    if (!(mem_gib > 0)) { fprintf(stderr, "pcache: --prefix-memory-gib must be > 0\n"); return 1; }
+    PrefixCache pc(e, (size_t) (mem_gib * 1073741824.0));
+    auto cold = [&](const std::vector<int>& ids, std::vector<float>& lg, int& pred, uint64_t* state_hash) {
+        e.reset();
+        e.mtp_prompt = e.mtp_on;
+        for (int p = 0; p < (int) ids.size();) {
+            const int L = std::min((int) ids.size() - p, pf::PF_TMAX);
+            e.prefill(ids.data() + p, L, p + L == (int) ids.size());
+            p += L;
+        }
+        lg.assign(VOCAB, 0.f);
+        CK(cudaMemcpy(lg.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&pred, e.s.pred, 4, cudaMemcpyDeviceToHost));
+        if (state_hash) *state_hash = pfx_state_hash(e, (int) ids.size());
+    };
+    auto cached = [&](const std::vector<int>& ids, bool allow, std::vector<float>& lg, int& pred, int& reused, const char** src, double& ms) {
+        e.reset();
+        e.mtp_prompt = e.mtp_on;
+        auto t0 = std::chrono::steady_clock::now();
+        PrefixEntry* from = allow ? pc.find(ids, e.mtp_on) : nullptr;
+        if (from) { reused = from->len; *src = "prefix"; pc.restore(from); }
+        else { reused = 0; *src = "cold"; ++pc.misses; }
+        PrefixPlan plan;
+        if ((int) ids.size() > reused) {
+            const int hint = pc.lcp_hint(ids, reused);
+            plan = pc.begin(ids, ids, reused, (int) ids.size(), e.mtp_on, hint);
+        }
+        while (reused < (int) ids.size() && (int) e.seq.size() < (int) ids.size()) {
+            const int p = (int) e.seq.size();
+            int L = std::min((int) ids.size() - p, pf::PF_TMAX);
+            if (plan.active()) {
+                const int nc = pc.next_ckpt(plan, p);
+                if (nc < p + L) L = nc - p;
+            }
+            bool want = p + L == (int) ids.size() || (plan.active() && pc.at_ckpt(plan, p + L));
+            e.prefill(ids.data() + p, L, want);
+            if (plan.active()) pc.after_chunk(plan, p, p + L);
+        }
+        if (plan.active()) pc.abort(plan);
+        if (reused == (int) ids.size() && reused > 0) e.head_from_saved();
+        lg.assign(VOCAB, 0.f);
+        CK(cudaMemcpy(lg.data(), e.s.logits, VOCAB * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&pred, e.s.pred, 4, cudaMemcpyDeviceToHost));
+        ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+    auto cmp = [&](const char* what, const std::vector<float>& a, int pa, const std::vector<float>& b, int pb) {
+        int nd = 0; float mx = 0.f;
+        for (int i = 0; i < VOCAB; ++i) if (memcmp(&a[i], &b[i], 4)) { ++nd; mx = std::max(mx, fabsf(a[i] - b[i])); }
+        printf("%-34s: logits %s (%d/%d differ, max|d| %.3g), pred %d vs %d %s\n", what, nd ? "DIFFER" : "BIT-IDENTICAL", nd, VOCAB, mx,
+               pa, pb, pa == pb ? "same" : "DIFF");
+        return nd == 0 && pa == pb;
+    };
+    long bad = 0;
+    std::vector<float> lA, lB, lC, lw; int pA, pB, pC, pw; uint64_t hA = 0, hw = 0;
+    auto t0 = std::chrono::steady_clock::now();
+    cold(A, lA, pA, &hA);
+    const double tcA = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    int reuse; const char* src; double ms;
+    cached(A, false, lw, pw, reuse, &src, ms);
+    printf("A cold populate: %d tokens, %.3f s (%.0f tok/s), reused %d (%s)\n", nA, ms, nA / std::max(ms, 1e-9), reuse, src);
+    bad += !cmp("A cold populate vs cold", lA, pA, lw, pw);
+    cached(A, true, lw, pw, reuse, &src, ms);
+    bool ok = cmp("A again (exact full prefix)", lA, pA, lw, pw);
+    printf("  reused %d/%d (%s), %.4f s; cold %.3f s\n", reuse, nA, src, ms, tcA);
+    hw = pfx_state_hash(e, nA);
+    printf("  full state hash%s: %s (%016llx vs %016llx)\n", a.has("mtp") ? " (incl MTP)" : "", hw == hA ? "identical" : "DIFFER",
+           (unsigned long long) hw, (unsigned long long) hA);
+    ok = ok && hw == hA;
+    bad += !ok;
+    cold(B, lB, pB, nullptr);
+    cached(B, true, lw, pw, reuse, &src, ms);
+    ok = cmp("B shared prefix + different tail", lB, pB, lw, pw);
+    printf("  shared prefix %d, reused %d (%s), prefilled %d, %.3f s\n", split, reuse, src, (int) B.size() - reuse, ms);
+    bad += !ok;
+    cached(B, true, lw, pw, reuse, &src, ms);
+    ok = cmp("B again (exact full prefix)", lB, pB, lw, pw);
+    printf("  reused %d/%d (%s), %.4f s\n", reuse, (int) B.size(), src, ms);
+    bad += !ok;
+    cold(C, lC, pC, nullptr);
+    cached(C, true, lw, pw, reuse, &src, ms);
+    ok = cmp("C strict prefix of A", lC, pC, lw, pw);
+    printf("  shared prefix %d, reused %d (%s), prefilled %d, %.3f s\n", split, reuse, src, (int) C.size() - reuse, ms);
+    bad += !ok;
+    printf("pcache: mem %.2f GiB, %s\n", mem_gib, pc.json().c_str());
+    printf("pcache summary: %s\n", bad ? "MISMATCH" : "all restored runs bit-identical to cold prefill");
+    print_mem("pcache end");
+    return bad ? 2 : 0;
 }
 
 static int cmd_gen(const Args& a) {
@@ -1571,7 +1761,7 @@ static int cmd_bytes(const Args& a) {
 
 int main(int argc, char** argv) {
     using namespace qw;
-    if (argc < 2) { fprintf(stderr, "usage: q4 run|gen|bench|vtest|spec|serve|vision|vgen|deqcheck|bytes [options]\n"); return 1; }
+    if (argc < 2) { fprintf(stderr, "usage: q4 run|gen|bench|vtest|spec|serve|prefixcheck|vision|vgen|deqcheck|bytes [options]\n"); return 1; }
     const std::string cmd = argv[1];
     Args a(argc, argv, 2);
     if (cmd == "run") return cmd_run(a);
@@ -1582,6 +1772,7 @@ int main(int argc, char** argv) {
     if (cmd == "spec") return cmd_spec(a);
     if (cmd == "bytes") return cmd_bytes(a);
     if (cmd == "serve") return cmd_serve(a);
+    if (cmd == "prefixcheck") return cmd_pcache(a);
     if (cmd == "vision" || cmd == "vgen") {
         std::vector<std::string> imgs;
         for (int i = 2; i + 1 < argc; ++i) if (!strcmp(argv[i], "--image")) imgs.push_back(argv[i + 1]);

@@ -158,7 +158,7 @@ __global__ void __launch_bounds__(NT_N) k_hc_norm(const float* __restrict__ X, c
 
 // lo[r] = (W_di xn)[r] / HC for ROWS rows (HC_DI with inject, HC_LR for the head mixers); NW warps per block
 template <class F, int ROWS, int NW, int R = 1>
-__global__ void __launch_bounds__(NW * 32) k_hc_di(F f, const int8_t* act, float* __restrict__ lo) {
+__global__ void __launch_bounds__(NW * 32, 4) k_hc_di(F f, const int8_t* act, float* __restrict__ lo) {
     constexpr int RPW = mv::rpw_for(F::CPR);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * NW + warp) * RPW;
@@ -656,24 +656,27 @@ __global__ void __launch_bounds__(NW * 32) k_out_comb(F f, const int8_t* a, cons
 // ------------------------------------------------------------------------------------------ projections
 // concatenated projection over row segments (formats Q8_0 / Q5_K, K = E), one q8_1 activation, f32 out
 struct SegP {
-    int nseg; int blk0[MAX_SEG + 1]; int row0[MAX_SEG]; WQ w[MAX_SEG];
+    int nseg; int blk0[MAX_SEG + 1]; int row0[MAX_SEG];
+    int rstart[MAX_SEG]; int rcount[MAX_SEG];   // optional row window inside w; rcount=0 means all rows
+    WQ w[MAX_SEG];
     const int8_t* a; float* y;
 };
 constexpr int SEG_NW = 8;
 template <class F, int R>
-__device__ __forceinline__ void seg_rows(const F& f, int lb, int rows, const int8_t* a, float* __restrict__ y) {
+__device__ __forceinline__ void seg_rows(const F& f, int lb, int rows, int rstart, const int8_t* a, float* __restrict__ y) {
     constexpr int RPW = mv::rpw_for(F::CPR);
     const int wg = lb * SEG_NW + (threadIdx.x >> 5);
     if (wg * RPW >= rows) return;
     mv::Tile<F, RPW> t;
-    mv::tile_load<F, E, RPW>(f, (long) wg * RPW, t);
+    mv::tile_load<F, E, RPW>(f, (long) rstart + wg * RPW, t);
     const int lane = threadIdx.x & 31;
 #pragma unroll 1
     for (int r = 0; r < R; ++r) {
         float out[RPW];
         mv::tile_dot<F, E, RPW>(f, t, mv::Act<E>{a + r * S_ACTE}, out);
 #pragma unroll
-        for (int i = 0; i < RPW; ++i) if (lane == i && wg * RPW + i < rows) y[r * S_PROJ + wg * RPW + i] = out[i];
+        for (int i = 0; i < RPW; ++i)
+            if (lane == i && wg * RPW + i < rows) y[r * S_PROJ + rstart + wg * RPW + i] = out[i];
     }
 }
 template <int R = 1>
@@ -682,11 +685,13 @@ __global__ void __launch_bounds__(SEG_NW * 32) k_mv_seg(SegP P) {
     while (s + 1 < P.nseg && (int) blockIdx.x >= P.blk0[s + 1]) ++s;
     const WQ& w = P.w[s];
     const int lb = blockIdx.x - P.blk0[s];
+    const int rows = P.rcount[s] ? P.rcount[s] : w.rows;
+    const int rs = P.rcount[s] ? P.rstart[s] : 0;
     float* y = P.y + P.row0[s];
-    if (w.fmt == F_Q8_0) seg_rows<mv::FQ8<E>, R>(mv::FQ8<E>::mk(w.p[0], w.p[1], 0, 0), lb, w.rows, P.a, y);
-    else if (w.fmt == F_Q5_K) seg_rows<mv::FQ5K<E>, R>(mv::FQ5K<E>::mk(w.p[0], w.p[1], w.p[2], 0), lb, w.rows, P.a, y);
-    else if (w.fmt == F_Q4_K) seg_rows<mv::FQ4K<E>, R>(mv::FQ4K<E>::mk(w.p[0], w.p[1], 0, 0), lb, w.rows, P.a, y);
-    else if (w.fmt == F_Q6_K) seg_rows<mv::FQ6K<E>, R>(mv::FQ6K<E>::mk(w.p[0], w.p[1], w.p[2], w.p[3]), lb, w.rows, P.a, y);
+    if (w.fmt == F_Q8_0) seg_rows<mv::FQ8<E>, R>(mv::FQ8<E>::mk(w.p[0], w.p[1], 0, 0), lb, rows, rs, P.a, y);
+    else if (w.fmt == F_Q5_K) seg_rows<mv::FQ5K<E>, R>(mv::FQ5K<E>::mk(w.p[0], w.p[1], w.p[2], 0), lb, rows, rs, P.a, y);
+    else if (w.fmt == F_Q4_K) seg_rows<mv::FQ4K<E>, R>(mv::FQ4K<E>::mk(w.p[0], w.p[1], 0, 0), lb, rows, rs, P.a, y);
+    else if (w.fmt == F_Q6_K) seg_rows<mv::FQ6K<E>, R>(mv::FQ6K<E>::mk(w.p[0], w.p[1], w.p[2], w.p[3]), lb, rows, rs, P.a, y);
 }
 inline int seg_blocks(const WQ& w) {
     const int cpr = w.fmt == F_Q8_0 ? E / 16 : E / 32;

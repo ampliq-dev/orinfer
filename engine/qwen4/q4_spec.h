@@ -258,7 +258,7 @@ struct Spec {
     int dmax = 3;                // runtime depth cap (R = dmax + 1; default 3 keeps R<=4 unless --dmax is given)
     double t_plain = 0, t_ver[RMAX + 1] = {}, t_draft = 0, t_catch = 0, t_commit = 0;   // ms
     double acc[DMAX + 1] = {0, 0.75, 0.6, 0.5, 0.5, 0.5, 0.5};   // running conditional acceptance per chain position
-    double adapt_thr = 0.46;    // stop when P_k = prod(draft head token probs) < (draft step + verify row) / token value
+    double adapt_thr = 0.35;    // stop when P_k = prod(draft head token probs) < (draft step + verify row) / token value
     long rounds = 0, drafted = 0, accepted = 0, plain_steps = 0, emitted = 0;
     long adapt_hist[DMAX + 1] = {};   // adaptive rounds by number of drafts made
     long pos_att[DMAX + 1] = {}, pos_acc[DMAX + 1] = {};   // exact per-chain-position attempts / accepts

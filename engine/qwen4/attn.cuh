@@ -677,6 +677,81 @@ __global__ void __launch_bounds__(ATT_D) k_att_merge(const Scratch2* s2, const f
 // default 3 (k_att3 + k_att_merge): 4 query heads per warp, both KV heads per block, two positions prefetched (~depth
 // speed). 2: the 8-heads-per-warp kernel (same results as v1 to rounding, rel. 2.2e-7 per token), --att 2.
 // 1: k_att (ticket merge), --att 1.
+// cache-only MTP catch-up helpers (default F16 cache): bit-identical K/V and indexer cache-row stores to
+// k_att_pre's KV blocks and k_idx_pre's raw-key block, without the query scratch / selected-attention work.
+namespace att {
+__global__ void __launch_bounds__(NT) k_att_kv_pre(AttW w, AttState st, const int* pos_p, const int* rpos_p, const float* __restrict__ proj) {
+    const int j = blockIdx.x, t = threadIdx.x;
+    const float raw = proj[ATT_P_K + j * ATT_D + t];
+    __shared__ float red[NT / 32];
+    __shared__ float y[ATT_D];
+    __shared__ float cs[ATT_ROT / 2][2];
+    const float ss = wsum(raw * raw);
+    if ((t & 31) == 0) red[t >> 5] = ss;
+    const int rpos = *rpos_p;
+    if (t < ATT_ROT / 2) {
+        double a = (double) rpos * w.inv_freq[t];
+        a -= 6.283185307179586 * rint(a / 6.283185307179586);
+        double s, c;
+        sincos(a, &s, &c);
+        cs[t][0] = (float) c; cs[t][1] = (float) s;
+    }
+    __syncthreads();
+    float tot = 0.f;
+#pragma unroll
+    for (int k = 0; k < NT / 32; ++k) tot += red[k];
+    const float rs = rsqrtf(tot / (float) ATT_D + EPS);
+    y[t] = raw * rs * w.k_norm[t];
+    __syncthreads();
+    float v = y[t];
+    if (t < ATT_ROT) {
+        const int i = t & (ATT_ROT / 2 - 1);
+        const float c = cs[i][0], s = cs[i][1];
+        v = t < ATT_ROT / 2 ? y[t] * c - y[t + ATT_ROT / 2] * s : y[t] * c + y[t - ATT_ROT / 2] * s;
+    }
+    const size_t row = ((size_t) *pos_p * ATT_KV + j) * ATT_D + t;
+    st.k[row] = __float2half_rn(v);
+    st.v[row] = __float2half_rn(proj[ATT_P_V + j * ATT_D + t]);
+}
+__global__ void __launch_bounds__(IDX_D) k_idx_key_pre(AttW w, AttState st, const int* pos_p, const int* rpos_p, const float* __restrict__ krp) {
+    const int t = threadIdx.x;
+    const int pos = *pos_p, rpos = *rpos_p;
+    __shared__ float red[IDX_D / 32];
+    __shared__ float y[IDX_D];
+    __shared__ float cs[ATT_ROT / 2][2];
+    const float kr = krp[t];
+    st.ikr[(size_t) pos * IDX_D + t] = kr;
+    if (t == 0) st.rpt[pos] = make_int4(rpos, rpos, rpos, 0);
+    if ((pos & (KPOOL - 1)) != KPOOL - 1) return;
+    const int p0 = pos - (KPOOL - 1);
+    float a = 0.f;
+    for (int k = 0; k < KPOOL - 1; ++k) a += st.ikr[(size_t) (p0 + k) * IDX_D + t];
+    const float raw = (a + kr) * (1.f / KPOOL);
+    const int4 rp = st.rpt[p0];
+    const float ss = wsum(raw * raw);
+    if ((t & 31) == 0) red[t >> 5] = ss;
+    if (t < ATT_ROT / 2) {
+        double a2 = (double) mrope_pos(rp, t) * w.inv_freq[t];
+        a2 -= 6.283185307179586 * rint(a2 / 6.283185307179586);
+        double sn, c;
+        sincos(a2, &sn, &c);
+        cs[t][0] = (float) c; cs[t][1] = (float) sn;
+    }
+    __syncthreads();
+    const float tot = (red[0] + red[1]) + (red[2] + red[3]);
+    const float rs = rsqrtf(tot / (float) IDX_D + EPS);
+    y[t] = raw * rs * w.ik_norm[t];
+    __syncthreads();
+    float v = y[t];
+    if (t < ATT_ROT) {
+        const int i = t & (ATT_ROT / 2 - 1);
+        const float c = cs[i][0], sn = cs[i][1];
+        v = t < ATT_ROT / 2 ? y[t] * c - y[t + ATT_ROT / 2] * sn : y[t] * c + y[t - ATT_ROT / 2] * sn;
+    }
+    st.ikp[(size_t) (pos / KPOOL) * IDX_D + t] = v;
+}
+}  // namespace att
+
 inline int& attn_version() { static int v = 3; return v; }
 inline size_t attn_scratch_bytes() { return sizeof(att::Scratch) + sizeof(att::Scratch2); }
 

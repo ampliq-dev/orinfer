@@ -846,6 +846,54 @@ struct Engine {
         CK(cudaGetLastError());
         std::swap(s, sm);
     }
+    // Headless MTP catch-up only needs the layer's KV/indexer cache rows: the MX block's token+hidden mix,
+    // attention input hc_mix, the K/V projection rows and the indexer raw-key row, then the cache writes.
+    // The attention output, output projection, FFN/MoE and head are dead for this row (the next catch-up row or
+    // draft step recomputes its scratch from the trunk hidden), so skip them. Default F16 cache only.
+    void mtp_enqueue_cache_only() {
+        std::swap(s, sm);
+        if (m.tok_embd.fmt == F_Q8_0) k_mtp_in<true><<<1, 1024, 0, st>>>(s.tok, m.tok_embd, m.mtp_enorm, m.mtp_hnorm, hin, mact);
+        else k_mtp_in<false><<<1, 1024, 0, st>>>(s.tok, m.tok_embd, m.mtp_enorm, m.mtp_hnorm, hin, mact);
+        int np = 0;
+        with_fmt_s<2 * E>(m.mtp_eh, [&](auto f) {
+            using F = decltype(f);
+            constexpr int RPW = mv::rpw_for(F::CPR);
+            np = E / (4 * RPW);
+            k_mtp_eh<F, 4><<<np, 128, 0, st>>>(f, mact, s.X, s.parts);
+        });
+        CK(cudaGetLastError());
+        const Layer& L = m.L[MTP_LAYER];
+        hc_mix<1>(L.hca, np, true);
+        // attention K/V projection rows only (q+gate rows are not needed to fill the cache); the projection may
+        // be one grouped segment (same format) or separate q/k/v segments, so intersect each with [K, V end).
+        SegP P{};
+        P.a = s.actE; P.y = s.proj;
+        int nb = 0, ns = 0;
+        for (int k = 0; k < L.nproj && ns < MAX_SEG; ++k) {
+            const int s0 = L.proj[k].row0, s1 = s0 + L.proj[k].w.rows;
+            const int a = std::max(s0, ATT_P_K), b = std::min(s1, ATT_PROJ);
+            if (a >= b) continue;
+            const int cpr = L.proj[k].w.fmt == F_Q8_0 ? E / 16 : E / 32;
+            const int rpw = mv::rpw_for(cpr);
+            P.blk0[ns] = nb;
+            P.row0[ns] = L.proj[k].row0;
+            P.w[ns] = L.proj[k].w;
+            P.rstart[ns] = a - s0;
+            P.rcount[ns] = b - a;
+            nb += (b - a + SEG_NW * rpw - 1) / (SEG_NW * rpw);
+            ++ns;
+        }
+        P.nseg = ns;
+        P.blk0[ns] = nb;
+        k_mv_seg<1><<<nb, SEG_NW * 32, 0, st>>>(P);
+        // indexer raw-key projection only (query rows are not needed)
+        const uint16_t* idx_w = (const uint16_t*) L.idx.p[0] + (size_t) IDX_H * IDX_D * E;
+        k_mv_bf16<E, 8, 1><<<IDX_D / 8, 256, 0, st>>>(idx_w, IDX_D, s.xnf, s.iproj + IDX_H * IDX_D);
+        att::k_att_kv_pre<<<ATT_KV, att::NT, 0, st>>>(L.att, ast[MTP_LAYER], s.pos, s.rpos, s.proj);
+        att::k_idx_key_pre<<<1, IDX_D, 0, st>>>(L.att, ast[MTP_LAYER], s.pos, s.rpos, s.iproj + IDX_H * IDX_D);
+        CK(cudaGetLastError());
+        std::swap(s, sm);
+    }
     void capture_mtp() {
         if (!mtp_on) return;
         for (int h = 0; h < 2; ++h) {
@@ -905,7 +953,8 @@ struct Engine {
                 CK(cudaStreamBeginCaptureToGraph(st, bg, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
                 for (int k = 1; k < n; ++k) {
                     k_mtp_catch_prep<<<1, 256, 0, st>>>(sm.pos, sm.rpos, sm.tok, s.X, s.pos, s.rpos, s.tok, k, hin);
-                    mtp_enqueue(false);
+                    if (ast[MTP_LAYER].kv_fmt == 0 && ast[MTP_LAYER].idx_fmt == 0) mtp_enqueue_cache_only();
+                    else mtp_enqueue(false);
                 }
                 CK(cudaGetLastError());
                 cudaGraph_t got;

@@ -259,7 +259,7 @@ struct Spec {
     int dmax = 5;                // greedy depth cap (R = dmax + 1); --dmax overrides both temperature policies
     double t_plain = 0, t_ver[RMAX + 1] = {}, t_draft = 0, t_catch = 0, t_commit = 0;   // ms
     double acc[DMAX + 1] = {0, 0.75, 0.6, 0.5, 0.5, 0.5, 0.5};   // running conditional acceptance per chain position
-    double adapt_thr = 0.50;    // greedy stop when P_k = prod(draft head token probs) < (draft step + verify row) / token value (tuned 1k..32k)
+    double adapt_thr = 0.65;    // greedy stop when P_k = prod(draft head token probs) < (draft step + verify row) / token value (tuned 1k..32k)
     // Q4_SPEC_PROF=1 host-side phase accumulators (ms/round in print), default zero
     double p_draft = 0, p_wall = 0, p_samp_ver = 0, p_samp_sampler = 0, p_samp_commit = 0, p_samp_catch = 0;
     long p_draft_n = 0, p_samp_rounds = 0;
@@ -269,7 +269,7 @@ struct Spec {
     // T>0 defaults retuned for the temperature-matched sampled draft (q(d) is the sampled token's proposal
     // probability); explicit --adapt-thr/--dmax override both temperature policies.
     int dmax_sample = 4;
-    double adapt_thr_sample = 0.35;
+    double adapt_thr_sample = 0.45;
     bool dmax_set = false, thr_set = false;
     int depth_cap() const { return smp.temp > 0.f && !dmax_set ? dmax_sample : dmax; }
     double threshold() const { return smp.temp > 0.f && !thr_set ? adapt_thr_sample : adapt_thr; }

@@ -2092,7 +2092,7 @@ static int cmd_spec(const Args& a) {
         return 0;
     }
     const std::string md = a.str("mode", "auto");
-    const float temp = (float) atof(a.str("temp", "0").c_str());
+    float temp = (float) atof(a.str("temp", "0").c_str());
     uint64_t seed_cur = (uint64_t) a.num("seed", 11);
     double ttft = 0;
     auto run = [&](int mode, std::vector<int>& out) {
@@ -2123,6 +2123,28 @@ static int cmd_spec(const Args& a) {
         return (N - 1) / dt;
     };
     std::vector<int> ref, outv;
+    if (a.has("sweep-list")) {   // benchmark: one process, many configs/prompts (keeps the model loaded)
+        FILE* f = fopen(a.str("sweep-list").c_str(), "r");
+        if (!f) { fprintf(stderr, "cannot open %s\n", a.str("sweep-list").c_str()); return 1; }
+        char line[1024];
+        while (fgets(line, sizeof line, f)) {
+            char name[64], path[512]; float t = 0; int cap = 3; float thr = 0.5f;
+            if (line[0] == '#' || sscanf(line, "%63s %511s %f %d %f", name, path, &t, &cap, &thr) != 5) continue;
+            std::vector<char> pf = read_file(path);
+            std::string body(pf.data(), pf.size());
+            toks = qwfe::tokenize(qwfe::chat_prompt(body, a.str("system"), !a.has("no-think")), true);
+            temp = t; seed_cur = (uint64_t) a.num("seed", 11);
+            sp.dmax = std::max(0, std::min(RMAX - 1, cap)); sp.dmax_set = true;
+            sp.adapt_thr = thr; sp.thr_set = true;
+            const double tps = run(Spec::ADAPT, outv);
+            printf("SWEEP %s temp=%.0f cap=%d thr=%.3f tok_s=%.2f tok_round=%.3f rounds=%ld acc=%.1f%%\n",
+                   name, t, cap, thr, tps, (double) sp.emitted / std::max(1L, sp.rounds), sp.rounds,
+                   100.0 * sp.accepted / std::max(1L, sp.drafted));
+            fflush(stdout);
+        }
+        fclose(f);
+        return 0;
+    }
     if (a.has("seed-sweep")) {   // statistical test harness: plain vs spec over N seeds, optional token dump
         const int ns = (int) a.num("seed-sweep", 8);
         const int mode = md == "adaptive" || md == "adapt" ? Spec::ADAPT : md == "auto" ? -1 : atoi(md.c_str());

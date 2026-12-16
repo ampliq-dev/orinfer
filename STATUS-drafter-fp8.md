@@ -1793,3 +1793,85 @@ change: `q4 vtest` 81 PASS / 0 FAIL; Swift `spec --check` p1k **IDENTICAL 256/25
 0 full-row fallbacks, **0 mismatches** (76.26 tok/s with the check's extra full-row work; same 63 rounds / 4.10
 tok/r trajectory as the unchecked 90.96 tok/s run). Q6_K_XL token-file greedy checks (p1k/p8k/c1k, `--mtp-from`,
 `--dh-lo screen`) were **IDENTICAL 256/256** in sections 2/3 above.
+
+## X. Cap/threshold sweeps (greedy and T=1.0) on text prompts, tuned defaults, Torch matrix (2026-12-16/17)
+
+Worktree `/mnt/ssd/orinfer-drafter`, branch `drafter-fp8`, base `4c42cfa`; Q6_K_XL (+ `--mtp-from mtp-Qwen4-35B-A3B-Q8_0.gguf`,
+`--dh-lo screen`) and Swift Q4_K_XL, MAXN + `jetson_clocks`, exclusive `gpu-run bench`, Pi server stopped.
+Same rebuilt text prompts as section W (our tokens 1016/8158/1615; Torch 1027/8169/1626), 256 tokens, temp 1 + top_p 0.95 +
+top_k 20 + seed 11 for T=1.0.
+
+### Sweep harness
+
+`q4 spec --sweep-list FILE` (new opt-in benchmark mode in `q4.cu`): one process, many jobs; each line
+`name prompt_file temp cap thr`; sets `dmax=cap` and `adapt_thr=thr` (both override `dmax_set/thr_set`), runs the normal
+adaptive spec loop and prints `SWEEP name temp cap thr tok_s tok_round rounds acc`. No effect on the default path.
+Grid: cap 2/3/4/5 x thr 0.35/0.45/0.55/0.65/0.75 (20 configs per prompt), single run per config (sweep process
+keeps PLE pages warm; T=1 single-seed trajectory variance is large; multi-seed checks noted below).
+
+### Sweep results (tok/s; 1k / 8k / code text prompts)
+
+Greedy (T=0), Q6_K_XL Dec-7 head + Q8 screen:
+- best per prompt: 1k cap4/thr0.55 **87.58**; 8k cap5/thr0.65 **77.58**; code cap2/thr0.75 **65.83**.
+- chosen default cap5/thr0.65: **86.04 / 77.58 / 63.92** (avg 75.85; old default cap5/thr0.50: 83.15/73.76/61.01,
+  avg 72.64). Best Q6 average among all 20 configs; cap4/thr0.65 is 86.71/76.31/63.58 (avg 75.53).
+Greedy (T=0), Swift Q4_K_XL:
+- best per prompt: 1k cap5/thr0.75 **91.29**; 8k cap4/thr0.45 **76.94**; code cap3/thr0.55 **75.34**.
+- chosen default cap5/thr0.65: **90.24 / 74.35 / 73.79** (avg 79.46; Swift best avg cap5/thr0.75 80.04, -0.7 %).
+T=1.0, Q6_K_XL Dec-7 head + Q8 screen:
+- best per prompt: 1k cap5/thr0.75 **85.39**; 8k cap4/thr0.65 **79.67**; code cap4/thr0.35 **72.17**.
+- chosen default cap4/thr0.45: **78.00 / 65.07 / 70.10** (avg 71.06); cap4/thr0.35 gave 78.27/69.94/72.17 (avg 73.46).
+T=1.0, Swift Q4_K_XL:
+- best per prompt (single seed): 1k cap4/thr0.55 93.22; 8k cap4/thr0.45 83.22; code cap3/thr0.45 79.46.
+- chosen default cap4/thr0.45: 1k 85.64 single / **85.86** 3-seed avg; 8k **83.22**; code **71.57** 3-seed avg.
+- previous default cap4/thr0.35: 1k **89.40** 3-seed avg, 8k 79.14, code **63.01** 3-seed avg (code regression!);
+  cap4/thr0.55: 1k 89.10, 8k 82.20, code 72.42 3-seed avg.
+
+Chosen defaults: T=0 greedy `dmax=5, adapt_thr=0.65`; T>0 `dmax_sample=4, adapt_thr_sample=0.45`. The T=0 optimum
+differs by prompt (Q6 code prefers shallow cap2/thr0.75, 1k prose deep cap4-5), so a single threshold cannot be optimal
+everywhere; cap5/thr0.65 is the best Q6 average and stays within 0.7 % of Swift's best average. T>0 cap4/thr0.45 keeps
+Swift 1k near 89 tok/s (multi-seed) while restoring Swift code from 63.0 to 71.6 tok/s (multi-seed).
+
+### Final text-prompt matrix (fresh timed requests, same method as section W)
+
+Timed request (after the warm-up request; n=256). Prompt tokens: ours 1016/8158/1615, Torch 1027/8169/1626.
+
+| cell | ours (final defaults) | Torch (same prompts, timed) | ours vs Torch | quoted Torch / old ours |
+|---|---:|---:|---:|---:|
+| 1k prose greedy | **85.99** (4.34 tok/r, 59 r, 81.7 % acc; TTFT 915 ms) | 88.47 (250 tok stop) | -2.8 % | 79.3 / 56.1 |
+| 8k prose greedy | **77.43** (3.81 tok/r, 67 r, 79.7 % acc; TTFT 7090 ms) | 78.64 (256 tok) | -1.5 % | 77.1 / 49.0 |
+| code greedy | **63.87** (2.59 tok/r, 100 r, 59.6 % acc; TTFT 1331 ms) | 74.00 (239 tok stop) | -13.7 % | 70.4 / 45.9 |
+| 1k prose T=1.0 | **78.98** (3.56 tok/r, 72 r, 80.3 % acc; TTFT 917 ms) | 79.83 (160 tok stop) | -1.1 % | 73.4 / 54.5 |
+| 8k prose T=1.0 | **67.55** (3.16 tok/r, 81 r, 69.4 % acc; TTFT 7078 ms) | 65.18 (256 tok) | **+3.6 %** | — |
+| code T=1.0 | **69.99** (2.92 tok/r, 88 r, 69.0 % acc; TTFT 1333 ms) | 63.15 (163 tok stop) | **+10.8 %** | — |
+
+Warm-up values (ours): greedy 87.15 / 77.21 / 60.75; T=1.0 81.75 / 75.37 / 53.79 (single-seed trajectory).
+Prefill (prompt tok/s from TTFT): ours 1110 / 1151 / 1213 vs Torch prompt_tps 863 / 1068 / 945 — ours faster on all
+three (+28.6 % / +7.7 % / +28.5 %). Against the quoted Torch numbers ours now beats 1k greedy (85.99 vs 79.3, +8.4 %),
+8k greedy (77.43 vs 77.1, +0.4 %) and 1k T=1.0 (78.98 vs 73.4, +7.6 %), but is still behind code greedy (63.87 vs
+70.4, -9.3 %). Against the black-box Torch re-measurement on the same rebuilt prompts, ours loses the three greedy
+cells (-2.8 / -1.5 / -13.7 %) and 1k T=1.0 (-1.1 %), and wins 8k T=1.0 (+3.6 %) and code T=1.0 (+10.8 %).
+
+### Gates (final build)
+
+- `q4 vtest` Swift: **81 PASS, 0 FAIL**.
+- Swift `spec --check` greedy: p1k **IDENTICAL 256/256** (102.57 tok/s, 4.55 tok/r), p8k **IDENTICAL 256/256**
+  (64.60 tok/s, 2.18 tok/r).
+- Q6_K_XL `spec --check --mtp-from ... --dh-lo screen`: p1k **IDENTICAL 256/256** (86.59 tok/s, 3.97 tok/r),
+  p8k **IDENTICAL 256/256** (59.36 tok/s, 2.16 tok/r).
+- `--smpcheck` R=4 temp1 top-k 20 top-p 0.95 (100k): max|sum p - 1| 8.38e-9, TV 0.00197-0.00357 (same RNG
+  harness as section W).
+- `Q4_SMP_CHECK=1` on 1k text T=1.0: Swift 304 rows, 0 fallbacks, **0 mismatches**; Q6_K_XL 302 rows,
+  0 fallbacks, **0 mismatches**.
+- Greedy arithmetic unchanged (spec vs plain IDENTICAL; target arithmetic untouched).
+
+### Limit of the remaining code-greedy gap
+
+Ours code greedy 63.87: round = 2.59 / 63.87 = 40.5 ms; Torch code timed round = 2.975 / 74.00 = 40.2 ms. The round
+time is equal; the whole gap is tokens/round (acceptance, 59.6 % overall) and not verify bytes or draft step.
+The sweep also shows the adaptive stop is prompt-dependent: code prefers shallow (cap2/thr0.75, 65.83 tok/s) while
+1k prose prefers deep (cap4/5), so a single static cap/thr leaves ~3 % on code. Next concrete steps: (1) replace the
+fixed `P_k < thr` stop with an online acceptance-EMA/cost stop (per-depth `acc[]` already exists) so code stops at
+depth 1-2 while 1k/8k continue deeper; (2) add the Q8_0 `--dh-rank` restricted 40,960-row draft head (same as Torch)
+to cut the 1.67 ms draft step to ~0.6 ms (about -1 ms/round, helps all cells; Q8_0 head already supports the screen
+table). The remaining ~1-2 % at 1k/8k greedy and 1k T=1 is in the same draft-step/schedule budget.

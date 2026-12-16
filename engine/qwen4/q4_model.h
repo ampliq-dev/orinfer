@@ -73,7 +73,9 @@ struct Model {
 // mask: bit il loads layer il (bit 40 = the MTP block with its nextn.* tensors); globals: embedding, head mixer,
 // head, PLE. The full load (ALL_LAYERS, globals) checks that every tensor of the file was placed.
 constexpr uint64_t ALL_LAYERS = (1ull << (NL + 1)) - 1, TRUNK_LAYERS = (1ull << NL) - 1;
-void load_model(const char* path, Model& m, uint64_t mask = ALL_LAYERS, bool globals = true, int verbose = 1);
+// mtp_path (optional): load the MTP blk.40.* tensors from another GGUF (e.g. the published Dec-7 MTP head).
+// All other tensors (trunk, embedding, output head) come from path.
+void load_model(const char* path, Model& m, uint64_t mask = ALL_LAYERS, bool globals = true, int verbose = 1, const char* mtp_path = nullptr);
 const char* fmt_name(int f);
 int fmt_of_type(int t);
 

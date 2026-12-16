@@ -54,23 +54,43 @@ __device__ __forceinline__ void nv4_half(const float* v, unsigned& sb, unsigned 
         for (int j = 0; j < 4; ++j) { const float d = fabsf(v[4 * w + j]) - q[j]; e2 += d * d; }
     }
 }
-// Q6_K rows [0, n) of src (the output table, or the gathered dh table) -> NVFP4 qs [n][E/2], sc [n][E/16];
+// 32 dequantized values of the 32-value chunk kc of row: Q6_K (output table of the Swift/UD files) or Q8_0
+// (output table of the Q6_K_XL file). The layout planes of WQ are those of the loader (Q8_0: codes [rows][E],
+// half scales [rows][E/32]).
+__device__ __forceinline__ float dhl_q8_val(int4 c, int j) {
+    const int wi = j >> 2;
+    const unsigned w = wi == 0 ? (unsigned) c.x : wi == 1 ? (unsigned) c.y : wi == 2 ? (unsigned) c.z : (unsigned) c.w;
+    return (float) (int8_t) ((w >> (8 * (j & 3))) & 0xFFu);
+}
+__device__ __forceinline__ void dhl_deq32(const WQ& w, long row, int kc, float (&v)[32]) {
+    if (w.fmt == F_Q8_0) {
+        const auto f = mv::FQ8<E>::mk(w.p[0], w.p[1], nullptr, nullptr);
+        typename mv::FQ8<E>::R a, b;
+        f.load(row, 2 * kc, a); f.load(row, 2 * kc + 1, b);
+        const float d = __half2float(a.s);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) { v[j] = d * dhl_q8_val(a.c, j); v[16 + j] = d * dhl_q8_val(b.c, j); }
+    } else {
+        const auto f = mv::FQ6K<E>::mk(w.p[0], w.p[1], w.p[2], w.p[3]);
+        typename mv::FQ6K<E>::R r;
+        f.load(row, kc, r);
+        mv::FQ6K<E>::deq32(r, kc, v);
+    }
+}
+// rows [0, n) of src (the output table, or the gathered dh table) -> NVFP4 qs [n][E/2], sc [n][E/16];
 // err[row] = relative L2 error of the row
 __global__ void __launch_bounds__(256) k_lo_quant(WQ src, uint8_t* qs, uint8_t* sc, float* err, int n) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const long row = (long) blockIdx.x * 8 + warp;
     if (row >= n) return;
-    const auto f = mv::FQ6K<E>::mk(src.p[0], src.p[1], src.p[2], src.p[3]);
     uint8_t* qrow = qs + (size_t) row * (E / 2);
     unsigned short* srow = reinterpret_cast<unsigned short*>(sc + (size_t) row * (E / 16));
     float e2 = 0.f, n2 = 0.f;
 #pragma unroll
     for (int it = 0; it < E / 32 / 32; ++it) {
         const int kc = lane + 32 * it;
-        typename mv::FQ6K<E>::R r;
-        f.load(row, kc, r);
         float w[32];
-        mv::FQ6K<E>::deq32(r, kc, w);
+        dhl_deq32(src, row, kc, w);
         unsigned s0, s1; unsigned short a[4], b[4];
         nv4_half(w, s0, a, e2, n2);
         nv4_half(w + 16, s1, b, e2, n2);
@@ -87,16 +107,23 @@ __global__ void __launch_bounds__(256) k_lo_quant(WQ src, uint8_t* qs, uint8_t* 
     }
     if (lane == 0) err[row] = sqrtf(e2 / fmaxf(n2, 1e-30f));
 }
-// exact Q6_K logit of candidate rows (one warp per candidate; the same tile_load/tile_dot as k_head_r)
+// exact logit of candidate rows (one warp per candidate; the same tile_load/tile_dot as k_head_r), Q6_K or Q8_0
 __global__ void __launch_bounds__(256) k_head_cand(WQ q6, const int* cand, const int* cnt, int cap, float* out, const int8_t* act) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int i = blockIdx.x * 8 + warp;
     if (i >= min(cnt[0], cap)) return;
-    const auto f = mv::FQ6K<E>::mk(q6.p[0], q6.p[1], q6.p[2], q6.p[3]);
-    mv::Tile<mv::FQ6K<E>, 1> t;
-    mv::tile_load<mv::FQ6K<E>, E, 1>(f, cand[i], t);
     float o[1];
-    mv::tile_dot<mv::FQ6K<E>, E, 1>(f, t, mv::Act<E>{act}, o);
+    if (q6.fmt == F_Q8_0) {
+        const auto f = mv::FQ8<E>::mk(q6.p[0], q6.p[1], nullptr, nullptr);
+        mv::Tile<mv::FQ8<E>, 1> t;
+        mv::tile_load<mv::FQ8<E>, E, 1>(f, cand[i], t);
+        mv::tile_dot<mv::FQ8<E>, E, 1>(f, t, mv::Act<E>{act}, o);
+    } else {
+        const auto f = mv::FQ6K<E>::mk(q6.p[0], q6.p[1], q6.p[2], q6.p[3]);
+        mv::Tile<mv::FQ6K<E>, 1> t;
+        mv::tile_load<mv::FQ6K<E>, E, 1>(f, cand[i], t);
+        mv::tile_dot<mv::FQ6K<E>, E, 1>(f, t, mv::Act<E>{act}, o);
+    }
     if (lane == 0) out[i] = o[0];
 }
 // candidate pool of the nv4 pass: every row whose low-bit logit is in the top-k of the table (a 2048-bin
@@ -262,11 +289,11 @@ __global__ void __launch_bounds__(1024) k_pick_cand(Scr s, const int* cand, cons
 }
 
 // ---------------------------------------------------------------------------------------------- 2/3-bit screens
-// Same Q6_K rows, same per-16 UE4M3 block scale, but codes at 2 or 3 bits per weight:
+// Same table rows (Q6_K or Q8_0), same per-16 UE4M3 block scale, but codes at 2 or 3 bits per weight:
 //   bits=2: 16 values -> 4 code bytes + 1 scale byte; codes map to int8 levels {+1,+3,-1,-3}
 //   bits=3: 32 values -> 12 code bytes (8 x 12-bit groups of 4 codes) + 2 scale bytes; codes map to
 //           {+1,+3,+5,+7,-1,-3,-5,-7}
-// The low-bit logits only feed the top-384 screen; the candidates are rescored exactly on the Q6_K rows.
+// The low-bit logits only feed the top-384 screen; the candidates are rescored exactly on the source rows.
 __device__ __forceinline__ unsigned lo2_code(float v, float E) {
     if (!(E > 0.f)) return 0u;
     const float t = fabsf(v) / E;
@@ -286,17 +313,14 @@ __global__ void __launch_bounds__(256) k_lo_quant2(WQ src, uint8_t* qs, uint8_t*
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const long row = (long) blockIdx.x * 8 + warp;
     if (row >= n) return;
-    const auto f = mv::FQ6K<E>::mk(src.p[0], src.p[1], src.p[2], src.p[3]);
     uint8_t* qrow = qs + (size_t) row * (E / 4);
     unsigned short* srow = reinterpret_cast<unsigned short*>(sc + (size_t) row * (E / 16));
     float e2 = 0.f, n2 = 0.f;
 #pragma unroll
     for (int it = 0; it < E / 32 / 32; ++it) {
         const int kc = lane + 32 * it;
-        typename mv::FQ6K<E>::R r;
-        f.load(row, kc, r);
         float w[32];
-        mv::FQ6K<E>::deq32(r, kc, w);
+        dhl_deq32(src, row, kc, w);
         unsigned sb0, sb1;
         uint32_t h[2];
 #pragma unroll
@@ -333,17 +357,14 @@ __global__ void __launch_bounds__(256) k_lo_quant3(WQ src, uint8_t* qs, uint8_t*
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const long row = (long) blockIdx.x * 8 + warp;
     if (row >= n) return;
-    const auto f = mv::FQ6K<E>::mk(src.p[0], src.p[1], src.p[2], src.p[3]);
     uint8_t* qrow = qs + (size_t) row * (E * 3 / 8);
     unsigned short* srow = reinterpret_cast<unsigned short*>(sc + (size_t) row * (E / 16));
     float e2 = 0.f, n2 = 0.f;
 #pragma unroll
     for (int it = 0; it < E / 32 / 32; ++it) {
         const int kc = lane + 32 * it;
-        typename mv::FQ6K<E>::R r;
-        f.load(row, kc, r);
         float w[32];
-        mv::FQ6K<E>::deq32(r, kc, w);
+        dhl_deq32(src, row, kc, w);
         uint8_t cw[32];
         unsigned sb0 = 0, sb1 = 0;
 #pragma unroll

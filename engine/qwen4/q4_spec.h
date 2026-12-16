@@ -268,8 +268,8 @@ struct Spec {
     }
     // T>0 defaults retuned for the temperature-matched sampled draft (q(d) is the sampled token's proposal
     // probability); explicit --adapt-thr/--dmax override both temperature policies.
-    int dmax_sample = 3;
-    double adapt_thr_sample = 0.45;
+    int dmax_sample = 4;
+    double adapt_thr_sample = 0.35;
     bool dmax_set = false, thr_set = false;
     int depth_cap() const { return smp.temp > 0.f && !dmax_set ? dmax_sample : dmax; }
     double threshold() const { return smp.temp > 0.f && !thr_set ? adapt_thr_sample : adapt_thr; }

@@ -211,13 +211,17 @@ long rows_of(const gguf::Tensor& t) { long r = 1; for (size_t d = 1; d < t.ne.si
 // builds the layout; run twice (sizing with base = nullptr, then for real), same sequence of takes
 struct Planner {
     const gguf::File& g; Arena& A; std::vector<TensorRec>& recs;
+    const gguf::File* gm = nullptr;   // optional MTP source: blk.40.* tensors come from here instead of g
     WQ take_wq(int f, size_t R, size_t K) {
         WQ w; w.fmt = f; w.rows = (int) R;
         size_t b[4]; plane_bytes(f, R, K, b);
         for (int i = 0; i < 4; ++i) w.p[i] = b[i] ? A.take<uint8_t>(b[i]) : nullptr;
         return w;
     }
-    const gguf::Tensor& T(const std::string& n) { return g.get(n); }
+    const gguf::Tensor& T(const std::string& n) {
+        if (gm && n.rfind("blk.40.", 0) == 0) return gm->get(n);
+        return g.get(n);
+    }
     // F8_E4M3 weight `<base>.weight` -> its per-row scale `<base>.weight_scale_blk` (F32, ne0 = 1, one per row),
     // loaded as an F32 vector into the scale plane of the weight's rows
     static std::string scale_name(const std::string& n) {
@@ -394,11 +398,19 @@ static void plan_model(Planner& P, Model& m, uint64_t mask, bool globals) {
     }
 }
 
-void load_model(const char* path, Model& m, uint64_t mask, bool globals, int verbose) {
+void load_model(const char* path, Model& m, uint64_t mask, bool globals, int verbose, const char* mtp_path) {
     auto T0 = std::chrono::steady_clock::now();
     gguf::File g(path);
     if (!g.str.count("general.architecture") || g.str["general.architecture"] != "qwen4exp") {
         fprintf(stderr, "not a qwen4exp GGUF\n"); exit(1);
+    }
+    std::unique_ptr<gguf::File> gmtp;
+    if (mtp_path && mtp_path[0]) {
+        gmtp = std::make_unique<gguf::File>(mtp_path);
+        if (!gmtp->str.count("general.architecture") || gmtp->str["general.architecture"] != "qwen4exp") {
+            fprintf(stderr, "%s: not a qwen4exp GGUF (--mtp-from)\n", mtp_path); exit(1);
+        }
+        if (verbose) printf("MTP block (blk.40.*): from %s\n", mtp_path);
     }
     {   // native FP8 file: the scale layout must be one scale per output row
         bool f8 = false;
@@ -415,6 +427,7 @@ void load_model(const char* path, Model& m, uint64_t mask, bool globals, int ver
     Arena A;
     std::vector<TensorRec> recs;
     Planner P{g, A, recs};
+    P.gm = gmtp.get();
     // sizing pass
     m.inv_freq = A.take<double>(32);
     plan_model(P, m, mask, globals);
@@ -435,9 +448,17 @@ void load_model(const char* path, Model& m, uint64_t mask, bool globals, int ver
         int missing = 0; size_t fb = 0;
         for (auto& kv : g.tensors) {
             if (placed.count(kv.first)) { fb += kv.second.bytes; continue; }
+            if (gmtp && kv.first.rfind("blk.40.", 0) == 0) continue;  // MTP block from --mtp-from
             if (mask != ALL_LAYERS || !globals) continue;  // partial load (unit tests)
             if (kv.first == "per_layer_token_embd.weight") continue;  // split 2 (PLE table, q4_ple.h)
             fprintf(stderr, "tensor not placed: %s\n", kv.first.c_str()); ++missing;
+        }
+        if (gmtp && mask == ALL_LAYERS && globals) {
+            for (auto& kv : gmtp->tensors) {
+                if (kv.first.rfind("blk.40.", 0) != 0) continue;   // output.weight / token_embd.weight are not taken
+                if (placed.count(kv.first)) fb += kv.second.bytes;
+                else { fprintf(stderr, "MTP tensor not placed: %s (from %s)\n", kv.first.c_str(), mtp_path); ++missing; }
+            }
         }
         if (missing) exit(1);
         m.file_tensor_bytes = fb;
@@ -450,37 +471,45 @@ void load_model(const char* path, Model& m, uint64_t mask, bool globals, int ver
         CK(cudaMemcpy(m.inv_freq, f, sizeof f, cudaMemcpyHostToDevice));
     }
 
-    size_t maxb = 0;
-    for (auto& r : recs) maxb = std::max(maxb, r.file_bytes);
+    size_t maxb = 0, maxb2 = 0;
+    for (auto& r : recs) {
+        if (gmtp && r.name.rfind("blk.40.", 0) == 0) maxb2 = std::max(maxb2, r.file_bytes);
+        else maxb = std::max(maxb, r.file_bytes);
+    }
     maxb = std::min<size_t>(maxb, (size_t) 512 << 20);
+    maxb2 = std::min<size_t>(maxb2, (size_t) 512 << 20);
     Loader ld(g, path, maxb);
+    std::unique_ptr<Loader> ld2;
+    if (gmtp && maxb2) ld2 = std::make_unique<Loader>(*gmtp, mtp_path, maxb2);
     int* d_bad = nullptr;
     CK(cudaMalloc(&d_bad, 4));
     std::map<std::string, int> fmt_count;
     for (auto& r : recs) {
-        const auto& t = g.get(r.name);
+        const bool from_mtp = gmtp && r.name.rfind("blk.40.", 0) == 0;
+        const auto& t = (from_mtp ? *gmtp : g).get(r.name);
+        Loader& ldr = from_mtp ? *ld2 : ld;
         if (r.store == 1) {
-            CK(cudaMemcpy((void*) r.f32, ld.fetch(t), t.bytes, cudaMemcpyDeviceToDevice));
+            CK(cudaMemcpy((void*) r.f32, ldr.fetch(t), t.bytes, cudaMemcpyDeviceToDevice));
             ++fmt_count["F32"];
             continue;
         }
         if (r.store == 4) {
             const long n = (long) (t.bytes / 2);
-            k_bf16_f32<<<64, 256>>>((const uint16_t*) ld.fetch(t), (float*) r.f32, n);
+            k_bf16_f32<<<64, 256>>>((const uint16_t*) ldr.fetch(t), (float*) r.f32, n);
             CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
             ++fmt_count["F32(bf16)"];
             continue;
         }
         if (r.store == 5) {
             const long n = (long) (t.bytes / 2);
-            k_f16_f32<<<64, 256>>>((const uint16_t*) ld.fetch(t), (float*) r.f32, n);
+            k_f16_f32<<<64, 256>>>((const uint16_t*) ldr.fetch(t), (float*) r.f32, n);
             CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
             ++fmt_count["F32(f16)"];
             continue;
         }
         CK(cudaMemset(d_bad, 0, 4));
         const size_t rowb = gguf::type_bytes(t.type, r.K);
-        const long slice = (long) std::max<size_t>(32, ld.cap / rowb / 32 * 32);
+        const long slice = (long) std::max<size_t>(32, ldr.cap / rowb / 32 * 32);
         const bool ident = r.w.fmt == F_F8 || (r.w.fmt == F_BF16 && t.type == gguf::BF16);
         const int blk = r.w.fmt == F_Q5_0 || r.w.fmt == F_Q8_0 || r.w.fmt == F_IQ4_NL ? 32 : r.w.fmt == F_F8 ? 16 : 256;
         if (ident ? false : r.w.fmt == F_BF16 ? (r.rows * r.K) % 32 != 0 : r.K % blk != 0) {
@@ -491,7 +520,7 @@ void load_model(const char* path, Model& m, uint64_t mask, bool globals, int ver
         size_t pb[4]; plane_bytes(r.w.fmt, 1, r.K, pb);
         for (long r0 = 0; r0 < r.rows; r0 += slice) {
             const long n = std::min(slice, r.rows - r0);
-            const uint8_t* src = ld.fetch(t, (uint64_t) r0 * rowb, (uint64_t) n * rowb);
+            const uint8_t* src = ldr.fetch(t, (uint64_t) r0 * rowb, (uint64_t) n * rowb);
             for (int i = 0; i < 4; ++i) R.p[i] = r.w.p[i] ? (uint8_t*) r.w.p[i] + r0 * pb[i] : nullptr;
             R.nrows = n;
             if (ident) k_ident<<<1024, 256>>>(src, R.p[0], (long) (n * rowb), r.w.fmt == F_F8, d_bad);
@@ -510,8 +539,11 @@ void load_model(const char* path, Model& m, uint64_t mask, bool globals, int ver
     CK(cudaFree(d_bad));
     auto T1 = std::chrono::steady_clock::now();
     if (verbose) {
-        printf("loaded %zu tensors, %.2f GB in %.1f s (read %.1f s, copy %.1f s)\nformats:", recs.size(), ld.total / 1e9,
-               std::chrono::duration<double>(T1 - T0).count(), ld.read_s, ld.gpu_s);
+        const double tot = ld.total + (ld2 ? ld2->total : 0);
+        const double rs = ld.read_s + (ld2 ? ld2->read_s : 0);
+        const double gs = ld.gpu_s + (ld2 ? ld2->gpu_s : 0);
+        printf("loaded %zu tensors, %.2f GB in %.1f s (read %.1f s, copy %.1f s)\nformats:", recs.size(), tot / 1e9,
+               std::chrono::duration<double>(T1 - T0).count(), rs, gs);
         for (auto& kv : fmt_count) printf(" [%s x%d]", kv.first.c_str(), kv.second);
         printf("\n");
     }

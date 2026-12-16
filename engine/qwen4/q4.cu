@@ -5,7 +5,7 @@
 //   q4 bench --model M [--tg N] [--depth D]
 //   q4 deqcheck --model M --out F          (dequantization hashes of every tensor, against tools/q4/deq_hash.py)
 //   q4 bytes --model M                     (weight bytes read per decoded token)
-//   q4 spec  --model M -p TEXT [--check] [--dh-rank F [--dh-n N] [--dh-lo nv4|screen|screen2|screen3|screen4]]   (MTP speculative decoding, q4_spec.h)
+//   q4 spec  --model M -p TEXT [--check] [--mtp-from F] [--dh-rank F [--dh-n N] [--dh-lo nv4|screen|screen2|screen3|screen4]]   (MTP speculative decoding, q4_spec.h)
 //   q4 serve --model M [--ctx N] [--spec none|off|auto] [--dh-rank F] [--mmproj F] [--prefix-memory-gib G] [--prefix-warm F]
 //            (JSON-lines engine protocol, q4_serve.cuh)
 //   q4 prefixcheck --model M --tokens T.i32 [--split N] [--prefix-memory-gib G] [--mtp]  (cache exactness vs cold)
@@ -176,6 +176,7 @@ struct Engine {
     Dumper* D = nullptr;
     cudaGraphExec_t graph = nullptr;  // full token (logits + argmax)
     uint64_t load_mask = TRUNK_LAYERS;
+    std::string mtp_from;             // --mtp-from: load blk.40.* tensors from another GGUF
     std::vector<int> seq;             // tokens of the sequence so far (PLE hashing; image rows hold <|image_pad|>)
     // M-RoPE: rpt[i] = (t, h, w) rope position of cache index i (device table of every attention layer); a text token at
     // index i has rope position i + rdelta (images advance the rope position by max(grid) instead of their rows)
@@ -212,7 +213,7 @@ struct Engine {
             else if (!strcmp(e, "expert") || !strcmp(e, "2")) vi8_mode = 2;
             else if (!strcmp(e, "all") || !strcmp(e, "3")) vi8_mode = 3;
         }
-        load_model(path, m, load_mask, true);
+        load_model(path, m, load_mask, true, 1, mtp_from.empty() ? nullptr : mtp_from.c_str());
         const std::string p2 = ple_path.empty() ? split2_of(path) : ple_path;
         if (p2.empty() || !exists(p2)) { fprintf(stderr, "PLE table file not found (%s); give --ple\n", p2.c_str()); exit(1); }
         ple.open(path, p2);
@@ -754,8 +755,9 @@ struct Engine {
         dh_n = n;
         printf("draft head: %d rows (%.1f MB)\n", n, n * 1680.0 / 1e6);
     }
-    // ---- low-bit draft head (q4_dhlow.cuh): a 4-bit side copy of the same Q6_K rows, built at load. dh_lo 0 = off
-    // (Q6_K rows, unchanged path), 1 = NVFP4 argmax, 2 = NVFP4 screen + exact Q6_K rescore of the candidates.
+    // ---- low-bit draft head (q4_dhlow.cuh): a 4-bit/2-bit side copy of the same output rows (Q6_K or Q8_0),
+    // built at load. dh_lo 0 = off (full head rows, unchanged path), 1 = NVFP4 argmax, 2 = NVFP4 screen + exact
+    // rescore, 3 = 2-bit screen + exact rescore, 4 = 3-bit screen + exact rescore.
     int dh_lo = 0, dh_cap = 512;   // 0 off, 1 nv4, 2 nv4 screen, 3 2-bit screen, 4 3-bit screen
     WQ dhl{};                   // NVFP4 (qs, sc) rows of the same table (modes 1/2)
     uint8_t* dhl_q = nullptr; uint8_t* dhl_s = nullptr;   // 2/3-bit screen tables (modes 3/4)
@@ -763,7 +765,9 @@ struct Engine {
     float* dh_bmax = nullptr; int* dh_barg = nullptr; int* dh_hist = nullptr; int* dh_thr = nullptr; float* dh_mx = nullptr;
     void make_lo_head(int mode, int cap) {
         const int n = dh_n ? dh_n : VOCAB;
-        if (m.head.fmt != F_Q6_K) { fprintf(stderr, "low-bit draft head: the head is %s, Q6_K only\n", fmt_name(m.head.fmt)); exit(1); }
+        if (m.head.fmt != F_Q6_K && m.head.fmt != F_Q8_0) {
+            fprintf(stderr, "low-bit draft head: the head is %s, Q6_K or Q8_0 only\n", fmt_name(m.head.fmt)); exit(1);
+        }
         if (!dh_n) {   // the full output table: identity row map so the argmax kernels read token ids unchanged
             std::vector<int> id(n);
             for (int i = 0; i < n; ++i) id[i] = i;
@@ -809,9 +813,9 @@ struct Engine {
             CK(cudaHostAlloc(&dh_cnt_pin, 4, cudaHostAllocDefault));
         }
         const char* tag = mode == 1 ? "nvfp4" : mode == 2 ? "nvfp4+screen" : mode == 3 ? "nv2+screen" : "nv3+screen";
-        printf("draft head: %s %d rows (%.1f MB), Q6_K %.1f MB, weight rel err mean %.3f %% max %.3f %%\n",
-               tag, n, n * rowb / 1e6,
-               n * (E / 2 + E / 4 + E / 16 + E / 256 * 2) / 1e6, 100.0 * sum / n, 100.0 * mx);
+        const double src_rowb = src.fmt == F_Q8_0 ? E + E / 16 : E / 2 + E / 4 + E / 16 + E / 256 * 2;
+        printf("draft head: %s %d rows (%.1f MB), %s %.1f MB, weight rel err mean %.3f %% max %.3f %%\n",
+               tag, n, n * rowb / 1e6, fmt_name(src.fmt), n * src_rowb / 1e6, 100.0 * sum / n, 100.0 * mx);
         if (mode >= 2) printf("draft head: screen top-%d of the %d-bit logits, up to %d exact rescored rows/step\n",
                               dh_cap * 3 / 4, mode == 3 ? 2 : mode == 4 ? 3 : 4, dh_cap);
     }
@@ -1298,6 +1302,7 @@ static void apply_flags(const Args& a) {
     if (a.has("no-vi8")) setenv("Q4_VI8", "0", 1);
 }
 static void set_kv(Engine& e, const Args& a) {
+    e.mtp_from = a.str("mtp-from");
     e.kv_fmt = parse_kv_fmt(a.str("kv", "f16"));
     e.idx_fmt = a.has("kv-idx") ? parse_kv_fmt(a.str("kv-idx", "f16")) : e.kv_fmt;
     if (e.kv_fmt == KV_F16 && e.idx_fmt != KV_F16) { fprintf(stderr, "--kv-idx requires a compressed --kv\n"); exit(1); }

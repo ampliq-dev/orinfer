@@ -1309,3 +1309,102 @@ calibration-dependent; our IQ3 prototype was lookup-compute-bound and llama.cpp 
 than Q4 on Orin), so only revisit with a non-lookup 3-bit decode if a quality gate passes; int8 experts
 here are already at ~180 GB/s (~memory floor) and only ~0.6 ms total win at R=4, so bytes, not MMA, are
 the remaining lever.
+
+
+## T. Non-GEMM round remainder: profile, cache-only MTP catch-up, adaptive/suffix sweeps (2026-12-16, `ec44b0b`)
+
+Worktree `/mnt/ssd/orinfer-drafter`, branch `drafter-fp8` from `ec22ec4`; Swift Q4_K_XL, MAXN +
+`jetson_clocks`, exclusive `gpu-run bench`, Pi server stopped with `/mnt/ssd/pi-agx/stop-qwen4.sh` (left stopped).
+
+### Round profile (`Q4_SPEC_PROF=1` host timers + in-graph `%globaltimer`, p1k adaptive/screen, 70 rounds)
+
+Per-round wall **39.76 ms** at thr 0.46 (3.64 tok/round, 70 rounds, 164 draft steps):
+
+| item | ms/round | notes |
+|---|---|---|
+| verify + accept | **33.62** | calibration at pos 64 is ~31.2 weighted over the R mix; the +2.4 ms is actual depth-1k attention/QSA work, not host glue |
+| draft steps | **3.83** | 2.34 steps x 1.636 ms (graph ~1.54 + host launch/sync/d2h ~0.10) |
+| catch-up (cond branch) | **1.28** | 2.64 accepted MTP rows x ~0.44 ms + ~0.12 ms conditional/launch gap; engine cost line 0.44 is per row |
+| GDN commit | **0.87** | 30 layers x 2 MiB state read+write = 120 MB + stash replay, ~138 GB/s (floor ~0.67 ms) |
+| pos/hprev tail | **0.025** | two tiny kernels |
+| round_graph host | **0.10** | PLE gather 0.033 (3.90 tok, page cache), tok copy 0.006, graph launch 0.044, post copy 0.009, parse 0.027 |
+| other host | **0.003** | |
+
+So host/PLE/launch is only ~0.3 ms/round (0.10 round_graph + ~0.2 sync/launch inside draft steps);
+the earlier "2-3 ms" was mostly the verify depth/QSA delta and draft step time. PLE mmap reads hit the page
+cache (warm after prefill); no prefetch/LRU needed. Attempts not kept: commit parallel with catch-up inside
+the rgraph (graph serialised the nodes, no overlap: 2.17 ms vs 0.87+0.28); commit launched asynchronously on a
+second stream during the next draft (draft step 1.64 -> 2.00 ms from DRAM contention, net +0.25 ms/round).
+
+### Change kept: cache-only MTP catch-up (`mtp_enqueue_cache_only`)
+
+A headless catch-up MTP row only writes that position's KV/indexer cache rows; its attention output, output
+projection, hc_ffn, router, MoE FFN and head are dead (the next row/draft recomputes scratch from the trunk
+hidden). New path runs token+hidden mix, hca hc_mix, only the K/V projection rows (new `SegP` row-range window)
+and the indexer raw-key projection row, then `k_att_kv_pre` / `k_idx_key_pre` (bit-identical stores to
+`k_att_pre`/`k_idx_pre`). Default F16 cache only; compressed KV falls back to the full `mtp_enqueue(false)`.
+
+- Catch-up **1.282 -> 0.434 ms/round**; round **39.76 -> 38.69 ms** at thr 0.46 (p1k **91.7 -> 94.2 tok/s**),
+  same 3.64 tok/round and same suffix 13/70, acceptance 91.1 %, check IDENTICAL.
+- `k_hc_di` launch bounds 4 blocks/SM (registers 152 -> 126): neutral at R=4, ~0.1-0.2 ms better at R>=5
+  (verify calib R=5 35.01, R=6 39.36, R=7 44.76 ms).
+
+### Adaptive threshold sweep (greedy 256, p1k / p8k, cache-only binary)
+
+p1k:
+
+| thr | tok/s | tokens/round | rounds | depth rounds 1/2/3 |
+|---|---|---|---|---|
+| 0.35 | **95.0** | **3.70** | 69 | 5 / 7 / 44 |
+| 0.40 | 94.1 | 3.64 | 70 | 7 / 6 / 44 |
+| 0.46 | 94.1 | 3.64 | 70 | 7 / 6 / 44 |
+| 0.50 | 93.0 | 3.59 | 71 | 7 / 8 / 43 |
+| 0.55 | 93.4 | 3.59 | 71 | 8 / 7 / 43 |
+
+p8k (0 suffix rounds at all thresholds):
+
+| thr | tok/s | tokens/round | rounds | depth rounds 1/2/3 |
+|---|---|---|---|---|
+| 0.35 | **65.1** | **2.28** | 112 | 46 / 27 / 39 |
+| 0.40 | 64.9 | 2.24 | 114 | 48 / 35 / 31 |
+| 0.46 | 64.6 | 2.22 | 116 | 53 / 35 / 28 |
+| 0.50 | 64.8 | 2.21 | 116 | 53 / 38 / 25 |
+| 0.55 | 64.4 | 2.17 | 118 | 59 / 36 / 23 |
+
+Optimum is 0.35 at both contexts -> default changed to `adapt_thr = 0.35` (no per-context split needed).
+Lower 0.30/0.25/0.20/0.15 at p1k: 94.4/94.4/93.9/92.2 tok/s (3.70-3.71 tok/round; no further gain).
+
+### Suffix threshold sweep (p1k, thr 0.35)
+
+| suffix-min | tok/s | tokens/round | rounds | suffix rounds | suffix acc | suffix tok/round |
+|---|---|---|---|---|---|---|
+| 0 | 92.6 | 3.59 | 71 | 0 | - | - |
+| 8 | 96.2 | 3.75 | 68 | 23 | 76/92 (82.6 %) | 4.30 |
+| 16 (kept) | 95.3 | 3.70 | 69 | 13 | 49/52 (94.2 %) | 4.77 |
+| 24 | 93.4 | 3.64 | 70 | 8 | 27/32 (84.4 %) | 4.38 |
+| 32 | 93.5 | 3.64 | 70 | 4 | 15/16 (93.8 %) | 4.75 |
+
+`--suffix-min 8` is +0.9 tok/s on p1k, +0.5 on p8k (65.5, one match), +1.5 on a1k (96.9 vs 95.4) but
+-0.8 on c1k (75.9 vs 76.6; two false 8-15 matches accepted 3/8); default kept at 16.
+Not adopted: `--dmax 4/5` at thr 0.35 raises p1k to 98-101 tok/s by increasing tokens/round to 4.11-4.55
+(99.4 tok/s dmax4/suffix16; 101.0 dmax5/suffix8) but round grows to ~42-45 ms and is not a glue cut.
+
+### Final gates / numbers (`ec44b0b`, default thr 0.35, suffix-min 16)
+
+- `q4 vtest`: **81 PASS, 0 FAIL** (`plain replay identical: 1`).
+- p1k: **95.28 tok/s**, 3.70 tok/round, 69 rounds (round **38.83 ms**), drafted 203 accepted 186 (91.6 %),
+  suffix 13/69, `--check` **IDENTICAL 256/256**.
+- p8k: **65.14 tok/s**, 2.28 tok/round, 112 rounds (round ~35.0 ms), accepted 143/217 (65.9 %),
+  `--check` **IDENTICAL 256/256**.
+- Final p1k breakdown (ms/round): verify+accept **33.6**, draft steps **3.9** (2.38 x 1.63 incl. host),
+  catch-up **0.43**, commit **0.87**, tail 0.025, host/PLE/launch **0.10**. Total 38.9 ms.
+
+### What remains to 100 tok/s at the same acceptance
+
+Round 38.8 ms; target 36.4 ms needs -2.4 ms. Non-verify is now 5.3 ms: draft 3.9 (head 2.38 at 159 GB/s,
+MTP block ~1.1, host sync/launch ~0.2), catch-up 0.43 (near cache-write floor), commit 0.87 (floor ~0.67),
+host/PLE/tail 0.13. Realistic ceiling on current kernels: shave maybe 0.4-0.7 ms more (commit format/kernel,
+draft head tails, MTP glue) -> round ~38.2-38.4 ms, ~96-97 tok/s; 36.4 ms is not reachable from glue alone.
+Reaching 100 at this round needs -2.4 ms from verify/draft bytes or row-sharing verify (now KLD-blocked int8 /
+3-bit estimates) or +tokens/round (dmax 4/5 achieves 98-101 tok/s only by growing the round to 42-45 ms).
+8k remains acceptance/bytes-limited (65.1 tok/s, 2.28 tok/round).

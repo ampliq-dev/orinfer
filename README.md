@@ -117,7 +117,7 @@ Prefill (prompt evaluation), tok/s:
 
 ⁴ The Qwen4 65k / 256k values come from the HTTP server (bundle 2fc8470; `--ctx` 66 560 / 257 024, one run per cell). The engine process has peak memory 33.0 / 38.7 GB. The llama-server VmHWM is 45.6–46.2 GB including mapped file pages. The QSA block selection grows with depth and runs on all SMs in decode. The gate counts its measured cost per row, so `auto` drafts at depth (63% acceptance at 65k). The 256k prompt repeats its source text after ~161k tokens. Thus every drafter accepts almost everything there (orinfer 89% at b601917, llama.cpp 100%), and the +spec figures at 256k are optimistic for prose. Both engines recall a planted fact at positions 19k and 76k of 65k / 255k prompts.
 
-⁵ Qwen4 Swift Q4_K_XL is the current configuration. It uses a 2-bit draft screen, a temperature-aware adaptive stop, a hybrid suffix/n-gram proposer, cache-only catch-up and a prefix cache. The adaptive stop uses T=0 thr 0.50 / dmax 5 and T>0 thr 0.45 / cap 3. The Swift row above is greedy. At T=1.0 (top_p 0.95, top_k 20), the values are 1k 71.3, 8k 56.5, 32k 57.1 and 256k 66.2. The test did not measure the llama.cpp column again on this fine-tune. The UD-Q4_K_XL rows above keep the original comparison. The 256k prompt ends in templated code, so its acceptance is high (95.9 %) and the 256k +spec figure is optimistic for prose.
+⁵ Qwen4 Swift Q4_K_XL is the current configuration. It uses a 2-bit draft screen, a temperature-aware adaptive stop, a hybrid suffix/n-gram proposer, cache-only catch-up and a prefix cache. The adaptive stop uses T=0 thr 0.50 / dmax 5 and T>0 thr 0.45 / cap 3. The Swift row above is greedy. At T=1.0 (top_p 0.95, top_k 20), the values are 1k 74.3, 4k 63.4, 8k 67.9, 16k 63.4, 32k 61.9, 64k 61.9, 128k 57.8 and 256k 71.4. The test did not measure the llama.cpp column again on this fine-tune. The UD-Q4_K_XL rows above keep the original comparison. The 256k prompt ends in templated code, so its acceptance is high (95.9 %) and the 256k +spec figure is optimistic for prose.
 
 See [docs/inkling-bench.md](docs/inkling-bench.md) for details on Inkling at depth.
 
@@ -129,15 +129,16 @@ The Qwen4 rows above (UD-Q4_K_XL) are the first-release configuration. The engin
 
 | depth | greedy | T=1.0 | prompt |
 |---|---:|---:|---|
-| 1k | **102.5** | 71.3 | docs |
-| 8k | 66.3 | 56.5 | docs |
-| 16k | 69.6 | 51.0 | docs |
-| 32k | 70.2 | 57.1 | docs |
-| 64k | 60.9 | 51.7 | docs (code: 68.2 / 61.3) |
-| 128k | 68.4 | 62.6 | code |
-| 256k | 73.9 | 66.2 | code (templated tail: acceptance inflated) |
+| 1k | **102.5** | 74.3 | docs |
+| 4k | 77.8 | 63.4 | docs |
+| 8k | 66.3 | 67.9 | docs |
+| 16k | 69.6 | 63.4 | docs |
+| 32k | 70.2 | 61.9 | docs |
+| 64k | 60.9 | 61.9 | docs (code: 68.2 / 61.3) |
+| 128k | 68.4 | 57.8 | code |
+| 256k | 73.9 | 71.4 | code (templated tail: acceptance inflated) |
 
-- **Speculation:** adaptive MTP with a temperature-aware policy. At T=0, the draft stops when the probability of the draft head falls below 0.50 and can continue to 5 drafts. At T>0, the threshold is 0.45 with at most 3 drafts. The probability of the draft head overestimates acceptance at a temperature above zero. The draft head is a 2-bit screen of all 248,320 rows with an exact rescore of the top 384 (1.54 ms/step, was 2.31). A hybrid suffix/n-gram proposer (8-grams, up to 4 tokens) takes over on repeated text. It gives 118.8 tok/s on a repeated JSONL prompt and is neutral on prose and code.
+- **Speculation:** adaptive MTP with a temperature-aware policy. At T=0, the draft stops when the probability of the draft head falls below 0.50 and can continue to 5 drafts. At T>0, the threshold is 0.45 with at most 3 drafts. The probability of the draft head overestimates acceptance at a temperature above zero. The draft head is a 2-bit screen of all 248,320 rows with an exact rescore of the top 384 (1.54 ms/step, was 2.31). At T>0, the drafter samples each draft token from the draft head with the same temperature, top-k and top-p as the target. Verification uses lossless rejection sampling, so the output distribution does not change. A hybrid suffix/n-gram proposer (8-grams, up to 4 tokens) takes over on repeated text. It gives 118.8 tok/s on a repeated JSONL prompt and 127.1 tok/s at T=1.0 on that prompt. It is neutral on prose and code.
 - **Round:** catch-up is cache-only (0.43 ms, was 1.28), and commit is 0.85 ms. Verify for R=2/3/4 is 24.7/28.3/31.6 ms. R=5..7 exist behind `--dmax` and pay only where acceptance holds (1k). The round at 1k is 45.8 ms for 4.64 tokens.
 - **Context:** The F16 KV cache extends to 262,144 tokens (`--ctx`). A prompt/prefix cache (`--prefix-memory-gib`, serve default 2 GiB) changes the 8k prompt time from 8.6 s to 0.009 s. `--kv fp8` halves the KV (3.86 -> 1.93 GiB at 131k) and loads `--ctx 1048576`. The 512k prefill takes 2,341 s because the QSA scan is quadratic. `--kv i8|q3|q2` exist but fail the KLD gate.
 - **Prefill:** 1 311/1 415/1 299 tok/s at 1k/2k/8k (f16 pre-dequant of the dense weights, cp.async 128x128 GEMMs, fused hc epilogue). The values 934/817/663 at 64k/128k/256k show that attention rather than the experts dominates.

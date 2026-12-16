@@ -13,6 +13,7 @@ Measured against llama.cpp on the same machine, same GGUF files (256 generated t
 | GigaChat4-37B-A4B, Q4_K_M | 66.2 / 41.2 at 1k → 50.0 / 33.2 at 256k | 1 194 / 663 at 1k → 339 / 153 at 256k |
 | Ornith-1.5-35B-A3B, Q4_K_M | 76.3 / 58.6 at 1k → 19.3 / 19.2 at 256k | 1 435 / 821 at 1k → 501 / 473 at 256k |
 | Qwen4-35B-A3B, UD-Q4_K_XL | 59.8 / 43.1 +spec (46.8–47.0 / 31.4 plain) at 1k → 51.2 / 32.0 +spec (39.7 / 21.3 plain) at 256k | 1 155 / 663 at 1k → 677 / 589 at 256k |
+| Qwen4-35B-A3B, **Swift Q4_K_XL** (current defaults) | **102.5** +spec (46.7 plain) at 1k → 66.3 at 8k → 70.2 at 32k → 73.9 at 256k⁵ | 1 311 at 1k → 934 at 64k → 663 at 256k |
 
 The full four-depth tables are below. Everything was measured on this box with `jetson_clocks` and an exclusive GPU.
 
@@ -61,6 +62,9 @@ construction (greedy: bit-identical; sampled: the same distribution). Drafters:
 - Inkling: the publisher's DSpark drafter, plus DFlash2 and lookup drafting on `develop`.
 - GigaChat4, Ornith and Qwen4: the model's own MTP head (GigaChat's MTP cache is filled over the prompt through the chunk
   path; the gate amortises that one-time fill over the request, so short generations at long prompts stay plain).
+- Qwen4 also drafts with a hybrid suffix/n-gram proposer on repeated text and, behind `--drafter dflash2`, with the
+  RadixArk DFlash2 block-8 drafter (greedy only). Its MTP default is adaptive and temperature-aware — see the Qwen4
+  section below.
 
 ```bash
 ./build/g4/g4_full  gen --model MODEL.gguf --raw -p "..." -n 128 --spec auto   # default; --spec off to compare
@@ -98,6 +102,10 @@ Decode, 256 tokens, temperature 0. `+spec` = speculative decoding. `llama` = lla
 | | 8 192 | 45.7 | **57.8**³ | 30.9 | 45.4 | 1.48× |
 | | 65 536 | 44.0 | **55.0**⁴ | 27.7 | 36.9 | 1.59× |
 | | 256 000 | 39.7 | **51.2**⁴ | 21.3 | 32.0⁴ | 1.86× |
+| **Qwen4 Swift Q4_K_XL** | 1 024 | 46.7 | **102.5**⁵ | — | — | — |
+| | 8 192 | 45.4 | **66.3**⁵ | — | — | — |
+| | 65 536 | — | **60.9**⁵ | — | — | — |
+| | 256 000 | — | **73.9**⁵ | — | — | — |
 
 Prefill (prompt processing), tok/s:
 
@@ -109,16 +117,51 @@ Prefill (prompt processing), tok/s:
 | GigaChat4 FP8 | **1 223** / 649 (1.88×) | **966** / 584 (1.65×) | **666** / 356 (1.87×) | **342** / 157 (2.18×) |
 | Inkling UD-IQ4_XS | **666** / 171 (3.9×) | **657** / 120 (5.5×) | **470** / 39 (12.1×) | — |
 | Qwen4 UD-Q4_K_XL | **1 155** / 663 (1.74×) | **1 153** / 709 (1.63×) | **918** / 660 (1.39×) | **677** / 589 (1.15×)⁴ |
+| **Qwen4 Swift Q4_K_XL** | **1 311** | **1 299** | **934** | **663** |
 
 ¹ Ornith's llama.cpp +spec figure at 65k/256k was measured on degenerate, repeating output: the drafter then predicts the next token almost perfectly (our own acceptance on that text is 87.5%), so the number inflates to 63 while the text loops. On prose the 65k acceptance is 21–67% and each drafted row costs 0.52–0.59 of a plain step, so speculation is a loss and our gate keeps the request plain (41.9 = plain decode).
 ² GigaChat4 Q4 at 65k and FP8 at 256k: speculation is a loss there, so the gate keeps the request plain.
 ³ Qwen4 at 1k / 8k: through the HTTP server (bundle 2fc8470, one run per cell). Qwen4's llama.cpp +spec is MTP with n-max 1 (its best setting at 1k). llama.cpp's MTP text for Qwen4 is not identical to its own plain text (18/32 leading tokens at 65k); ours is.
 ⁴ Qwen4 at 65k / 256k: through the HTTP server (bundle 2fc8470; `--ctx` 66 560 / 257 024, one run per cell; peak memory of the engine process 33.0 / 38.7 GB, llama-server VmHWM 45.6–46.2 GB including mapped file pages). The QSA block selection that grows with depth runs on all SMs in decode, and the gate counts its measured cost per row, so `auto` drafts at depth (63% acceptance at 65k). The 256k prompt repeats its source text after ~161k tokens, so every drafter accepts almost everything there (ours 89% at b601917, llama.cpp 100%) and the +spec figures at 256k are optimistic for prose. A planted fact at positions 19k and 76k of 65k / 255k prompts is recalled by both engines.
 
+⁵ Qwen4 Swift Q4_K_XL is the current configuration: 2-bit draft screen, temperature-aware adaptive stop (T=0 thr 0.50 / dmax 5; T>0 thr 0.45 / cap 3), hybrid suffix/n-gram drafting, cache-only catch-up, prefix cache. Greedy; T=1.0 (top_p 0.95, top_k 20): 1k 71.3, 8k 56.5, 32k 57.1, 256k 66.2. The llama.cpp column was not re-measured on this fine-tune — the UD-Q4_K_XL rows above keep the original comparison. The 256k prompt ends in templated code, so its acceptance is high (95.9 %) and the 256k +spec figure is optimistic for prose.
+
 Inkling at depth is detailed in [docs/inkling-bench.md](docs/inkling-bench.md).
 
 Caveats: the GigaChat4 FP8 runs use the publisher's native FP8 weights, llama.cpp its Q8_0 conversion — not the
 same weights; on Ornith the llama.cpp text diverges from ours at token 3–8.
+
+## Qwen4: current defaults (Swift Q4_K_XL)
+
+The Qwen4 rows above (UD-Q4_K_XL) are the first-release configuration. Since then the engine's defaults were reworked
+— no arithmetic change, the greedy output is still bit-identical to plain decode — and on the Swift-Qwen4-35B-A3B
+Q4_K_XL file (a fine-tune, 3.06 GB/token) the numbers are:
+
+| depth | greedy | T=1.0 | prompt |
+|---|---:|---:|---|
+| 1k | **102.5** | 71.3 | docs |
+| 8k | 66.3 | 56.5 | docs |
+| 16k | 69.6 | 51.0 | docs |
+| 32k | 70.2 | 57.1 | docs |
+| 64k | 60.9 | 51.7 | docs (code: 68.2 / 61.3) |
+| 128k | 68.4 | 62.6 | code |
+| 256k | 73.9 | 66.2 | code (templated tail: acceptance inflated) |
+
+- **Speculation:** adaptive MTP with a temperature-aware policy. At T=0 the draft stops when the draft head's
+  probability falls below 0.50 and may go up to 5 drafts; at T>0 the threshold is 0.45 with at most 3 drafts — the
+  head's probability overestimates acceptance at temperature. The draft head is a 2-bit screen of all 248,320 rows
+  with exact rescoring of the top 384 (1.54 ms/step, was 2.31). A hybrid suffix/n-gram proposer (8-grams, up to 4
+  tokens) takes over on repeated text: 118.8 tok/s on a repeated JSONL prompt, neutral on prose and code.
+- **Round:** catch-up is cache-only (0.43 ms, was 1.28), commit 0.85 ms. Verify R=2/3/4 = 24.7/28.3/31.6 ms; R=5..7
+  exist behind `--dmax` and pay only where acceptance holds (1k). The round at 1k is 45.8 ms for 4.64 tokens.
+- **Context:** F16 KV to 262,144 (`--ctx`); a prompt/prefix cache (`--prefix-memory-gib`, serve default 2 GiB) turns
+  an 8k prompt's 8.6 s into 0.009 s; `--kv fp8` halves the KV (3.86 -> 1.93 GiB at 131k) and loads `--ctx 1048576`
+  (512k prefill 2,341 s, the QSA scan is quadratic); `--kv i8|q3|q2` exist but fail the KLD gate.
+- **Prefill:** 1 311/1 415/1 299 tok/s at 1k/2k/8k (f16 pre-dequant of the dense weights, cp.async 128x128 GEMMs,
+  fused hc epilogue), 934/817/663 at 64k/128k/256k, where attention rather than the experts dominates.
+- **Gates:** `q4 vtest` 81/81; `q4 spec --check` IDENTICAL 256/256 at 1k and 8k; the default path's KLD is unchanged.
+  Quality-affecting paths are opt-in: `--prefill-int8` (+0.046 KLD), `--vi8 dense|expert|all` (+0.027), `--drafter
+  dflash2` (block-8 DFlash2, greedy only: 82.2 tok/s at 1k, 38.0 at 8k).
 
 ## Model benchmark screenshots
 
@@ -211,8 +254,8 @@ python3 serve/server.py --config serve/orinfer.json      # port 8080, Inkling by
 Qwen4 runs as a bundle on port 8105 (image input included): `bash tools/q4/make_bundle.sh`, then
 `python3 BUNDLE/serve/run_server.py --config BUNDLE/q4serve.json` (see `engine/qwen4/STATUS.md`).
 
-The server supports per-request `"speculation": "auto" | "off"`, image input (`data:` URLs), prefix reuse and a
-bounded image-embedding cache. `serve/README.md` documents the API and the config.
+The server supports per-request `"speculation": "auto" | "adaptive" | "off"`, image input (`data:` URLs), prefix
+reuse and a bounded image-embedding cache. `serve/README.md` documents the API and the config.
 
 ## Data root
 
@@ -231,9 +274,10 @@ Some Qwen4 defaults point at paths on the author's box. Each has an override:
 
 - **Build:** `engine/qwen4/Makefile` takes `stb_image.h` from `STB` (default `/data/ref-qwen4-llama/vendor/stb`). Point it at a directory (path without spaces) that holds `stb_image.h`: `make -f engine/qwen4/Makefile -j12 STB=/path/to/stb`.
 - **Model:** `--model` defaults to a path under `/data/models/qwen4-35b-a3b/`. Pass `--model FILE-00001-of-00002.gguf`. The per-layer token table is read from split 2, found by replacing that suffix with `-00002-of-00002.gguf`; if the file is named or placed differently, pass `--ple FILE`.
-- **Draft head:** used only when the MTP drafter is loaded (`q4 spec`, or `q4 serve --spec off|auto`; `--spec none` does not load it). `--dh-rank F` selects a reduced MTP draft head; without it the draft head is the full output head (a working baseline, but not the benchmark configuration). `F` must hold all 248,320 token ids as int32 in rank order (best first); the first `--dh-n` of them are used (`q4 serve` default 65,536, `q4 spec` 32,768). `--dh-lo nv4|screen` (`q4 spec`) builds an NVFP4 copy of that
-  table at load and drafts from it; `screen` rescored the top rows exactly on the Q6_K rows, so the drafted tokens
-  are unchanged (STATUS-drafter-fp8.md §F).
+- **Draft head:** used only when the MTP drafter is loaded (`q4 spec`, or `q4 serve --spec off|auto`; `--spec none` does not load it). `--dh-rank F` selects a reduced MTP draft head; without it the draft head is the full output head (a working baseline, but not the benchmark configuration). `F` must hold all 248,320 token ids as int32 in rank order (best first); the first `--dh-n` of them are used (`q4 serve` default 65,536, `q4 spec` 32,768). `--dh-lo nv4|screen|screen4|screen2|screen3` (`q4 spec`, `q4 serve`) builds a low-bit copy of that table at load
+  and drafts from it; `screen` (the default) uses a 2-bit screen of all rows and exactly rescores the top 384 on the
+  Q6_K rows, so the drafted tokens are unchanged (STATUS-drafter-fp8.md §F, §R). `--dmax N` caps the adaptive depth,
+  `--adapt-thr` sets the stop probability, `--prefix-memory-gib G` the prefix cache.
 - **HTTP server:** `tools/q4/serve/run_server.py` uses the server directory named by `ORINFER_SERVE`, else a `server.py` next to it, else `/data/orinfer-gserve/serve` (the `gigachat4-serve` branch checkout).
 
 ## Reproducing the numbers

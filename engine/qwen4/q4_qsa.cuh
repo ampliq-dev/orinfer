@@ -62,6 +62,9 @@ __device__ __forceinline__ void scores(const float* __restrict__ iq, const float
 // a transposed butterfly (offsets 16, 8, 4 halve the set of blocks a lane keeps, 2 and 1 as in warp_sum): every block's
 // sum is formed from the same pairs as warp_sum's (IEEE addition commutes), so the scores are bit-identical; 9 shuffles
 // per head for 8 blocks instead of 40. Warp gw of nw warps takes block groups gw, gw + nw, ...
+// CACHE=true for the chunk path (k_sel_rows): all rows of a chunk share the same pooled-key table, so the
+// normal-priority cached load avoids re-reading it from DRAM; the token path keeps the side-load policy.
+template <bool CACHE = false>
 __device__ __forceinline__ void scores8(const float* __restrict__ iq, const float* __restrict__ ikp, int nvis, const Sc& sc, int gw, int nw) {
     const int l = threadIdx.x & 31;
     float q[IDX_H][4];
@@ -74,8 +77,10 @@ __device__ __forceinline__ void scores8(const float* __restrict__ iq, const floa
     for (int b0 = gw * 8; b0 < nvis; b0 += nw * 8) {
         float4 k[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j)
-            k[j] = b0 + j < nvis ? mv::ldg_side(reinterpret_cast<const float4*>(ikp + (size_t) (b0 + j) * IDX_D) + l) : make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int j = 0; j < 8; ++j) {
+            k[j] = b0 + j < nvis ? (CACHE ? __ldg(reinterpret_cast<const float4*>(ikp + (size_t) (b0 + j) * IDX_D) + l)
+                                            : mv::ldg_side(reinterpret_cast<const float4*>(ikp + (size_t) (b0 + j) * IDX_D) + l)) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
         float s = 0.f;
 #pragma unroll
         for (int h = 0; h < IDX_H; ++h) {
@@ -294,7 +299,7 @@ __global__ void __launch_bounds__(SEL_T) k_sel_rows(const float* __restrict__ iq
     if (nvis <= IDX_TOPB) return;
     unsigned* row = bits + (size_t) t * wpr;
     for (int i = threadIdx.x; i < wpr; i += SEL_T) row[i] = 0u;
-    scores8(iq + (size_t) t * IDX_H * IDX_D, ikp, nvis, sc, threadIdx.x >> 5, SEL_W);
+    scores8<true>(iq + (size_t) t * IDX_H * IDX_D, ikp, nvis, sc, threadIdx.x >> 5, SEL_W);
     __syncthreads();
     unsigned thr; int above;
     kth(sc, nvis, IDX_TOPB, thr, above);

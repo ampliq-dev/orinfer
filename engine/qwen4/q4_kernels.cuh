@@ -37,6 +37,13 @@ __device__ __forceinline__ float warp_max(float v) {
 __device__ __forceinline__ float bf2f(uint16_t b) { return __uint_as_float((uint32_t) b << 16); }
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ __forceinline__ float silu(float x) { return x / (1.f + expf(-x)); }
+__global__ void k_prof_stamp(unsigned long long* ts, int i) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        unsigned long long t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+        ts[i] = t;
+    }
+}
 
 // q8_1 of one 32-element group held one value per lane (llama.cpp quantize_q8_1: d = amax/127, q = round(v/d))
 __device__ __forceinline__ void q8_group(int8_t* dst, int K, int grp, float v) {

@@ -185,6 +185,17 @@ struct Engine {
     float* d_emb = nullptr;           // image embedding rows of a chunk [PF_TMAX][E]
     int* d_erow = nullptr;            // per chunk row: row of d_emb or -1
     int rdelta = 0;
+    // Q4_SPEC_PROF=1: per-round phase stamps (in-graph %globaltimer) + host timings; default off
+    bool prof_on = false;
+    unsigned long long *prof_ts = nullptr, *prof_pin = nullptr;
+    double prof_graph = 0, prof_pre = 0, prof_ver = 0, prof_catch = 0, prof_commit = 0, prof_tail = 0;
+    double prof_ver_R[RMAX + 1] = {};
+    long prof_rounds = 0, prof_rounds_R[RMAX + 1] = {};
+    void prof_reset() {
+        prof_graph = prof_pre = prof_ver = prof_catch = prof_commit = prof_tail = 0;
+        for (int i = 0; i <= RMAX; ++i) { prof_ver_R[i] = 0; prof_rounds_R[i] = 0; }
+        prof_rounds = 0;
+    }
 
     void init(const char* path, int max_ctx_, const std::string& ple_path = "") {
         max_ctx = (max_ctx_ + KPOOL - 1) / KPOOL * KPOOL;
@@ -293,6 +304,8 @@ struct Engine {
         for (int il = 0; il < NL; ++il)
             if (gst[il].S) { gst[il].spec = dalloc<uint8_t>(gdn_spec_bytes(RMAX)); state += gdn_spec_bytes(RMAX); gdn_layers[n_gdn++] = &gst[il]; }
         d_commit = dalloc<int>(1);
+        prof_on = getenv("Q4_SPEC_PROF") && getenv("Q4_SPEC_PROF")[0] && getenv("Q4_SPEC_PROF")[0] != '0';
+        if (prof_on) { prof_ts = dalloc<unsigned long long>(8); CK(cudaHostAlloc(&prof_pin, 8 * sizeof(unsigned long long), cudaHostAllocDefault)); }
         hcf_init();
         CK(cudaHostAlloc(&commit_pin, 64, cudaHostAllocDefault));
         if (gdn_scratch_bytes()) gdn_scr = dalloc<uint8_t>(gdn_scratch_bytes());
@@ -931,8 +944,22 @@ struct Engine {
             CK(cudaStreamEndCapture(st, &gv));
             cudaGraph_t g;
             CK(cudaGraphCreate(&g, 0));
+            cudaGraphNode_t stNode[5];
+            unsigned long long* pts = prof_ts;
+            int pidx[5] = {0, 1, 2, 3, 4};
+            auto stamp = [&](int i, cudaGraphNode_t after) -> cudaGraphNode_t {
+                cudaGraphNode_t out;
+                void* tsargs[] = {&pts, &pidx[i]};
+                cudaKernelNodeParams tkp = {};
+                tkp.func = (void*) k_prof_stamp; tkp.gridDim = dim3(1); tkp.blockDim = dim3(1); tkp.kernelParams = tsargs;
+                CK(cudaGraphAddKernelNode(&out, g, after ? &after : nullptr, after ? 1 : 0, &tkp));
+                stNode[i] = out;
+                return out;
+            };
+            cudaGraphNode_t cur = nullptr;
+            if (prof_on) cur = stamp(0, cur);
             cudaGraphNode_t verNode;
-            CK(cudaGraphAddChildGraphNode(&verNode, g, nullptr, 0, gv));
+            CK(cudaGraphAddChildGraphNode(&verNode, g, prof_on ? &cur : nullptr, prof_on ? 1 : 0, gv));
             cudaGraphConditionalHandle h = 0;
             CK(cudaGraphConditionalHandleCreate(&h, g, 0, cudaGraphCondAssignDefault));
             cudaGraphNode_t accNode;
@@ -941,11 +968,13 @@ struct Engine {
             cudaKernelNodeParams akp = {};
             akp.func = (void*) k_accept_round; akp.gridDim = dim3(1); akp.blockDim = dim3(1); akp.kernelParams = aargs;
             CK(cudaGraphAddKernelNode(&accNode, g, &verNode, 1, &akp));
+            if (prof_on) cur = stamp(1, accNode);
             cudaGraphNode_t condNode;
             cudaGraphNodeParams np = {};
             np.type = cudaGraphNodeTypeConditional;
             np.conditional.handle = h; np.conditional.type = cudaGraphCondTypeSwitch; np.conditional.size = R + 1;
-            CK(cudaGraphAddNode(&condNode, g, &accNode, nullptr, 1, &np));
+            CK(cudaGraphAddNode(&condNode, g, prof_on ? &cur : &accNode, nullptr, 1, &np));
+            if (prof_on) cur = stamp(2, condNode);
             cudaGraph_t* bodies = np.conditional.phGraph_out;
             for (int n = 1; n <= R; ++n) {
                 cudaGraph_t bg = bodies[n];
@@ -969,19 +998,21 @@ struct Engine {
             void* cargs[] = {&cp};
             cudaKernelNodeParams ckp = {};
             ckp.func = (void*) gdn::k_gdn_commit; ckp.gridDim = dim3(GDN_NV, n_gdn); ckp.blockDim = dim3(gdn::NT); ckp.kernelParams = cargs;
-            CK(cudaGraphAddKernelNode(&commitNode, g, &condNode, 1, &ckp));
+            CK(cudaGraphAddKernelNode(&commitNode, g, prof_on ? &cur : &condNode, 1, &ckp));
+            if (prof_on) cur = stamp(3, commitNode);
             cudaGraphNode_t posNode;
             int* spos = s.pos; int* srpos = s.rpos; const int* cn = d_commit;
             void* pargs[] = {&spos, &srpos, &cn};
             cudaKernelNodeParams pkp = {};
             pkp.func = (void*) k_round_pos_add; pkp.gridDim = dim3(1); pkp.blockDim = dim3(1); pkp.kernelParams = pargs;
-            CK(cudaGraphAddKernelNode(&posNode, g, &commitNode, 1, &pkp));
+            CK(cudaGraphAddKernelNode(&posNode, g, prof_on ? &cur : &commitNode, 1, &pkp));
             cudaGraphNode_t hnode;
             const float* hX = s.X; int hstride = S_X; float* hdst = hprev;
             void* hargs[] = {&hX, &hstride, &cn, &hdst};
             cudaKernelNodeParams hkp = {};
             hkp.func = (void*) k_hprev_copy; hkp.gridDim = dim3(1); hkp.blockDim = dim3(256); hkp.kernelParams = hargs;
             CK(cudaGraphAddKernelNode(&hnode, g, &posNode, 1, &hkp));
+            if (prof_on) cur = stamp(4, hnode);
             CK(cudaGraphInstantiate(&rgraph[R], g, 0));
             CK(cudaGraphDestroy(g));
             CK(cudaGraphDestroy(gv));
@@ -1029,14 +1060,29 @@ struct Engine {
     // greedy verify + acceptance + catch-up + commit graph; PLE rows are staged by the host (ple.gather) first.
     // toks[0..R) are at the next R positions; y[0..R) receive the row argmax, *n_out the accepted rows (1..R).
     void round_graph(const int* toks, int R, int* y, int* n_out) {
+        auto t0 = std::chrono::steady_clock::now();
         const int p0 = (int) seq.size();
         seq.insert(seq.end(), toks, toks + R);
         ple.gather(seq.data(), p0, R, ple_host);
         CK(cudaMemcpyAsync(s.tok, toks, (size_t) R * 4, cudaMemcpyHostToDevice, st));
+        auto t1 = std::chrono::steady_clock::now();
         CK(cudaGraphLaunch(rgraph[R], st));
         CK(cudaMemcpyAsync(round_pin, s.pred, (size_t) R * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaMemcpyAsync(round_pin + RMAX, d_commit, 4, cudaMemcpyDeviceToHost, st));
+        if (prof_on) CK(cudaMemcpyAsync(prof_pin, prof_ts, 5 * sizeof(unsigned long long), cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
+        auto t2 = std::chrono::steady_clock::now();
+        if (prof_on) {
+            const double v = (double) (prof_pin[1] - prof_pin[0]) / 1e6;
+            const double c = (double) (prof_pin[2] - prof_pin[1]) / 1e6;
+            const double m = (double) (prof_pin[3] - prof_pin[2]) / 1e6;
+            const double tl = (double) (prof_pin[4] - prof_pin[3]) / 1e6;
+            prof_ver += v; prof_catch += c; prof_commit += m; prof_tail += tl;
+            prof_ver_R[R] += v; prof_rounds_R[R]++;
+            prof_rounds++;
+            prof_graph += std::chrono::duration<double, std::milli>(t2 - t0).count();
+            prof_pre += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        }
         for (int r = 0; r < R; ++r) y[r] = round_pin[r];
         *n_out = round_pin[RMAX];
         seq.resize(seq.size() - (R - *n_out));
@@ -2022,7 +2068,9 @@ static int cmd_spec(const Args& a) {
         sp.suf_calls = sp.suf_rounds = sp.suf_drafted = sp.suf_accepted = 0;
         for (int i = 0; i < 5; ++i) { sp.suf_att[i] = sp.suf_acc[i] = sp.suf_depth[i] = 0; }
         for (int i = 0; i < 4; ++i) sp.suf_len[i] = 0;
-        sp.suf_prop_s = 0; sp.ng.clear();
+        sp.suf_prop_s = 0; sp.p_draft = sp.p_wall = sp.p_samp_ver = sp.p_samp_sampler = sp.p_samp_commit = sp.p_samp_catch = 0;
+        sp.p_draft_n = sp.p_samp_rounds = 0; e.prof_reset();
+        sp.ng.clear();
         auto tt0 = std::chrono::steady_clock::now();
         e.reset();
         for (int p = 0; p < (int) toks.size();) { const int L = std::min((int) toks.size() - p, pf::PF_TMAX); e.prefill(toks.data() + p, L, true); p += L; }
@@ -2034,6 +2082,7 @@ static int cmd_spec(const Args& a) {
         auto t0 = std::chrono::steady_clock::now();
         while ((int) out.size() < N) sp.round(x, out);
         const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        sp.p_wall = dt * 1e3;
         out.resize(N);
         return (N - 1) / dt;
     };
@@ -2074,9 +2123,34 @@ static int cmd_spec(const Args& a) {
             while (same < N && ref[same] == outv[same]) ++same;
             printf("check: %s (%d / %d identical)%s\n", same == N ? "IDENTICAL" : "DIFFERENT", same, N, temp > 0.f ? " (sampled: equal only in distribution)" : "");
         }
+        if (e.prof_on && sp.rounds > 0) {
+            const double n = (double) sp.rounds;
+            if (temp <= 0.f) {
+                const double vr = e.prof_rounds ? e.prof_ver / e.prof_rounds : 0;
+                const double cr = e.prof_rounds ? e.prof_catch / e.prof_rounds : 0;
+                const double mr = e.prof_rounds ? e.prof_commit / e.prof_rounds : 0;
+                const double tr = e.prof_rounds ? e.prof_tail / e.prof_rounds : 0;
+                const double pr = e.prof_rounds ? e.prof_pre / e.prof_rounds : 0;
+                const double gr = e.prof_rounds ? e.prof_graph / e.prof_rounds : 0;
+                const double host = (sp.p_wall - sp.p_draft - e.prof_graph) / n;
+                printf("prof greedy (ms/round): wall %.2f; draft %.2f (%.2f steps x %.3f); verify+accept %.2f; catch-up %.2f; commit %.2f; tail %.2f; host %.2f (setup %.2f + launch/sync/parse %.2f + other %.2f)\n",
+                       sp.p_wall / n, sp.p_draft / n, sp.p_draft_n / n, sp.p_draft / std::max(1L, sp.p_draft_n),
+                       vr, cr, mr, tr, host, pr, gr - pr - vr - cr - mr - tr, host);
+                printf("prof greedy verify+accept by R:");
+                for (int R = 2; R <= RMAX; ++R) if (e.prof_rounds_R[R]) printf(" R=%d %.2f ms (%ld)", R, e.prof_ver_R[R] / e.prof_rounds_R[R], e.prof_rounds_R[R]);
+                printf("\n");
+            } else {
+                const double sn = (double) std::max(1L, sp.p_samp_rounds);
+                printf("prof sampled (ms/round): wall %.2f; draft %.2f (%.2f steps x %.3f); verify %.2f; sampler+accept %.2f; catch-up %.2f; commit %.2f; host %.2f\n",
+                       sp.p_wall / n, sp.p_draft / n, sp.p_draft_n / n, sp.p_draft / std::max(1L, sp.p_draft_n),
+                       sp.p_samp_ver / sn, sp.p_samp_sampler / sn, sp.p_samp_catch / sn, sp.p_samp_commit / sn,
+                       (sp.p_wall - sp.p_draft - sp.p_samp_ver - sp.p_samp_sampler - sp.p_samp_catch - sp.p_samp_commit) / n);
+            }
+        }
     }
     if (temp > 0.f) printf("sampler: %ld rows through the device pre-filter, %ld full-row fallbacks, %ld mismatches (checked: %s)\n",
                            sp.smp.dev_rows, sp.smp.dev_fallback, sp.smp.dev_mismatch, sp.smp.dev_check ? "yes" : "no");
+    if (pf::prof().on) pf::prof().print();
     if (a.has("show") && !a.has("tokens")) { std::string t; for (int v : (outv.empty() ? ref : outv)) t += qwfe::piece(v); printf("%s\n", t.c_str()); }
     return 0;
 }

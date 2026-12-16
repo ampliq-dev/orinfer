@@ -258,7 +258,13 @@ struct Spec {
     int dmax = 5;                // greedy depth cap (R = dmax + 1); --dmax overrides both temperature policies
     double t_plain = 0, t_ver[RMAX + 1] = {}, t_draft = 0, t_catch = 0, t_commit = 0;   // ms
     double acc[DMAX + 1] = {0, 0.75, 0.6, 0.5, 0.5, 0.5, 0.5};   // running conditional acceptance per chain position
-    double adapt_thr = 0.35;    // greedy stop when P_k = prod(draft head token probs) < (draft step + verify row) / token value
+    double adapt_thr = 0.50;    // greedy stop when P_k = prod(draft head token probs) < (draft step + verify row) / token value (tuned 1k..32k)
+    // Q4_SPEC_PROF=1 host-side phase accumulators (ms/round in print), default zero
+    double p_draft = 0, p_wall = 0, p_samp_ver = 0, p_samp_sampler = 0, p_samp_commit = 0, p_samp_catch = 0;
+    long p_draft_n = 0, p_samp_rounds = 0;
+    static double ms_since(std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
     // At T>0 the draft head's log-prob overestimates target acceptance (flat distribution), so the same
     // threshold/depth over-drafts. Tuned defaults for sampled decoding; explicit --adapt-thr/--dmax override both.
     int dmax_sample = 3;
@@ -447,7 +453,8 @@ struct Spec {
         int d[DMAX], tok = 0, D = 0;
         float lp = 0.f;
         double logp = 0.0;
-        e.mtp_adapt_step(true, x, &tok, &lp);
+        { auto pt0 = std::chrono::steady_clock::now(); e.mtp_adapt_step(true, x, &tok, &lp);
+          if (e.prof_on) { p_draft += ms_since(pt0); ++p_draft_n; } }
         if (nprop > 0 && tok == s[0]) {
             int toks[RMAX]; toks[0] = x;
             for (int k = 0; k < nprop; ++k) toks[k + 1] = s[k];
@@ -472,7 +479,8 @@ struct Spec {
             d[D++] = tok;
             logp += lp;
             if (D == dm || exp(logp) < thr) break;
-            e.mtp_adapt_step(false, 0, &tok, &lp);
+            { auto pt0 = std::chrono::steady_clock::now(); e.mtp_adapt_step(false, 0, &tok, &lp);
+              if (e.prof_on) { p_draft += ms_since(pt0); ++p_draft_n; } }
         }
         ++adapt_hist[D];
         int toks[RMAX] = {x};
@@ -481,7 +489,9 @@ struct Spec {
         int y[RMAX], n = 1;
         if (smp.temp > 0.f) {
             // sampled round: same lossless rejection sampling as the fixed/auto paths (point-mass drafts)
+            auto sv0 = std::chrono::steady_clock::now();
             e.verify(toks, R);
+            auto sv1 = std::chrono::steady_clock::now();
             smp.dists(e.s.logits, R, e.st, hl, dr);
             for (int i = 0; i < R; ++i) {
                 auto& dd = dr[i];
@@ -493,14 +503,23 @@ struct Spec {
                 y[i] = smp.draw(dd, d[i]);
                 break;
             }
+            if (e.prof_on) { p_samp_ver += std::chrono::duration<double, std::milli>(sv1 - sv0).count();
+                             p_samp_sampler += ms_since(sv1); ++p_samp_rounds; }
         } else {
             e.round_graph(toks, R, y, &n);
         }
         if (smp.temp > 0.f) {
             drafted += D; accepted += n - 1;
+            auto sc0 = std::chrono::steady_clock::now();
             e.commit(n, R);
+            auto sc1 = std::chrono::steady_clock::now();
             for (int k = 1; k < n; ++k) e.mtp_row(p + k, toks[k], e.row(k - 1).X, false);
             CK(cudaMemcpyAsync(e.hprev, e.row(n - 1).X, HCD * 4, cudaMemcpyDeviceToDevice, e.st));
+            auto sc2 = std::chrono::steady_clock::now();
+            if (e.prof_on) {
+                p_samp_commit += std::chrono::duration<double, std::milli>(sc1 - sc0).count();
+                p_samp_catch += std::chrono::duration<double, std::milli>(sc2 - sc1).count();
+            }
             for (int k = 0; k < n; ++k) out.push_back(y[k]);
             emitted += n;
             x = y[n - 1];

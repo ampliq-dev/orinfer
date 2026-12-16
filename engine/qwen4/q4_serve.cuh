@@ -526,10 +526,10 @@ static int cmd_serve(const Args& a) {
         e.capture_mtp();
         e.capture_round();
         sp = new Spec(e);
-        if (a.has("adapt-thr")) sp->adapt_thr = atof(a.str("adapt-thr").c_str());
+        if (a.has("adapt-thr")) { sp->adapt_thr = atof(a.str("adapt-thr").c_str()); sp->thr_set = true; }
         sp->calibrate();
-        if (mode == "adaptive") fprintf(stderr, "serve: speculation adaptive (per-round draft stop, thr %.3f, DMAX %d)\n",
-                                        sp->adapt_thr, Spec::DMAX);
+        if (mode == "adaptive") fprintf(stderr, "serve: speculation adaptive (per-round draft stop, thr greedy %.3f / sampled %.3f, DMAX %d)\n",
+                                        sp->adapt_thr, sp->adapt_thr_sample, Spec::DMAX);
     }
     e.reset();
     const double pfx_gib = atof(a.str("prefix-memory-gib", "2.0").c_str());

@@ -255,10 +255,17 @@ struct Spec {
     Engine& e;
     Sampler smp;
     int mode = -1;               // -1 auto (gate), 0..DMAX fixed
-    int dmax = 5;                // runtime depth cap (R = dmax + 1; default 5, adaptive stops by probability)
+    int dmax = 5;                // greedy depth cap (R = dmax + 1); --dmax overrides both temperature policies
     double t_plain = 0, t_ver[RMAX + 1] = {}, t_draft = 0, t_catch = 0, t_commit = 0;   // ms
     double acc[DMAX + 1] = {0, 0.75, 0.6, 0.5, 0.5, 0.5, 0.5};   // running conditional acceptance per chain position
-    double adapt_thr = 0.35;    // stop when P_k = prod(draft head token probs) < (draft step + verify row) / token value
+    double adapt_thr = 0.35;    // greedy stop when P_k = prod(draft head token probs) < (draft step + verify row) / token value
+    // At T>0 the draft head's log-prob overestimates target acceptance (flat distribution), so the same
+    // threshold/depth over-drafts. Tuned defaults for sampled decoding; explicit --adapt-thr/--dmax override both.
+    int dmax_sample = 3;
+    double adapt_thr_sample = 0.45;
+    bool dmax_set = false, thr_set = false;
+    int depth_cap() const { return smp.temp > 0.f && !dmax_set ? dmax_sample : dmax; }
+    double threshold() const { return smp.temp > 0.f && !thr_set ? adapt_thr_sample : adapt_thr; }
     long rounds = 0, drafted = 0, accepted = 0, plain_steps = 0, emitted = 0;
     long adapt_hist[DMAX + 1] = {};   // adaptive rounds by number of drafts made
     long pos_att[DMAX + 1] = {}, pos_acc[DMAX + 1] = {};   // exact per-chain-position attempts / accepts
@@ -377,8 +384,9 @@ struct Spec {
         const double sl = sel_at(pos), dl = n_att * sl;   // per MTP row, per trunk row
         double best = 1.0 / (t_plain + dl + t_catch + sl);
         int bd = 0;
+        const int dm = depth_cap();
         double pr = 1, en = 1;
-        for (int D = 1; D <= dmax; ++D) {
+        for (int D = 1; D <= dm; ++D) {
             pr *= acc[D]; en += pr;
             const double tm = D * (t_draft + sl) + t_ver[D + 1] + (D + 1) * dl + t_commit + (en - 1) * (t_catch + sl);
             if (en / tm > best) { best = en / tm; bd = D; }
@@ -458,10 +466,12 @@ struct Spec {
             x = y[n - 1];
             return;
         }
+        const int dm = depth_cap();
+        const double thr = threshold();
         for (;;) {
             d[D++] = tok;
             logp += lp;
-            if (D == dmax || exp(logp) < adapt_thr) break;
+            if (D == dm || exp(logp) < thr) break;
             e.mtp_adapt_step(false, 0, &tok, &lp);
         }
         ++adapt_hist[D];
@@ -512,7 +522,7 @@ struct Spec {
         int D = choose(p);
         // every 16th round probe the longest chain: the gate can only learn acc[DMAX] from rounds that try it,
         // and the old head's 0.16 initialisation otherwise keeps DMAX from ever being chosen with the new one
-        if (mode < 0 && rounds % 16 == 0) D = dmax;
+        if (mode < 0 && rounds % 16 == 0) D = depth_cap();
         ++rounds;
         if (D == 0) {
             // every 8th plain step also runs the draft head on the catch-up row: its guess for the next token is

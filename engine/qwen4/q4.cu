@@ -1946,8 +1946,8 @@ static int cmd_spec(const Args& a) {
     e.capture_mtp();
     e.capture_round();
     Spec sp(e);
-    if (a.has("dmax")) sp.dmax = (int) std::max(0L, std::min<long>(RMAX - 1, a.num("dmax", 3)));
-    if (a.has("adapt-thr")) sp.adapt_thr = atof(a.str("adapt-thr").c_str());
+    if (a.has("dmax")) { sp.dmax = (int) std::max(0L, std::min<long>(RMAX - 1, a.num("dmax", 5))); sp.dmax_set = true; }
+    if (a.has("adapt-thr")) { sp.adapt_thr = atof(a.str("adapt-thr").c_str()); sp.thr_set = true; }
     if (a.has("suffix-min")) sp.suffix_min = (int) a.num("suffix-min", 16);
     if (a.has("suffix-max")) sp.suffix_max = (int) std::max(0L, std::min<long>(4, a.num("suffix-max", 4)));
     sp.calibrate();
@@ -2054,8 +2054,9 @@ static int cmd_spec(const Args& a) {
         for (int i = 1; i <= sp.dmax; ++i) printf(" %d %.1f%% (%ld/%ld),", i, 100.0 * sp.pos_acc[i] / std::max(1L, sp.pos_att[i]), sp.pos_acc[i], sp.pos_att[i]);
         printf(" mean accepted %.2f tokens/round\n", (double) sp.emitted / std::max(1L, sp.rounds));
         if (mode == Spec::ADAPT) {
-            printf("adaptive: mean drafted %.2f/round, thr %.3f, depth rounds", (double) sp.drafted / std::max(1L, sp.rounds), sp.adapt_thr);
-            for (int i = 1; i <= sp.dmax; ++i) printf(" %d=%ld", i, sp.adapt_hist[i]);
+            printf("adaptive: mean drafted %.2f/round, thr %.3f, cap %d, depth rounds",
+                   (double) sp.drafted / std::max(1L, sp.rounds), sp.threshold(), sp.depth_cap());
+            for (int i = 1; i <= Spec::DMAX; ++i) printf(" %d=%ld", i, sp.adapt_hist[i]);
             printf("\n");
         }
         if (sp.suffix_min > 0 && temp <= 0.f && mode != 0) {

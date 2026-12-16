@@ -255,7 +255,7 @@ struct Spec {
     Engine& e;
     Sampler smp;
     int mode = -1;               // -1 auto (gate), 0..DMAX fixed
-    int dmax = 3;                // runtime depth cap (R = dmax + 1; default 3 keeps R<=4 unless --dmax is given)
+    int dmax = 5;                // runtime depth cap (R = dmax + 1; default 5, adaptive stops by probability)
     double t_plain = 0, t_ver[RMAX + 1] = {}, t_draft = 0, t_catch = 0, t_commit = 0;   // ms
     double acc[DMAX + 1] = {0, 0.75, 0.6, 0.5, 0.5, 0.5, 0.5};   // running conditional acceptance per chain position
     double adapt_thr = 0.35;    // stop when P_k = prod(draft head token probs) < (draft step + verify row) / token value

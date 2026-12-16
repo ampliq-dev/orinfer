@@ -1408,3 +1408,52 @@ draft head tails, MTP glue) -> round ~38.2-38.4 ms, ~96-97 tok/s; 36.4 ms is not
 Reaching 100 at this round needs -2.4 ms from verify/draft bytes or row-sharing verify (now KLD-blocked int8 /
 3-bit estimates) or +tokens/round (dmax 4/5 achieves 98-101 tok/s only by growing the round to 42-45 ms).
 8k remains acceptance/bytes-limited (65.1 tok/s, 2.28 tok/round).
+
+
+### Update: default `dmax = 5` (`afe76f8`; owner goal 1k ~100 tok/s without arithmetic/KLD change)
+
+Cap is only an upper bound; adaptive still stops by draft probability (`adapt_thr = 0.35`). `--dmax` and
+`--adapt-thr` remain available for tuning (validated with `--dmax 3/4/5` on this build).
+
+Greedy, thr 0.35, suffix-min 16, `--dh-lo screen`, 256 tokens:
+
+| prompt | dmax | tok/s | tokens/round | rounds | round ms | depth rounds 1/2/3/4/5 |
+|---|---|---|---|---|---|---|
+| p1k | 3 | 95.17 | 3.70 | 69 | 38.9 | 5 / 7 / 44 / - / - |
+| p1k | 4 | 99.07 | 4.25 | 60 | 42.9 | 5 / 4 / 2 / 37 / - |
+| p1k | **5** | **101.18** | **4.64** | 55 | 45.9 | 5 / 5 / 1 / 1 / 29 |
+| p8k | 3 | 65.21 | 2.28 | 112 | 35.0 | 46 / 27 / 39 / - / - |
+| p8k | 4 | 65.91 | 2.36 | 108 | 35.8 | 45 / 27 / 21 / 15 / - |
+| p8k | **5** | **65.87-66.44** | **2.41** | 106 | 36.3 | 43 / 27 / 22 / 7 / 7 |
+
+dmax=5 chosen: p1k 101.1-101.2 tok/s, p8k 65.9-66.4 (no regression vs dmax3, equal to dmax4 within noise).
+
+T = 1.0 (top_p 0.95, top_k 20, seed 11), thr 0.35, p1k:
+
+| dmax | tok/s | tokens/round | rounds | depth rounds 1/2/3/4/5 | sampler |
+|---|---|---|---|---|---|
+| 3 | 60.02 | 2.19 | 117 | 37 / 33 / 47 / - / - | 362 rows, 0 fallbacks, 0 mismatches |
+| 4 | 52.72 | 1.95 | 132 | 51 / 39 / 14 / 28 / - | 416 rows, 0 fallbacks, 0 mismatches |
+| 5 | 53.87-55.11 | 1.99 | 129 | 49 / 40 / 17 / 4 / 19 | 421 rows, 0 fallbacks, 0 mismatches |
+
+Sampled p8k with default dmax5: 50.04 tok/s, 1.91 tok/round, 134 rounds (vs dmax3 53.90, 1.95, 131).
+Tradeoff: dmax4/5 cost ~7-9 % on T=1.0 (the head's log-prob overestimates target acceptance at flat
+temperature; even thr 0.46/0.50/0.55 at dmax5 gave 54.2/55.7/59.5 tok/s), while greedy 1k gains +5.9 tok/s.
+Defaults set as requested: `adapt_thr = 0.35`, `dmax = 5`.
+
+### Final numbers with final defaults (`afe76f8`)
+
+- p1k greedy: **101.11 tok/s**, 4.64 tok/round, 55 rounds (round **45.9 ms**), drafted 223 accepted 200
+  (89.7 %), suffix 14/55 (94.6 %, 4.79 tok/round), `--check` **IDENTICAL 256/256**.
+  Breakdown (ms/round): verify+accept **38.9** (weighted calibration 35.8 + depth/QSA ~3.1), draft steps
+  **5.4** (3.29 x 1.63 incl. host), catch-up **0.58** (3.64 accepted rows x cache-only ~0.15 + gap),
+  commit **0.85**, tail 0.025, host/PLE/launch **0.10**.
+- p8k greedy: **66.44 tok/s**, 2.41 tok/round, 106 rounds (round **36.3 ms**), drafted 226 accepted 149
+  (65.9 %), 0 suffix, `--check` **IDENTICAL 256/256**.
+  Breakdown (ms/round): verify+accept **31.5** (weighted calibration 28.6 + depth/QSA ~2.9), draft steps
+  **3.6** (2.13 x 1.67), catch-up **0.25** (1.41 rows), commit **0.85**, tail 0.025, host/PLE/launch **0.10**.
+- p1k T=1.0: **55.11 tok/s**, 1.99 tok/round, 129 rounds; p8k T=1.0: **50.04 tok/s**, 1.91 tok/round, 134 rounds.
+- Gates: `q4 vtest` **81 PASS, 0 FAIL**; `spec --check` p1k/p8k **IDENTICAL 256/256**; plain greedy pred dumps
+  old (`ec44b0b`) vs new (`afe76f8`) byte-identical at p1k (1280 tokens, sha256 `07f44ede...`) and p8k
+  (8448 tokens, sha256 `9f8f849e...`).
+- Commits: `afe76f8` (default dmax=5), `ec44b0b` (cache-only catch-up + thr 0.35), `a0b2a39` (STATUS §T).

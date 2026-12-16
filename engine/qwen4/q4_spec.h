@@ -6,8 +6,9 @@
 //   pass (rows byte-identical to plain steps); accept the leading drafts that the rows confirm; commit; MTP rows for
 //   the accepted drafts' positions from the verify rows' hiddens (catch-up, no head).
 // Greedy: a draft is confirmed when it equals the row's argmax: output identical to plain greedy.
-// Sampled: point-mass drafts; draft d at row i is accepted with probability p_i(d) (p_i = the plain sampler's
-// distribution of row i); on rejection the row's token is drawn from p_i without d (renormalized); after D accepted
+// Sampled: T=0 drafts are greedy (point mass); at T>0 the MTP draft token d at row i is drawn from the draft head's
+// temperature/top-k/top-p distribution q_i (exact rescored screen candidates), accepted with min(1, p_i(d)/q_i(d)),
+// and on rejection the row's token is drawn from norm(max(0, p_i - q_i)) over the target support; after D accepted
 // drafts the last row is sampled from p_D. Every emitted token then has exactly the plain sampler's distribution.
 // Gate: per round the D in 0..DMAX maximizing expected tokens / expected time, from running acceptance estimates per
 // chain position and costs measured at start (calibrate()).
@@ -265,8 +266,8 @@ struct Spec {
     static double ms_since(std::chrono::steady_clock::time_point t0) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
-    // At T>0 the draft head's log-prob overestimates target acceptance (flat distribution), so the same
-    // threshold/depth over-drafts. Tuned defaults for sampled decoding; explicit --adapt-thr/--dmax override both.
+    // T>0 defaults retuned for the temperature-matched sampled draft (q(d) is the sampled token's proposal
+    // probability); explicit --adapt-thr/--dmax override both temperature policies.
     int dmax_sample = 3;
     double adapt_thr_sample = 0.45;
     bool dmax_set = false, thr_set = false;
@@ -275,7 +276,7 @@ struct Spec {
     long rounds = 0, drafted = 0, accepted = 0, plain_steps = 0, emitted = 0;
     long adapt_hist[DMAX + 1] = {};   // adaptive rounds by number of drafts made
     long pos_att[DMAX + 1] = {}, pos_acc[DMAX + 1] = {};   // exact per-chain-position attempts / accepts
-    // suffix/n-gram proposer (greedy only): replaces an MTP draft chain when a long context match exists
+    // suffix/n-gram proposer (adaptive greedy/sampled; fixed/auto greedy): replaces an MTP draft chain when a long context match exists
     int suffix_min = 16, suffix_max = 4;
     Ngram ng;
     long suf_calls = 0, suf_rounds = 0, suf_drafted = 0, suf_accepted = 0;
@@ -283,6 +284,8 @@ struct Spec {
     double suf_prop_s = 0;
     float* hl = nullptr;         // pinned [RMAX][VOCAB] logits rows (sampled mode)
     std::vector<std::pair<float, int>> dd, dr[RMAX];
+    std::vector<std::pair<float, int>> dprop[RMAX];   // draft proposal distributions (screen path, T>0)
+    std::vector<SmpCand> cand_buf;
     explicit Spec(Engine& en) : e(en) { CK(cudaHostAlloc(&hl, (size_t) RMAX * VOCAB * 4, cudaHostAllocDefault)); }
 
     template <class Fn> double time_ms(int n, Fn&& f) {
@@ -437,23 +440,122 @@ struct Spec {
         x = y[n - 1];
         return true;
     }
+    static float dist_prob(const std::vector<std::pair<float, int>>& d, int tok) {
+        for (auto& c : d) if (c.second == tok) return c.first;
+        return 0.f;
+    }
+    // draw from norm(max(0, p - q)) over the target support p (q is the proposal distribution for this row)
+    int draw_residual(const std::vector<std::pair<float, int>>& p, const std::vector<std::pair<float, int>>& q) {
+        double sum = 0;
+        for (auto& c : p) { const double v = (double) c.first - (double) dist_prob(q, c.second); if (v > 0) sum += v; }
+        if (!(sum > 0)) return smp.draw(p);   // numerically unreachable when a rejection with q(d)>p(d) happened
+        double u = smp.uni() * sum, acc = 0;
+        int last = -1;
+        for (auto& c : p) {
+            const double v = (double) c.first - (double) dist_prob(q, c.second);
+            if (v > 0) { last = c.second; acc += v; if (u < acc) return last; }
+        }
+        return last;
+    }
+    // one draft step. T>0 with the screen draft head: sample from the exact rescored candidate distribution at the
+    // target's temperature/top-k/top-p; returns true and fills dprop[idx] when the q distribution is available.
+    bool draft_step(bool first, int x, int idx, int* tok, float* lp) {
+        if (smp.temp > 0.f && e.dh_lo >= 2 && e.dh_cand_pin) {
+            e.mtp_adapt_step_sampled(first, x);
+            const int n = std::min(e.dh_cnt_pin[0], e.dh_cap);
+            if (n > 0) {
+                cand_buf.resize(n);
+                for (int i = 0; i < n; ++i) {
+                    const int row = e.dh_cand_pin[i];
+                    const int id = (!e.dh_map_host.empty() && row >= 0 && row < (int) e.dh_map_host.size()) ? e.dh_map_host[row] : row;
+                    cand_buf[i] = SmpCand{e.dh_clog_pin[i], id};
+                }
+                smp.dist_cand(cand_buf.data(), n, dprop[idx]);
+                if (!dprop[idx].empty()) {
+                    const int d = smp.draw(dprop[idx]);
+                    const float qp = dist_prob(dprop[idx], d);
+                    if (qp > 0.f) {
+                        *tok = d; *lp = logf(qp);
+                        e.set_mtp_tok(d);   // next continuation graph feeds this sampled token
+                        return true;
+                    }
+                }
+            }
+            // candidate path failed: fall back to the graph's argmax and point-mass q
+            dprop[idx].clear();
+            *tok = e.draft_pin[0]; *lp = e.lp_pin[0];
+            return false;
+        }
+        e.mtp_adapt_step(first, x, tok, lp);
+        dprop[idx].clear();
+        return false;
+    }
+    // sampled rejection sampling for R = D + 1 verify rows with per-row proposal distributions dprop[0..D) (empty ->
+    // legacy point mass at d[i]); returns accepted rows n (1..R)
+    int sampled_accept(const int* d, int D, int* y, bool track = true) {
+        int n = 1;
+        for (int i = 0; i <= D; ++i) {
+            auto& dd = dr[i];
+            if (i == D) { y[i] = smp.draw(dd); break; }
+            const float pd = dist_prob(dd, d[i]);
+            const bool hasq = !dprop[i].empty();
+            const float qd = hasq ? dist_prob(dprop[i], d[i]) : 1.f;
+            const double acc = qd > 0.f ? std::min(1.0, (double) pd / (double) qd) : 0.0;
+            if (smp.uni() < acc) {
+                y[i] = d[i];
+                if (track) { observe(i + 1, true); ++pos_att[i + 1]; ++pos_acc[i + 1]; }
+                ++n; continue;
+            }
+            if (track) { observe(i + 1, false); ++pos_att[i + 1]; }
+            y[i] = hasq ? draw_residual(dd, dprop[i]) : smp.draw(dd, d[i]);
+            break;
+        }
+        return n;
+    }
     void round_adaptive(int& x, std::vector<int>& out) {
         const int p = (int) e.seq.size();
         // suffix proposal: checked against the first MTP draft token; if both agree, the suffix takes over as a
         // high-confidence multi-token proposer (the MTP row p was already written by the first draft step)
         int s[4], nprop = 0, mlen = 0, md = 0;
-        if (smp.temp <= 0.f && suffix_min > 0 && suffix_max > 0) {
+        if (suffix_min > 0 && suffix_max > 0) {
             const auto t0 = std::chrono::steady_clock::now();
             ng.update(e.seq);
             nprop = ng.propose(e.seq, x, s, std::min(suffix_max, 4), suffix_min, &mlen, &md);
             suf_prop_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             ++suf_calls;
         }
+        if (smp.temp > 0.f && nprop > 0) {
+            // deterministic suffix drafts under sampled verification: q_i = delta_{s_i}, rejection with
+            // accept p_i(s_i) and residual p_i excluding s_i (sampled_accept with empty dprop) is exact.
+            ++rounds;
+            ++suf_rounds;
+            suf_len[mlen < 16 ? 0 : mlen < 32 ? 1 : mlen < 64 ? 2 : 3]++;
+            int toks[RMAX]; toks[0] = x;
+            for (int k = 0; k < nprop; ++k) toks[k + 1] = s[k];
+            const int R = nprop + 1;
+            for (int k = 0; k < R; ++k) dprop[k].clear();
+            e.mtp_row(p, x, e.hprev, false);   // keep the MTP cache complete (headless row p)
+            e.verify(toks, R);
+            smp.dists(e.s.logits, R, e.st, hl, dr);
+            int y[RMAX];
+            const int n = sampled_accept(toks + 1, nprop, y, false);
+            drafted += nprop; accepted += n - 1;
+            suf_drafted += nprop; suf_accepted += n - 1;
+            for (int k = 1; k <= std::min(n, nprop); ++k) { ++suf_att[k]; if (k < n) ++suf_acc[k]; }
+            ++suf_depth[std::min(n - 1, 4)];
+            e.commit(n, R);
+            for (int k = 1; k < n; ++k) e.mtp_row(p + k, toks[k], e.row(k - 1).X, false);
+            CK(cudaMemcpyAsync(e.hprev, e.row(n - 1).X, HCD * 4, cudaMemcpyDeviceToDevice, e.st));
+            for (int k = 0; k < n; ++k) out.push_back(y[k]);
+            emitted += n;
+            x = y[n - 1];
+            return;
+        }
         ++rounds;
         int d[DMAX], tok = 0, D = 0;
         float lp = 0.f;
         double logp = 0.0;
-        { auto pt0 = std::chrono::steady_clock::now(); e.mtp_adapt_step(true, x, &tok, &lp);
+        { auto pt0 = std::chrono::steady_clock::now(); draft_step(true, x, 0, &tok, &lp);
           if (e.prof_on) { p_draft += ms_since(pt0); ++p_draft_n; } }
         if (nprop > 0 && tok == s[0]) {
             int toks[RMAX]; toks[0] = x;
@@ -479,7 +581,7 @@ struct Spec {
             d[D++] = tok;
             logp += lp;
             if (D == dm || exp(logp) < thr) break;
-            { auto pt0 = std::chrono::steady_clock::now(); e.mtp_adapt_step(false, 0, &tok, &lp);
+            { auto pt0 = std::chrono::steady_clock::now(); draft_step(false, 0, D, &tok, &lp);
               if (e.prof_on) { p_draft += ms_since(pt0); ++p_draft_n; } }
         }
         ++adapt_hist[D];
@@ -493,16 +595,7 @@ struct Spec {
             e.verify(toks, R);
             auto sv1 = std::chrono::steady_clock::now();
             smp.dists(e.s.logits, R, e.st, hl, dr);
-            for (int i = 0; i < R; ++i) {
-                auto& dd = dr[i];
-                if (i == D) { y[i] = smp.draw(dd); break; }
-                float pd = 0;
-                for (auto& c : dd) if (c.second == d[i]) pd = c.first;
-                if (smp.uni() < pd) { y[i] = d[i]; observe(i + 1, true); ++pos_att[i + 1]; ++pos_acc[i + 1]; ++n; continue; }
-                observe(i + 1, false); ++pos_att[i + 1];
-                y[i] = smp.draw(dd, d[i]);
-                break;
-            }
+            n = sampled_accept(d, D, y);
             if (e.prof_on) { p_samp_ver += std::chrono::duration<double, std::milli>(sv1 - sv0).count();
                              p_samp_sampler += ms_since(sv1); ++p_samp_rounds; }
         } else {
@@ -584,7 +677,16 @@ struct Spec {
             x = y[n - 1];
             return;
         }
-        e.mtp_draft(p, x, D, d);
+        if (smp.temp > 0.f && e.dh_lo >= 2 && e.dh_cand_pin) {
+            for (int k = 0; k < D; ++k) {
+                int tok = 0; float lp = 0.f;
+                draft_step(k == 0, x, k, &tok, &lp);
+                d[k] = tok;
+            }
+        } else {
+            e.mtp_draft(p, x, D, d);
+            for (int k = 0; k < D; ++k) dprop[k].clear();
+        }
         for (int k = 0; k < D; ++k) toks[k + 1] = d[k];
         e.verify(toks, R);
         if (smp.temp <= 0.f) {
@@ -594,16 +696,7 @@ struct Spec {
             if (n <= D) { observe(n, false); ++pos_att[n]; }
         } else {
             smp.dists(e.s.logits, R, e.st, hl, dr);
-            for (int i = 0; i < R; ++i) {
-                auto& dd = dr[i];
-                if (i == D) { y[i] = smp.draw(dd); break; }
-                float pd = 0;
-                for (auto& c : dd) if (c.second == d[i]) pd = c.first;
-                if (smp.uni() < pd) { y[i] = d[i]; observe(i + 1, true); ++pos_att[i + 1]; ++pos_acc[i + 1]; ++n; continue; }
-                observe(i + 1, false); ++pos_att[i + 1];
-                y[i] = smp.draw(dd, d[i]);
-                break;
-            }
+            n = sampled_accept(d, D, y);
         }
         drafted += D; accepted += n - 1;
         e.commit(n, R);

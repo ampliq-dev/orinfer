@@ -731,6 +731,8 @@ struct Engine {
     float* lp_pin = nullptr;   // pinned host: same
     int* dh_inv = nullptr;     // ranked draft head: global token id -> row of dh.logits
     int dh_n = 0; WQ dh{}; int* dh_map = nullptr;   // draft head: Q6_K rows of the dh_n top-ranked tokens
+    int* dh_cand_pin = nullptr; float* dh_clog_pin = nullptr; int* dh_cnt_pin = nullptr;   // sampled draft: screen candidates on host
+    std::vector<int> dh_map_host;   // row -> global token id (identity for the full head)
     void make_draft_head(const std::string& rank_file, int n) {
         if (m.head.fmt != F_Q6_K) { fprintf(stderr, "draft head: the ranked-row gather is Q6_K only (head is %s)\n", fmt_name(m.head.fmt)); exit(1); }
         auto r = read_file(rank_file);
@@ -739,6 +741,7 @@ struct Engine {
         CK(cudaMemcpy(dh_map, r.data(), (size_t) n * 4, cudaMemcpyHostToDevice));
         std::vector<int> inv(VOCAB, -1);
         const int* map = (const int*) r.data();
+        dh_map_host.assign(map, map + n);
         for (int i = 0; i < n; ++i) inv[map[i]] = i;
         dh_inv = dalloc<int>(VOCAB);
         CK(cudaMemcpy(dh_inv, inv.data(), (size_t) VOCAB * 4, cudaMemcpyHostToDevice));
@@ -766,6 +769,7 @@ struct Engine {
             for (int i = 0; i < n; ++i) id[i] = i;
             dh_map = dalloc<int>(n);
             CK(cudaMemcpy(dh_map, id.data(), (size_t) n * 4, cudaMemcpyHostToDevice));
+            dh_map_host = id;
         }
         const WQ src = dh_n ? dh : m.head;   // rows 0..n of the table the MTP step reads
         dhl = src;
@@ -800,6 +804,9 @@ struct Engine {
             dh_stat = dalloc<long>(2);
             dh_bmax = dalloc<float>(DH_SEL_B); dh_barg = dalloc<int>(DH_SEL_B);
             dh_hist = dalloc<int>(DHS_BINS); dh_thr = dalloc<int>(1); dh_mx = dalloc<float>(1);
+            CK(cudaHostAlloc(&dh_cand_pin, (size_t) dh_cap * 4, cudaHostAllocDefault));
+            CK(cudaHostAlloc(&dh_clog_pin, (size_t) dh_cap * 4, cudaHostAllocDefault));
+            CK(cudaHostAlloc(&dh_cnt_pin, 4, cudaHostAllocDefault));
         }
         const char* tag = mode == 1 ? "nvfp4" : mode == 2 ? "nvfp4+screen" : mode == 3 ? "nv2+screen" : "nv3+screen";
         printf("draft head: %s %d rows (%.1f MB), Q6_K %.1f MB, weight rel err mean %.3f %% max %.3f %%\n",
@@ -912,7 +919,9 @@ struct Engine {
         for (int h = 0; h < 2; ++h) {
             cudaGraph_t g;
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-            mtp_enqueue(h == 1);
+            // headless catch-up rows only need their MTP cache rows (same cache writes as the full layer)
+            if (h == 0 && ast[MTP_LAYER].kv_fmt == 0 && ast[MTP_LAYER].idx_fmt == 0) mtp_enqueue_cache_only();
+            else mtp_enqueue(h == 1);
             CK(cudaStreamEndCapture(st, &g));
             CK(cudaGraphInstantiate(h ? &g_mdraft : &g_mcatch, g, 0));
             CK(cudaGraphDestroy(g));
@@ -1056,6 +1065,27 @@ struct Engine {
         CK(cudaStreamSynchronize(st));
         *tok = draft_pin[0];
         *lp = lp_pin[0];
+    }
+    // sampled-draft step: same MTP graph as mtp_adapt_step, plus the exact rescored screen candidates/logits copied
+    // to host so the Spec can draw the draft token from the draft head distribution at temp/top-k/top-p.
+    void mtp_adapt_step_sampled(bool first, int x) {
+        if (first) {
+            hpin[1] = x;
+            CK(cudaMemcpyAsync(sm.tok, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+            CK(cudaGraphLaunch(dgraph_step, st));
+        } else CK(cudaGraphLaunch(dgraph_cont, st));
+        if (dh_cand_pin) {
+            CK(cudaMemcpyAsync(dh_cnt_pin, dh_cnt, 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(dh_cand_pin, dh_cand, (size_t) dh_cap * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(dh_clog_pin, dh_clog, (size_t) dh_cap * 4, cudaMemcpyDeviceToHost, st));
+        }
+        CK(cudaMemcpyAsync(draft_pin, sm.pred, 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(lp_pin, lp_dev, 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+    }
+    void set_mtp_tok(int tok) {
+        hpin[1] = tok;
+        CK(cudaMemcpyAsync(sm.tok, hpin + 1, 4, cudaMemcpyHostToDevice, st));
     }
     // greedy verify + acceptance + catch-up + commit graph; PLE rows are staged by the host (ple.gather) first.
     // toks[0..R) are at the next R positions; y[0..R) receive the row argmax, *n_out the accepted rows (1..R).
@@ -2058,11 +2088,12 @@ static int cmd_spec(const Args& a) {
     }
     const std::string md = a.str("mode", "auto");
     const float temp = (float) atof(a.str("temp", "0").c_str());
+    uint64_t seed_cur = (uint64_t) a.num("seed", 11);
     double ttft = 0;
     auto run = [&](int mode, std::vector<int>& out) {
         sp.mode = mode;
         sp.smp.temp = temp; sp.smp.top_k = (int) a.num("top-k", 0); sp.smp.top_p = (float) atof(a.str("top-p", "1").c_str());
-        sp.smp.rng.seed((uint64_t) a.num("seed", 11));
+        sp.smp.rng.seed(seed_cur);
         sp.rounds = sp.drafted = sp.accepted = sp.plain_steps = sp.emitted = 0;
         for (int i = 0; i <= Spec::DMAX; ++i) { sp.pos_att[i] = sp.pos_acc[i] = 0; sp.adapt_hist[i] = 0; }
         sp.suf_calls = sp.suf_rounds = sp.suf_drafted = sp.suf_accepted = 0;
@@ -2087,6 +2118,22 @@ static int cmd_spec(const Args& a) {
         return (N - 1) / dt;
     };
     std::vector<int> ref, outv;
+    if (a.has("seed-sweep")) {   // statistical test harness: plain vs spec over N seeds, optional token dump
+        const int ns = (int) a.num("seed-sweep", 8);
+        const int mode = md == "adaptive" || md == "adapt" ? Spec::ADAPT : md == "auto" ? -1 : atoi(md.c_str());
+        FILE* fo = a.has("tok-out") ? fopen(a.str("tok-out").c_str(), "w") : nullptr;
+        for (int sd = 0; sd < ns; ++sd) {
+            seed_cur = (uint64_t) a.num("seed", 11) + (uint64_t) sd;
+            const double tp = run(0, ref);
+            if (fo) { fprintf(fo, "P %d", sd); for (int v : ref) fprintf(fo, " %d", v); fprintf(fo, "\n"); }
+            seed_cur = (uint64_t) a.num("seed", 11) + (uint64_t) sd;
+            const double ts = run(mode, outv);
+            if (fo) { fprintf(fo, "S %d", sd); for (int v : outv) fprintf(fo, " %d", v); fprintf(fo, "\n"); }
+            printf("seed %d: plain %.2f, spec %.2f\n", sd, tp, ts);
+        }
+        if (fo) fclose(fo);
+        return 0;
+    }
     if (a.has("check") || md == "plain") {
         const double tps = run(0, ref);
         printf("plain: %.2f tok/s, TTFT %.0f ms\n", tps, ttft * 1e3);
@@ -2108,7 +2155,7 @@ static int cmd_spec(const Args& a) {
             for (int i = 1; i <= Spec::DMAX; ++i) printf(" %d=%ld", i, sp.adapt_hist[i]);
             printf("\n");
         }
-        if (sp.suffix_min > 0 && temp <= 0.f && mode != 0) {
+        if (sp.suffix_min > 0 && mode != 0) {
             printf("suffix: %ld/%ld rounds (len 8-15/16-31/32-63/64+ %ld/%ld/%ld/%ld), drafted %ld, accepted %ld (%.1f%%), tokens/round %.2f, per depth",
                    sp.suf_rounds, sp.suf_calls, sp.suf_len[0], sp.suf_len[1], sp.suf_len[2], sp.suf_len[3],
                    sp.suf_drafted, sp.suf_accepted, 100.0 * sp.suf_accepted / std::max(1L, sp.suf_drafted),

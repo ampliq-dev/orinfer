@@ -1622,7 +1622,7 @@ verification kept exactness. Change (`q4_spec.h`, `q4.cu`; branch `drafter-fp8`)
   stop. `sm.tok` is overwritten with the sampled draft before the next chain graph.
 - Sampled verification (`sampled_accept`): accept draft `d` with `min(1, p(d)/q(d))`; on rejection draw from
   `norm(max(0, p - q))` over the target support (`draw_residual`); last row samples from target `p_D`.
-  Fixed/auto sampled modes use the same sampled chain + rejection path. Non-screen head modes (`dh-lo 0/1/4`
+  Fixed/auto sampled modes use the same sampled chain + rejection path. Non-screen head modes (`dh-lo 0/1`
   without screen candidates) keep the exact legacy point-mass fallback.
 - T>0 suffix: adaptive now runs the n-gram proposer too; deterministic suffix tokens are verified as
   point-mass proposals (empty `dprop`): accept `p_i(s_i)`, residual `p_i` excluding `s_i`, exact. Probe cost

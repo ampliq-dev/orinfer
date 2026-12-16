@@ -1457,3 +1457,35 @@ Defaults set as requested: `adapt_thr = 0.35`, `dmax = 5`.
   old (`ec44b0b`) vs new (`afe76f8`) byte-identical at p1k (1280 tokens, sha256 `07f44ede...`) and p8k
   (8448 tokens, sha256 `9f8f849e...`).
 - Commits: `afe76f8` (default dmax=5), `ec44b0b` (cache-only catch-up + thr 0.35), `a0b2a39` (STATUS §T).
+
+
+### Update 2: temperature-aware adaptive policy (`8c8824c`)
+
+At T>0 the draft head's log-prob overestimates target acceptance, so thr 0.35 / cap 5 over-drafts. Sweep at
+T=1.0 (`--temp 1 --top-p 0.95 --top-k 20 --seed 11`, 256 tokens), tok/s / tokens-per-round / rounds:
+
+| prompt | dmax | thr 0.45 | thr 0.55 | thr 0.65 | thr 0.75 |
+|---|---|---|---|---|---|
+| p1k | 3 | **68.71** / 2.55 / 100 | 62.85 / 2.12 / 120 | 59.42 / 2.01 / 127 | 59.75 / 1.98 / 129 |
+| p1k | 5 | 53.82 / 1.88 / 136 | 62.04 / 2.13 / 120 | 67.77 / 2.52 / 101 | 62.70 / 2.13 / 120 |
+| p8k | 3 | **55.15** / 1.98 / 129 | 53.41 / 1.94 / 132 | 56.01 / 1.98 / 129 | 49.62 / 1.67 / 153 |
+| p8k | 5 | 52.28 / 1.95 / 132 | 49.54 / 1.73 / 147 | 50.46 / 1.72 / 148 | 50.92 / 1.68 / 152 |
+
+Chosen T>0 default: cap **dmax=3** + **thr=0.45** (best p1k, both contexts beat the old dmax3/thr0.35
+targets 60.0/53.9 tok/s). T=0 default unchanged: thr 0.35 + dmax 5. `--dmax`/`--adapt-thr` remain global
+overrides (verified `--dmax 5 --adapt-thr 0.35` at T=1 p1k -> 55.17 tok/s, thr 0.350, cap 5). Policy lives
+in `Spec::depth_cap()/threshold()` (covers serve too, `smp.temp` per request).
+
+Final defaults after policy (`8c8824c`):
+
+- T=0 1k greedy: **101.36 tok/s**, 4.64 tok/round, 55 rounds (round 45.8 ms), accepted 200/223 (89.7 %),
+  suffix 14/55, `--check` **IDENTICAL 256/256**.
+- T=0 8k greedy: **66.29 tok/s**, 2.41 tok/round, 106 rounds (round 36.4 ms), accepted 149/226 (65.9 %),
+  `--check` **IDENTICAL 256/256**.
+- T=1.0 1k: **71.29 tok/s**, 2.55 tok/round, 100 rounds, accepted 155/222 (69.8 %), depth 30/18/52,
+  sampler 323 rows, 0 fallbacks, 0 mismatches.
+- T=1.0 8k: **56.67 tok/s**, 1.98 tok/round, 129 rounds, accepted 126/240 (52.5 %), depth 54/39/36,
+  sampler 370 rows, 0 fallbacks, 0 mismatches.
+- Gates: `q4 vtest` **81 PASS, 0 FAIL**; `spec --check` p1k/p8k **IDENTICAL 256/256**; greedy plain dump
+  old vs new p1k sha256 `07f44ede...` identical (p8k dump identical at `afe76f8`, policy only touches T>0).
+- Commit: `8c8824c` (temperature-aware policy).

@@ -1609,3 +1609,69 @@ attention). To reach 100 tok/s: 4k needs round <=32.4 ms at 3.24 tok/round (veri
 not the ceiling. Target 100 at depth is not reachable on this arithmetic; realistic ceilings are ~78 (4k),
 ~66–69 (8k), ~70 (16k), ~70–72 (32k) tok/s, with code docs higher (~95 at 8k, ~80 at 16k due to 85–90 %
 acceptance). The 1k 102.5 tok/s remains depth-local.
+
+
+## V. Temperature-matched sampled drafts, sampled suffix, T=1 numbers (2026-12-16, `7424908`)
+
+Context: T=1.0 was 71.3 tok/s at 1k / 56.7 at 8k with point-mass (argmax) MTP drafts; simultaneous sampled
+verification kept exactness. Change (`q4_spec.h`, `q4.cu`; branch `drafter-fp8`):
+
+- `--dh-lo screen*` draft head: after each MTP draft step copy the exact rescored screen candidates/logits to
+  pinned host (`mtp_adapt_step_sampled`), draw the draft token from the same `Sampler::dist_cand` distribution
+  at the target's `temp/top-k/top-p` (`draft_step`), and return its log proposal probability for the adaptive
+  stop. `sm.tok` is overwritten with the sampled draft before the next chain graph.
+- Sampled verification (`sampled_accept`): accept draft `d` with `min(1, p(d)/q(d))`; on rejection draw from
+  `norm(max(0, p - q))` over the target support (`draw_residual`); last row samples from target `p_D`.
+  Fixed/auto sampled modes use the same sampled chain + rejection path. Non-screen head modes (`dh-lo 0/1/4`
+  without screen candidates) keep the exact legacy point-mass fallback.
+- T>0 suffix: adaptive now runs the n-gram proposer too; deterministic suffix tokens are verified as
+  point-mass proposals (empty `dprop`): accept `p_i(s_i)`, residual `p_i` excluding `s_i`, exact. Probe cost
+  0.001-0.003 ms/round. `--seed-sweep N --tok-out F` added as a multi-seed distribution-test harness.
+- Headless MTP rows (`e.mtp_row(..., head=false)` and `g_mcatch`) now capture the cache-only path (same KV /
+  indexer writes, no attention output/FFN): calibration catch-up 0.44 -> 0.13 ms; sampled catch-up rows
+  use it too (1.55 rows/round at 1k = 0.20 ms).
+
+### T=1.0 re-tune with sampled draft (top_p 0.95, top_k 20, seed 11, tok/s)
+
+| prompt | cap | thr 0.35 | thr 0.45 | thr 0.55 | thr 0.65 |
+|---|---|---|---|---|---|
+| p1k | 3 | 67.89 | **73.41** | 68.46 | 63.60 |
+| p1k | 5 | 61.90 | 65.77 | 62.89 | 67.94 |
+| p8k | 3 | **65.76** | 65.59 | 61.49 | 61.16 |
+| p8k | 5 | 61.80 | 56.58 | 58.07 | 58.56 |
+
+Defaults kept at T>0: **thr 0.45, cap dmax 3** (p1k best; p8k 0.35 only +0.17 tok/s, p1k -5.5). Lower thr
+0.02/0.10/0.15/0.20/0.25 at p1k (cap3): 73.35/62.33/60.45/60.52/67.22; p8k 0.02/0.10/0.25: 53.33/64.44/62.64.
+T=0 defaults unchanged (thr 0.50, cap 5).
+
+### Before / after T=1.0 defaults (256 tokens, screen, adaptive, suffix)
+
+| case | before (point-mass draft) | after (temperature-matched q) |
+|---|---|---|
+| p1k | 71.29 tok/s, 2.55 tok/r, 100 r, acc 155/222 (69.8 %) | **74.27 tok/s**, 2.54 tok/r, 101 r, acc 156/202 (**77.2 %**) |
+| p8k | 56.67 tok/s, 1.98 tok/r, 129 r, acc 126/240 (52.5 %) | **67.91 tok/s**, 2.34 tok/r, 109 r, acc 146/200 (**73.0 %**) |
+
+p1k per-position draft acceptance: 84.2 % (85/101), 79.7 % (47/59), 70.6 % (24/34); p8k EMA 0.80/0.69/0.52.
+Round breakdown at T=1 (ms/round, final defaults): p1k wall 34.2 = verify+target sampler/accept 29.3 +
+draft 3.3 (2.00 x 1.65 incl. q host sampling) + commit 0.84 + catch-up 0.20 (1.55 x 0.13) + host/setup 0.25;
+p8k wall 34.5 = verify+sampler 30.2 + draft 3.1 (1.83 x 1.72) + commit 0.82 + catch-up 0.17 + host 0.18.
+
+Ceiling: at 1k verify R=4 is ~33 ms and max tokens/round with cap 3 is ~1 + 0.842 + 0.842*0.797 +
+0.842*0.797*0.706 ~= 2.99 at round ~39 ms -> ~75-76 tok/s; 90 is not reachable from sampling policy alone
+(it needs faster verify/bytes or a better draft model). Repeated prompts benefit from sampled suffix:
+r2k T=1 127.09 tok/s (5.00 tok/r, 51/51 suffix rounds, 204/204 accepted 100 %) vs 100.76 without suffix
+(+26 %); a1k 91.35 vs 90.33 (1/70 suffix round accepted 0); p1k/p8k have 0 suffix matches at T=1.
+
+### Gates / final numbers (`7424908`)
+
+- `q4 vtest`: **81 PASS, 0 FAIL**.
+- Greedy T=0: p1k **102.32 tok/s**, 4.64 tok/r, 55 r (round 45.4 ms); p8k **66.44 tok/s**, 2.33 tok/r, 110 r
+  (round 35.1 ms); `spec --check` p1k/p8k **IDENTICAL 256/256**; plain greedy dumps old vs new byte-identical
+  (p1k 1280 tok sha256 `07f44ede...`, p8k 8448 tok sha256 `9f8f849e...`).
+- Sampler checks: `--smpcheck` rows TV 0.00197-0.00357, max|dP| <= 0.00176, sum p err 8.4e-9 (R=4, 100k);
+  `Q4_SMP_CHECK=1` p1k (77 rows) / p8k (82 rows): 0 full-row fallbacks, 0 mismatches.
+- Multi-seed distribution vs plain (same seed => same initial token): p1k 16 seeds x 128 tok aggregate token TV
+  0.328 vs plain split-half 0.381; tokens>=10 chi2 139/df 88 vs plain random-split mean 104 (range 40-228);
+  a1k 10 seeds x 64 tok (suffix active) top-token TV 0.048 / chi2 6.1/df17 vs plain split mean TV 0.066,
+  chi2 8.0. Consistent with plain sampling.
+- Commit: `7424908` (temperature-matched sampled drafts + sampled suffix + cache-only headless rows).

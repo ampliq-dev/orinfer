@@ -1489,3 +1489,123 @@ Final defaults after policy (`8c8824c`):
 - Gates: `q4 vtest` **81 PASS, 0 FAIL**; `spec --check` p1k/p8k **IDENTICAL 256/256**; greedy plain dump
   old vs new p1k sha256 `07f44ede...` identical (p8k dump identical at `afe76f8`, policy only touches T>0).
 - Commit: `8c8824c` (temperature-aware policy).
+
+
+## U. Long contexts 4k–32k: depth profile, adaptive threshold, suffix/code checks, prefill QSA cache (2026-12-16, `a2eaa6a`)
+
+Worktree `/mnt/ssd/orinfer-drafter`, branch `drafter-fp8` from `70a0555`; Swift Q4_K_XL, MAXN +
+`jetson_clocks`, exclusive `gpu-run bench`; Pi server stopped with `/mnt/ssd/pi-agx/stop-qwen4.sh` and left stopped.
+Arithmetic/format unchanged: default int8/3-bit paths untouched. `Q4_SPEC_PROF=1` (host timers + in-graph
+`%globaltimer` stamps in `rgraph`) and `q4 spec --pf-prof` now print a phase breakdown; default off, no effect on
+the default path.
+
+### Prompts (exact texts)
+
+- `p4k.i32` = first 4096 tokens of `p8k.i32` (same non-repeated docs prefix).
+- `p8k.i32` = existing first 8192 tokens of `README.md DESIGN.md PROFILE.md STATUS.md engine/qwen4/STATUS.md
+  docs/*.md` concatenated (Dec 10 snapshot; current corpus agrees for its first 6827 tokens, STATUS grew after).
+- `p16k.i32` / `p32k.i32` = first 16384 / 32768 tokens of the **current** same-file concatenation
+  (`cat README.md DESIGN.md PROFILE.md STATUS.md engine/qwen4/STATUS.md docs/*.md`; 246,324 B -> 90,107 tokens,
+  tokenized with `/data/ref-qwen4-llama/build/bin/llama-tokenize --ids`). Non-repeated. Files in
+  `/mnt/ssd/models/qwen4-b1/prompts/`.
+- `c8k.i32` / `c16k.i32` = first 8192 / 16384 tokens of qwen4 sources concatenated (starting
+  `engine/qwen4/q4_kernels.cuh`, then all `engine/qwen4/*.{cuh,cu,h,cpp}` sorted; 280,121 tokens).
+- `p16k_rep.i32` / `p32k_rep.i32` = `p8k` repeated 2x / 4x (repeat check only).
+- Repeat inflation check: `p32k_rep` greedy = **105.39 tok/s, 5.14 tok/round, acceptance 100 %**, suffix 43/50
+  rounds, versus non-repeated `p32k` docs **70.21 tok/s, 2.84 tok/round, 72.8 %**; main table uses non-repeated docs.
+
+### Before -> after (paired back-to-back, same session, 256 tokens; `--mode adaptive --dh-lo screen`)
+
+Greedy (T=0), defaults: before `thr 0.35 / cap 5`, after `thr 0.50 / cap 5` (T>0 unchanged `thr 0.45 / cap 3`).
+Breakdown ms/round in parentheses: draft / verify+accept / catch-up / commit / host (~0.1); tail 0.03.
+
+| prompt | mode | before tok/s, tok/rnd, acc, round ms | after tok/s, tok/rnd, acc, round ms | TTFT ms before->after |
+|---|---|---|---|---|
+| p4k docs | greedy | 75.73, 3.24, 72.2 %, 42.62 (4.92/36.30/0.36/0.86/0.14) | **77.77, 3.24, 76.3 %, 41.51 (4.62/35.49/0.36/0.87/0.14)** | 3296 -> 3297 |
+| p4k docs | T=1 | 55.47, 1.91, 52.1 %, 34.05 (29.9/2.9/0.15/0.85/0.3) | 55.36, 1.91, 52.1 %, 34.12 | 3292 -> 3288 |
+| p8k docs | greedy | 66.30, 2.41, 65.9 %, 36.28 (3.61/31.48/0.23/0.83/0.10) | 66.33, 2.33, 69.9 %, 34.95 (3.23/30.53/0.22/0.83/0.11) | 6895 -> 6903 |
+| p8k docs | T=1 | 56.53, 1.98, 52.5 %, 34.97 (30.5/3.1/0.16/0.85/0.3) | 56.50, 1.98, 52.5 %, 34.98 | 6898 -> 6891 |
+| p16k docs | greedy | 66.85, 2.63, 66.7 %, 38.92 (4.18/33.50/0.27/0.84/0.10) | **69.62, 2.61, 74.6 %, 37.00 (3.67/32.09/0.26/0.84/0.11)** | 14574 -> 14524 |
+| p16k docs | T=1 | 51.12, 1.74, 44.7 %, 33.94 (29.9/2.8/0.12/0.85/0.3) | 51.01, 1.74, 44.7 %, 34.01 | 14566 -> 14534 |
+| p32k docs | greedy | 68.99, 2.98, 67.7 %, 42.98 (5.02/36.66/0.32/0.85/0.10) | **70.21, 2.84, 72.8 %, 40.36 (4.36/34.72/0.30/0.85/0.10)** | 31675 -> 31320 |
+| p32k docs | T=1 | 57.17, 2.11, 57.1 %, 36.56 (31.8/3.3/0.18/0.85/0.4) | 57.13, 2.11, 57.1 %, 36.59 | 31553 -> 31432 |
+
+T=1 breakdown is verify+accept (includes target verify + sampler) / pure draft steps x1.69 ms / catch-up /
+commit / host residual. Per-position greedy acceptance after at 4k 81.1/88.6/74.3/87.0/93.3 %, 8k
+71.8/84.0/71.4/100/100 %, 16k 79.8/81.6/73.3/92.3/66.7 %, 32k 72.2/92.3/84.8/85.7/58.3 %; depth-round
+mix after 4k 27/8/9/8/22, 8k 52/33/14/6/5, 16k 44/22/18/4/11, 32k 28/24/15/8/15 (D=1..5). 1k greedy with
+default 0.50 = **102.50 tok/s** (4.64 tok/round, `--check` IDENTICAL).
+
+### Sweeps
+
+Greedy threshold tok/s (cap 5; all prompts, 256 tokens; 1k/4k/8k/16k/32k):
+
+| thr | 1k | 4k | 8k | 16k | 32k |
+|---|---|---|---|---|---|
+| 0.25 | - | 75.94 | - | 67.04 | 68.68 |
+| 0.30 | - | - | 65.62 | - | - |
+| 0.35 | 100.96 | 75.84 | 66.20 | 66.86 | 68.85 |
+| 0.45 | 102.34 | 76.84 | 66.18 | 68.21 | 68.74 |
+| 0.50 (kept) | 102.50 | 77.77 | 66.33 | 69.62 | 70.21 |
+| 0.55 | 102.35 | 78.28 | 65.79 | 68.18 | 70.47 |
+| 0.65 | 102.44 | - | - | - | - |
+
+0.50 is the common robust point (1k +1.5 %, 4k +2.7 %, 8k neutral, 16k +4.1 %, 32k +1.8 %); cap 5 kept.
+
+T=0/T=1 tradeoff and depth: greedy acceptance drops from 92 % at 1k to 66–74 % at depth; verify R=2..6
+grows with depth: 8k 26.2/30.8/35.2/40.6/46.1 ms, 16k 26.7/31.3/35.8/40.7/46.3 ms, 32k 26.9/32.0/36.4/41.8/48.0 ms
+(calibration at pos 64 24.8/28.2/31.4/35.0/39.4 ms; delta ~0.7–1.4 ms/row = QSA selection 0.036–0.051 ms per
+attention layer per row x 10 layers plus sparse 2048-key attention). Selection is per row (each row has its own
+indexer query; `k_sc_tok`/`k_sel_tok` run per attention layer, not shared across R rows); only the pooled-key
+table is shared. Catch-up ~0.16 ms/accepted row; commit constant 0.83–0.87 ms; draft step 1.53–1.54 ms graph
+(~1.69 incl host).
+
+T=1 threshold sweep (cap 3, seed 11, tok/s): 4k 0.45/0.55/0.65/0.75/0.85 = 55.41/51.96/58.35/50.92/52.76;
+8k 0.30/0.45/0.55/0.65 = 52.08/56.65/55.00/57.69; 16k 0.35/0.45/0.55/0.65/0.75 =
+49.21/51.19/51.69/53.30/53.56; 32k 0.45/0.55/0.65/0.75 = 56.99/50.99/56.20/54.88. Multi-seed 0.45 vs 0.65:
+4k seeds 11/12/13 = 55.35/49.31/48.01 vs 59.39/52.17/46.63 (avg 50.9 vs 52.7); 8k 56.52/50.74/61.68 vs
+57.80/51.30/54.39 (avg 56.3 vs 54.5). The single-seed swings are sampling-trajectory noise; no robust T=1
+threshold/cap change, kept `thr 0.45 / cap 3` (marginal cost model: extra R row + draft ~6 ms vs token value
+~18–20 ms => stop at chain P~0.3 target, q-prob threshold ~0.45).
+
+Suffix-min sweep at greedy thr 0.35: docs p8k min 0/8/16 = 66.20/66.15/66.16 (min 8: 1/106 rounds);
+p16k = 66.87/66.86/66.93 (0 hits); p32k = 69.00/67.74/68.98 (min 8: 3/88 rounds, 50 % accepted, -1.8 %).
+Code docs: c8k min 0/8/16 = 93.25/94.02/94.85 (suffix 16: 6/54 rounds, 4.17 tok/round, 94.85); c16k =
+77.49/78.23/79.93 (suffix 16: 6/68 rounds, 4.50 tok/round). Default `suffix-min 16` kept: hits only on
+repeated spans/code, min 8 admits false 8–15 matches and hurts p32k.
+
+### Bit-exact verify/prefill work
+
+- QSA score loads in the chunk path (`k_sel_rows`, `scores8<true>`) switched from `mv::ldg_side` (L1 no-allocate,
+  L2 evict-first) to `__ldg`: the 2048 rows of a chunk share the pooled-key table. Bit-identical; prefill
+  attention stage 7.34 -> 7.16 s at 32k (-0.19 s TTFT, -0.6 %). Same change in verify `k_sc_tok` gave nothing at
+  8k/32k; cached loads in `k_att3` also no gain (reverted). L2 evict_last on chunk QSA loads was neutral.
+- Verify depth delta is only ~0.36–0.51 ms/row of QSA selection plus ~0.2–0.4 ms/row sparse attention; a
+  per-row bitmap/selection batch across R rows would need new score buffers and would save at most ~0.5–1 ms/round
+  (not worth the RMAX/GSA restructure without byte reduction).
+- Prefill/TTFT at 32k (`--pf-prof`, total 31.02 s): expert 8.39 (27 %), attention 7.16 (23 %: `k_pf_attn`
+  5.02 s + `k_sel_rows` ~1.8 s + pre 0.26 + iq 0.05), proj 3.64 (12 %), gdn 3.29 (11 %), router 1.44, out 1.22,
+  ocomb 1.53, hcup 1.36, hcdi 1.00, ohc 1.25. TTFT 4k/8k/16k/32k ~3.3/6.9/14.5/31.3 s (1240/1190/1130/1050 tok/s):
+  the drop beyond pp8k (1299 tok/s in §O) is the O(P²) chunk QSA scan (`k_sel_rows`) plus sparse attention over
+  selected blocks; `q4 serve` prefix cache avoids recomputing this in the server, but `q4 spec` cold-prefills each run.
+
+### Gates / commits
+
+- `q4 vtest --model Swift --tokens p1k.i32`: **81 PASS, 0 FAIL** (`plain replay identical: 1`).
+- `q4 spec --check --mode adaptive --dh-lo screen` p1k/p8k: **IDENTICAL 256/256** (102.50 / 66.59 tok/s).
+- Plain greedy continuation old (`70a0555`) vs new (`a2eaa6a`): `q4 run --prefill 2048 --gen 128 --pred`
+  sha256 identical at p1k `114ce427...` and p8k `d75c2722...` (greedy text unchanged).
+- Commits: `a2eaa6a` (greedy thr 0.50, cached chunk QSA loads, Q4_SPEC_PROF/--pf-prof phase profile), this STATUS.
+
+### Ceiling per depth (no arithmetic/format change)
+
+Current rounds are 34–42 ms and 86–92 % of the round is verify (R~4, 30.5–36.7 ms). Plain is 20.7 ms
+(weight/state bytes); each verify row costs ~3.2–3.6 ms calibration + ~1.0–1.3 ms depth (QSA + 2048-key
+attention). To reach 100 tok/s: 4k needs round <=32.4 ms at 3.24 tok/round (verify R4 alone 34.7 ms); 8k needs
+<=23.3 ms at 2.33 tok/round (R2 alone 26.2 ms) or 3.5 tok/round at 35 ms; 16k needs <=26.1 ms at 2.61 tok/round
+(R3 alone 31.4 ms) or 3.7 tok/round at 37 ms; 32k needs <=28.4 ms at 2.84 tok/round (R4 alone 36.4 ms) or
+4.0 tok/round at 40 ms. Blockers: acceptance at depth (greedy overall 66–76 %, depth-5 conditional 58–67 % at
+8k–32k) and verify bytes (int8/3-bit paths that could cut bytes fail the KLD/IDENTICAL gates); QSA selection is
+not the ceiling. Target 100 at depth is not reachable on this arithmetic; realistic ceilings are ~78 (4k),
+~66–69 (8k), ~70 (16k), ~70–72 (32k) tok/s, with code docs higher (~95 at 8k, ~80 at 16k due to 85–90 %
+acceptance). The 1k 102.5 tok/s remains depth-local.

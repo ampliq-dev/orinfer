@@ -1675,3 +1675,121 @@ r2k T=1 127.09 tok/s (5.00 tok/r, 51/51 suffix rounds, 204/204 accepted 100 %) v
   a1k 10 seeds x 64 tok (suffix active) top-token TV 0.048 / chi2 6.1/df17 vs plain split mean TV 0.066,
   chi2 8.0. Consistent with plain sampling.
 - Commit: `7424908` (temperature-matched sampled drafts + sampled suffix + cache-only headless rows).
+
+## W. Q8_0 output-head 2-bit screen, `--mtp-from` Dec-7 MTP head, text-prompt matrix (2026-12-16)
+
+Worktree `/mnt/ssd/orinfer-drafter`, branch `drafter-fp8`, base `5132ff1`; Q6_K_XL `/mnt/ssd/torch-prefix/share/torch/models/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf`
+and Swift Q4_K_XL, MAXN + `jetson_clocks`, exclusive `gpu-run bench`, Pi server on :8107 stopped with
+`/mnt/ssd/pi-agx/stop-qwen4.sh` (left stopped). Torch was used only as a black-box CLI/server (no Torch code read).
+
+### 1. Q8_0 output head: 2-bit screen + exact rescore (`q4_dhlow.cuh`, `q4.cu`)
+
+The Q6_K_XL file's output head is Q8_0 (540.3 MB; codes `[rows][E]`, half scales `[rows][E/32]`), so the old
+Q6_K-only screen could not be built. `dhl_deq32` now dequantizes a 32-value chunk from either Q8_0 or Q6_K;
+`k_lo_quant{,2,3}` build the 4/2/3-bit side table from either source; `k_head_cand` exact-rescores candidate rows
+with `FQ8<E>` (`Tile<FQ8<E>,1>`, same `tile_load`/`tile_dot` as `k_head_r`) or `FQ6K<E>`; `make_lo_head` accepts a
+Q8_0 head. `--dh-lo screen` (2-bit screen, top-384 of the low-bit logits, up to 512 exact-rescored rows) works on the
+Q6_K_XL file. Side table: 158.9 MB (mean relative weight error 45.014 %, max 113.378 %).
+
+| Q6_K_XL p1k token file, greedy | full Q8_0 head | `--dh-lo screen` |
+|---|---:|---:|
+| draft step (calibrate / dstudy marginal), old head | 3.67 / 3.70 ms | **1.67 / 1.69 ms** |
+| drafted-token hash, N=64 (`--dstudy`) | `5cee5631baa91432` | **`5cee5631baa91432`** (identical) |
+| dstudy depth 1/2/3 acceptance, old head | 93.7 / 53.4 / 29.0 % | 93.7 / 53.4 / 29.0 % |
+| draft step (calibrate / marginal), Dec-7 head | 3.67 / 3.70 ms | **1.67 / 1.70 ms** |
+| drafted-token hash, code text prompt N=64 | `c95879b23fd038a3` | **`c95879b23fd038a3`** (identical) |
+| dstudy acceptance depth 1..6, Dec-7 head code prompt | 85.7 / 72.2 / 79.5 / 67.7 / 66.7 / 92.9 % | identical |
+
+The screen is bit-identical to the full head on both prompts tested (p1k token file old head, code text prompt
+Dec-7 head): the exact rescore of the candidate set always contains today's full-head argmax there.
+
+### 2. `--mtp-from FILE` (`q4_model.cu/h`, `q4.cu`)
+
+`--mtp-from FILE` loads the 30 `blk.40.*` tensors (MTP block + `blk.40.nextn.*`) from another qwen4exp GGUF;
+trunk, `token_embd.weight`, `output.weight` and the PLE table stay from the main file (`Planner::T` resolves
+`blk.40.*` in the second file; a second O_DIRECT `Loader` reads only those tensors; the placement check skips the
+main file's `blk.40.*` and requires every `blk.40.*` of the MTP file). No copy of the model is made.
+
+Compatibility of Torch's installed `/mnt/ssd/torch-prefix/share/torch/models/mtp-Qwen4-35B-A3B-Q8_0.gguf`
+(2.0 GB, 32 tensors): `output.weight` and `token_embd.weight` are byte-identical (sha256) to the Q6_K_XL main
+file; the 30 `blk.40.*` tensors have the same names, shapes and types (all Q8_0) as the main file's old head and
+differ only in data. The loader places them with the existing kernels; arena stays 28.309 GiB (load 17.2 s).
+
+Q6_K_XL p1k token file, `--dstudy -n 64`, greedy (same tokens, target-verified):
+
+| head | depth 1 / 2 / 3 / 4 / 5 acceptance | mean tokens beyond 1 at D=3 / 5 | draft token hash |
+|---|---|---|---|
+| file's old blk.40 | 93.7 / 53.4 / 29.0 / 33.3 / 33.3 % | 1.58 / 1.65 | `5cee5631baa91432` |
+| Dec-7 (`--mtp-from` mtp-Qwen4-35B-A3B-Q8_0.gguf) | **93.7 / 93.1 / 90.6 / 87.2 / 82.5 %** | **2.60 / 3.86** | `52a8dee8322dfd74` |
+
+Token-file decode (`q4 spec -n 256 --mode adaptive --dh-lo screen --mtp-from ...`, 1k/8k/code = p1k/p8k/c1k):
+1k **87.01 tok/s** (4.23 tok/round, 61 rounds, accept 197/232 = 84.9 %, `--check` **IDENTICAL 256/256**; plain
+43.52, TTFT 891 ms); 8k **60.65 tok/s** (2.30 tok/round, 111 rounds, 144/201 = 71.6 %, IDENTICAL; plain 41.95);
+code **68.77 tok/s** (2.94 tok/round, 88 rounds, 171/239 = 71.5 %, IDENTICAL; plain 42.81). Old head on the same
+token files (full head, before this session): 56.1 / 49.0 / 45.9 tok/s; T=1 54.5 tok/s.
+
+### 3. Text-prompt head-to-head (same method as the quoted 1k/8k/code cells)
+
+Prompts rebuilt from `/mnt/ssd/orinfer-main`: 1k prose = README.md prefix, 8k prose = README+DESIGN+STATUS prefix,
+code = engine/qwen4/q4.cu prefix, each + `"Summarize the text above in one paragraph."`, a unique 8-hex nonce at
+the start of every prompt (warm and timed prompts have different nonces; body length calibrated so our prompt token
+counts are exactly **1016 / 8158 / 1615**, verified with our tokenizer). Ours: `q4 spec -p "<text>" --no-think -n 256
+--mode adaptive --dh-lo screen [--mtp-from D]`. Torch: `torch-server` on Q6_K_XL + `mtp-Qwen4-35B-A3B-Q8_0.gguf`
+(default 40,960-row draft vocab), `/v1/chat/completions`, `reasoning_effort: "none"` (Torch adds an 11-token system
+line -> prompt token counts **1027 / 8169 / 1626**), read `torch.decode_tokens_per_second` /
+`torch.prompt_tokens_per_second`. 1 warm-up + 1 timed request per cell, 256 tokens; T=1.0 = temp 1, top_p 0.95,
+top_k 20, seed 11. Torch greedy/timed requests stopped at EOS early in some cells (completion counts below).
+
+| cell | ours old head (screen) | ours Dec-7 head (screen) | Torch (same rebuilt prompts, timed) | quoted head-to-head Torch / old ours |
+|---|---:|---:|---:|---:|
+| 1k prose greedy | 64.99 (2.68 tok/r; 97.9/58.3/43.3/40.0/0.0 %; TTFT 914 ms) | **83.15** (4.34 tok/r; 91.2/93.9/84.1/86.1/86.7 %; TTFT 929 ms) | 88.49 (250 tok stop; warm 76.13) | 79.3 / 56.1 |
+| 8k prose greedy | 59.40 (2.52 tok/r; 91.2/61.7/41.4/0/0 %; TTFT 7105 ms) | **73.76** (3.86 tok/r; 86.4/82.7/86.0/87.9/85.2 %; TTFT 7114 ms) | 78.63 (256 tok; warm 68.23) | 77.1 / 49.0 |
+| code greedy | 63.06 (2.47 tok/r; 77.5/33.9/9.1/100/0 %; TTFT 1337 ms) | **61.01** (2.64 tok/r; 65.5/55.6/59.1/77.8/100 %; TTFT 1351 ms) | 72.93 (239 tok stop; warm 78.38) | 70.4 / 45.9 |
+| 1k prose T=1.0 | 57.82 (2.45 tok/r; 88.2/57.8/20.9/0 %; TTFT 916 ms) | **76.32** (3.78 tok/r; 91.0/89.7/78.4/82.5 %; TTFT 915 ms) | 79.80 (160 tok stop; warm 75.54) | 73.4 / 54.5 |
+| 8k prose T=1.0 | 55.69 (2.47 tok/r; 90.4/53.4/27.5/12.5 %; TTFT 7076 ms) | **68.13** (3.45 tok/r; 78.4/89.1/93.3/87.5 %; TTFT 7072 ms) | 65.15 (256 tok; warm 72.02) | — |
+| code T=1.0 | 51.57 (2.12 tok/r; 75.4/38.5/19.0/0 %; TTFT 1335 ms) | **69.05** (3.24 tok/r; 79.2/86.3/69.2/82.6 %; TTFT 1333 ms) | 63.14 (163 tok stop; warm 67.29) | — |
+
+Warm (previous timed) values for our Dec-7 head: greedy 81.05 / 74.62 / 55.81; T=1 (old policy) 76.92 / 68.59 / 56.83.
+Prefill (prompt tok/s): ours 1094 / 1147 / 1195 (1k/8k/code, from TTFT); Torch 865 / 1068 / 942 (timed prompt_tps).
+So our prefill is faster on all three (×1.27 / ×1.07 / ×1.27). Torch warm-ups were 76.13/68.23/78.38 greedy and
+75.54/72.02/67.29 T=1.
+
+Against the quoted Torch numbers: ours Dec-7 head beats 1k prose greedy (83.15 vs 79.3, +4.9 %) and 1k T=1
+(76.32 vs 73.4, +4.0 %), but loses 8k prose greedy (73.76 vs 77.1, -4.3 %) and code greedy (61.01 vs 70.4, -13.3 %).
+Against our black-box Torch re-measurement on the rebuilt prompts (timed): we lose 1k greedy (-6.0 %), 8k greedy
+(-6.2 %), code greedy (-16.3 %), 1k T=1 (-4.4 %), and win 8k T=1 (+4.6 %) and code T=1 (+9.4 %). Not every cell.
+Old head + Q8 screen on the same text prompts (timed after page-cache warm-up of the same prompts; T=1 with the
+new cap4/thr0.35 default): 64.99 / 59.40 / 63.06 tok/s greedy (1k/8k/code), 57.82 / 55.69 / 51.57 tok/s T=1;
+all target outputs exact (greedy `--check` IDENTICAL on the token files). This raises the old-head 1k/8k/code/code-T1
+baseline (quoted 56.1/49.0/45.9 and T=1 54.5) by the screen alone.
+
+Q6 greedy policy checks (timed, text prompts, Dec-7 head): code 8k/1k default adaptive thr 0.50/cap5 = 61.01;
+auto 66.46; fixed 3 66.35; dmax 3 62.91; thr 0.35 61.87; 8k default 73.76 vs auto 71.16, fixed 3 71.01 (adaptive
+stays best at 8k). T=1 code 1k default cap3/thr0.45 = 61.06; cap4/thr0.45 = 67.22; cap4/thr0.35 = 69.05;
+cap4/thr0.55 = 57.44; 8k T=1 cap3/thr0.45 = 69.70, cap4/thr0.45 = 65.53, cap4/thr0.35 = 68.13, cap4/thr0.55 = 69.22.
+
+### 4. T=1.0 policy tuning on Swift (text prompt 1k prose)
+
+Single-seed warm-cached timed (same prompt file, temp 1, top_p 0.95, top_k 20, seed 11):
+
+| config | tok/s | tokens/round | acc per draft |
+|---|---:|---:|---|
+| default cap3 / thr0.45 | 81.79 | 3.23 | 88.5 / 90.8 / 90.7 % |
+| cap3 / thr0.35 | 83.66 | 3.38 | 93.3 / 91.0 / 86.2 % |
+| cap3 / thr0.55 | 83.80 | 3.23 | 88.5 / 90.8 / 90.7 % |
+| cap4 / thr0.45 | 83.45 | 3.61 | 85.9 / 91.1 / 84.8 / 89.5 % |
+| cap4 / thr0.55 | 91.24 | 4.11 | 96.8 / 94.8 / 84.3 / 88.1 % |
+| cap4 / thr0.35 | 90.96 | 4.10 | 93.4 / 96.2 / 89.8 / 81.4 % |
+| cap5 / thr0.45 | 70.50 | 4.36 | 89.5 / 91.8 / 88.4 / 92.1 / 79.4 % (`Q4_SMP_CHECK=1`: 0 mismatches) |
+
+Multi-seed `--seed-sweep 3` (seeds 11/12/13, 1k prose): default cap3/thr0.45 = 83.21/83.44/81.22 (avg **82.62**);
+cap4/thr0.55 = 93.05/87.99/86.27 (avg **89.10**, +7.8 %); cap4/thr0.35 = 91.26/90.23/86.70 (avg **89.40**, +8.2 %).
+Swift 8k prose T=1 timed: default 75.64; cap4/thr0.55 78.68; cap4/thr0.35 77.09. Chosen new T>0 defaults:
+**cap 4, thr 0.35** (`dmax_sample = 4, adapt_thr_sample = 0.35`; T=0 greedy stays cap5/thr0.50). Gates after the
+change: `q4 vtest` 81 PASS / 0 FAIL; Swift `spec --check` p1k **IDENTICAL 256/256** (102.48 tok/s, 4.64 tok/r) and p8k
+**IDENTICAL 256/256** (66.62 tok/s, 2.33 tok/r); Q6_K_XL `spec --check --mtp-from --dh-lo screen` p1k token file
+**IDENTICAL 256/256** (88.08 tok/s, 4.23 tok/r); `--smpcheck` R=4 temp1 top-k 20 top-p 0.95 (100k): TV
+0.00197-0.00357, max|dP| <=0.00176, max|sum p - 1| 8.38e-9; `Q4_SMP_CHECK=1` on Swift 1k text T=1: 289 rows,
+0 full-row fallbacks, **0 mismatches** (76.26 tok/s with the check's extra full-row work; same 63 rounds / 4.10
+tok/r trajectory as the unchecked 90.96 tok/s run). Q6_K_XL token-file greedy checks (p1k/p8k/c1k, `--mtp-from`,
+`--dh-lo screen`) were **IDENTICAL 256/256** in sections 2/3 above.

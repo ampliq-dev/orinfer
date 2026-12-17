@@ -1,153 +1,71 @@
 # orinfer — русская версия
 
-Полная документация — в [README.md](README.md) (английский).
+orinfer — движок вывода на C++/CUDA для четырёх MoE-моделей на одной Jetson AGX Orin 64 ГБ. Система: JetPack 7.2, L4T R39.2, CUDA 13.2, sm_87. Модели: Inkling-2-Mini (26.4B), GigaChat4-37B-A4B, Ornith-1.5-35B-A3B и Qwen4-35B-A3B. Движок использует GGUF, собственные CUDA-ядра и CUDA-графы на весь токен, без PyTorch и TensorRT. Есть lossless-спекулятивное декодирование и HTTP-сервер с API OpenAI и Anthropic.
 
-orinfer — движок вывода на C++/CUDA с нуля для четырёх MoE-моделей на одной **Jetson AGX Orin 64 ГБ**
-(JetPack 7.2 / L4T R39.2, CUDA 13.2, sm_87): **Inkling-2-Mini (26.4B)**, **GigaChat4-37B-A4B**,
-**Ornith-1.5-35B-A3B** и **Qwen4-35B-A3B**. Без PyTorch и TensorRT: GGUF-веса, свои CUDA-ядра, CUDA-граф на весь токен,
-тензоркорный префилл и lossless-спекулятивное декодирование. Есть HTTP-сервер с OpenAI/Anthropic API и веб-чат.
+Полная английская версия — [README.md](README.md).
 
-Против llama.cpp на этой же машине и тех же файлах: декод в 1.5–2.2 раза быстрее, префилл в 1.6–1.9 раза
-(таблицы по глубинам — в README.md). Qwen4-35B-A3B (UD-Q4_K_XL): декод 46.8–47.0 против 31.4 т/с, с MTP 59.8 против
-43.1, префилл 1 155 против 663 т/с на 1k; на 65k декод 44.0 против 27.7 (с MTP 55.0 против 36.9), на 256k 39.7 против
-21.3 (с MTP 51.2 против 32.0), префилл на 256k 677 против 589 т/с; картинки поддерживаются.
+## Производительность
 
-Текущие дефолты Qwen4 — файл Swift-Qwen4-35B-A3B Q4_K_XL (файнтюн, 3.06 ГБ/токен): **102.5 т/с на 1k** (жадно),
-66–70 на 8k–32k, при T=1.0 — 71.3 / 56.5 / 57.1; жадный вывод бит-в-бит совпадает с обычным декодом. Адаптивная
-глубина с учётом температуры (T=0 порог 0.50, до 5 черновиков; T>0 порог 0.45, до 3), 2-битный экран головы
-248 320 строк с точным пересчётом top-384, гибридный суффиксный драфтер (118.8 т/с на повторяющемся JSONL),
-cache-only catch-up, кэш префиксов (8k: 8.6 с → 0.009 с), префилл 1 311/1 415/1 299 т/с на 1k/2k/8k; чтобы
-влезть в 1M, есть `--kv fp8` (KV вдвое меньше; 512k prefill 2 341 с, скан QSA квадратичный). Всё это не меняет KLD;
-пути, влияющие на качество (`--prefill-int8`, `--vi8`, `--drafter dflash2`), — только за флагами.
+Qwen4-35B-A3B — текущая основная модель. Тест на текстовых промптах: 1 027 / 8 169 / 1 626 токенов для 1k / 8k / code. Прогон — 256 токенов, системная строка `Reasoning effort is set to off.`. Скорость = токены ответа / секунды декода, с EOG. Greedy: temperature 0. T=1: temperature 1, top_p 0.95, top_k 20, seed 11.
+
+| Qwen4, текстовые промпты (т/с) | 1k greedy | 8k greedy | code greedy | 1k T=1 | 8k T=1 | code T=1 |
+|---|---:|---:|---:|---:|---:|---:|
+| Q6_K_XL CLI | 88.99 | 81.80 | 75.06 | 81.13 | 73.11 | 63.95 |
+| Q6_K_XL server | 89.02 | 81.25 | 74.24 | 84.08 | 73.10 | 69.22 |
+| Swift Q4_K_XL (файнтюн) CLI | 95.14 | 76.73 | 78.04 | 95.79 | 84.31 | 89.61 |
+
+Swift Q4_K_XL на token-файлах, greedy: 102.5 (1k), 66.3 (8k), 69.6 (16k), 70.2 (32k), 60.9 (64k), 68.4 (128k), 73.9 (256k). T=1: 74.3 / 67.9 / 63.4 / 61.9 / 61.9 / 57.8 / 71.4. Prefill (Swift, token-файлы): 1 311 / 1 415 / 1 299 т/с на 1k / 2k / 8k; 934 / 817 / 663 на 64k / 128k / 256k. Окно 1k greedy (Q6_K_XL) — 43.15 мс. Гейты: `q4 vtest` 81/81, `q4 spec --check` IDENTICAL 256/256.
+
+Тот же файл Q6_K_XL, те же промпты; Torch — чёрный ящик, один прогрев и один замер.
+
+| Q6_K_XL, текстовые промпты (т/с) | 1k greedy | 8k greedy | code greedy | 1k T=1 | 8k T=1 | code T=1 |
+|---|---:|---:|---:|---:|---:|---:|
+| orinfer CLI | **88.99** | **81.80** | **75.06** | **81.13** | **73.11** | **63.95** |
+| Torch CLI | 88.93 | 78.27 | 73.42 | 77.38 | 64.02 | 60.01 |
+| orinfer server | **89.02** | **81.25** | **74.24** | **84.08** | **73.10** | **69.22** |
+| Torch server | 88.46 | 78.78 | 73.20 | 79.38 | 65.01 | 63.08 |
+
+## Модели
+
+| Модель | Веса в `$MODELS` | Память | Сборка | Бинарник |
+|---|---|---|---|---|
+| Inkling-2-Mini (26.4B MoE) | `Inkling-2-Mini-UD-IQ4_XS.gguf`, `...AD-Q4_K.gguf` | 21 ГБ | `make -f engine/inkling/Makefile -j12` | `build/orinfer` |
+| GigaChat4-37B-A4B | `gigachat4/...Q4_K_M.gguf`, `gigachat4-fp8-gguf/...FP8-native.gguf` | 28 / 44 ГБ | `make -f engine/gigachat4/Makefile -j12 all full` | `build/g4/g4_full` |
+| Ornith-1.5-35B-A3B | `ornith-1.5-35b-a3b/...Q4_K_M.gguf`, `...fp8-gguf/...FP8-native.gguf` | 24 / 41 ГБ | `make -f engine/ornith/Makefile -j12 all` | `build/orn/orn` |
+| Qwen4-35B-A3B | `Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf` + `mtp-Qwen4-35B-A3B-Q8_0.gguf`; опция Swift Q4_K_XL | 28 ГБ | `make -f engine/qwen4/Makefile -j12` | `build/q4/q4` |
+
+Qwen4 — текущая основная работа: UD-Q6_K_XL + Dec-7 MTP (`--mtp-from`). Swift Q4_K_XL — файнтюн и поддерживаемая опция. Второй сплит Qwen4 хранит только таблицу токенов по слоям (PLE); её можно задать через `--ple FILE`.
 
 ## Быстрый старт
 
 ```bash
-export DATA=/data            # корень данных; модели — в $DATA/models
+export DATA=/data
 export MODELS=$DATA/models
-
-make -j12                                             # все четыре модуля
-make -f engine/inkling/Makefile    -j12               # Inkling  -> build/orinfer
-make -f engine/gigachat4/Makefile  -j12 all full      # GigaChat -> build/g4/g4_full
-make -f engine/ornith/Makefile     -j12 all           # Ornith   -> build/orn/orn
-make -f engine/qwen4/Makefile      -j12               # Qwen4    -> build/q4/q4
-
+export Q6=$DATA/torch-prefix/share/torch/models/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf
+export MTP=$DATA/torch-prefix/share/torch/models/mtp-Qwen4-35B-A3B-Q8_0.gguf
+make -j12
+./build/q4/q4 gen --model $Q6 --mtp-from $MTP -p "Explain attention."
+./build/orinfer $MODELS/Inkling-2-Mini-UD-IQ4_XS.gguf gen -p "Write a haiku about the sea."
 ./build/g4/g4_full gen --model $MODELS/gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf --raw -p "def fact(n):" -n 128
-./build/orn/orn     gen --model $MODELS/ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf -p "Explain attention."
-./build/q4/q4       gen --model $MODELS/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf -p "Explain attention."
+./build/orn/orn gen --model $MODELS/ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf -p "Explain attention."
+./build/q4/q4 serve --model $Q6 --mtp-from $MTP --spec adaptive --ctx 32768
+bash tools/q4/make_bundle.sh
+python3 BUNDLE/serve/run_server.py --config BUNDLE/q4serve.json
+bash /mnt/ssd/pi-agx/start-qwen4.sh
 ```
 
-У `orinfer` первый аргумент — путь к GGUF-модели; у `g4`/`orn`/`q4` первым идёт режим (`gen`), а модель задаётся `--model`. Память: GigaChat4 Q4 ~28 ГБ, FP8 ~44 ГБ;
-Ornith Q4 ~24 ГБ, FP8 ~41 ГБ; Inkling ~21 ГБ; Qwen4 ~28 ГБ.
+Корень данных — `/data`. Бандл отдаёт Qwen4 с картинками на порту 8105. Скрипт Pi запускает HTTP-сервер Qwen4 на порту 8107; `/mnt/ssd/pi-agx/stop-qwen4.sh` останавливает его. API и конфиг сервера — в `serve/README.md` и `tools/q4/serve/`.
 
-## Модели и сборка
+## Спека и контекст
 
-| Модель | Модуль | Веса (в `$MODELS`) | Сборка | Бинарник |
-|---|---|---|---|---|
-| Inkling-2-Mini | `engine/core/` + `engine/inkling/` | `Inkling-2-Mini-UD-IQ4_XS.gguf` (по умолчанию), `...AD-Q4_K.gguf` | `make -f engine/inkling/Makefile -j12` | `build/orinfer` |
-| GigaChat4-37B-A4B | `engine/gigachat4/` | `gigachat4/...Q4_K_M.gguf`, `gigachat4-fp8-gguf/...FP8-native.gguf` | `make -f engine/gigachat4/Makefile -j12 all full` | `build/g4/g4_full` |
-| Ornith-1.5-35B-A3B | `engine/ornith/` | `ornith-1.5-35b-a3b/...Q4_K_M.gguf`, `ornith-1.5-35b-a3b-fp8-gguf/...FP8-native.gguf` | `make -f engine/ornith/Makefile -j12 all` | `build/orn/orn` |
-| Qwen4-35B-A3B | `engine/qwen4/` | `qwen4-35b-a3b/...UD-Q4_K_XL-00001-of-00002.gguf` (+ второй файл) | `make -f engine/qwen4/Makefile -j12` | `build/q4/q4` |
-
-## Спека
-
-Все четыре движка проверяют черновики целыми строками, поэтому текст **не может измениться** относительно обычного
-декода (жадно — бит-в-бит; с температурой — то же распределение). Драфтеры: у Inkling — DSpark (и DFlash2/lookup
-на ветке `develop`), у GigaChat4, Ornith и Qwen4 — собственная MTP-голова. У GigaChat кэш MTP заливается по промпту
-через chunk-путь, а гейт амортизирует этот разовый платёж на весь запрос, поэтому на длинном промпте при
-короткой генерации спекуляция выключается.
-
-Qwen4 запускается бандлом на порту 8105 (с картинками): `bash tools/q4/make_bundle.sh`, затем
-`python3 BUNDLE/serve/run_server.py --config BUNDLE/q4serve.json`.
-
-## Данные и общие правила
-
-Все пути в командах и конфигах предполагают корень данных **`/data`**. Если модели лежат в другом месте —
-симлинк: `sudo ln -s /path/to/models-root /data`.
-
-Замеры сняты на простое, с `jetson_clocks` и эксклюзивным GPU. Если на машине идут другие задачи —
-сериализуй загрузки моделей сам (достаточно `flock` вокруг команды).
-
-## Скриншоты тестов
-
-Четыре локальные модели через DeepSeek Harness (headless, полный доступ к машине, по одному прогону; лошадь Qwen4 —
-со второго прогона, см. `docs/bench/browser-os/README.md`). Каждая
-написала одностраничную «Browser OS» (таскбар, часы, меню Start, заметки с localStorage, калькулятор, Paint,
-перетаскиваемые окна) и низкополигональную сцену галопирующей лошади на three.js.
-
-**Browser OS** — в Paint нарисованы «LocalLama» и сердечко:
-
-| Inkling-2-Mini | GigaChat4 | Ornith-1.5 | Qwen4 |
-|---|---|---|---|
-| <img src="docs/bench/browser-os/inkling-2-mini.png" width="420"> | <img src="docs/bench/browser-os/gigachat4.png" width="420"> | <img src="docs/bench/browser-os/ornith.png" width="420"> | <img src="docs/bench/browser-os/qwen4.png" width="420"> |
-
-**Лошадь** — three.js, низкополигональная, бесшовный цикл, тени, орбитальная камера:
-
-| Inkling-2-Mini | GigaChat4 | Ornith-1.5 | Qwen4 |
-|---|---|---|---|
-| <img src="docs/bench/horse/inkling-2-mini.png" width="420"> | <img src="docs/bench/horse/gigachat4.png" width="420"> | <img src="docs/bench/horse/ornith.png" width="420"> | <img src="docs/bench/horse/qwen4.png" width="420"> |
-
-## Продвинутые агентные тесты (прогоны по 75 минут)
-
-Три задачи «с нуля», по одной на роль, каждая проверяется скрытым чекером, который импортирует или собирает
-результат. В отличие от задач с интерфейсом выше, здесь нужно придумать алгоритм, написать его, протестировать и
-отладить в одной сессии.
-
-| роль | файл | что должно быть внутри |
-|---|---|---|
-| CV-инженер | `homography.py` | детектор особых точек, дескрипторы, устойчивые к повороту и масштабу, ratio test, RANSAC, DLT-уточнение, склейка панорамы — только numpy, без OpenCV/scipy |
-| инженер-симуляционист | `euler1d.py` | 1-D уравнения Эйлера: поток HLLC, MUSCL с TVD-ограничителем, второй порядок по времени, точное попадание в `t_end` |
-| embedded-инженер | `proto.c`, `proto.h` | C11, без кучи и плавающей точки, стек 128 байт: SPSC кольцевой буфер, COBS/CRC-16 кадрирование с побайтовым автоматом, Q15 PID с anti-windup |
-
-Чекеры откалиброваны по эталонным решениям (32/32, 36/36, 29/29) и по намеренно сломанным вариантам (детектор без
-инвариантности к повороту 26/32, схема первого порядка 18/36, одно неверное правило декодера 15/29) — зачёт
-означает работающий результат, а не мягкие проверки.
-
-Условия одинаковые для всех четырёх моделей: 4-битные веса, по одному серверу за раз, одни и те же промпты;
-окно контекста 131 072 и лимит ответа 16 384 у всех; 75 минут на задачу с автоматическим продолжением после
-обрыва по лимиту (модели показываются последние строки оборванного ответа и команда действовать); веб-инструменты
-выключены; каждый прогон изолирован в своей папке. Один прогон на ячейку.
-
-| модель | CV /32 | Симуляции /36 | Embedded /29 | Итого /97 |
-|---|---|---|---|---|
-| Qwen4-35B-A3B, UD-Q4_K_XL | **7** (4/20 пар, 3 проверки склейки) | 4 | **29** | **40** |
-| GigaChat4-37B-A4B, Q4_K_M | 0 | 4 | 12 | 16 |
-| Inkling-2-Mini, UD-IQ4_XS | 3 (2/20, 1) | 4 | 0 | 7 |
-| Ornith-1.5-35B-A3B, Q4_K_M | 0 | 0 | 1 | 1 |
-
-- До конца решила одну задачу только Qwen4: embedded проходит все 29 проверок (строгая компиляция с
-  `-Wall -Wextra -Werror -mgeneral-regs-only`, кольцевой буфер с двумя потоками, краевые случаи COBS, коды
-  ошибок декодера, CRC, Q15 PID с насыщением и крайними значениями) — за 50 минут и 47 шагов, до лимита.
-- Ни одна модель не решила солвер. Общие 4/36 у трёх моделей — это четыре проверки времени выполнения: код
-  запускается, но решение содержит NaN или не сходится при измельчении сетки.
-- CV различает модели: Qwen4 регистрирует 4 пары из 20 с ошибкой 0,3–0,8 px и проваливает остальные
-  (вырожденная или неверная гомография); Inkling проходит 2 пары; GigaChat4 и Ornith не дают ни одной (0/20).
-- Стиль работы важен не меньше размера: на embedded Ornith выдал 241 тыс. токенов за 13 продолжений, ни разу не
-  запустил тест и не скомпилировал код; Inkling в той же ячейке не создал ни одного файла. GigaChat4 сделал
-  кольцевой буфер и CRC (12/29), но не COBS, декодер и PID.
-- Один прогон на ячейку: разница в несколько баллов незначима, сумма — грубая сводка, а не рейтинг.
-
-Подробности по прогонам (один прогон на ячейку; время, сгенерированные токены, собственные тестовые запуски модели и сданный файл):
-
-| модель | задача | балл | время | сгенерировано | своих тестов | результат |
-|---|---|---|---|---|---|---|
-| Qwen4 | embedded | 29/29 | 50:34 | 169k | 13 | `proto.c` 498 + `proto.h` 65 |
-| Qwen4 | CV | 7/32 | 75:00 | 211k | 62 | `homography.py` 484 |
-| Qwen4 | симуляции | 4/36 | 75:01 | 222k | 32 | `euler1d.py` 161 |
-| GigaChat4 | embedded | 12/29 | 75:00 | 255k | 19 | `proto.c` 385 + `proto.h` 60 |
-| GigaChat4 | CV | 0/32 | 75:00 | 162k | 39 | `homography.py` 732 |
-| GigaChat4 | симуляции | 4/36 | 52:15 | 179k | 23 | `euler1d.py` 428 |
-| Inkling-2-Mini | CV | 3/32 | 75:01 | 153k | 87 | `homography.py` 515 |
-| Inkling-2-Mini | симуляции | 4/36 | 75:01 | 162k | 21 | `euler1d.py` 135 |
-| Inkling-2-Mini | embedded | 0/29 | 75:00 | 187k | 0 | файлов нет |
-| Ornith-1.5 | симуляции | 0/36 | 75:01 | 179k | 73 | `euler1d.py` 232 |
-| Ornith-1.5 | CV | 0/32 | 75:00 | 145k | 61 | `homography.py` 567 |
-| Ornith-1.5 | embedded | 1/29 | 75:00 | 242k | 0 | `proto.c` 164 + `proto.h` 83 |
-
-Задачи, промпты и чекеры лежат вне репозитория (на Orin: `/data/tests/adv3`, `~/.dsh/profiles`).
+- Все четыре движка проверяют черновики целыми строками: greedy — бит-в-бит, sampled — то же распределение.
+- MTP: онлайн-EMA и пороги (greedy cap 6/0.74, T>0 cap 6/0.60), 2-битный экран (Q6_K и Q8_0), ранжированная голова 40 960, суффикс/n-gram, DFlash2 (`--drafter dflash2`, только greedy), сэмплирование черновиков с температурой цели.
+- F16 KV до 262 144; `--kv fp8` и 1M (KV 1.93 GiB на 131k); prefix cache (`--prefix-memory-gib`); indexer-off до 2048; `--prefill-int8`, `--vi8`, `--kv fp8` — opt-in с KLD (+0.046 / +0.027 / +0.00011).
+- Ограничения: одна плата AGX Orin 64 GB (sm_87), dev preview, не контейнер, одна модель на процесс, QSA prefill квадратичен на глубине.
 
 ## Документация
 
-- `README.md` — полная английская версия (модели, сборка, сервер, таблицы замеров, оговорки).
-- `STATUS.md`, `engine/*/STATUS*.md` — состояние по модулям и замеры.
-- `DESIGN.md`, `PROFILE.md` — устройство движка и профилирование.
+- [README.md](README.md) — полная английская версия.
+- [docs/benchmarks.md](docs/benchmarks.md) — старые таблицы, first-release сравнение, сноски и воспроизведение.
+- [docs/agentic-tests.md](docs/agentic-tests.md) — тесты по 75 минут; [docs/demos.md](docs/demos.md) — скриншоты.
+- [STATUS.md](STATUS.md), [DESIGN.md](DESIGN.md), [PROFILE.md](PROFILE.md), `engine/*/STATUS*.md` — состояние, дизайн, профилирование.

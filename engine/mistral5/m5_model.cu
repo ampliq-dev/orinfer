@@ -15,6 +15,7 @@
 #include <cstring>
 #include <map>
 #include <unordered_map>
+#include <memory>
 
 namespace m5 {
 
@@ -39,6 +40,7 @@ struct Planner {
     bool packed = false;
     bool direct = false;
     const std::unordered_map<std::string, PEntry>* pdir = nullptr;
+    const std::unordered_map<std::string, PEntry>* patch = nullptr;
     const m5st::Dir* st = nullptr;
     const std::unordered_map<std::string, m5hf::TensorSpec>* specs = nullptr;
     Arena& A;
@@ -52,10 +54,16 @@ struct Planner {
         for (int i = 0; i < 4; ++i) w.p[i] = b[i] ? A.take<uint8_t>(b[i]) : nullptr;
         return w;
     }
-    void check_packed(const std::string& name, int fmt, int K, long rows) const {
+    const PEntry* find_entry(const std::string& name) const {
+        if (patch) { auto pit = patch->find(name); if (pit != patch->end()) return &pit->second; }
         auto it = pdir->find(name);
-        if (it == pdir->end()) { fprintf(stderr, "packed file: missing tensor %s\n", name.c_str()); exit(1); }
-        const PackEntry& e = it->second.e;
+        if (it == pdir->end()) return nullptr;
+        return &it->second;
+    }
+    void check_packed(const std::string& name, int fmt, int K, long rows) const {
+        const PEntry* pat = find_entry(name);
+        if (!pat) { fprintf(stderr, "packed file: missing tensor %s\n", name.c_str()); exit(1); }
+        const PackEntry& e = pat->e;
         if ((int) e.fmt != fmt || (int) e.K != K || (int) e.rows != rows) {
             fprintf(stderr, "packed file: %s is fmt %s K %u rows %llu, expected %s K %d rows %ld\n", name.c_str(),
                     fmt_name(e.fmt), e.K, (unsigned long long) e.rows, fmt_name(fmt), K, rows);
@@ -99,11 +107,15 @@ struct Planner {
         }
     }
     WQ mat(const std::string& name, int fmt, int K, long rows) {
-        if (packed) check_packed(name, fmt, K, rows);
-        else check_direct(name, fmt, K, rows);
-        WQ w = take_wq(fmt, (size_t) rows, (size_t) K);
-        TensorRec r; r.name = name; r.fmt = fmt; r.K = K; r.rows = (int) rows; r.store = 0; r.w = w;
-        size_t b[4]; plane_bytes(fmt, (size_t) rows, (size_t) K, b);
+        int use = fmt;
+        if (packed) {
+            const PEntry* pe = find_entry(name);
+            if (pe && fmt == F_BF16 && (int) pe->e.fmt == F_FP8) use = F_FP8;
+            check_packed(name, use, K, rows);
+        } else check_direct(name, fmt, K, rows);
+        WQ w = take_wq(use, (size_t) rows, (size_t) K);
+        TensorRec r; r.name = name; r.fmt = use; r.K = K; r.rows = (int) rows; r.store = 0; r.w = w;
+        size_t b[4]; plane_bytes(use, (size_t) rows, (size_t) K, b);
         r.bytes = b[0] + b[1];
         recs.push_back(r);
         return w;
@@ -374,7 +386,9 @@ void load_model(const char* path, Model& m, uint64_t mask, int verbose) {
     std::vector<TensorRec> recs;
     Planner P(A, recs);
     std::string source;
-    PHeaderDir ph;
+    PHeaderDir ph, php;
+    bool have_patch = false;
+    const char* patch_path = nullptr;
     m5st::Dir st;
     std::unordered_map<std::string, m5hf::TensorSpec> spec_map;
     bool want_mtp = false;
@@ -390,6 +404,11 @@ void load_model(const char* path, Model& m, uint64_t mask, int verbose) {
         if (!read_packed_dir(path, ph)) { fprintf(stderr, "not a packed M5PK file: %s\n", path); exit(1); }
         want_mtp = (ph.hdr.flags & M5PK_FLAG_MTP) != 0;
         P.packed = true; P.pdir = &ph.dir;
+        const char* pp = getenv("M5_PATCH");
+        if (pp && *pp) {
+            if (!read_packed_dir(pp, php)) { fprintf(stderr, "not a packed M5PK patch file: %s\n", pp); exit(1); }
+            have_patch = true; patch_path = pp; P.patch = &php.dir;
+        }
     }
     m.source = source;
     // sizing pass
@@ -405,8 +424,19 @@ void load_model(const char* path, Model& m, uint64_t mask, int verbose) {
     recs.clear();
     plan_model(P, m, mask, want_mtp);
     m.recs = recs;
-    if (verbose) printf("arena: %.3f GiB (%zu tensors, source %s%s)\n", need / 1073741824.0, recs.size(), source.c_str(),
-                        m.has_mtp ? ", MTP" : "");
+    if (verbose) {
+        const char* pp = getenv("M5_PATCH");
+        printf("arena: %.3f GiB (%zu tensors, source %s%s%s%s)\n", need / 1073741824.0, recs.size(), source.c_str(),
+               m.has_mtp ? ", MTP" : "", (pp && *pp) ? ", patch " : "", (pp && *pp) ? pp : "");
+        size_t ffree = 0, ftotal = 0; cudaMemGetInfo(&ffree, &ftotal);
+        printf("after arena: device free %.3f / total %.3f GiB\n", ffree / 1073741824.0, ftotal / 1073741824.0);
+        if (FILE* f = fopen("/proc/meminfo", "r")) {
+            char line[256];
+            while (fgets(line, sizeof line, f)) if (!strncmp(line, "MemFree:", 8) || !strncmp(line, "MemAvailable:", 13)) printf("%s", line);
+            fclose(f);
+        }
+        fflush(stdout);
+    }
 
     if (!P.packed) {
         size_t fb = 0; for (auto& r : recs) fb += r.bytes;
@@ -417,19 +447,39 @@ void load_model(const char* path, Model& m, uint64_t mask, int verbose) {
     // packed file: copy each entry plane through a 64 MiB O_DIRECT staging buffer
     const size_t cap = (size_t) 64 << 20;
     ODirectCopier cp(path, cap);
+    std::unique_ptr<ODirectCopier> cpp;
     std::map<std::string, int> fmt_count;
     size_t loaded = 0;
     for (auto& r : recs) {
-        const PEntry& en = ph.dir.at(r.name);
+        const PEntry* enp = nullptr;
+        ODirectCopier* use = &cp;
+        if (have_patch) {
+            auto pit = php.dir.find(r.name);
+            if (pit != php.dir.end()) {
+                enp = &pit->second;
+                if (!cpp) cpp.reset(new ODirectCopier(patch_path, cap));
+                use = cpp.get();
+            }
+        }
+        if (!enp) {
+            auto it = ph.dir.find(r.name);
+            if (it == ph.dir.end()) { fprintf(stderr, "packed file: missing tensor %s\n", r.name.c_str()); exit(1); }
+            enp = &it->second;
+        }
+        const PEntry& en = *enp;
         if (r.store == 1) {
-            cp.copy_plane(en.e.off0, en.e.bytes0, (void*) r.f32);
+            use->copy_plane(en.e.off0, en.e.bytes0, (void*) r.f32);
             ++fmt_count["F32"];
+        } else if (r.fmt == F_FP8) {
+            use->copy_plane(en.e.off0, en.e.bytes0, (void*) r.w.p[0]);
+            use->copy_plane(en.e.off1, en.e.bytes1, (void*) r.w.p[1]);
+            ++fmt_count["FP8"];
         } else if (r.fmt == F_BF16 || r.fmt == F_F32) {
-            cp.copy_plane(en.e.off0, en.e.bytes0, (void*) r.w.p[0]);
+            use->copy_plane(en.e.off0, en.e.bytes0, (void*) r.w.p[0]);
             ++fmt_count[fmt_name(r.fmt)];
         } else if (r.fmt == F_MXFP4) {
-            cp.copy_plane(en.e.off0, en.e.bytes0, (void*) r.w.p[0]);
-            cp.copy_plane(en.e.off1, en.e.bytes1, (void*) r.w.p[1]);
+            use->copy_plane(en.e.off0, en.e.bytes0, (void*) r.w.p[0]);
+            use->copy_plane(en.e.off1, en.e.bytes1, (void*) r.w.p[1]);
             ++fmt_count["MXFP4"];
         }
         loaded += r.bytes;
@@ -468,6 +518,18 @@ __device__ __forceinline__ void deq_chunk(const WQ& w, int K, long row, int kc, 
         case F_BF16: {
             const uint16_t* p = (const uint16_t*) w.p[0] + (size_t) row * K + (size_t) kc * 32;
             for (int l = 0; l < 32; ++l) v[l] = __uint_as_float((uint32_t) p[l] << 16);
+        } break;
+        case F_FP8: {
+            const uint8_t* p = (const uint8_t*) w.p[0] + (size_t) row * K + (size_t) kc * 32;
+            const float sc = e8m0_f32(((const uint8_t*) w.p[1])[(size_t) row * nb + kc]);
+            for (int l = 0; l < 32; ++l) {
+                const unsigned b = p[l], s = (b >> 7) & 1u, e = (b >> 3) & 15u, m = b & 7u;
+                float f;
+                if (e == 0u) f = (float) m * (1.f / 512.f);
+                else f = __uint_as_float((s << 31) | ((e + 120u) << 23) | (m << 20));
+                if (e == 0u && s) f = -f;
+                v[l] = f * sc;
+            }
         } break;
         case F_MXFP4: {
             static const float lut[16] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,

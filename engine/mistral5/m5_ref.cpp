@@ -3,6 +3,7 @@
 // used to check the GPU engine logits and as an oracle for the MTP block.
 #include "m5_hf.h"
 #include "m5_pack.h"
+#include "m5_quant.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -55,6 +56,33 @@ struct Pack {
         }
         return true;
     }
+    int fd2 = -1;
+    uint8_t* base2 = nullptr;
+    bool open_patch(const char* path) {
+        fd2 = ::open(path, O_RDONLY);
+        if (fd2 < 0) return false;
+        struct stat st;
+        if (fstat(fd2, &st) != 0) return false;
+        base2 = (uint8_t*) mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_PRIVATE, fd2, 0);
+        if (base2 == MAP_FAILED) return false;
+        PackHeader h;
+        memcpy(&h, base2, sizeof h);
+        if (memcmp(h.magic, M5PK_MAGIC, 8) != 0 || h.version != M5PK_VERSION) return false;
+        size_t off = sizeof h;
+        for (uint32_t i = 0; i < h.n_tensors; ++i) {
+            const uint8_t* q = base2 + off;
+            uint16_t nl; memcpy(&nl, q, 2);
+            Entry en; memcpy(&en.e.fmt, q + 2, 1); memcpy(&en.e.flags, q + 3, 1); memcpy(&en.e.pad, q + 4, 2);
+            memcpy(&en.e.K, q + 6, 4); memcpy(&en.e.rows, q + 10, 8);
+            memcpy(&en.e.off0, q + 18, 8); memcpy(&en.e.bytes0, q + 26, 8);
+            memcpy(&en.e.off1, q + 34, 8); memcpy(&en.e.bytes1, q + 42, 8);
+            std::string name((const char*) (q + 50), nl);
+            en.p0 = base2 + en.e.off0; en.p1 = en.e.bytes1 ? base2 + en.e.off1 : nullptr;
+            map[name] = en;
+            off += 50 + nl;
+        }
+        return true;
+    }
 };
 
 struct RModel {
@@ -65,8 +93,10 @@ struct RModel {
         auto it = pk.map.find(n);
         if (it == pk.map.end()) { fprintf(stderr, "ref: missing %s\n", n.c_str()); exit(1); }
         const Entry& e = it->second;
-        if ((int) e.e.fmt != fmt || (int) e.e.K != K || (int) e.e.rows != rows) { fprintf(stderr, "ref: bad shape %s\n", n.c_str()); exit(1); }
-        WQ w; w.fmt = fmt; w.rows = (int) rows; w.p[0] = e.p0; w.p[1] = e.p1;
+        int use = fmt;
+        if (fmt == F_BF16 && (int) e.e.fmt == F_FP8) use = F_FP8;
+        if ((int) e.e.fmt != use || (int) e.e.K != K || (int) e.e.rows != rows) { fprintf(stderr, "ref: bad shape %s\n", n.c_str()); exit(1); }
+        WQ w; w.fmt = use; w.rows = (int) rows; w.p[0] = e.p0; w.p[1] = e.p1;
         return w;
     }
     const float* vec(const std::string& n, int count) {
@@ -78,6 +108,8 @@ struct RModel {
     }
     void load(const char* path) {
         if (!pk.open(path)) { fprintf(stderr, "ref: cannot open %s\n", path); exit(1); }
+        const char* pp = getenv("M5_PATCH");
+        if (pp && *pp && !pk.open_patch(pp)) { fprintf(stderr, "ref: cannot open patch %s\n", pp); exit(1); }
         Model& M = m;
         M.tok_embd = mat("token_embd.weight", F_BF16, E, VOCAB);
         M.head = mat("output.weight", F_BF16, E, VOCAB);
@@ -280,6 +312,24 @@ void mv(const WQ& w, int K, const float* x, float* y, long row0 = 0, long nr = -
                 for (int j = 0; j < 16; ++j) {
                     s += (double) E2M1[q[j] & 15] * xb[2 * j] + (double) E2M1[q[j] >> 4] * xb[2 * j + 1];
                 }
+                acc += sc * s;
+            }
+            y[r] = (float) acc;
+        }
+    } else if (w.fmt == F_FP8) {
+        const uint8_t* cp = (const uint8_t*) w.p[0] + (size_t) row0 * K;
+        const uint8_t* sp = (const uint8_t*) w.p[1] + (size_t) row0 * (K / 32);
+        #pragma omp parallel for schedule(static) if(nr >= 64)
+        for (long r = 0; r < nr; ++r) {
+            const uint8_t* cr = cp + (size_t) r * K;
+            const uint8_t* sr = sp + (size_t) r * (K / 32);
+            double acc = 0.0;
+            for (int b = 0; b < K / 32; ++b) {
+                const double sc = m5q::e8m0_to_f32(sr[b]);
+                double s = 0.0;
+                const uint8_t* c = cr + (size_t) b * 32;
+                const float* xb = x + b * 32;
+                for (int j = 0; j < 32; ++j) s += (double) m5q::fp8_decode(c[j]) * xb[j];
                 acc += sc * s;
             }
             y[r] = (float) acc;

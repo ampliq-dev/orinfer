@@ -33,12 +33,13 @@ constexpr int RMAX = 4;
 // F32   : w f32   [rows][K]
 // Q8_0  : codes i8 [rows][K]            scales f16 [rows][K/32]   (reserved for quant variants)
 // BF16  : w u16   [rows][K]
+// FP8   : codes u8 [rows][K] (E4M3), scales u8 E8M0 [rows][K/32]; weight = E4M3 * 2^(e-127)
 // MXFP4 : OCP packed codes u8 [rows][K/2]: 32-value block = 16 bytes, byte j holds value 2j
 //         (low nibble) and 2j+1 (high nibble), E2M1 LUT {0,+-.5,+-1,+-1.5,+-2,+-3,+-4,+-6};
 //         scales u8 [rows][K/32] UE8M0, weight = E2M1 * 2^(e-127).
-enum Fmt { F_NONE = -1, F_F32 = 0, F_Q8_0, F_BF16, F_MXFP4 };
+enum Fmt { F_NONE = -1, F_F32 = 0, F_Q8_0, F_BF16, F_MXFP4, F_FP8 };
 inline const char* fmt_name(int f) {
-    switch (f) { case F_F32: return "F32"; case F_Q8_0: return "Q8_0"; case F_BF16: return "BF16"; case F_MXFP4: return "MXFP4"; default: return "none"; }
+    switch (f) { case F_F32: return "F32"; case F_Q8_0: return "Q8_0"; case F_BF16: return "BF16"; case F_MXFP4: return "MXFP4"; case F_FP8: return "FP8"; default: return "none"; }
 }
 struct WQ {
     int fmt = F_NONE;
@@ -52,6 +53,7 @@ inline void plane_bytes(int f, size_t R, size_t K, size_t (&b)[4]) {
         case F_Q8_0: b[0] = R * K; b[1] = R * (K / 32) * 2; break;
         case F_BF16: b[0] = R * K * 2; break;
         case F_MXFP4: b[0] = R * (K / 2); b[1] = R * (K / 32); break;
+        case F_FP8: b[0] = R * K; b[1] = R * (K / 32); break;
         default: fprintf(stderr, "plane_bytes: bad fmt %d\n", f); exit(1);
     }
 }

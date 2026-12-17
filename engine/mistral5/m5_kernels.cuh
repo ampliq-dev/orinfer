@@ -148,9 +148,65 @@ __global__ void k_layernorm_wb(const float* __restrict__ x, const float* __restr
     for (int i = threadIdx.x; i < n; i += blockDim.x) yp[i] = (sh[i] - mean) * inv * w[i] + b[i];
 }
 
-// ------------------------------------------------------------------------------- BF16 GEMV (batched R rows, exact fp32 dot)
 enum Epi { EPI_NONE = 0, EPI_SQRELU = 1, EPI_ADD = 2 };
 
+__device__ __forceinline__ float e4m3_f32(unsigned b) {
+    const unsigned s = (b >> 7) & 1u, e = (b >> 3) & 15u, m = b & 7u;
+    if (e == 0u) { const float v = (float) m * (1.f / 512.f); return s ? -v : v; }
+    const uint32_t bits = (s << 31) | ((e + 120u) << 23) | (m << 20);
+    return __uint_as_float(bits);
+}
+
+// FP8 E4M3 dense GEMV (32-value blocks with E8M0 scale byte), fp32 accum; same contract as k_gemv_bf16.
+template <int R>
+__global__ void k_gemv_fp8(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+                           const float* __restrict__ x, int xstride, float* __restrict__ y, int ystride,
+                           int K, int rows, int epi) {
+    __shared__ float s_lut[256];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) s_lut[i] = e4m3_f32((unsigned) i);
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (row >= rows) return;
+    const uint8_t* cr = codes + (size_t) row * K;
+    const uint8_t* sr = scales + (size_t) row * (K / 32);
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.f;
+    const int nb = K / 32;
+    for (int kc = lane; kc < nb; kc += 32) {
+        const uint4 c0 = *reinterpret_cast<const uint4*>(cr + (size_t) kc * 32);
+        const uint4 c1 = *reinterpret_cast<const uint4*>(cr + (size_t) kc * 32 + 16);
+        const uint32_t u[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+        const float sc = e8m0_f32(sr[kc]);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float4* xp = reinterpret_cast<const float4*>(x + (size_t) r * xstride + (size_t) kc * 32);
+            float s = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t w = u[i];
+                const float4 xv = xp[i];
+                s = fmaf(s_lut[w & 0xFFu], xv.x, s);
+                s = fmaf(s_lut[(w >> 8) & 0xFFu], xv.y, s);
+                s = fmaf(s_lut[(w >> 16) & 0xFFu], xv.z, s);
+                s = fmaf(s_lut[w >> 24], xv.w, s);
+            }
+            acc[r] = fmaf(sc, s, acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v = warp_sum(acc[r]);
+        if (lane == 0) {
+            if (epi == EPI_SQRELU) sqrelu(v);
+            else if (epi == EPI_ADD) v += y[(size_t) r * ystride + row];
+            y[(size_t) r * ystride + row] = v;
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------- BF16 GEMV (batched R rows, exact fp32 dot)
 template <int R>
 __global__ void k_gemv_bf16(const void* __restrict__ wv, const float* __restrict__ x, int xstride,
                             float* __restrict__ y, int ystride, int K, int rows, int epi) {
@@ -276,6 +332,79 @@ __global__ void k_gemm_bf16(const void* __restrict__ wv, const float* __restrict
     }
 }
 
+
+// FP8 dense GEMM for prefill (same tiling/epilogue as k_gemm_bf16).
+__global__ void k_gemm_fp8(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+                           const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy,
+                           int K, int rows, int T, int epi) {
+    __shared__ float sLut[256];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) sLut[i] = e4m3_f32((unsigned) i);
+    __syncthreads();
+    const int row0 = blockIdx.x * 32, tok0 = blockIdx.y * 256;
+    const int tid = threadIdx.x;
+    const int tx = tid & 7, ty = tid >> 3;
+    __shared__ float sX[32 * 260];
+    __shared__ float sW[32 * 36];
+    float acc[8][4];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.f;
+    const int trows = (rows - row0 < 32) ? (rows - row0) : 32;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        for (int c = 0; c < 8; ++c) {
+            const int id = tid + c * 256;
+            const int tok = id >> 3, kc = id & 7;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (tok0 + tok < T) v = *reinterpret_cast<const float4*>(x + (size_t) (tok0 + tok) * ldx + k0 + kc * 4);
+            sX[(kc * 4 + 0) * 260 + tok] = v.x; sX[(kc * 4 + 1) * 260 + tok] = v.y;
+            sX[(kc * 4 + 2) * 260 + tok] = v.z; sX[(kc * 4 + 3) * 260 + tok] = v.w;
+        }
+        {
+            const int wr = tid >> 3, wc = tid & 7;
+            if (wr < trows) {
+                const int grow = row0 + wr;
+                const uint32_t c4 = *reinterpret_cast<const uint32_t*>(codes + (size_t) grow * K + k0 + wc * 4);
+                const float sc = e8m0_f32(scales[(size_t) grow * (K / 32) + k0 / 32]);
+                sW[(wc * 4 + 0) * 36 + wr] = sLut[c4 & 0xFFu] * sc;
+                sW[(wc * 4 + 1) * 36 + wr] = sLut[(c4 >> 8) & 0xFFu] * sc;
+                sW[(wc * 4 + 2) * 36 + wr] = sLut[(c4 >> 16) & 0xFFu] * sc;
+                sW[(wc * 4 + 3) * 36 + wr] = sLut[c4 >> 24] * sc;
+            } else {
+                sW[(wc * 4 + 0) * 36 + wr] = 0.f; sW[(wc * 4 + 1) * 36 + wr] = 0.f;
+                sW[(wc * 4 + 2) * 36 + wr] = 0.f; sW[(wc * 4 + 3) * 36 + wr] = 0.f;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 32; ++kk) {
+            const float4 xa = *reinterpret_cast<const float4*>(&sX[kk * 260 + ty * 8]);
+            const float4 xb = *reinterpret_cast<const float4*>(&sX[kk * 260 + ty * 8 + 4]);
+            const float4 w4 = *reinterpret_cast<const float4*>(&sW[kk * 36 + tx * 4]);
+            const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+            const float wv4[4] = {w4.x, w4.y, w4.z, w4.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(xv[i], wv4[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int t = tok0 + ty * 8 + i;
+        if (t >= T) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int row = row0 + tx * 4 + j;
+            if (row >= rows) continue;
+            float v = acc[i][j];
+            if (epi == EPI_SQRELU) sqrelu(v);
+            else if (epi == EPI_ADD) v += y[(size_t) t * ldy + row];
+            y[(size_t) t * ldy + row] = v;
+        }
+    }
+}
 
 // ------------------------------------------------------------------------------- BF16 tensor-core GEMM (prefill)
 // Same contract as k_gemm_bf16; tiles BM=256 tokens x BN=32 rows x BK=32, 8 warps, WMMA m16n16k16 BF16.

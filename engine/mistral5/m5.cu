@@ -127,8 +127,6 @@ struct Engine {
         b.mtp_hall = dalloc<float>((size_t) TOPK * FF_EXP); b.mtp_ffn_h = dalloc<float>(FF_DENSE);
         b.mtp_logits = dalloc<float>(VOCAB);
         b.mtp_ids = dalloc<int>(TOPK); b.mtp_wts = dalloc<float>(TOPK);
-        b.snap_S = dalloc<float>((size_t) gdn_layers.size() * snap_rows * GDN_S_ELEMS);
-        b.snap_hist = dalloc<float>((size_t) gdn_layers.size() * snap_rows * GDN_HIST_ELEMS);
         b.scores = dalloc<float>((size_t) RMAX * max_ctx);
         b.sel = dalloc<int>((size_t) RMAX * IDX_TOPK);
         M5_CK(cudaMallocHost(&b.h_tok, RMAX * sizeof(int)));
@@ -137,7 +135,29 @@ struct Engine {
         M5_CK(cudaMallocHost(&b.pf_h_pos, 256 * sizeof(int)));
         M5_CK(cudaMallocHost(&b.ring_tok, 4096 * sizeof(int)));
         M5_CK(cudaMallocHost(&b.ring_pos, 4096 * sizeof(int)));
-        // prefill buffers (PF_T = 256 tokens; indexer score scratch <= 4M floats)
+        ls.resize(NL);
+        int gi = 0;
+        for (int il = 0; il < NL; ++il) {
+            if (!m.L[il].attn) {
+                ls[il].S = dalloc<float>(GDN_S_ELEMS);
+                ls[il].hist = dalloc<float>(GDN_HIST_ELEMS);
+                gdn_layers.push_back(il);
+                ++gi;
+            } else {
+                ls[il].kvk = dalloc<float>((size_t) max_ctx * ATT_KVD);
+                ls[il].kvv = dalloc<float>((size_t) max_ctx * ATT_KVD);
+                ls[il].idxk = dalloc<float>((size_t) max_ctx * IDX_D);
+                attn_layers.push_back(il);
+            }
+        }
+        if (m.has_mtp) {
+            mtp_kvk = dalloc<float>((size_t) max_ctx * ATT_KVD);
+            mtp_kvv = dalloc<float>((size_t) max_ctx * ATT_KVD);
+            mtp_idxk = dalloc<float>((size_t) max_ctx * IDX_D);
+        }
+    }
+
+    void alloc_pf() {
         const int PT = 256;
         int scored = (4 << 20) / max_ctx;
         if (scored < 1) scored = 1;
@@ -179,25 +199,12 @@ struct Engine {
             pf.mf_idxkraw = dalloc<float>((size_t) PT * IDX_D);
             pf.mf_idxk = dalloc<float>((size_t) PT * IDX_D);
         }
-        ls.resize(NL);
-        int gi = 0;
-        for (int il = 0; il < NL; ++il) {
-            if (!m.L[il].attn) {
-                ls[il].S = dalloc<float>(GDN_S_ELEMS);
-                ls[il].hist = dalloc<float>(GDN_HIST_ELEMS);
-                gdn_layers.push_back(il);
-                ++gi;
-            } else {
-                ls[il].kvk = dalloc<float>((size_t) max_ctx * ATT_KVD);
-                ls[il].kvv = dalloc<float>((size_t) max_ctx * ATT_KVD);
-                ls[il].idxk = dalloc<float>((size_t) max_ctx * IDX_D);
-                attn_layers.push_back(il);
-            }
-        }
-        if (m.has_mtp) {
-            mtp_kvk = dalloc<float>((size_t) max_ctx * ATT_KVD);
-            mtp_kvv = dalloc<float>((size_t) max_ctx * ATT_KVD);
-            mtp_idxk = dalloc<float>((size_t) max_ctx * IDX_D);
+    }
+
+    void alloc_snap() {
+        if (!b.snap_S) {
+            b.snap_S = dalloc<float>((size_t) gdn_layers.size() * snap_rows * GDN_S_ELEMS);
+            b.snap_hist = dalloc<float>((size_t) gdn_layers.size() * snap_rows * GDN_HIST_ELEMS);
         }
     }
 
@@ -258,6 +265,13 @@ struct Engine {
 
     // ------------------------------------------------------------------ full token forward (R rows)
     template <int R>
+    void gemv_w(const WQ& w, const float* x, int xstride, float* y, int ystride, int K, int rows, int epi) {
+        if (w.fmt == F_FP8) k_gemv_fp8<R><<<(rows + 3) / 4, 128, 0, st>>>((const uint8_t*) w.p[0], (const uint8_t*) w.p[1], x, xstride, y, ystride, K, rows, epi);
+        else if (w.fmt == F_BF16) k_gemv_bf16<R><<<(rows + 3) / 4, 128, 0, st>>>((const uint16_t*) w.p[0], x, xstride, y, ystride, K, rows, epi);
+        else { fprintf(stderr, "gemv_w: bad fmt %d\n", w.fmt); exit(1); }
+    }
+
+    template <int R>
     void forward_body() {
         k_embed<<<R, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], b.tok, R, b.streams);
         int gidx = 0;
@@ -272,26 +286,26 @@ struct Engine {
             }
             k_wr_read_rms<<<R, 256, 0, st>>>(b.streams, l.hc_attn.read, l.attn_norm, EPS, R, b.xnorm);
             if (!l.attn) {
-                k_gemv_bf16<R><<<(GDN_QD + 3) / 4, 128, 0, st>>>(l.gdn.q.p[0], b.xnorm, E, b.gdn_qkv, GDN_CH, E, GDN_QD, EPI_NONE);
-                k_gemv_bf16<R><<<(GDN_KD + 3) / 4, 128, 0, st>>>(l.gdn.k.p[0], b.xnorm, E, b.gdn_qkv + GDN_QD, GDN_CH, E, GDN_KD, EPI_NONE);
-                k_gemv_bf16<R><<<(GDN_VD + 3) / 4, 128, 0, st>>>(l.gdn.v.p[0], b.xnorm, E, b.gdn_qkv + GDN_QD + GDN_KD, GDN_CH, E, GDN_VD, EPI_NONE);
-                k_gemv_bf16<R><<<(GDN_H + 3) / 4, 128, 0, st>>>(l.gdn.decay.p[0], b.xnorm, E, b.gdn_decay, GDN_H, E, GDN_H, EPI_NONE);
-                k_gemv_bf16<R><<<(GDN_BETA + 3) / 4, 128, 0, st>>>(l.gdn.beta.p[0], b.xnorm, E, b.gdn_beta, GDN_BETA, E, GDN_BETA, EPI_NONE);
-                k_gemv_bf16<R><<<(GDN_OUT + 3) / 4, 128, 0, st>>>(l.gdn.gate.p[0], b.xnorm, E, b.gdn_gate, GDN_OUT, E, GDN_OUT, EPI_NONE);
+                gemv_w<R>(l.gdn.q, b.xnorm, E, b.gdn_qkv, GDN_CH, E, GDN_QD, EPI_NONE);
+                gemv_w<R>(l.gdn.k, b.xnorm, E, b.gdn_qkv + GDN_QD, GDN_CH, E, GDN_KD, EPI_NONE);
+                gemv_w<R>(l.gdn.v, b.xnorm, E, b.gdn_qkv + GDN_QD + GDN_KD, GDN_CH, E, GDN_VD, EPI_NONE);
+                gemv_w<R>(l.gdn.decay, b.xnorm, E, b.gdn_decay, GDN_H, E, GDN_H, EPI_NONE);
+                gemv_w<R>(l.gdn.beta, b.xnorm, E, b.gdn_beta, GDN_BETA, E, GDN_BETA, EPI_NONE);
+                gemv_w<R>(l.gdn.gate, b.xnorm, E, b.gdn_gate, GDN_OUT, E, GDN_OUT, EPI_NONE);
                 k_gdn_conv<<<(GDN_CH + 255) / 256, 256, 0, st>>>(b.gdn_qkv, l.gdn.q_conv, l.gdn.k_conv, l.gdn.v_conv, ls[il].hist, b.gdn_conv, R, snapH, snap_count);
                 k_gdn_l2norm<<<(R * 96 + 3) / 4, 128, 0, st>>>(b.gdn_conv, R);
                 k_gdn_delta<<<GDN_H, 256, 0, st>>>(b.gdn_conv, b.gdn_gate, b.gdn_decay, b.gdn_beta, l.gdn.a, l.gdn.dt_bias,
                                                    l.gdn.o_norm, ls[il].S, b.gdn_o, R, snapS, snap_count);
-                k_gemv_bf16<R><<<(E + 3) / 4, 128, 0, st>>>(l.gdn.out.p[0], b.gdn_o, GDN_OUT, b.u, E, GDN_OUT, E, EPI_NONE);
+                gemv_w<R>(l.gdn.out, b.gdn_o, GDN_OUT, b.u, E, GDN_OUT, E, EPI_NONE);
                 k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u, l.hc_attn.write, l.hc_attn.retain, R);
             } else {
-                k_gemv_bf16<R><<<(ATT_QD + 3) / 4, 128, 0, st>>>(l.att.q.p[0], b.xnorm, E, b.att_buf, ATT_QD + 2 * ATT_KVD, E, ATT_QD, EPI_NONE);
-                k_gemv_bf16<R><<<(ATT_KVD + 3) / 4, 128, 0, st>>>(l.att.k.p[0], b.xnorm, E, b.att_buf + ATT_QD, ATT_QD + 2 * ATT_KVD, E, ATT_KVD, EPI_NONE);
-                k_gemv_bf16<R><<<(ATT_KVD + 3) / 4, 128, 0, st>>>(l.att.v.p[0], b.xnorm, E, b.att_buf + ATT_QD + ATT_KVD, ATT_QD + 2 * ATT_KVD, E, ATT_KVD, EPI_NONE);
+                gemv_w<R>(l.att.q, b.xnorm, E, b.att_buf, ATT_QD + 2 * ATT_KVD, E, ATT_QD, EPI_NONE);
+                gemv_w<R>(l.att.k, b.xnorm, E, b.att_buf + ATT_QD, ATT_QD + 2 * ATT_KVD, E, ATT_KVD, EPI_NONE);
+                gemv_w<R>(l.att.v, b.xnorm, E, b.att_buf + ATT_QD + ATT_KVD, ATT_QD + 2 * ATT_KVD, E, ATT_KVD, EPI_NONE);
                 k_layernorm_wb<<<R, 256, 0, st>>>(b.xnorm, l.att.idx_q_norm, l.att.idx_q_norm_b, IDX_EPS, E, R, b.idx_qin);
-                k_gemv_bf16<R><<<(IDX_H * IDX_D + 3) / 4, 128, 0, st>>>(l.att.idx_wq.p[0], b.idx_qin, E, b.idx_q, IDX_H * IDX_D, E, IDX_H * IDX_D, EPI_NONE);
-                k_gemv_bf16<R><<<(IDX_D + 3) / 4, 128, 0, st>>>(l.att.idx_wk.p[0], b.xnorm, E, b.idx_kraw, IDX_D, E, IDX_D, EPI_NONE);
-                k_gemv_bf16<R><<<(IDX_H + 3) / 4, 128, 0, st>>>(l.att.idx_w.p[0], b.xnorm, E, b.idx_w, IDX_H, E, IDX_H, EPI_NONE);
+                gemv_w<R>(l.att.idx_wq, b.idx_qin, E, b.idx_q, IDX_H * IDX_D, E, IDX_H * IDX_D, EPI_NONE);
+                gemv_w<R>(l.att.idx_wk, b.xnorm, E, b.idx_kraw, IDX_D, E, IDX_D, EPI_NONE);
+                gemv_w<R>(l.att.idx_w, b.xnorm, E, b.idx_w, IDX_H, E, IDX_H, EPI_NONE);
                 k_layernorm_wb<<<R, 256, 0, st>>>(b.idx_kraw, l.att.idx_k_norm, l.att.idx_k_norm_b, IDX_EPS, IDX_D, R, b.idx_k);
                 for (int r = 0; r < R; ++r) {
                     k_kv_store<<<1, 256, 0, st>>>(b.att_buf + (size_t) r * (ATT_QD + 2 * ATT_KVD), b.idx_k + (size_t) r * IDX_D,
@@ -306,35 +320,35 @@ struct Engine {
                     k_attn_dense<<<ATT_H, 32, 0, st>>>(b.att_buf + (size_t) r * (ATT_QD + 2 * ATT_KVD), ls[il].kvk, ls[il].kvv,
                                                        b.pos + r, selp, b.att_o + (size_t) r * ATT_QD);
                 }
-                k_gemv_bf16<R><<<(E + 3) / 4, 128, 0, st>>>(l.att.out.p[0], b.att_o, ATT_QD, b.u, E, ATT_QD, E, EPI_NONE);
+                gemv_w<R>(l.att.out, b.att_o, ATT_QD, b.u, E, ATT_QD, E, EPI_NONE);
                 k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u, l.hc_attn.write, l.hc_attn.retain, R);
             }
             if (l.ffn > 0) {
                 k_wr_read_rms<<<R, 256, 0, st>>>(b.streams, l.hc_ffn.read, l.ffn_norm, EPS, R, b.xnorm);
                 if (l.ffn == 1) {
-                    k_gemv_bf16<R><<<(FF_DENSE + 3) / 4, 128, 0, st>>>(l.ffn_up.p[0], b.xnorm, E, b.ffn_h, FF_DENSE, E, FF_DENSE, EPI_SQRELU);
-                    k_gemv_bf16<R><<<(E + 3) / 4, 128, 0, st>>>(l.ffn_down.p[0], b.ffn_h, FF_DENSE, b.u2, E, FF_DENSE, E, EPI_NONE);
+                    gemv_w<R>(l.ffn_up, b.xnorm, E, b.ffn_h, FF_DENSE, E, FF_DENSE, EPI_SQRELU);
+                    gemv_w<R>(l.ffn_down, b.ffn_h, FF_DENSE, b.u2, E, FF_DENSE, E, EPI_NONE);
                     k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u2, l.hc_ffn.write, l.hc_ffn.retain, R);
                 } else {
                     k_wr_read_rms<<<R, 256, 0, st>>>(b.streams_in, l.hc_moe.read, l.pre_exp_norm, EPS, R, b.rx);
-                    k_gemv_bf16<R><<<(NEXP + 3) / 4, 128, 0, st>>>(l.moe.gate_inp.p[0], b.rx, E, b.rlogits, NEXP, E, NEXP, EPI_NONE);
+                    gemv_w<R>(l.moe.gate_inp, b.rx, E, b.rlogits, NEXP, E, NEXP, EPI_NONE);
                     k_router_topk<<<R, 256, 0, st>>>(b.rlogits, l.moe.exp_b, R, b.moe_ids, b.moe_wts);
-                    k_gemv_bf16<R><<<(LD + 3) / 4, 128, 0, st>>>(l.moe.latent_down.p[0], b.rx, E, b.latent, LD, E, LD, EPI_NONE);
+                    gemv_w<R>(l.moe.latent_down, b.rx, E, b.latent, LD, E, LD, EPI_NONE);
                     k_moe_up<<<dim3((FF_EXP + 3) / 4, R), 128, 0, st>>>((const uint8_t*) l.moe.up_exps.p[0], (const uint8_t*) l.moe.up_exps.p[1],
                                                                          b.latent, b.moe_ids, R, b.moe_h);
                     k_moe_down<<<dim3((LD + 31) / 32, R), 256, 0, st>>>((const uint8_t*) l.moe.down_exps.p[0], (const uint8_t*) l.moe.down_exps.p[1],
                                                                        b.moe_h, b.moe_ids, b.moe_wts, R, b.acc);
                     k_rmsnorm<<<R, 256, 0, st>>>(b.acc, l.moe.routed_norm, EPS, LD, R, b.rnorm);
-                    k_gemv_bf16<R><<<(E + 3) / 4, 128, 0, st>>>(l.moe.latent_up.p[0], b.rnorm, LD, b.u2, E, LD, E, EPI_NONE);
-                    k_gemv_bf16<R><<<(FF_EXP + 3) / 4, 128, 0, st>>>(l.moe.up_shexp.p[0], b.xnorm, E, b.ffn_h, FF_EXP, E, FF_EXP, EPI_SQRELU);
-                    k_gemv_bf16<R><<<(E + 3) / 4, 128, 0, st>>>(l.moe.down_shexp.p[0], b.ffn_h, FF_EXP, b.u2, E, FF_EXP, E, EPI_ADD);
+                    gemv_w<R>(l.moe.latent_up, b.rnorm, LD, b.u2, E, LD, E, EPI_NONE);
+                    gemv_w<R>(l.moe.up_shexp, b.xnorm, E, b.ffn_h, FF_EXP, E, FF_EXP, EPI_SQRELU);
+                    gemv_w<R>(l.moe.down_shexp, b.ffn_h, FF_EXP, b.u2, E, FF_EXP, E, EPI_ADD);
                     k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u2, l.hc_ffn.write, l.hc_ffn.retain, R);
                 }
             }
             if (!l.attn) ++gidx;
         }
         k_wr_read_rms<<<R, 256, 0, st>>>(b.streams, m.out_hc.read, m.out_norm, EPS, R, b.h_out);
-        k_gemv_bf16<R><<<(VOCAB + 3) / 4, 128, 0, st>>>((const uint16_t*) m.head.p[0], b.h_out, E, b.logits, VOCAB, E, VOCAB, EPI_NONE);
+        gemv_w<R>(m.head, b.h_out, E, b.logits, VOCAB, E, VOCAB, EPI_NONE);
         for (int r = 0; r < R; ++r)
             k_argmax<<<1, 256, 0, st>>>(b.logits + (size_t) r * VOCAB, VOCAB, b.argmax + r);
     }
@@ -383,10 +397,11 @@ struct Engine {
     }
 
     void prefill_body(int T, int base_pos) {
-        auto gemm = [&](const void* w, const float* x, int ldx, float* y, int ldy, int K, int rows, int epi) {
+        auto gemm = [&](const WQ& w, const float* x, int ldx, float* y, int ldy, int K, int rows, int epi) {
             dim3 grid((rows + 31) / 32, (T + 255) / 256);
-            if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w, x, ldx, y, ldy, K, rows, T, epi);
-            else k_gemm_bf16<<<grid, 256, 0, st>>>(w, x, ldx, y, ldy, K, rows, T, epi);
+            if (w.fmt == F_FP8) k_gemm_fp8<<<grid, 256, 0, st>>>((const uint8_t*) w.p[0], (const uint8_t*) w.p[1], x, ldx, y, ldy, K, rows, T, epi);
+            else if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, T, epi);
+            else k_gemm_bf16<<<grid, 256, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, T, epi);
         };
         k_embed<<<T, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, T, pf.streams);
         for (int il = 0; il < NL; ++il) {
@@ -397,27 +412,27 @@ struct Engine {
             }
             k_wr_read_rms<<<T, 256, 0, st>>>(pf.streams, l.hc_attn.read, l.attn_norm, EPS, T, pf.xnorm);
             if (!l.attn) {
-                gemm(l.gdn.q.p[0], pf.xnorm, E, pf.gdn_qkv, GDN_CH, E, GDN_QD, EPI_NONE);
-                gemm(l.gdn.k.p[0], pf.xnorm, E, pf.gdn_qkv + GDN_QD, GDN_CH, E, GDN_KD, EPI_NONE);
-                gemm(l.gdn.v.p[0], pf.xnorm, E, pf.gdn_qkv + GDN_QD + GDN_KD, GDN_CH, E, GDN_VD, EPI_NONE);
-                gemm(l.gdn.decay.p[0], pf.xnorm, E, pf.gdn_decay, GDN_H, E, GDN_H, EPI_NONE);
-                gemm(l.gdn.beta.p[0], pf.xnorm, E, pf.gdn_beta, GDN_BETA, E, GDN_BETA, EPI_NONE);
-                gemm(l.gdn.gate.p[0], pf.xnorm, E, pf.gdn_gate, GDN_OUT, E, GDN_OUT, EPI_NONE);
+                gemm(l.gdn.q, pf.xnorm, E, pf.gdn_qkv, GDN_CH, E, GDN_QD, EPI_NONE);
+                gemm(l.gdn.k, pf.xnorm, E, pf.gdn_qkv + GDN_QD, GDN_CH, E, GDN_KD, EPI_NONE);
+                gemm(l.gdn.v, pf.xnorm, E, pf.gdn_qkv + GDN_QD + GDN_KD, GDN_CH, E, GDN_VD, EPI_NONE);
+                gemm(l.gdn.decay, pf.xnorm, E, pf.gdn_decay, GDN_H, E, GDN_H, EPI_NONE);
+                gemm(l.gdn.beta, pf.xnorm, E, pf.gdn_beta, GDN_BETA, E, GDN_BETA, EPI_NONE);
+                gemm(l.gdn.gate, pf.xnorm, E, pf.gdn_gate, GDN_OUT, E, GDN_OUT, EPI_NONE);
                 k_gdn_conv<<<(GDN_CH + 255) / 256, 256, 0, st>>>(pf.gdn_qkv, l.gdn.q_conv, l.gdn.k_conv, l.gdn.v_conv, ls[il].hist, pf.gdn_conv, T, nullptr, 0);
                 k_gdn_l2norm<<<(T * 96 + 3) / 4, 128, 0, st>>>(pf.gdn_conv, T);
                 k_gdn_delta<<<GDN_H, 256, 0, st>>>(pf.gdn_conv, pf.gdn_gate, pf.gdn_decay, pf.gdn_beta, l.gdn.a, l.gdn.dt_bias,
                                                    l.gdn.o_norm, ls[il].S, pf.gdn_o, T, nullptr, 0);
-                gemm(l.gdn.out.p[0], pf.gdn_o, GDN_OUT, pf.u, E, GDN_OUT, E, EPI_NONE);
+                gemm(l.gdn.out, pf.gdn_o, GDN_OUT, pf.u, E, GDN_OUT, E, EPI_NONE);
                 k_wr_write<<<T, 256, 0, st>>>(pf.streams, pf.u, l.hc_attn.write, l.hc_attn.retain, T);
             } else {
                 const int astride = ATT_QD + 2 * ATT_KVD;
-                gemm(l.att.q.p[0], pf.xnorm, E, pf.att_buf, astride, E, ATT_QD, EPI_NONE);
-                gemm(l.att.k.p[0], pf.xnorm, E, pf.att_buf + ATT_QD, astride, E, ATT_KVD, EPI_NONE);
-                gemm(l.att.v.p[0], pf.xnorm, E, pf.att_buf + ATT_QD + ATT_KVD, astride, E, ATT_KVD, EPI_NONE);
+                gemm(l.att.q, pf.xnorm, E, pf.att_buf, astride, E, ATT_QD, EPI_NONE);
+                gemm(l.att.k, pf.xnorm, E, pf.att_buf + ATT_QD, astride, E, ATT_KVD, EPI_NONE);
+                gemm(l.att.v, pf.xnorm, E, pf.att_buf + ATT_QD + ATT_KVD, astride, E, ATT_KVD, EPI_NONE);
                 k_layernorm_wb<<<T, 256, 0, st>>>(pf.xnorm, l.att.idx_q_norm, l.att.idx_q_norm_b, IDX_EPS, E, T, pf.idx_qin);
-                gemm(l.att.idx_wq.p[0], pf.idx_qin, E, pf.idx_q, IDX_H * IDX_D, E, IDX_H * IDX_D, EPI_NONE);
-                gemm(l.att.idx_wk.p[0], pf.xnorm, E, pf.idx_kraw, IDX_D, E, IDX_D, EPI_NONE);
-                gemm(l.att.idx_w.p[0], pf.xnorm, E, pf.idx_w, IDX_H, E, IDX_H, EPI_NONE);
+                gemm(l.att.idx_wq, pf.idx_qin, E, pf.idx_q, IDX_H * IDX_D, E, IDX_H * IDX_D, EPI_NONE);
+                gemm(l.att.idx_wk, pf.xnorm, E, pf.idx_kraw, IDX_D, E, IDX_D, EPI_NONE);
+                gemm(l.att.idx_w, pf.xnorm, E, pf.idx_w, IDX_H, E, IDX_H, EPI_NONE);
                 k_layernorm_wb<<<T, 256, 0, st>>>(pf.idx_kraw, l.att.idx_k_norm, l.att.idx_k_norm_b, IDX_EPS, IDX_D, T, pf.idx_k);
                 k_kv_store_pf<<<T, 256, 0, st>>>(pf.att_buf, pf.idx_k, pf.pos, T, ls[il].kvk, ls[il].kvv, ls[il].idxk);
                 if (base_pos + T > IDX_TOPK) {
@@ -425,20 +440,20 @@ struct Engine {
                     k_idx_select<<<T, 256, 0, st>>>(pf.scores, max_ctx, pf.pos, T, pf.sel);
                 }
                 k_attn_pf<<<T, 256, 0, st>>>(pf.att_buf, ls[il].kvk, ls[il].kvv, pf.pos, pf.sel, T, pf.att_o);
-                gemm(l.att.out.p[0], pf.att_o, ATT_QD, pf.u, E, ATT_QD, E, EPI_NONE);
+                gemm(l.att.out, pf.att_o, ATT_QD, pf.u, E, ATT_QD, E, EPI_NONE);
                 k_wr_write<<<T, 256, 0, st>>>(pf.streams, pf.u, l.hc_attn.write, l.hc_attn.retain, T);
             }
             if (l.ffn > 0) {
                 k_wr_read_rms<<<T, 256, 0, st>>>(pf.streams, l.hc_ffn.read, l.ffn_norm, EPS, T, pf.xnorm);
                 if (l.ffn == 1) {
-                    gemm(l.ffn_up.p[0], pf.xnorm, E, pf.ffn_h, FF_DENSE, E, FF_DENSE, EPI_SQRELU);
-                    gemm(l.ffn_down.p[0], pf.ffn_h, FF_DENSE, pf.u2, E, FF_DENSE, E, EPI_NONE);
+                    gemm(l.ffn_up, pf.xnorm, E, pf.ffn_h, FF_DENSE, E, FF_DENSE, EPI_SQRELU);
+                    gemm(l.ffn_down, pf.ffn_h, FF_DENSE, pf.u2, E, FF_DENSE, E, EPI_NONE);
                     k_wr_write<<<T, 256, 0, st>>>(pf.streams, pf.u2, l.hc_ffn.write, l.hc_ffn.retain, T);
                 } else {
                     k_wr_read_rms<<<T, 256, 0, st>>>(pf.streams_in, l.hc_moe.read, l.pre_exp_norm, EPS, T, pf.rx);
-                    gemm(l.moe.gate_inp.p[0], pf.rx, E, pf.rlogits, NEXP, E, NEXP, EPI_NONE);
+                    gemm(l.moe.gate_inp, pf.rx, E, pf.rlogits, NEXP, E, NEXP, EPI_NONE);
                     k_router_topk<<<T, 256, 0, st>>>(pf.rlogits, l.moe.exp_b, T, pf.moe_ids, pf.moe_wts);
-                    gemm(l.moe.latent_down.p[0], pf.rx, E, pf.latent, LD, E, LD, EPI_NONE);
+                    gemm(l.moe.latent_down, pf.rx, E, pf.latent, LD, E, LD, EPI_NONE);
                     const int ne = T * TOPK;
                     M5_CK(cudaMemsetAsync(pf.exp_counts, 0, NEXP * 4, st));
                     k_moe_hist<<<(ne + 255) / 256, 256, 0, st>>>(pf.moe_ids, T, pf.exp_counts);
@@ -450,9 +465,9 @@ struct Engine {
                         pf.exp_counts, pf.exp_start, pf.flat_tok, pf.flat_slot, pf.flat_w, pf.moe_h, pf.y_flat, T);
                     k_moe_reduce_pf<<<T, 256, 0, st>>>(pf.y_flat, pf.slot_pos, T, pf.acc);
                     k_rmsnorm<<<T, 256, 0, st>>>(pf.acc, l.moe.routed_norm, EPS, LD, T, pf.rnorm);
-                    gemm(l.moe.latent_up.p[0], pf.rnorm, LD, pf.u2, E, LD, E, EPI_NONE);
-                    gemm(l.moe.up_shexp.p[0], pf.xnorm, E, pf.ffn_h, FF_EXP, E, FF_EXP, EPI_SQRELU);
-                    gemm(l.moe.down_shexp.p[0], pf.ffn_h, FF_EXP, pf.u2, E, FF_EXP, E, EPI_ADD);
+                    gemm(l.moe.latent_up, pf.rnorm, LD, pf.u2, E, LD, E, EPI_NONE);
+                    gemm(l.moe.up_shexp, pf.xnorm, E, pf.ffn_h, FF_EXP, E, FF_EXP, EPI_SQRELU);
+                    gemm(l.moe.down_shexp, pf.ffn_h, FF_EXP, pf.u2, E, FF_EXP, E, EPI_ADD);
                     k_wr_write<<<T, 256, 0, st>>>(pf.streams, pf.u2, l.hc_ffn.write, l.hc_ffn.retain, T);
                 }
             }
@@ -463,21 +478,22 @@ struct Engine {
             const int n = base_pos + T - start;
             if (n > 0) {
                 const Mtp& M = m.mtp;
-                auto gemmN = [&](const void* w, const float* x, int ldx, float* y, int ldy, int K, int rows, int epi) {
+                auto gemmN = [&](const WQ& w, const float* x, int ldx, float* y, int ldy, int K, int rows, int epi) {
                     dim3 grid((rows + 31) / 32, (n + 255) / 256);
-                    if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w, x, ldx, y, ldy, K, rows, n, epi);
-                    else k_gemm_bf16<<<grid, 256, 0, st>>>(w, x, ldx, y, ldy, K, rows, n, epi);
+                    if (w.fmt == F_FP8) k_gemm_fp8<<<grid, 256, 0, st>>>((const uint8_t*) w.p[0], (const uint8_t*) w.p[1], x, ldx, y, ldy, K, rows, n, epi);
+                    else if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, n, epi);
+                    else k_gemm_bf16<<<grid, 256, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, n, epi);
                 };
                 k_embed_rows<<<n, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, base_pos, start, n, pf.mf_emb);
                 k_rmsnorm<<<n, 256, 0, st>>>(pf.mf_emb, M.enorm, EPS, E, n, pf.mf_emb);
                 k_gather_h_rows<<<n, 256, 0, st>>>(pf.h_out, pf.mtp_prev_h, base_pos, start, n, pf.mf_hprev);
                 k_rmsnorm<<<n, 256, 0, st>>>(pf.mf_hprev, M.hnorm, EPS, E, n, pf.mf_hn);
                 k_concat2_rows<<<n, 256, 0, st>>>(pf.mf_emb, pf.mf_hn, n, pf.mf_cat);
-                gemmN(M.eh_proj.p[0], pf.mf_cat, 2 * E, pf.mf_x, E, 2 * E, E, EPI_NONE);
+                gemmN(M.eh_proj, pf.mf_cat, 2 * E, pf.mf_x, E, 2 * E, E, EPI_NONE);
                 k_rmsnorm<<<n, 256, 0, st>>>(pf.mf_x, M.attn_norm, EPS, E, n, pf.mf_xn);
-                gemmN(M.att.k.p[0], pf.mf_xn, E, pf.mf_k, ATT_KVD, E, ATT_KVD, EPI_NONE);
-                gemmN(M.att.v.p[0], pf.mf_xn, E, pf.mf_v, ATT_KVD, E, ATT_KVD, EPI_NONE);
-                gemmN(M.att.idx_wk.p[0], pf.mf_xn, E, pf.mf_idxkraw, IDX_D, E, IDX_D, EPI_NONE);
+                gemmN(M.att.k, pf.mf_xn, E, pf.mf_k, ATT_KVD, E, ATT_KVD, EPI_NONE);
+                gemmN(M.att.v, pf.mf_xn, E, pf.mf_v, ATT_KVD, E, ATT_KVD, EPI_NONE);
+                gemmN(M.att.idx_wk, pf.mf_xn, E, pf.mf_idxkraw, IDX_D, E, IDX_D, EPI_NONE);
                 k_layernorm_wb<<<n, 256, 0, st>>>(pf.mf_idxkraw, M.att.idx_k_norm, M.att.idx_k_norm_b, IDX_EPS, IDX_D, n, pf.mf_idxk);
                 k_mtp_store_pf<<<n, 256, 0, st>>>(pf.mf_k, pf.mf_v, pf.mf_idxk, start, n, mtp_kvk, mtp_kvv, mtp_idxk);
             }
@@ -488,13 +504,14 @@ struct Engine {
         }
         // final hidden row -> b.h_out[0]; last-row logits via single-row gemv
         M5_CK(cudaMemcpyAsync(b.h_out, pf.h_out + (size_t) (T - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, st));
-        k_gemv_bf16<1><<<(VOCAB + 3) / 4, 128, 0, st>>>((const uint16_t*) m.head.p[0], b.h_out, E, b.logits, VOCAB, E, VOCAB, EPI_NONE);
+        gemv_w<1>(m.head, b.h_out, E, b.logits, VOCAB, E, VOCAB, EPI_NONE);
         k_argmax<<<1, 256, 0, st>>>(b.logits, VOCAB, b.argmax);
     }
 
     // prefill T tokens at positions [base_pos, base_pos+T); state updated; b.h_out[0]/logits/argmax hold last row
     void prefill_chunk(const int* toks, int T, int base_pos) {
         if (T <= 0) return;
+        if (!pf.streams) alloc_pf();
         if (T > 256 || T > pf.pf_tmax) { fprintf(stderr, "prefill chunk %d > limit %d\n", T, std::min(256, pf.pf_tmax)); exit(1); }
         for (int i = 0; i < T; ++i) { b.pf_h_tok[i] = toks[i]; b.pf_h_pos[i] = base_pos + i; }
         M5_CK(cudaMemcpyAsync(pf.tok, b.pf_h_tok, (size_t) T * 4, cudaMemcpyHostToDevice, st));
@@ -538,6 +555,7 @@ struct Engine {
         M5_CK(cudaStreamSynchronize(st));
     }
     void capture_verify(int depth) {
+        alloc_snap();
         if (depth == 1) capture_verify_t<2>(&g_verify2);
         else if (depth == 2) capture_verify_t<3>(&g_verify3);
         else capture_verify_t<4>(&g_verify4);
@@ -599,12 +617,12 @@ struct Engine {
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_e, M.enorm, EPS, E, 1, b.mtp_e);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_hin, M.hnorm, EPS, E, 1, b.mtp_hn);
         k_concat2<<<1, 256, 0, st>>>(b.mtp_e, b.mtp_hn, b.mtp_cat);
-        k_gemv_bf16<1><<<(E + 3) / 4, 128, 0, st>>>(M.eh_proj.p[0], b.mtp_cat, 2 * E, b.mtp_x, E, 2 * E, E, EPI_NONE);
+        gemv_w<1>(M.eh_proj, b.mtp_cat, 2 * E, b.mtp_x, E, 2 * E, E, EPI_NONE);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_x, M.attn_norm, EPS, E, 1, b.mtp_xn);
         // K/V projections
-        k_gemv_bf16<1><<<(ATT_KVD + 3) / 4, 128, 0, st>>>(M.att.k.p[0], b.mtp_xn, E, b.mtp_attbuf + ATT_QD, ATT_QD + 2 * ATT_KVD, E, ATT_KVD, EPI_NONE);
-        k_gemv_bf16<1><<<(ATT_KVD + 3) / 4, 128, 0, st>>>(M.att.v.p[0], b.mtp_xn, E, b.mtp_attbuf + ATT_QD + ATT_KVD, ATT_QD + 2 * ATT_KVD, E, ATT_KVD, EPI_NONE);
-        k_gemv_bf16<1><<<(IDX_D + 3) / 4, 128, 0, st>>>(M.att.idx_wk.p[0], b.mtp_xn, E, b.mtp_idxkraw, IDX_D, E, IDX_D, EPI_NONE);
+        gemv_w<1>(M.att.k, b.mtp_xn, E, b.mtp_attbuf + ATT_QD, ATT_QD + 2 * ATT_KVD, E, ATT_KVD, EPI_NONE);
+        gemv_w<1>(M.att.v, b.mtp_xn, E, b.mtp_attbuf + ATT_QD + ATT_KVD, ATT_QD + 2 * ATT_KVD, E, ATT_KVD, EPI_NONE);
+        gemv_w<1>(M.att.idx_wk, b.mtp_xn, E, b.mtp_idxkraw, IDX_D, E, IDX_D, EPI_NONE);
         k_layernorm_wb<<<1, 256, 0, st>>>(b.mtp_idxkraw, M.att.idx_k_norm, M.att.idx_k_norm_b, IDX_EPS, IDX_D, 1, b.mtp_idxk);
         k_kv_store<<<1, 256, 0, st>>>(b.mtp_attbuf, b.mtp_idxk, b.d_mtp_pos, mtp_kvk, mtp_kvv, mtp_idxk);
         if (append_only) {
@@ -612,10 +630,10 @@ struct Engine {
             return;
         }
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_x, M.pre_exp_norm, EPS, E, 1, b.mtp_rx);
-        k_gemv_bf16<1><<<(ATT_QD + 3) / 4, 128, 0, st>>>(M.att.q.p[0], b.mtp_xn, E, b.mtp_attbuf, ATT_QD + 2 * ATT_KVD, E, ATT_QD, EPI_NONE);
-        k_gemv_bf16<1><<<(IDX_H + 3) / 4, 128, 0, st>>>(M.att.idx_w.p[0], b.mtp_xn, E, b.mtp_idxw, IDX_H, E, IDX_H, EPI_NONE);
+        gemv_w<1>(M.att.q, b.mtp_xn, E, b.mtp_attbuf, ATT_QD + 2 * ATT_KVD, E, ATT_QD, EPI_NONE);
+        gemv_w<1>(M.att.idx_w, b.mtp_xn, E, b.mtp_idxw, IDX_H, E, IDX_H, EPI_NONE);
         k_layernorm_wb<<<1, 256, 0, st>>>(b.mtp_xn, M.att.idx_q_norm, M.att.idx_q_norm_b, IDX_EPS, E, 1, b.mtp_idxqin);
-        k_gemv_bf16<1><<<(IDX_H * IDX_D + 3) / 4, 128, 0, st>>>(M.att.idx_wq.p[0], b.mtp_idxqin, E, b.mtp_idxq, IDX_H * IDX_D, E, IDX_H * IDX_D, EPI_NONE);
+        gemv_w<1>(M.att.idx_wq, b.mtp_idxqin, E, b.mtp_idxq, IDX_H * IDX_D, E, IDX_H * IDX_D, EPI_NONE);
         const int* mtp_sel = nullptr;
         if (max_ctx > IDX_TOPK) {
             k_idx_scores<<<1, 256, 0, st>>>(b.mtp_idxq, b.mtp_idxw, mtp_idxk, b.d_mtp_pos, 1, max_ctx, b.scores);
@@ -623,21 +641,21 @@ struct Engine {
             mtp_sel = b.sel;
         }
         k_attn_dense<<<ATT_H, 32, 0, st>>>(b.mtp_attbuf, mtp_kvk, mtp_kvv, b.d_mtp_pos, mtp_sel, b.mtp_atto);
-        k_gemv_bf16<1><<<(E + 3) / 4, 128, 0, st>>>(M.att.out.p[0], b.mtp_atto, ATT_QD, b.mtp_y, E, ATT_QD, E, EPI_NONE);
+        gemv_w<1>(M.att.out, b.mtp_atto, ATT_QD, b.mtp_y, E, ATT_QD, E, EPI_NONE);
         k_add_inplace<<<1, 256, 0, st>>>(b.mtp_x, b.mtp_y, E);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_x, M.ffn_norm, EPS, E, 1, b.mtp_xn);
         // MoE
-        k_gemv_bf16<1><<<(NEXP + 3) / 4, 128, 0, st>>>(M.moe.gate_inp.p[0], b.mtp_rx, E, b.mtp_rlogits, NEXP, E, NEXP, EPI_NONE);
+        gemv_w<1>(M.moe.gate_inp, b.mtp_rx, E, b.mtp_rlogits, NEXP, E, NEXP, EPI_NONE);
         k_router_topk<<<1, 256, 0, st>>>(b.mtp_rlogits, M.moe.exp_b, 1, b.mtp_ids, b.mtp_wts);
-        k_gemv_bf16<1><<<(LD + 3) / 4, 128, 0, st>>>(M.moe.latent_down.p[0], b.mtp_rx, E, b.mtp_latent, LD, E, LD, EPI_NONE);
+        gemv_w<1>(M.moe.latent_down, b.mtp_rx, E, b.mtp_latent, LD, E, LD, EPI_NONE);
         k_moe_up<<<dim3((FF_EXP + 3) / 4, 1), 128, 0, st>>>((const uint8_t*) M.moe.up_exps.p[0], (const uint8_t*) M.moe.up_exps.p[1],
                                                             b.mtp_latent, b.mtp_ids, 1, b.mtp_hall);
         k_moe_down<<<dim3((LD + 31) / 32, 1), 256, 0, st>>>((const uint8_t*) M.moe.down_exps.p[0], (const uint8_t*) M.moe.down_exps.p[1],
                                                            b.mtp_hall, b.mtp_ids, b.mtp_wts, 1, b.mtp_acc);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_acc, M.moe.routed_norm, EPS, LD, 1, b.mtp_rnorm);
-        k_gemv_bf16<1><<<(E + 3) / 4, 128, 0, st>>>(M.moe.latent_up.p[0], b.mtp_rnorm, LD, b.mtp_routed, E, LD, E, EPI_NONE);
-        k_gemv_bf16<1><<<(FF_EXP + 3) / 4, 128, 0, st>>>(M.moe.up_shexp.p[0], b.mtp_xn, E, b.mtp_ffn_h, FF_EXP, E, FF_EXP, EPI_SQRELU);
-        k_gemv_bf16<1><<<(E + 3) / 4, 128, 0, st>>>(M.moe.down_shexp.p[0], b.mtp_ffn_h, FF_EXP, b.mtp_shared, E, FF_EXP, E, EPI_NONE);
+        gemv_w<1>(M.moe.latent_up, b.mtp_rnorm, LD, b.mtp_routed, E, LD, E, EPI_NONE);
+        gemv_w<1>(M.moe.up_shexp, b.mtp_xn, E, b.mtp_ffn_h, FF_EXP, E, FF_EXP, EPI_SQRELU);
+        gemv_w<1>(M.moe.down_shexp, b.mtp_ffn_h, FF_EXP, b.mtp_shared, E, FF_EXP, E, EPI_NONE);
         k_add_f32<<<(E + 255) / 256, 256, 0, st>>>(b.mtp_routed, b.mtp_shared, b.mtp_y, E);
         k_add_inplace<<<1, 256, 0, st>>>(b.mtp_x, b.mtp_y, E);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_x, M.shared_head_norm, EPS, E, 1, b.mtp_xn);
@@ -647,7 +665,7 @@ struct Engine {
             m5dh::k_dh_rescore<<<(m5dh::DH_CAND + 7) / 8, 256, 0, st>>>((const uint16_t*) m.head.p[0], b.mtp_xn, dh_cand_idx, m5dh::DH_CAND, dh_cand_logits);
             k_argmax<<<1, 256, 0, st>>>(dh_cand_logits, m5dh::DH_CAND, b.mtp_argmax);
         } else {
-            k_gemv_bf16<1><<<(VOCAB + 3) / 4, 128, 0, st>>>((const uint16_t*) m.head.p[0], b.mtp_xn, E, b.mtp_logits, VOCAB, E, VOCAB, EPI_NONE);
+            gemv_w<1>(m.head, b.mtp_xn, E, b.mtp_logits, VOCAB, E, VOCAB, EPI_NONE);
             k_argmax<<<1, 256, 0, st>>>(b.mtp_logits, VOCAB, b.mtp_argmax);
         }
         k_mtp_inc_pos<<<1, 1, 0, st>>>(b.d_mtp_pos);
@@ -802,6 +820,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--mtp-prompt")) mtp_prompt = true;
         else if (!strcmp(a, "--tc-prefill")) tc_prefill = true;
         else if (!strcmp(a, "--spec-depth")) spec_depth_cli = atoi(next());
+        else if (!strcmp(a, "--patch")) setenv("M5_PATCH", next(), 1);
         else if (!strcmp(a, "--mtp-logits-out")) mtp_logits_out = next();
         else if (!strcmp(a, "--layers")) mask = strtoull(next(), nullptr, 0);
         else { fprintf(stderr, "unknown arg %s\n", a); return 1; }

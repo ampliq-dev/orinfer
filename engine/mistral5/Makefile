@@ -14,7 +14,7 @@ $(B)/m5.o: $(D)/m5.cu $(HDR) | $(B)
 $(B)/m5_model.o: $(D)/m5_model.cu $(HDR) | $(B)
 	$(NVCC) $(NVFLAGS) -c $< -o $@
 $(B)/m5_convert: $(D)/m5_convert.cpp $(HDR) | $(B)
-	g++ $(CXXFLAGS) -I$(D) $< -o $@
+	g++ $(CXXFLAGS) -I$(D) -fopenmp $< -o $@
 $(B)/nc: $(B)/m5.o $(B)/m5_model.o
 	$(NVCC) $(NVFLAGS) $^ -o $@
 

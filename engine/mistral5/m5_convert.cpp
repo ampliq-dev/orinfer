@@ -3,6 +3,7 @@
 // from U8 MXFP4 payload + U8 UE8M0 scales). Vision tensors and FP8 qscale metadata are skipped.
 #include "m5_hf.h"
 #include "m5_pack.h"
+#include "m5_quant.h"
 
 #include <chrono>
 #include <cstring>
@@ -56,6 +57,108 @@ struct Writer {
 
 static inline uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
 
+
+// Write an FP8 dense patch M5PK: every BF16 matrix except token_embd quantised to FP8 E4M3 with
+// per-32-block E8M0 scales (same scale formula as the official qscale_weight metadata).
+static int write_fp8_patch(m5st::Dir& st, const std::vector<m5hf::TensorSpec>& specs, const std::string& out) {
+    std::vector<m5hf::TensorSpec> sel;
+    uint64_t out_bytes = 0;
+    for (auto& s : specs) {
+        if (s.fmt != F_BF16) continue;
+        if (s.internal == "token_embd.weight") continue;
+        if (s.K % 32 != 0) { fprintf(stderr, "fp8 patch: %s K=%d not multiple of 32\n", s.internal.c_str(), s.K); return 1; }
+        const auto* ti = st.find(s.src[0]);
+        if (!ti || ti->dtype != m5st::DT_BF16) { fprintf(stderr, "fp8 patch: missing BF16 source %s\n", s.src[0].c_str()); return 1; }
+        if (ti->rows != s.rows || ti->row_elems != s.K) { fprintf(stderr, "fp8 patch: bad shape %s\n", s.internal.c_str()); return 1; }
+        out_bytes += (uint64_t) s.rows * s.K + (uint64_t) s.rows * (s.K / 32);
+        sel.push_back(s);
+    }
+    fprintf(stderr, "fp8 patch: %zu tensors, output %.3f GiB\n", sel.size(), (out_bytes + (sel.size() + 4) * 128) / 1073741824.0);
+    // directory
+    std::vector<EntryOut> ents(sel.size());
+    uint64_t dir_bytes = sizeof(PackHeader);
+    for (size_t i = 0; i < sel.size(); ++i) {
+        ents[i].name = sel[i].internal;
+        dir_bytes += 50 + ents[i].name.size();
+    }
+    uint64_t off = align_up(dir_bytes, 4096);
+    uint64_t file_bytes = 0;
+    for (size_t i = 0; i < sel.size(); ++i) {
+        auto& s = sel[i];
+        PackEntry& e = ents[i].e;
+        e.fmt = (uint8_t) F_FP8; e.K = (uint32_t) s.K; e.rows = (uint64_t) s.rows;
+        e.bytes0 = (uint64_t) s.rows * s.K;
+        e.bytes1 = (uint64_t) s.rows * (s.K / 32);
+        off = align_up(off, 4096); e.off0 = off; off += e.bytes0;
+        off = align_up(off, 4096); e.off1 = off; off += e.bytes1;
+        file_bytes = off;
+    }
+    int fd = ::open(out.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) { perror("open out"); return 1; }
+    Writer wr(fd, 32 << 20);
+    PackHeader hdr{};
+    memcpy(hdr.magic, M5PK_MAGIC, 8);
+    hdr.version = M5PK_VERSION;
+    hdr.flags = 0;
+    hdr.n_tensors = (uint32_t) sel.size();
+    hdr.total_bytes = file_bytes;
+    wr.put(&hdr, sizeof hdr);
+    for (auto& en : ents) {
+        const uint16_t nl = (uint16_t) en.name.size();
+        wr.put(&nl, 2); wr.put(&en.e.fmt, 1); wr.put(&en.e.flags, 1); wr.put(&en.e.pad, 2);
+        wr.put(&en.e.K, 4); wr.put(&en.e.rows, 8);
+        wr.put(&en.e.off0, 8); wr.put(&en.e.bytes0, 8); wr.put(&en.e.off1, 8); wr.put(&en.e.bytes1, 8);
+        wr.put(en.name.data(), en.name.size());
+    }
+    wr.pad_to(align_up(dir_bytes, 4096));
+    auto t0 = std::chrono::steady_clock::now();
+    const int CHUNK = 64;
+    std::vector<uint8_t> codebuf;
+    std::vector<uint8_t> scales;
+    for (size_t i = 0; i < sel.size(); ++i) {
+        const auto& s = sel[i];
+        const auto& e = ents[i].e;
+        const auto* ti = st.find(s.src[0]);
+        const uint16_t* src = (const uint16_t*) st.data(*ti);
+        scales.resize((size_t) s.rows * (s.K / 32));
+        wr.pad_to(e.off0);
+        for (long r0 = 0; r0 < s.rows; r0 += CHUNK) {
+            const long nr = std::min<long>(CHUNK, s.rows - r0);
+            codebuf.resize((size_t) nr * s.K);
+#pragma omp parallel for schedule(static)
+            for (long rr = 0; rr < nr; ++rr) {
+                const long row = r0 + rr;
+                const uint16_t* w = src + (size_t) row * s.K;
+                uint8_t* c = codebuf.data() + (size_t) rr * s.K;
+                uint8_t* sr = scales.data() + (size_t) row * (s.K / 32);
+                for (int b = 0; b < s.K / 32; ++b) {
+                    float wf[32];
+                    float mx = 0.f;
+                    for (int j = 0; j < 32; ++j) {
+                        uint32_t u = (uint32_t) w[(size_t) b * 32 + j] << 16;
+                        memcpy(&wf[j], &u, 4);
+                        mx = fmaxf(mx, fabsf(wf[j]));
+                    }
+                    const uint8_t se = m5q::block_scale_e8m0(mx);
+                    sr[b] = se;
+                    const float sc = m5q::e8m0_to_f32(se);
+                    for (int j = 0; j < 32; ++j) c[(size_t) b * 32 + j] = m5q::fp8_encode(sc > 0.f ? wf[j] / sc : 0.f);
+                }
+            }
+            wr.put(codebuf.data(), codebuf.size());
+        }
+        wr.pad_to(e.off1);
+        wr.put(scales.data(), scales.size());
+    }
+    wr.flush();
+    if (::ftruncate(fd, (off_t) file_bytes) != 0) { perror("ftruncate"); return 1; }
+    ::close(fd);
+    auto t1 = std::chrono::steady_clock::now();
+    fprintf(stderr, "wrote fp8 patch %s: %.3f GiB in %.1f s\n", out.c_str(), file_bytes / 1073741824.0,
+            std::chrono::duration<double>(t1 - t0).count());
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -65,10 +168,11 @@ int main(int argc, char** argv) {
     }
     const std::string dir = argv[1];
     const std::string out = argv[2];
-    bool with_mtp = true, list_only = false;
+    bool with_mtp = true, list_only = false, fp8_patch = false;
     for (int i = 3; i < argc; ++i) {
         if (!strcmp(argv[i], "--no-mtp")) with_mtp = false;
         else if (!strcmp(argv[i], "--list")) list_only = true;
+        else if (!strcmp(argv[i], "--fp8-patch")) fp8_patch = true;
         else { fprintf(stderr, "unknown arg %s\n", argv[i]); return 1; }
     }
     auto t0 = std::chrono::steady_clock::now();
@@ -76,6 +180,7 @@ int main(int argc, char** argv) {
     if (!st.open(dir)) { fprintf(stderr, "cannot open safetensors in %s\n", dir.c_str()); return 1; }
     fprintf(stderr, "scan: %zu tensors in %zu shards\n", st.tensors.size(), st.shards.size());
     auto specs = m5hf::nano_tensors(with_mtp);
+    if (fp8_patch) return write_fp8_patch(st, specs, out);
     // validate sources and account bytes
     uint64_t src_bytes = 0, out_bytes = 0;
     for (auto& s : specs) {

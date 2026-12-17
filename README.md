@@ -13,7 +13,7 @@ The rate is completion tokens divided by decode seconds, with EOG included. Gree
 | Q6_K_XL server | 89.02 | 81.25 | 74.24 | 84.08 | 73.10 | 69.22 |
 | Swift Q4_K_XL (fine-tune) CLI | 95.14 | 76.73 | 78.04 | 95.79 | 84.31 | 89.61 |
 
-The Swift row uses the same text-prompt method. Swift token-file results are separate. Swift token files, greedy tok/s: 102.5 (1k), 66.3 (8k), 69.6 (16k), 70.2 (32k). At 64k, 128k and 256k it reaches 60.9, 68.4 and 73.9 tok/s. T=1 token files: 74.3 / 67.9 / 63.4 tok/s at 1k / 8k / 16k. At 32k / 64k / 128k / 256k: 61.9 / 61.9 / 57.8 / 71.4 tok/s. The 256k prompt repeats its source after ~161k tokens, so 256k speculation numbers are optimistic.
+The Swift row uses the same text-prompt method. Swift token-file results are separate. Swift token files, greedy tok/s: 102.5 (1k), 66.3 (8k), 69.6 (16k), 70.2 (32k). At 64k, 128k and 256k it reaches 60.9, 68.4 and 73.9 tok/s. T=1 token files: 74.3 / 67.9 / 63.4 tok/s at 1k / 8k / 16k. At 32k / 64k / 128k / 256k: 61.9 / 61.9 / 57.8 / 71.4 tok/s. The 256k prompt ends in templated code, so its acceptance is high and the 256k speculation number is optimistic.
 
 The Q6_K_XL text-prompt prefill is 1 077–1 214 tok/s; TTFT is 0.94 / 7.1 / 1.35 s at 1k / 8k / code. Swift Q4_K_XL token-file prefill is 1 311 / 1 415 / 1 299 tok/s at 1k / 2k / 8k. At 64k / 128k / 256k it is 934 / 817 / 663 tok/s. Swift token-file TTFT is 0.88 s at 1k and 6.9 s at 8k. The Q6_K_XL 1k greedy text-prompt window is 43.15 ms (66 windows). Gates: `q4 vtest` passes 81/81, and `q4 spec --check` is IDENTICAL 256/256.
 
@@ -71,7 +71,7 @@ The data root is `/data`; create a symlink if the models live elsewhere. The bun
 ## Context and extras
 
 - The F16 KV cache extends to 262 144 tokens with `--ctx`.
-- `--kv fp8` halves the KV cache and enables `--ctx 1048576`. The KV cache is 1.93 GiB at 131k.
+- `--kv fp8` halves the KV cache and enables `--ctx 1048576`. The KV cache is 1.65 GiB at 131k.
 - The prefix cache (`--prefix-memory-gib`, default 2.0 GiB) reuses prompt prefixes. The 8k TTFT falls from 8.6 s to 0.009 s on a hit. The cache uses an LRU budget.
 - For requests with prompt and max_tokens at most 2048, an indexer-off fast path is bit-identical. It adds 2.6 % at 1k greedy and cuts TTFT from 1.50 s to 0.90 s.
 - Quality paths are opt-in. `--prefill-int8` adds +0.046 KLD, `--vi8 dense|expert|all` adds +0.027 KLD, and `--kv fp8` adds +0.00011 KLD. `--kv i8`, `--kv q3` and `--kv q2` fail the KLD gate.

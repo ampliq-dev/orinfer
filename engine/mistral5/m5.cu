@@ -51,6 +51,7 @@ struct Buf {
     int *mtp_ids = nullptr; float *mtp_wts = nullptr;
     float *snap_S = nullptr, *snap_hist = nullptr;
     int *h_tok = nullptr, *h_pos = nullptr;
+    int *pf_h_tok = nullptr, *pf_h_pos = nullptr;
 };
 
 struct PfBuf {
@@ -120,6 +121,8 @@ struct Engine {
         b.snap_hist = dalloc<float>((size_t) gdn_layers.size() * GDN_HIST_ELEMS);
         M5_CK(cudaMallocHost(&b.h_tok, RMAX * sizeof(int)));
         M5_CK(cudaMallocHost(&b.h_pos, RMAX * sizeof(int)));
+        M5_CK(cudaMallocHost(&b.pf_h_tok, 256 * sizeof(int)));
+        M5_CK(cudaMallocHost(&b.pf_h_pos, 256 * sizeof(int)));
         // prefill buffers (PF_T = 256 tokens; indexer score scratch <= 4M floats)
         const int PT = 256;
         int scored = (4 << 20) / max_ctx;
@@ -253,7 +256,7 @@ struct Engine {
                     k_gemv_bf16<R><<<(LD + 3) / 4, 128, 0, st>>>(l.moe.latent_down.p[0], b.rx, E, b.latent, LD, E, LD, EPI_NONE);
                     k_moe_up<<<dim3((FF_EXP + 3) / 4, R), 128, 0, st>>>((const uint8_t*) l.moe.up_exps.p[0], (const uint8_t*) l.moe.up_exps.p[1],
                                                                          b.latent, b.moe_ids, R, b.moe_h);
-                    k_moe_down<<<dim3((LD + 3) / 4, R), 128, 0, st>>>((const uint8_t*) l.moe.down_exps.p[0], (const uint8_t*) l.moe.down_exps.p[1],
+                    k_moe_down<<<dim3((LD + 31) / 32, R), 256, 0, st>>>((const uint8_t*) l.moe.down_exps.p[0], (const uint8_t*) l.moe.down_exps.p[1],
                                                                        b.moe_h, b.moe_ids, b.moe_wts, R, b.acc);
                     k_rmsnorm<<<R, 256, 0, st>>>(b.acc, l.moe.routed_norm, EPS, LD, R, b.rnorm);
                     k_gemv_bf16<R><<<(E + 3) / 4, 128, 0, st>>>(l.moe.latent_up.p[0], b.rnorm, LD, b.u2, E, LD, E, EPI_NONE);
@@ -392,10 +395,9 @@ struct Engine {
     void prefill_chunk(const int* toks, int T, int base_pos) {
         if (T <= 0) return;
         if (T > 256 || T > pf.pf_tmax) { fprintf(stderr, "prefill chunk %d > limit %d\n", T, std::min(256, pf.pf_tmax)); exit(1); }
-        std::vector<int> hpos(T);
-        for (int i = 0; i < T; ++i) hpos[i] = base_pos + i;
-        M5_CK(cudaMemcpyAsync(pf.tok, toks, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        M5_CK(cudaMemcpyAsync(pf.pos, hpos.data(), (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        for (int i = 0; i < T; ++i) { b.pf_h_tok[i] = toks[i]; b.pf_h_pos[i] = base_pos + i; }
+        M5_CK(cudaMemcpyAsync(pf.tok, b.pf_h_tok, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        M5_CK(cudaMemcpyAsync(pf.pos, b.pf_h_pos, (size_t) T * 4, cudaMemcpyHostToDevice, st));
         prefill_body(T, base_pos);
         M5_CK(cudaGetLastError());
     }
@@ -513,7 +515,7 @@ struct Engine {
         k_gemv_bf16<1><<<(LD + 3) / 4, 128, 0, st>>>(M.moe.latent_down.p[0], b.mtp_rx, E, b.mtp_latent, LD, E, LD, EPI_NONE);
         k_moe_up<<<dim3((FF_EXP + 3) / 4, 1), 128, 0, st>>>((const uint8_t*) M.moe.up_exps.p[0], (const uint8_t*) M.moe.up_exps.p[1],
                                                             b.mtp_latent, b.mtp_ids, 1, b.mtp_hall);
-        k_moe_down<<<dim3((LD + 3) / 4, 1), 128, 0, st>>>((const uint8_t*) M.moe.down_exps.p[0], (const uint8_t*) M.moe.down_exps.p[1],
+        k_moe_down<<<dim3((LD + 31) / 32, 1), 256, 0, st>>>((const uint8_t*) M.moe.down_exps.p[0], (const uint8_t*) M.moe.down_exps.p[1],
                                                            b.mtp_hall, b.mtp_ids, b.mtp_wts, 1, b.mtp_acc);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_acc, M.moe.routed_norm, EPS, LD, 1, b.mtp_rnorm);
         k_gemv_bf16<1><<<(E + 3) / 4, 128, 0, st>>>(M.moe.latent_up.p[0], b.mtp_rnorm, LD, b.mtp_routed, E, LD, E, EPI_NONE);

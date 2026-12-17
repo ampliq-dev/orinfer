@@ -556,54 +556,65 @@ __global__ void k_moe_up(const uint8_t* __restrict__ codes, const uint8_t* __res
     }
 }
 
-// MoE down: acc[row] = sum_k wts[k] * (down_exps[e_k] @ h_all[k])
+// MoE down: acc[row] = sum_k wts[k] * (down_exps[e_k] @ h_all[k]); 32 rows per block share h_all[k]
 __global__ void k_moe_down(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
                            const float* __restrict__ h_all, const int* __restrict__ ids, const float* __restrict__ wts,
                            int R, float* __restrict__ acc_out) {
     const int r = blockIdx.y;
     if (r >= R) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row = blockIdx.x * (blockDim.x >> 5) + warp;
-    if (row >= LD) return;
+    const int row0 = blockIdx.x * 32 + warp * 4;
     __shared__ float s_h[FF_EXP];
     __shared__ float s_lut[16];
     if (threadIdx.x < 16) s_lut[threadIdx.x] = e2m1_code(threadIdx.x);
+    __syncthreads();
     const int* ids_r = ids + (size_t) r * TOPK;
     const float* wts_r = wts + (size_t) r * TOPK;
-    float acc = 0.f;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
     for (int k = 0; k < TOPK; ++k) {
         const int e = ids_r[k];
         const float* hp = h_all + ((size_t) r * TOPK + k) * FF_EXP;
         for (int i = threadIdx.x; i < FF_EXP; i += blockDim.x) s_h[i] = hp[i];
         __syncthreads();
-        const uint8_t* cp = codes + ((size_t) e * LD + row) * (FF_EXP / 2);
-        const uint8_t* sp = scales + ((size_t) e * LD + row) * (FF_EXP / 32);
-        float dot = 0.f;
-        for (int kc = lane; kc < FF_EXP / 32; kc += 32) {
-            const int4 c4 = *reinterpret_cast<const int4*>(cp + kc * 16);
-            const uint32_t cw[4] = {(uint32_t) c4.x, (uint32_t) c4.y, (uint32_t) c4.z, (uint32_t) c4.w};
-            const float sc = e8m0_f32(sp[kc]);
-            float s = 0.f;
-            const float* xp = s_h + kc * 32;
+        const float wt = wts_r[k];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+        for (int rr = 0; rr < 4; ++rr) {
+            const int row = row0 + rr;
+            if (row >= LD) continue;
+            const uint8_t* cp = codes + ((size_t) e * LD + row) * (FF_EXP / 2);
+            const uint8_t* sp = scales + ((size_t) e * LD + row) * (FF_EXP / 32);
+            float dot = 0.f;
+            for (int kc = lane; kc < FF_EXP / 32; kc += 32) {
+                const int4 c4 = *reinterpret_cast<const int4*>(cp + kc * 16);
+                const uint32_t cw[4] = {(uint32_t) c4.x, (uint32_t) c4.y, (uint32_t) c4.z, (uint32_t) c4.w};
+                const float sc = e8m0_f32(sp[kc]);
+                float s = 0.f;
+                const float* xp = s_h + kc * 32;
 #pragma unroll
-                for (int b = 0; b < 4; ++b) {
-                    const uint32_t byte = (cw[i] >> (8 * b)) & 0xFFu;
-                    const int idx = 2 * (4 * i + b);
-                    s = fmaf(s_lut[byte & 15u], xp[idx], s);
-                    s = fmaf(s_lut[byte >> 4], xp[idx + 1], s);
+                for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        const uint32_t byte = (cw[i] >> (8 * b)) & 0xFFu;
+                        const int idx = 2 * (4 * i + b);
+                        s = fmaf(s_lut[byte & 15u], xp[idx], s);
+                        s = fmaf(s_lut[byte >> 4], xp[idx + 1], s);
+                    }
                 }
+                dot = fmaf(sc, s, dot);
             }
-            dot = fmaf(sc, s, dot);
+            dot = warp_sum(dot);
+            if (lane == 0) acc[rr] = fmaf(wt, dot, acc[rr]);
         }
-        dot = warp_sum(dot);
-        if (lane == 0) acc = fmaf(wts_r[k], dot, acc);
         __syncthreads();
     }
-    if (lane == 0) acc_out[(size_t) r * LD + row] = acc;
+    if (lane == 0) {
+#pragma unroll
+        for (int rr = 0; rr < 4; ++rr) {
+            const int row = row0 + rr;
+            if (row < LD) acc_out[(size_t) r * LD + row] = acc[rr];
+        }
+    }
 }
-
 
 // ------------------------------------------------------------------------------- prefill: KV store / indexer selection / attention
 __global__ void k_kv_store_pf(const float* __restrict__ att_buf, const float* __restrict__ idxk, const int* __restrict__ pos,

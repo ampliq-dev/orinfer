@@ -62,9 +62,10 @@ __device__ __forceinline__ float f16_f32(uint16_t h) {
 
 __device__ __forceinline__ float e4m3_f32(unsigned b) {
     const unsigned s = (b >> 7) & 1u, e = (b >> 3) & 15u, m = b & 7u;
-    if (e == 0u) { const float v = (float) m * (1.f / 512.f); return s ? -v : v; }
-    const uint32_t bits = (s << 31) | ((e + 120u) << 23) | (m << 20);
-    return __uint_as_float(bits);
+    const float vn = __uint_as_float((s << 31) | ((e + 120u) << 23) | (m << 20));
+    const float vs = (float) m * (1.f / 512.f);
+    const float v = (e == 0u) ? vs : vn;
+    return s ? -v : v;
 }
 
 __global__ void k_embed(const uint16_t* __restrict__ emb, const int* __restrict__ tok, int R, float* __restrict__ streams) {
@@ -181,9 +182,6 @@ template <int R>
 __global__ void k_gemv_fp8(const uint8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
                            const float* __restrict__ x, int xstride, float* __restrict__ y, int ystride,
                            int K, int rows, int epi) {
-    __shared__ float s_lut[256];
-    for (int i = threadIdx.x; i < 256; i += blockDim.x) s_lut[i] = e4m3_f32((unsigned) i);
-    __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * (blockDim.x >> 5) + warp;
     if (row >= rows) return;
@@ -206,10 +204,10 @@ __global__ void k_gemv_fp8(const uint8_t* __restrict__ codes, const uint16_t* __
             for (int i = 0; i < 8; ++i) {
                 const uint32_t w = u[i];
                 const float4 xv = xp[i];
-                s = fmaf(s_lut[w & 0xFFu], xv.x, s);
-                s = fmaf(s_lut[(w >> 8) & 0xFFu], xv.y, s);
-                s = fmaf(s_lut[(w >> 16) & 0xFFu], xv.z, s);
-                s = fmaf(s_lut[w >> 24], xv.w, s);
+                s = fmaf(e4m3_f32(w & 0xFFu), xv.x, s);
+                s = fmaf(e4m3_f32((w >> 8) & 0xFFu), xv.y, s);
+                s = fmaf(e4m3_f32((w >> 16) & 0xFFu), xv.z, s);
+                s = fmaf(e4m3_f32(w >> 24), xv.w, s);
             }
             acc[r] = fmaf(sc, s, acc[r]);
         }
@@ -356,9 +354,6 @@ __global__ void k_gemm_bf16(const void* __restrict__ wv, const float* __restrict
 __global__ void k_gemm_fp8(const uint8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
                            const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy,
                            int K, int rows, int T, int epi) {
-    __shared__ float sLut[256];
-    for (int i = threadIdx.x; i < 256; i += blockDim.x) sLut[i] = e4m3_f32((unsigned) i);
-    __syncthreads();
     const int row0 = blockIdx.x * 32, tok0 = blockIdx.y * 256;
     const int tid = threadIdx.x;
     const int tx = tid & 7, ty = tid >> 3;
@@ -385,10 +380,10 @@ __global__ void k_gemm_fp8(const uint8_t* __restrict__ codes, const uint16_t* __
                 const int grow = row0 + wr;
                 const uint32_t c4 = *reinterpret_cast<const uint32_t*>(codes + (size_t) grow * K + k0 + wc * 4);
                 const float sc = f16_f32(scales[(size_t) grow * (K / 32) + k0 / 32]);
-                sW[(wc * 4 + 0) * 36 + wr] = sLut[c4 & 0xFFu] * sc;
-                sW[(wc * 4 + 1) * 36 + wr] = sLut[(c4 >> 8) & 0xFFu] * sc;
-                sW[(wc * 4 + 2) * 36 + wr] = sLut[(c4 >> 16) & 0xFFu] * sc;
-                sW[(wc * 4 + 3) * 36 + wr] = sLut[c4 >> 24] * sc;
+                sW[(wc * 4 + 0) * 36 + wr] = e4m3_f32(c4 & 0xFFu) * sc;
+                sW[(wc * 4 + 1) * 36 + wr] = e4m3_f32((c4 >> 8) & 0xFFu) * sc;
+                sW[(wc * 4 + 2) * 36 + wr] = e4m3_f32((c4 >> 16) & 0xFFu) * sc;
+                sW[(wc * 4 + 3) * 36 + wr] = e4m3_f32(c4 >> 24) * sc;
             } else {
                 sW[(wc * 4 + 0) * 36 + wr] = 0.f; sW[(wc * 4 + 1) * 36 + wr] = 0.f;
                 sW[(wc * 4 + 2) * 36 + wr] = 0.f; sW[(wc * 4 + 3) * 36 + wr] = 0.f;
@@ -437,9 +432,6 @@ __global__ void __launch_bounds__(256) k_gemm_bf16_tc(const void* __restrict__ w
     __shared__ __align__(32) __nv_bfloat16 sA[256][32];
     __shared__ __align__(32) __nv_bfloat16 sB[32][32];
     __shared__ __align__(128) float sC[8][256];
-    __shared__ float sLut[256];
-    for (int i = tid; i < 256; i += blockDim.x) sLut[i] = e4m3_f32((unsigned) i);
-    __syncthreads();
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) wmma::fill_fragment(acc[i], 0.f);
@@ -465,10 +457,10 @@ __global__ void __launch_bounds__(256) k_gemm_bf16_tc(const void* __restrict__ w
                 if (wsc) {
                     const uint32_t c4 = *reinterpret_cast<const uint32_t*>(W8 + (size_t) grow * K + k0 + bc * 4);
                     const float sc = f16_f32(wsc[(size_t) grow * (K / 32) + k0 / 32]);
-                    sB[br][bc * 4 + 0] = __float2bfloat16(sLut[c4 & 0xFFu] * sc);
-                    sB[br][bc * 4 + 1] = __float2bfloat16(sLut[(c4 >> 8) & 0xFFu] * sc);
-                    sB[br][bc * 4 + 2] = __float2bfloat16(sLut[(c4 >> 16) & 0xFFu] * sc);
-                    sB[br][bc * 4 + 3] = __float2bfloat16(sLut[c4 >> 24] * sc);
+                    sB[br][bc * 4 + 0] = __float2bfloat16(e4m3_f32(c4 & 0xFFu) * sc);
+                    sB[br][bc * 4 + 1] = __float2bfloat16(e4m3_f32((c4 >> 8) & 0xFFu) * sc);
+                    sB[br][bc * 4 + 2] = __float2bfloat16(e4m3_f32((c4 >> 16) & 0xFFu) * sc);
+                    sB[br][bc * 4 + 3] = __float2bfloat16(e4m3_f32(c4 >> 24) * sc);
                 } else {
                     const uint16_t* src = W + (size_t) grow * K + k0 + bc * 4;
                     sB[br][bc * 4 + 0] = __ushort_as_bfloat16(src[0]);
@@ -859,10 +851,13 @@ __global__ void k_moe_up(const uint8_t* __restrict__ codes, const uint8_t* __res
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * (blockDim.x >> 5) + warp;
     if (row >= FF_EXP) return;
-    __shared__ float s_lat[LD];
+    __shared__ float s_lat[LD + LD / 32];
     __shared__ float s_lut[16];
     if (threadIdx.x < 16) s_lut[threadIdx.x] = e2m1_code(threadIdx.x);
-    for (int i = threadIdx.x; i < LD; i += blockDim.x) s_lat[i] = latent[(size_t) r * LD + i];
+    for (int i = threadIdx.x; i < LD; i += blockDim.x) {
+        const int kc = i >> 5, j = i & 31;
+        s_lat[kc * 33 + j] = latent[(size_t) r * LD + i];
+    }
     __syncthreads();
     const int* ids_r = ids + (size_t) r * TOPK;
     for (int k = 0; k < TOPK; ++k) {
@@ -875,7 +870,7 @@ __global__ void k_moe_up(const uint8_t* __restrict__ codes, const uint8_t* __res
             const uint32_t cw[4] = {(uint32_t) c4.x, (uint32_t) c4.y, (uint32_t) c4.z, (uint32_t) c4.w};
             const float sc = e8m0_f32(sp[kc]);
             float s = 0.f;
-            const float* xp = s_lat + kc * 32;
+            const float* xp = s_lat + kc * 33;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
 #pragma unroll
@@ -904,7 +899,7 @@ __global__ void k_moe_down(const uint8_t* __restrict__ codes, const uint8_t* __r
     if (r >= R) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = blockIdx.x * 32 + warp * 4;
-    __shared__ float s_h[FF_EXP];
+    __shared__ float s_h[FF_EXP + FF_EXP / 32];
     __shared__ float s_lut[16];
     if (threadIdx.x < 16) s_lut[threadIdx.x] = e2m1_code(threadIdx.x);
     __syncthreads();
@@ -914,7 +909,10 @@ __global__ void k_moe_down(const uint8_t* __restrict__ codes, const uint8_t* __r
     for (int k = 0; k < TOPK; ++k) {
         const int e = ids_r[k];
         const float* hp = h_all + ((size_t) r * TOPK + k) * FF_EXP;
-        for (int i = threadIdx.x; i < FF_EXP; i += blockDim.x) s_h[i] = hp[i];
+        for (int i = threadIdx.x; i < FF_EXP; i += blockDim.x) {
+            const int kc = i >> 5, j = i & 31;
+            s_h[kc * 33 + j] = hp[i];
+        }
         __syncthreads();
         const float wt = wts_r[k];
 #pragma unroll
@@ -929,7 +927,7 @@ __global__ void k_moe_down(const uint8_t* __restrict__ codes, const uint8_t* __r
                 const uint32_t cw[4] = {(uint32_t) c4.x, (uint32_t) c4.y, (uint32_t) c4.z, (uint32_t) c4.w};
                 const float sc = e8m0_f32(sp[kc]);
                 float s = 0.f;
-                const float* xp = s_h + kc * 32;
+                const float* xp = s_h + kc * 33;
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
 #pragma unroll

@@ -99,8 +99,10 @@ __device__ __forceinline__ float mv_f16_f32(uint16_t h) {
 
 __device__ __forceinline__ float mv_e4m3_f32(unsigned b) {
     const unsigned s = (b >> 7) & 1u, e = (b >> 3) & 15u, m = b & 7u;
-    if (e == 0u) { const float v = (float) m * (1.f / 512.f); return s ? -v : v; }
-    return __uint_as_float((s << 31) | ((e + 120u) << 23) | (m << 20));
+    const float vn = __uint_as_float((s << 31) | ((e + 120u) << 23) | (m << 20));
+    const float vs = (float) m * (1.f / 512.f);
+    const float v = (e == 0u) ? vs : vn;
+    return s ? -v : v;
 }
 
 // FP8 head variant: build the 2-bit side table from E4M3 codes/E8M0 block scales.
@@ -156,9 +158,6 @@ __global__ void __launch_bounds__(256) k_dh_build2_fp8(const uint8_t* __restrict
 __global__ void __launch_bounds__(256) k_dh_rescore_fp8(const uint8_t* __restrict__ codes, const uint16_t* __restrict__ wscales,
                                                         const float* __restrict__ h, const int* __restrict__ cand,
                                                         int ncand, float* __restrict__ out) {
-    __shared__ float sLut[256];
-    for (int i = threadIdx.x; i < 256; i += blockDim.x) sLut[i] = mv_e4m3_f32((unsigned) i);
-    __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int i = blockIdx.x * 8 + warp;
     if (i >= ncand) return;
@@ -177,10 +176,10 @@ __global__ void __launch_bounds__(256) k_dh_rescore_fp8(const uint8_t* __restric
         for (int j = 0; j < 8; ++j) {
             const uint32_t w = u[j];
             const float4 xv = xp[j];
-            s = fmaf(sLut[w & 0xFFu], xv.x, s);
-            s = fmaf(sLut[(w >> 8) & 0xFFu], xv.y, s);
-            s = fmaf(sLut[(w >> 16) & 0xFFu], xv.z, s);
-            s = fmaf(sLut[w >> 24], xv.w, s);
+            s = fmaf(mv_e4m3_f32(w & 0xFFu), xv.x, s);
+            s = fmaf(mv_e4m3_f32((w >> 8) & 0xFFu), xv.y, s);
+            s = fmaf(mv_e4m3_f32((w >> 16) & 0xFFu), xv.z, s);
+            s = fmaf(mv_e4m3_f32(w >> 24), xv.w, s);
         }
         acc = fmaf(sc, s, acc);
     }

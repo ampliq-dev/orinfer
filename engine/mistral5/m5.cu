@@ -88,7 +88,7 @@ struct Engine {
     cudaGraphExec_t g_plain = nullptr, g_verify2 = nullptr, g_mtp = nullptr, g_mtp_append = nullptr;
     bool verbose = true;
     bool dh_screen = false, mtp_force_full_logits = false;
-    bool enable_mtp_prompt = false, pf_fill_mtp = false;
+    bool enable_mtp_prompt = false, pf_fill_mtp = false, use_tc_prefill = false;
     uint8_t *dh_codes = nullptr, *dh_scales = nullptr;
     float *dh_logits = nullptr, *dh_cand_logits = nullptr;
     int *dh_cand_idx = nullptr;
@@ -220,6 +220,16 @@ struct Engine {
                    kb / 1e6, max_ctx, gdn_layers.size() * (GDN_S_ELEMS + GDN_HIST_ELEMS) * 4.0 / 1e6,
                    m.arena_bytes / 1073741824.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             printf("device memory: free %.3f / total %.3f GiB\n", ffree / 1073741824.0, ftotal / 1073741824.0);
+            if (FILE* f = fopen("/proc/self/status", "r")) {
+                char line[256];
+                while (fgets(line, sizeof line, f)) if (!strncmp(line, "VmHWM:", 6) || !strncmp(line, "VmRSS:", 6)) printf("host %s", line);
+                fclose(f);
+            }
+            if (FILE* f = fopen("/proc/meminfo", "r")) {
+                char line[256];
+                while (fgets(line, sizeof line, f)) if (!strncmp(line, "MemFree:", 8) || !strncmp(line, "MemAvailable:", 13)) printf("%s", line);
+                fclose(f);
+            }
         }
     }
 
@@ -371,7 +381,8 @@ struct Engine {
     void prefill_body(int T, int base_pos) {
         auto gemm = [&](const void* w, const float* x, int ldx, float* y, int ldy, int K, int rows, int epi) {
             dim3 grid((rows + 31) / 32, (T + 255) / 256);
-            k_gemm_bf16<<<grid, 256, 0, st>>>(w, x, ldx, y, ldy, K, rows, T, epi);
+            if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w, x, ldx, y, ldy, K, rows, T, epi);
+            else k_gemm_bf16<<<grid, 256, 0, st>>>(w, x, ldx, y, ldy, K, rows, T, epi);
         };
         k_embed<<<T, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, T, pf.streams);
         for (int il = 0; il < NL; ++il) {
@@ -450,7 +461,8 @@ struct Engine {
                 const Mtp& M = m.mtp;
                 auto gemmN = [&](const void* w, const float* x, int ldx, float* y, int ldy, int K, int rows, int epi) {
                     dim3 grid((rows + 31) / 32, (n + 255) / 256);
-                    k_gemm_bf16<<<grid, 256, 0, st>>>(w, x, ldx, y, ldy, K, rows, n, epi);
+                    if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w, x, ldx, y, ldy, K, rows, n, epi);
+                    else k_gemm_bf16<<<grid, 256, 0, st>>>(w, x, ldx, y, ldy, K, rows, n, epi);
                 };
                 k_embed_rows<<<n, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, base_pos, start, n, pf.mf_emb);
                 k_rmsnorm<<<n, 256, 0, st>>>(pf.mf_emb, M.enorm, EPS, E, n, pf.mf_emb);
@@ -735,7 +747,7 @@ int main(int argc, char** argv) {
     std::vector<int> prompt;
     int ctx = 4096, gen = 0, bench = 0, depth = 0;
     bool load_only = false, use_graph = false, pp = false; int spec_n = -1;
-    std::string mtp_logits_out; bool mtp_test_mode = false, dh_screen = false, mtp_prompt = false;
+    std::string mtp_logits_out; bool mtp_test_mode = false, dh_screen = false, mtp_prompt = false, tc_prefill = false;
     uint64_t mask = ALL_LAYERS;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
@@ -755,6 +767,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--mtp-test")) mtp_test_mode = true;
         else if (!strcmp(a, "--dh-screen")) dh_screen = true;
         else if (!strcmp(a, "--mtp-prompt")) mtp_prompt = true;
+        else if (!strcmp(a, "--tc-prefill")) tc_prefill = true;
         else if (!strcmp(a, "--mtp-logits-out")) mtp_logits_out = next();
         else if (!strcmp(a, "--layers")) mask = strtoull(next(), nullptr, 0);
         else { fprintf(stderr, "unknown arg %s\n", a); return 1; }
@@ -763,6 +776,7 @@ int main(int argc, char** argv) {
     Engine e;
     e.dh_screen = dh_screen;
     e.enable_mtp_prompt = mtp_prompt;
+    e.use_tc_prefill = tc_prefill;
     e.init(model.c_str(), ctx, mask);
     if (load_only) return 0;
     if (!tokfile.empty()) prompt = read_tokens_file(tokfile);
@@ -806,6 +820,12 @@ int main(int argc, char** argv) {
         double dt = std::chrono::duration<double>(t1 - t0).count();
         int am = e.argmax_to_host();
         printf("prefill: %zu tokens in %.1f ms -> %.2f tok/s (last row argmax %d)\n", prompt.size(), dt * 1000.0, prompt.size() / dt, am);
+        if (!logits_out.empty()) {
+            std::vector<float> lg(VOCAB);
+            e.logits_to_host(lg.data());
+            FILE* f = fopen(logits_out.c_str(), "wb"); if (!f) { perror("logits"); return 1; }
+            fwrite(lg.data(), 4, VOCAB, f); fclose(f);
+        }
         return 0;
     }
     if (gen > 0 || spec_n > 0) {

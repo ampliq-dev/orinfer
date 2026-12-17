@@ -3,12 +3,15 @@
 // are read from device memory so the whole token step is CUDA-graph capturable.
 #pragma once
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <mma.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 #include "m5_cfg.h"
 
 namespace m5k {
 using namespace m5;
+using namespace nvcuda;
 
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float siluf(float x) { return x * sigmoidf(x); }
@@ -270,6 +273,82 @@ __global__ void k_gemm_bf16(const void* __restrict__ wv, const float* __restrict
             else if (epi == EPI_ADD) v += y[(size_t) t * ldy + row];
             y[(size_t) t * ldy + row] = v;
         }
+    }
+}
+
+
+// ------------------------------------------------------------------------------- BF16 tensor-core GEMM (prefill)
+// Same contract as k_gemm_bf16; tiles BM=256 tokens x BN=32 rows x BK=32, 8 warps, WMMA m16n16k16 BF16.
+__global__ void __launch_bounds__(256) k_gemm_bf16_tc(const void* __restrict__ wv, const float* __restrict__ x, int ldx,
+                                                       float* __restrict__ y, int ldy, int K, int rows, int T, int epi) {
+    const uint16_t* W = (const uint16_t*) wv;
+    const int row0 = blockIdx.x * 32, tok0 = blockIdx.y * 256;
+    const int tid = threadIdx.x;
+    __shared__ __align__(32) __nv_bfloat16 sA[256][32];
+    __shared__ __align__(32) __nv_bfloat16 sB[32][32];
+    __shared__ __align__(128) float sC[8][256];
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) wmma::fill_fragment(acc[i], 0.f);
+    const int warp = tid >> 5, lane = tid & 31;
+    const int nt = warp >> 2;      // output-row tile (0..1), 16 rows each
+    const int ml = warp & 3;       // token m-lane (0..3), 4 tiles of 16 tokens
+    const int trows = (rows - row0 < 32) ? (rows - row0) : 32;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        for (int c = 0; c < 8; ++c) {
+            const int id = tid + c * 256;
+            const int tok = id >> 3, kc = id & 7;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (tok0 + tok < T) v = *reinterpret_cast<const float4*>(x + (size_t) (tok0 + tok) * ldx + k0 + kc * 4);
+            sA[tok][kc * 4 + 0] = __float2bfloat16(v.x);
+            sA[tok][kc * 4 + 1] = __float2bfloat16(v.y);
+            sA[tok][kc * 4 + 2] = __float2bfloat16(v.z);
+            sA[tok][kc * 4 + 3] = __float2bfloat16(v.w);
+        }
+        {
+            const int br = tid >> 3, bc = tid & 7;
+            if (br < trows) {
+                const uint16_t* src = W + (size_t) (row0 + br) * K + k0 + bc * 4;
+                sB[br][bc * 4 + 0] = __ushort_as_bfloat16(src[0]);
+                sB[br][bc * 4 + 1] = __ushort_as_bfloat16(src[1]);
+                sB[br][bc * 4 + 2] = __ushort_as_bfloat16(src[2]);
+                sB[br][bc * 4 + 3] = __ushort_as_bfloat16(src[3]);
+            } else {
+                sB[br][bc * 4 + 0] = __float2bfloat16(0.f); sB[br][bc * 4 + 1] = __float2bfloat16(0.f);
+                sB[br][bc * 4 + 2] = __float2bfloat16(0.f); sB[br][bc * 4 + 3] = __float2bfloat16(0.f);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 16) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> fb;
+            wmma::load_matrix_sync(fb, &sB[nt * 16][kk], 32);
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const int mt = ml + 4 * m;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fa;
+                wmma::load_matrix_sync(fa, &sA[mt * 16][kk], 32);
+                wmma::mma_sync(acc[m], fa, fb, acc[m]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const int mt = ml + 4 * m;
+        wmma::store_matrix_sync(&sC[warp][0], acc[m], 16, wmma::mem_row_major);
+        __syncwarp();
+        for (int idx = lane; idx < 256; idx += 32) {
+            const int tt = idx >> 4, rr = idx & 15;
+            const int t = tok0 + mt * 16 + tt, row = row0 + nt * 16 + rr;
+            if (t < T && row < rows) {
+                float v = sC[warp][idx];
+                if (epi == EPI_SQRELU) sqrelu(v);
+                else if (epi == EPI_ADD) v += y[(size_t) t * ldy + row];
+                y[(size_t) t * ldy + row] = v;
+            }
+        }
+        __syncwarp();
     }
 }
 

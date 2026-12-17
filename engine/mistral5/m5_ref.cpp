@@ -696,6 +696,16 @@ int main(int argc, char** argv) {
         fprintf(stderr, "ref pos %zu tok %d -> argmax %d logit %.4f\n", i, prompt[i], am, logits[am]);
     }
     if (fo) fclose(fo);
+    if (mtp_test) {
+        if (!R.m.has_mtp) { fprintf(stderr, "ref: no MTP block\n"); return 1; }
+        int pending = 0; for (int v = 1; v < VOCAB; ++v) if (logits[v] > logits[pending]) pending = v;
+        const int tok_use = mtp_tok >= 0 ? mtp_tok : pending;
+        std::vector<float> ml(VOCAB);
+        mtp_forward(C, C.last_h.data(), tok_use, ml.data(), true, false);
+        int am = 0; for (int v = 1; v < VOCAB; ++v) if (ml[v] > ml[am]) am = v;
+        fprintf(stderr, "ref MTP draft tok %d -> argmax %d logit %.4f\n", tok_use, am, ml[am]);
+        if (!mtp_out.empty()) { FILE* fm = fopen(mtp_out.c_str(), "wb"); if (fm) { fwrite(ml.data(), 4, VOCAB, fm); fclose(fm); } }
+    }
     for (int g = 0; g < gen; ++g) {
         float h[E];
         forward_token(C, last, (int) prompt.size() + g, logits.data(), h);

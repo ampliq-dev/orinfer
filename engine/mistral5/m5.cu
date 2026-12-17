@@ -53,16 +53,32 @@ struct Buf {
     int *h_tok = nullptr, *h_pos = nullptr;
 };
 
+struct PfBuf {
+    int* tok = nullptr; int* pos = nullptr;
+    float *streams = nullptr, *streams_in = nullptr;
+    float *xnorm = nullptr, *rx = nullptr, *u = nullptr, *u2 = nullptr, *h_out = nullptr;
+    float *gdn_qkv = nullptr, *gdn_conv = nullptr, *gdn_gate = nullptr, *gdn_decay = nullptr, *gdn_beta = nullptr, *gdn_o = nullptr;
+    float *att_buf = nullptr, *att_o = nullptr, *idx_qin = nullptr, *idx_q = nullptr, *idx_kraw = nullptr, *idx_k = nullptr, *idx_w = nullptr;
+    float *rlogits = nullptr, *latent = nullptr, *acc = nullptr, *rnorm = nullptr, *routed = nullptr, *shared = nullptr;
+    float *moe_h = nullptr, *y_flat = nullptr, *ffn_h = nullptr;
+    int *moe_ids = nullptr; float *moe_wts = nullptr;
+    int *exp_counts = nullptr, *exp_start = nullptr, *exp_cursor = nullptr;
+    int *flat_tok = nullptr, *flat_slot = nullptr, *slot_pos = nullptr; float *flat_w = nullptr;
+    float *scores = nullptr; int *sel = nullptr;
+    int pf_tmax = 256;
+};
+
 struct Engine {
     Model m;
     cudaStream_t st = nullptr;
     int max_ctx = 4096;
     Buf b;
+    PfBuf pf;
     std::vector<LayerState> ls;
     float *mtp_kvk = nullptr, *mtp_kvv = nullptr, *mtp_idxk = nullptr;
     std::vector<int> gdn_layers;      // layer ids
     std::vector<int> attn_layers;
-    cudaGraphExec_t g_plain = nullptr;
+    cudaGraphExec_t g_plain = nullptr, g_verify2 = nullptr, g_mtp = nullptr, g_mtp_append = nullptr;
     bool verbose = true;
     int mtp_pos_host = 0;
 
@@ -104,6 +120,35 @@ struct Engine {
         b.snap_hist = dalloc<float>((size_t) gdn_layers.size() * GDN_HIST_ELEMS);
         M5_CK(cudaMallocHost(&b.h_tok, RMAX * sizeof(int)));
         M5_CK(cudaMallocHost(&b.h_pos, RMAX * sizeof(int)));
+        // prefill buffers (PF_T = 256 tokens; indexer score scratch <= 4M floats)
+        const int PT = 256;
+        int scored = (4 << 20) / max_ctx;
+        if (scored < 1) scored = 1;
+        if (scored > PT) scored = PT;
+        pf.pf_tmax = scored;
+        pf.tok = dalloc<int>(PT); pf.pos = dalloc<int>(PT);
+        pf.streams = dalloc<float>((size_t) PT * HC * E); pf.streams_in = dalloc<float>((size_t) PT * HC * E);
+        pf.xnorm = dalloc<float>((size_t) PT * E); pf.rx = dalloc<float>((size_t) PT * E);
+        pf.u = dalloc<float>((size_t) PT * E); pf.u2 = dalloc<float>((size_t) PT * E); pf.h_out = dalloc<float>((size_t) PT * E);
+        pf.gdn_qkv = dalloc<float>((size_t) PT * GDN_CH); pf.gdn_conv = dalloc<float>((size_t) PT * GDN_CH);
+        pf.gdn_gate = dalloc<float>((size_t) PT * GDN_OUT); pf.gdn_decay = dalloc<float>((size_t) PT * GDN_H);
+        pf.gdn_beta = dalloc<float>((size_t) PT * GDN_BETA); pf.gdn_o = dalloc<float>((size_t) PT * GDN_OUT);
+        pf.att_buf = dalloc<float>((size_t) PT * (ATT_QD + 2 * ATT_KVD)); pf.att_o = dalloc<float>((size_t) PT * ATT_QD);
+        pf.idx_qin = dalloc<float>((size_t) PT * E); pf.idx_q = dalloc<float>((size_t) PT * IDX_H * IDX_D);
+        pf.idx_kraw = dalloc<float>((size_t) PT * IDX_D); pf.idx_k = dalloc<float>((size_t) PT * IDX_D);
+        pf.idx_w = dalloc<float>((size_t) PT * IDX_H);
+        pf.rlogits = dalloc<float>((size_t) PT * NEXP); pf.latent = dalloc<float>((size_t) PT * LD);
+        pf.acc = dalloc<float>((size_t) PT * LD); pf.rnorm = dalloc<float>((size_t) PT * LD);
+        pf.routed = dalloc<float>((size_t) PT * E); pf.shared = dalloc<float>((size_t) PT * E);
+        pf.moe_h = dalloc<float>((size_t) PT * TOPK * FF_EXP);
+        pf.y_flat = dalloc<float>((size_t) PT * TOPK * LD);
+        pf.ffn_h = dalloc<float>((size_t) PT * FF_DENSE);
+        pf.moe_ids = dalloc<int>((size_t) PT * TOPK); pf.moe_wts = dalloc<float>((size_t) PT * TOPK);
+        pf.exp_counts = dalloc<int>(NEXP); pf.exp_start = dalloc<int>(NEXP + 1); pf.exp_cursor = dalloc<int>(NEXP);
+        pf.flat_tok = dalloc<int>((size_t) PT * TOPK); pf.flat_slot = dalloc<int>((size_t) PT * TOPK);
+        pf.slot_pos = dalloc<int>((size_t) PT * TOPK); pf.flat_w = dalloc<float>((size_t) PT * TOPK);
+        pf.scores = dalloc<float>((size_t) scored * max_ctx);
+        pf.sel = dalloc<int>((size_t) PT * IDX_TOPK);
         ls.resize(NL);
         int gi = 0;
         for (int il = 0; il < NL; ++il) {
@@ -262,6 +307,172 @@ struct Engine {
         return v;
     }
 
+    void prefill_body(int T, int base_pos) {
+        auto gemm = [&](const void* w, const float* x, int ldx, float* y, int ldy, int K, int rows, int epi) {
+            dim3 grid((rows + 31) / 32, (T + 255) / 256);
+            k_gemm_bf16<<<grid, 256, 0, st>>>(w, x, ldx, y, ldy, K, rows, T, epi);
+        };
+        k_embed<<<T, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, T, pf.streams);
+        for (int il = 0; il < NL; ++il) {
+            const Layer& l = m.L[il];
+            if (l.ffn == 2) {
+                const int n = T * HC * E;
+                k_copy_streams<<<(n + 255) / 256, 256, 0, st>>>(pf.streams, pf.streams_in, n);
+            }
+            k_wr_read_rms<<<T, 256, 0, st>>>(pf.streams, l.hc_attn.read, l.attn_norm, EPS, T, pf.xnorm);
+            if (!l.attn) {
+                gemm(l.gdn.q.p[0], pf.xnorm, E, pf.gdn_qkv, GDN_CH, E, GDN_QD, EPI_NONE);
+                gemm(l.gdn.k.p[0], pf.xnorm, E, pf.gdn_qkv + GDN_QD, GDN_CH, E, GDN_KD, EPI_NONE);
+                gemm(l.gdn.v.p[0], pf.xnorm, E, pf.gdn_qkv + GDN_QD + GDN_KD, GDN_CH, E, GDN_VD, EPI_NONE);
+                gemm(l.gdn.decay.p[0], pf.xnorm, E, pf.gdn_decay, GDN_H, E, GDN_H, EPI_NONE);
+                gemm(l.gdn.beta.p[0], pf.xnorm, E, pf.gdn_beta, GDN_BETA, E, GDN_BETA, EPI_NONE);
+                gemm(l.gdn.gate.p[0], pf.xnorm, E, pf.gdn_gate, GDN_OUT, E, GDN_OUT, EPI_NONE);
+                k_gdn_conv<<<(GDN_CH + 255) / 256, 256, 0, st>>>(pf.gdn_qkv, l.gdn.q_conv, l.gdn.k_conv, l.gdn.v_conv, ls[il].hist, pf.gdn_conv, T);
+                k_gdn_l2norm<<<(T * 96 + 3) / 4, 128, 0, st>>>(pf.gdn_conv, T);
+                k_gdn_delta<<<GDN_H, 256, 0, st>>>(pf.gdn_conv, pf.gdn_gate, pf.gdn_decay, pf.gdn_beta, l.gdn.a, l.gdn.dt_bias,
+                                                   l.gdn.o_norm, ls[il].S, pf.gdn_o, T);
+                gemm(l.gdn.out.p[0], pf.gdn_o, GDN_OUT, pf.u, E, GDN_OUT, E, EPI_NONE);
+                k_wr_write<<<T, 256, 0, st>>>(pf.streams, pf.u, l.hc_attn.write, l.hc_attn.retain, T);
+            } else {
+                const int astride = ATT_QD + 2 * ATT_KVD;
+                gemm(l.att.q.p[0], pf.xnorm, E, pf.att_buf, astride, E, ATT_QD, EPI_NONE);
+                gemm(l.att.k.p[0], pf.xnorm, E, pf.att_buf + ATT_QD, astride, E, ATT_KVD, EPI_NONE);
+                gemm(l.att.v.p[0], pf.xnorm, E, pf.att_buf + ATT_QD + ATT_KVD, astride, E, ATT_KVD, EPI_NONE);
+                k_layernorm_wb<<<T, 256, 0, st>>>(pf.xnorm, l.att.idx_q_norm, l.att.idx_q_norm_b, IDX_EPS, E, T, pf.idx_qin);
+                gemm(l.att.idx_wq.p[0], pf.idx_qin, E, pf.idx_q, IDX_H * IDX_D, E, IDX_H * IDX_D, EPI_NONE);
+                gemm(l.att.idx_wk.p[0], pf.xnorm, E, pf.idx_kraw, IDX_D, E, IDX_D, EPI_NONE);
+                gemm(l.att.idx_w.p[0], pf.xnorm, E, pf.idx_w, IDX_H, E, IDX_H, EPI_NONE);
+                k_layernorm_wb<<<T, 256, 0, st>>>(pf.idx_kraw, l.att.idx_k_norm, l.att.idx_k_norm_b, IDX_EPS, IDX_D, T, pf.idx_k);
+                k_kv_store_pf<<<T, 256, 0, st>>>(pf.att_buf, pf.idx_k, pf.pos, T, ls[il].kvk, ls[il].kvv, ls[il].idxk);
+                if (base_pos + T > IDX_TOPK) {
+                    k_idx_scores<<<T, 256, 0, st>>>(pf.idx_q, pf.idx_w, ls[il].idxk, pf.pos, T, max_ctx, pf.scores);
+                    k_idx_select<<<T, 256, 0, st>>>(pf.scores, max_ctx, pf.pos, T, pf.sel);
+                }
+                k_attn_pf<<<T, 256, 0, st>>>(pf.att_buf, ls[il].kvk, ls[il].kvv, pf.pos, pf.sel, T, pf.att_o);
+                gemm(l.att.out.p[0], pf.att_o, ATT_QD, pf.u, E, ATT_QD, E, EPI_NONE);
+                k_wr_write<<<T, 256, 0, st>>>(pf.streams, pf.u, l.hc_attn.write, l.hc_attn.retain, T);
+            }
+            if (l.ffn > 0) {
+                k_wr_read_rms<<<T, 256, 0, st>>>(pf.streams, l.hc_ffn.read, l.ffn_norm, EPS, T, pf.xnorm);
+                if (l.ffn == 1) {
+                    gemm(l.ffn_up.p[0], pf.xnorm, E, pf.ffn_h, FF_DENSE, E, FF_DENSE, EPI_SQRELU);
+                    gemm(l.ffn_down.p[0], pf.ffn_h, FF_DENSE, pf.u2, E, FF_DENSE, E, EPI_NONE);
+                    k_wr_write<<<T, 256, 0, st>>>(pf.streams, pf.u2, l.hc_ffn.write, l.hc_ffn.retain, T);
+                } else {
+                    k_wr_read_rms<<<T, 256, 0, st>>>(pf.streams_in, l.hc_moe.read, l.pre_exp_norm, EPS, T, pf.rx);
+                    gemm(l.moe.gate_inp.p[0], pf.rx, E, pf.rlogits, NEXP, E, NEXP, EPI_NONE);
+                    k_router_topk<<<T, 256, 0, st>>>(pf.rlogits, l.moe.exp_b, T, pf.moe_ids, pf.moe_wts);
+                    gemm(l.moe.latent_down.p[0], pf.rx, E, pf.latent, LD, E, LD, EPI_NONE);
+                    const int ne = T * TOPK;
+                    M5_CK(cudaMemsetAsync(pf.exp_counts, 0, NEXP * 4, st));
+                    k_moe_hist<<<(ne + 255) / 256, 256, 0, st>>>(pf.moe_ids, T, pf.exp_counts);
+                    k_moe_prefix<<<1, 512, 0, st>>>(pf.exp_counts, pf.exp_start, pf.exp_cursor);
+                    k_moe_scatter<<<(ne + 255) / 256, 256, 0, st>>>(pf.moe_ids, pf.moe_wts, T, pf.exp_cursor, pf.flat_tok, pf.flat_slot, pf.flat_w, pf.slot_pos);
+                    k_moe_gemm_pf<0><<<dim3((FF_EXP + 31) / 32, NEXP), 256, 0, st>>>((const uint8_t*) l.moe.up_exps.p[0], (const uint8_t*) l.moe.up_exps.p[1],
+                        pf.exp_counts, pf.exp_start, pf.flat_tok, pf.flat_slot, pf.flat_w, pf.latent, pf.moe_h, T);
+                    k_moe_gemm_pf<1><<<dim3((LD + 31) / 32, NEXP), 256, 0, st>>>((const uint8_t*) l.moe.down_exps.p[0], (const uint8_t*) l.moe.down_exps.p[1],
+                        pf.exp_counts, pf.exp_start, pf.flat_tok, pf.flat_slot, pf.flat_w, pf.moe_h, pf.y_flat, T);
+                    k_moe_reduce_pf<<<T, 256, 0, st>>>(pf.y_flat, pf.slot_pos, T, pf.acc);
+                    k_rmsnorm<<<T, 256, 0, st>>>(pf.acc, l.moe.routed_norm, EPS, LD, T, pf.rnorm);
+                    gemm(l.moe.latent_up.p[0], pf.rnorm, LD, pf.u2, E, LD, E, EPI_NONE);
+                    gemm(l.moe.up_shexp.p[0], pf.xnorm, E, pf.ffn_h, FF_EXP, E, FF_EXP, EPI_SQRELU);
+                    gemm(l.moe.down_shexp.p[0], pf.ffn_h, FF_EXP, pf.u2, E, FF_EXP, E, EPI_ADD);
+                    k_wr_write<<<T, 256, 0, st>>>(pf.streams, pf.u2, l.hc_ffn.write, l.hc_ffn.retain, T);
+                }
+            }
+        }
+        k_wr_read_rms<<<T, 256, 0, st>>>(pf.streams, m.out_hc.read, m.out_norm, EPS, T, pf.h_out);
+        // final hidden row -> b.h_out[0]; last-row logits via single-row gemv
+        M5_CK(cudaMemcpyAsync(b.h_out, pf.h_out + (size_t) (T - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, st));
+        k_gemv_bf16<1><<<(VOCAB + 3) / 4, 128, 0, st>>>((const uint16_t*) m.head.p[0], b.h_out, E, b.logits, VOCAB, E, VOCAB, EPI_NONE);
+        k_argmax<<<1, 256, 0, st>>>(b.logits, VOCAB, b.argmax);
+    }
+
+    // prefill T tokens at positions [base_pos, base_pos+T); state updated; b.h_out[0]/logits/argmax hold last row
+    void prefill_chunk(const int* toks, int T, int base_pos) {
+        if (T <= 0) return;
+        if (T > 256 || T > pf.pf_tmax) { fprintf(stderr, "prefill chunk %d > limit %d\n", T, std::min(256, pf.pf_tmax)); exit(1); }
+        std::vector<int> hpos(T);
+        for (int i = 0; i < T; ++i) hpos[i] = base_pos + i;
+        M5_CK(cudaMemcpyAsync(pf.tok, toks, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        M5_CK(cudaMemcpyAsync(pf.pos, hpos.data(), (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        prefill_body(T, base_pos);
+        M5_CK(cudaGetLastError());
+    }
+
+    void prefill_tokens(const std::vector<int>& toks, int base_pos = 0) {
+        const int chunk = std::min(256, pf.pf_tmax);
+        for (size_t i = 0; i < toks.size();) {
+            const int n = (int) std::min<size_t>(chunk, toks.size() - i);
+            prefill_chunk(toks.data() + i, n, base_pos + (int) i);
+            i += (size_t) n;
+        }
+        M5_CK(cudaStreamSynchronize(st));
+    }
+
+    void snapshot_gdn(bool save) {
+        int i = 0;
+        for (int il : gdn_layers) {
+            float* sS = b.snap_S + (size_t) i * GDN_S_ELEMS;
+            float* sH = b.snap_hist + (size_t) i * GDN_HIST_ELEMS;
+            if (save) {
+                M5_CK(cudaMemcpyAsync(sS, ls[il].S, GDN_S_ELEMS * 4, cudaMemcpyDeviceToDevice, st));
+                M5_CK(cudaMemcpyAsync(sH, ls[il].hist, GDN_HIST_ELEMS * 4, cudaMemcpyDeviceToDevice, st));
+            } else {
+                M5_CK(cudaMemcpyAsync(ls[il].S, sS, GDN_S_ELEMS * 4, cudaMemcpyDeviceToDevice, st));
+                M5_CK(cudaMemcpyAsync(ls[il].hist, sH, GDN_HIST_ELEMS * 4, cudaMemcpyDeviceToDevice, st));
+            }
+            ++i;
+        }
+    }
+
+    void capture_verify2() {
+        M5_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        forward_body<2>();
+        cudaGraph_t g = nullptr;
+        M5_CK(cudaStreamEndCapture(st, &g));
+        M5_CK(cudaGraphInstantiate(&g_verify2, g, 0));
+        M5_CK(cudaGraphDestroy(g));
+        M5_CK(cudaStreamSynchronize(st));
+    }
+    void capture_mtp_graphs() {
+        if (!m.has_mtp) return;
+        for (int append = 0; append < 2; ++append) {
+            M5_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            launch_mtp(append == 1);
+            cudaGraph_t g = nullptr;
+            M5_CK(cudaStreamEndCapture(st, &g));
+            cudaGraphExec_t* dst = append ? &g_mtp_append : &g_mtp;
+            M5_CK(cudaGraphInstantiate(dst, g, 0));
+            M5_CK(cudaGraphDestroy(g));
+            M5_CK(cudaStreamSynchronize(st));
+        }
+    }
+    void step_verify2(int t0, int t1, int p0, int p1) {
+        b.h_tok[0] = t0; b.h_tok[1] = t1; b.h_pos[0] = p0; b.h_pos[1] = p1;
+        M5_CK(cudaMemcpyAsync(b.tok, b.h_tok, 8, cudaMemcpyHostToDevice, st));
+        M5_CK(cudaMemcpyAsync(b.pos, b.h_pos, 8, cudaMemcpyHostToDevice, st));
+        M5_CK(cudaGraphLaunch(g_verify2, st));
+        M5_CK(cudaStreamSynchronize(st));
+    }
+    int mtp_draft_step(int hrow, int tok) {
+        mtp_copy_hidden(hrow);
+        b.h_tok[0] = tok;
+        M5_CK(cudaMemcpyAsync(b.mtp_tok, b.h_tok, 4, cudaMemcpyHostToDevice, st));
+        M5_CK(cudaGraphLaunch(g_mtp, st));
+        M5_CK(cudaStreamSynchronize(st));
+        int v = -1;
+        M5_CK(cudaMemcpy(&v, b.mtp_argmax, 4, cudaMemcpyDeviceToHost));
+        return v;
+    }
+    void mtp_append_step(int hrow, int tok) {
+        mtp_copy_hidden(hrow);
+        b.h_tok[0] = tok;
+        M5_CK(cudaMemcpyAsync(b.mtp_tok, b.h_tok, 4, cudaMemcpyHostToDevice, st));
+        M5_CK(cudaGraphLaunch(g_mtp_append, st));
+        M5_CK(cudaStreamSynchronize(st));
+    }
+
     // ------------------------------------------------------------------ MTP block (single row)
     void mtp_copy_hidden(int hrow) {
         // copy h_out row into mtp_hin (device-to-device)
@@ -315,6 +526,68 @@ struct Engine {
         k_argmax<<<1, 256, 0, st>>>(b.mtp_logits, VOCAB, b.mtp_argmax);
         k_mtp_inc_pos<<<1, 1, 0, st>>>(b.d_mtp_pos);
     }
+
+    void run_plain_graph_token(int tok, int pos) {
+        step_plain(tok, pos);
+        M5_CK(cudaStreamSynchronize(st));
+    }
+
+    // greedy generation (spec=false plain, spec=true MTP draft/verify); returns generated tokens
+    std::vector<int> generate(const std::vector<int>& prompt, int ngen, bool spec) {
+        reset_state();
+        capture_plain();
+        if (spec) {
+            if (!m.has_mtp) { fprintf(stderr, "spec requested but MTP block not loaded\n"); exit(1); }
+            capture_verify2();
+            capture_mtp_graphs();
+        }
+        std::vector<int> out;
+        int pos = 0;
+        if (prompt.size() > 8) {
+            prefill_tokens(prompt, 0);
+            pos = (int) prompt.size();
+        } else {
+            for (size_t i = 0; i < prompt.size(); ++i) { run_plain_graph_token(prompt[i], pos++); }
+        }
+        int pending = argmax_to_host(0);
+        out.push_back(pending);
+        if (!spec) {
+            while ((int) out.size() < ngen) {
+                if (pos >= max_ctx) break;
+                run_plain_graph_token(pending, pos++);
+                pending = argmax_to_host(0);
+                out.push_back(pending);
+            }
+            return out;
+        }
+        int L = (int) prompt.size();
+        int hrow = 0;
+        while ((int) out.size() < ngen) {
+            if (L + 2 >= max_ctx) break;
+            const int draft = mtp_draft_step(hrow, pending);
+            snapshot_gdn(true);
+            step_verify2(pending, draft, L, L + 1);
+            const int a0 = argmax_to_host(0);
+            const int a1 = argmax_to_host(1);
+            if (a0 == draft) {
+                out.push_back(draft);
+                L += 2;
+                if ((int) out.size() >= ngen) break;
+                out.push_back(a1);
+                mtp_append_step(0, draft);
+                pending = a1;
+                hrow = 1;
+            } else {
+                out.push_back(a0);
+                snapshot_gdn(false);
+                run_plain_graph_token(pending, L);
+                L += 1;
+                pending = a0;
+                hrow = 0;
+            }
+        }
+        return out;
+    }
 };
 
 static std::vector<int> read_tokens_file(const std::string& p) {
@@ -344,7 +617,7 @@ int main(int argc, char** argv) {
     std::string model, tokfile, logits_out;
     std::vector<int> prompt;
     int ctx = 4096, gen = 0, bench = 0, depth = 0;
-    bool load_only = false, use_graph = false, want_spec = false;
+    bool load_only = false, use_graph = false, pp = false; int spec_n = -1;
     uint64_t mask = ALL_LAYERS;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
@@ -359,7 +632,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--depth")) depth = atoi(next());
         else if (!strcmp(a, "--load-only")) load_only = true;
         else if (!strcmp(a, "--graph")) use_graph = true;
-        else if (!strcmp(a, "--spec")) want_spec = true;
+        else if (!strcmp(a, "--spec")) { spec_n = atoi(next()); }
+        else if (!strcmp(a, "--pp")) pp = true;
         else if (!strcmp(a, "--layers")) mask = strtoull(next(), nullptr, 0);
         else { fprintf(stderr, "unknown arg %s\n", a); return 1; }
     }
@@ -389,30 +663,28 @@ int main(int argc, char** argv) {
         fclose(fo);
         return 0;
     }
-    if (gen > 0) {
-        std::vector<float> lg(VOCAB);
-        int pos = 0;
+    if (pp) {
+        e.reset_state();
+        auto t0 = std::chrono::steady_clock::now();
+        e.prefill_tokens(prompt, 0);
+        auto t1 = std::chrono::steady_clock::now();
+        double dt = std::chrono::duration<double>(t1 - t0).count();
+        int am = e.argmax_to_host();
+        printf("prefill: %zu tokens in %.1f ms -> %.2f tok/s (last row argmax %d)\n", prompt.size(), dt * 1000.0, prompt.size() / dt, am);
+        return 0;
+    }
+    if (gen > 0 || spec_n > 0) {
+        const bool spec = spec_n > 0;
+        const int n = spec ? spec_n : gen;
+        auto t0 = std::chrono::steady_clock::now();
+        auto toks = e.generate(prompt, n, spec);
+        auto t1 = std::chrono::steady_clock::now();
         printf("tokens:");
-        for (size_t i = 0; i < prompt.size(); ++i) {
-            e.b.h_tok[0] = prompt[i]; e.b.h_pos[0] = pos++;
-            M5_CK(cudaMemcpyAsync(e.b.tok, e.b.h_tok, 4, cudaMemcpyHostToDevice, e.st));
-            M5_CK(cudaMemcpyAsync(e.b.pos, e.b.h_pos, 4, cudaMemcpyHostToDevice, e.st));
-            e.run_forward(1);
-            M5_CK(cudaStreamSynchronize(e.st));
-        }
-        int last = prompt.empty() ? 1 : prompt.back();
-        for (int i = 0; i < gen; ++i) {
-            e.b.h_tok[0] = last; e.b.h_pos[0] = pos++;
-            M5_CK(cudaMemcpyAsync(e.b.tok, e.b.h_tok, 4, cudaMemcpyHostToDevice, e.st));
-            M5_CK(cudaMemcpyAsync(e.b.pos, e.b.h_pos, 4, cudaMemcpyHostToDevice, e.st));
-            e.run_forward(1);
-            M5_CK(cudaStreamSynchronize(e.st));
-            int am = e.argmax_to_host();
-            printf(" %d", am);
-            fflush(stdout);
-            last = am;
-        }
+        for (int t : toks) printf(" %d", t);
         printf("\n");
+        fprintf(stderr, "%s: %zu tokens in %.1f ms (%.2f tok/s)\n", spec ? "spec" : "plain", toks.size(),
+                std::chrono::duration<double>(t1 - t0).count() * 1000.0,
+                toks.size() / std::chrono::duration<double>(t1 - t0).count());
         return 0;
     }
     if (bench > 0) {

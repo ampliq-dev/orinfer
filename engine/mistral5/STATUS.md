@@ -28,7 +28,28 @@ tensors). No external converted checkpoint or reference engine binary is used as
   it gives 10/10 greedy argmax agreement with the black-box llama oracle; max|dlogit| 0.08-0.58,
   cosine 0.9996-0.99998 (oracle uses its own activation/KV quantisation). 8-token greedy
   continuation `7806 1284 1923 7510 1032 1049 1058 27169` matches the oracle argmax at all 8
-  positions exactly. MTP reference hook (`--mtp-test`) implemented for GPU parity.
+  positions exactly. On the 27-token prompt `1077,3747,...` it gives 27/27 argmax agreement with the
+  oracle, max|dlogit| 1.29, full-vocab KL 0.0015 mean / 0.0097 max. MTP reference hook
+  (`--mtp-test`) implemented for GPU parity (`mtp.draft` tok 1033 -> 1408 on BF16 weights).
+- **Prefill + MTP.** Chunk prefill (T<=256, FP32-activation BF16/FP8 GEMM, optional BF16 WMMA
+  tensor-core path, union-of-experts MoE GEMM, indexer top-2048 radix selection, flash-style sparse
+  attention, MTP prompt-cache fill option). Multi-depth MTP draft/verify (depths 1-3, recursive
+  MTP hidden feedback, prompt cache fill, per-row GDN snapshots so a rejection never re-runs a
+  target token, target-hidden catch-up append, per-depth CUDA graphs). 2-bit draft-head screen
+  (BF16 and FP8 head) with exact rescore (`--dh-screen`). Decode sparse indexer selection for
+  context >2048.
+- **FP8 companion for Orin memory headroom** (own quant of the official BF16 dense weights; the
+  official checkpoint stores BF16 dense matrices, and routed experts are already MXFP4). Format
+  `F_FP8`: E4M3 codes per weight + F16 block scale per 32 values; all BF16 matrices including
+  token_embd and output head are quantised (experts stay exact MXFP4 from the packed model).
+  Stored as a 5.02 GiB patch (`m5_nano_fp8.patch`, produced by
+  `m5_convert ... --fp8-patch`) loaded alongside the packed main file via `M5_PATCH`/`--patch`:
+  packed plan drops from 55.681 GiB to **51.250 GiB** (trunk 53.940 -> 49.578 GiB), so the full
+  MTP model fits the 61 GiB Orin with margin. Accuracy vs BF16 reference (2-token + 10-token
+  prompts): greedy argmax 10/10, max|dlogit| 0.8-1.4, mean|dlogit| 0.12, full-vocab KL mean
+  0.0059, top-64 KL mean 0.0051. CPU ref supports `M5_PATCH=...` with the same FP8 decoder.
+  Unit-tested FP8 GEMV/GEMM/TC/embed/head kernels against CPU dequant (max err ~1e-5; TC ~4e-2
+  from BF16 activation rounding).
 
 ## In progress / next
 

@@ -60,11 +60,13 @@ static inline uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1) / a
 
 // Write an FP8 dense patch M5PK: every BF16 matrix except token_embd quantised to FP8 E4M3 with
 // per-32-block E8M0 scales (same scale formula as the official qscale_weight metadata).
-static int write_fp8_patch(m5st::Dir& st, const std::vector<m5hf::TensorSpec>& specs, const std::string& out) {
+static int write_fp8_patch(m5st::Dir& st, const std::vector<m5hf::TensorSpec>& specs, const std::string& out, bool keep_embed, bool keep_head) {
     std::vector<m5hf::TensorSpec> sel;
     uint64_t out_bytes = 0;
     for (auto& s : specs) {
         if (s.fmt != F_BF16) continue;
+        if (keep_embed && s.internal == "token_embd.weight") continue;
+        if (keep_head && s.internal == "output.weight") continue;
         if (s.K % 32 != 0) { fprintf(stderr, "fp8 patch: %s K=%d not multiple of 32\n", s.internal.c_str(), s.K); return 1; }
         const auto* ti = st.find(s.src[0]);
         if (!ti || ti->dtype != m5st::DT_BF16) { fprintf(stderr, "fp8 patch: missing BF16 source %s\n", s.src[0].c_str()); return 1; }
@@ -138,8 +140,9 @@ static int write_fp8_patch(m5st::Dir& st, const std::vector<m5hf::TensorSpec>& s
                         memcpy(&wf[j], &u, 4);
                         mx = fmaxf(mx, fabsf(wf[j]));
                     }
-                    const float sc = mx / 448.f;
-                    sr[b] = m5q::f32_to_f16(sc);
+                    const float sc0 = mx / 448.f;
+                    sr[b] = m5q::f32_to_f16(sc0);
+                    const float sc = m5q::f16_to_f32(sr[b]);
                     for (int j = 0; j < 32; ++j) c[(size_t) b * 32 + j] = m5q::fp8_encode(sc > 0.f ? wf[j] / sc : 0.f);
                 }
             }
@@ -166,11 +169,13 @@ int main(int argc, char** argv) {
     }
     const std::string dir = argv[1];
     const std::string out = argv[2];
-    bool with_mtp = true, list_only = false, fp8_patch = false;
+    bool with_mtp = true, list_only = false, fp8_patch = false, keep_embed = false, keep_head = false;
     for (int i = 3; i < argc; ++i) {
         if (!strcmp(argv[i], "--no-mtp")) with_mtp = false;
         else if (!strcmp(argv[i], "--list")) list_only = true;
         else if (!strcmp(argv[i], "--fp8-patch")) fp8_patch = true;
+        else if (!strcmp(argv[i], "--keep-embed")) keep_embed = true;
+        else if (!strcmp(argv[i], "--keep-head")) keep_head = true;
         else { fprintf(stderr, "unknown arg %s\n", argv[i]); return 1; }
     }
     auto t0 = std::chrono::steady_clock::now();
@@ -178,7 +183,7 @@ int main(int argc, char** argv) {
     if (!st.open(dir)) { fprintf(stderr, "cannot open safetensors in %s\n", dir.c_str()); return 1; }
     fprintf(stderr, "scan: %zu tensors in %zu shards\n", st.tensors.size(), st.shards.size());
     auto specs = m5hf::nano_tensors(with_mtp);
-    if (fp8_patch) return write_fp8_patch(st, specs, out);
+    if (fp8_patch) return write_fp8_patch(st, specs, out, keep_embed, keep_head);
     // validate sources and account bytes
     uint64_t src_bytes = 0, out_bytes = 0;
     for (auto& s : specs) {

@@ -375,8 +375,14 @@ void wr_write(float* R, const float* u, const float* wlog, const float* tlog) {
 }
 
 void embed_row(const WQ& emb, int tok, float* out) {
-    const uint16_t* row = (const uint16_t*) emb.p[0] + (size_t) tok * E;
-    for (int e = 0; e < E; ++e) out[e] = bf2f(row[e]);
+    if (emb.fmt == F_FP8) {
+        const uint8_t* cr = (const uint8_t*) emb.p[0] + (size_t) tok * E;
+        const uint16_t* sr = (const uint16_t*) emb.p[1] + (size_t) tok * (E / 32);
+        for (int e = 0; e < E; ++e) out[e] = m5q::fp8_decode(cr[e]) * m5q::f16_to_f32(sr[e >> 5]);
+    } else {
+        const uint16_t* row = (const uint16_t*) emb.p[0] + (size_t) tok * E;
+        for (int e = 0; e < E; ++e) out[e] = bf2f(row[e]);
+    }
 }
 
 void moe_forward(const MoeW& W, const float* rx, const float* x, float* out) {

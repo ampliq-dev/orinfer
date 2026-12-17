@@ -1,0 +1,167 @@
+# Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) — engine design note
+
+## 0. Target weights (official release only)
+
+Source: `/home/ampliq/d/models/NemoChonk-Nano-95B-A7B-Preview` — the official Hugging Face
+checkpoint: `params.json`, `tekken.json`, `consolidated.safetensors.index.json`,
+`consolidated-0000{1..4}-of-00004.safetensors` (60,861 tensors, 63.28 GB total = text 54.14 GiB +
+MTP 1.75 GiB + vision 3.05 GiB). No other checkpoint, converter or binary is used as an input.
+
+Facts verified in `params.json` and the safetensors headers:
+
+| item | official storage |
+|---|---|
+| text weights (excl. MTP) | 54.14 GiB (BF16 dense 9.37 GiB + F32 router biases + U8 MXFP4 routed experts 44.6 GiB) |
+| MTP weights | 1.75 GiB (`mtp_layers.0.*`, `mtp_linear`, `mtp_norm*`, `mtp_norm_e/h`) |
+| vision | 3.05 GiB (`vision_encoder.*`, `patch_merger.*`, `vision_language_adapter.*`, `pre_mm_projector_norm.*`) — out of scope, never loaded |
+| dense matrices (attention/GDN/FFN/MoE projections, embeddings, output head, norms, convs, HC logits) | **BF16** |
+| router biases, `qscale_weight` | F32 |
+| routed experts (`layers.N.experts.<e>.w{1,2}.weight`) | **U8 MXFP4 payload** `[out, in/2]`, OCP packed: byte j = value 2j (low nibble) | value 2j+1 (high nibble), E2M1 LUT `{0,±0.5,±1,±1.5,±2,±3,±4,±6}` |
+| routed expert scales (`*.weight_scale`) | U8 `[out, in/32]`, UE8M0: value = E2M1 * 2^(e-127) |
+| `*.qscale_weight` (112 tensors, 0.15 GiB) | F32 `[out, in/32]` = `2^ceil(log2(block_max_abs / 448))` for optional FP8 E4M3 fake-quant of the BF16 weight; **metadata only** — original-precision execution uses the BF16 weights, so the loader ignores it |
+
+The model card lists precision MXFP4 (the routed experts). Dense tensors are published as BF16;
+using them without the optional FP8 fake-quant is the original high-precision path and is what this
+engine implements first. `qscale_weight` can be used later to build an FP8 variant for Orin memory.
+
+Tensor layout matches "rows = output dim, K = input dim" row-major, i.e. our `WQ` planes directly:
+HF `weight [out, in]` (BF16) == our `F_BF16 [rows=out][K=in]`; HF expert `weight [out, in/2]`
+concatenated over e=0..511 == our `F_MXFP4 [rows=512*out][K/2]` codes, and the same for
+`weight_scale [out, in/32]` -> scales `[rows=512*out][K/32]`. GDN `*_conv1d.weight [channels, 4]`
+is already `[channel][tap]` with tap 3 = current token (causal conv, oldest tap first), and our GDN
+conv kernel reads it as-is. Other tensors are copied/widened without permutation.
+
+## 1. Architecture
+
+Global: E = 3072, vocab = 262144, head dim 256, 16 q heads, 1 kv head, RMS eps 1e-5 (1e-6 for the
+indexer LayerNorms), no RoPE, context 1M, squared-ReLU tanh clamp 16.0, wide residual 3 streams with
+max_forget 0.1, routed expert scale 3.16, 512 experts, top-10 routed + 1 shared, latent dim 768,
+expert FFN 4096, dense FFN 12288, router bias space `score`, normalized sigmoid gating, router bias
+`ffn_exp_probs_b`, MTP 1 layer (depth 3 in params; one published MTP block).
+
+Megatron layer layout from `params.json` (`n_layers = 72`, `hybrid_layer_pattern`):
+
+```
+M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-
+M = Gated DeltaProduct (GDN), * = NoPE MQA attention, E = latent MoE FFN, - = dense FFN
+```
+
+Adjacent mixer+E are fused in one checkpoint layer; standalone mixers and standalone `-` FFN layers
+are separate checkpoint layers (layer ids 0..71). The engine keeps 40 logical layers (the 40 mixer
+blocks), attaching a dense FFN to the preceding mixer:
+
+| layers | mixer | FFN |
+|---|---|---|
+| 0, 1, 38, 39 | GDN | dense 12288 |
+| 3, 7, 12, 17, 22, 27, 32, 36 | attention | MoE |
+| 2, 6, 11, 16, 21, 26, 31, 35 | GDN | none |
+| remaining 20 | GDN | MoE |
+
+Checkpoint layer ids (`params.json` pattern parse): logical l0 = layers 0 (GDN) + 1 (dense),
+l1 = 2 + 3, l2 = 4, l3 = 5 (attn+MoE), l4 = 7 (GDN+MoE), l5 = 9, ..., l38 = 68 + 69,
+l39 = 70 + 71. MTP is stored separately under `mtp_layers.0.*` (+ `mtp_linear`, `mtp_norm_e/h`,
+`mtp_norm`).
+
+MTP block: one attention+MoE layer (same shapes: NoPE MQA + top-2048 indexer + 512-expert latent
+MoE), input `eh_proj @ [RMSNorm(emb(tok), mtp_norm_e), RMSNorm(h, mtp_norm_h)]` (2E -> E),
+routing/latent-down from `shortcut_moe_pre_norm(x)` computed before attention, shared expert from
+`ffn_norm(post-attention x)`, final `shared_head_norm` (mtp_norm) and the shared BF16 output head.
+
+## 2. Internal tensor names and forward math
+
+The engine's internal tensor names are `blk.<logical>.<field>` mapping to the checkpoint tensors:
+
+| internal | checkpoint source (mixer layer `m`, FFN layer `f`) |
+|---|---|
+| `blk.<l>.attn_{read,write,retain}.weight` | `layers.<m>.attention_connection.reader.read_logit`, `...writer.write_logit`, `...writer.discount.retention_logit` (BF16 vec3) |
+| `blk.<l>.attn_norm.weight` | `layers.<m>.attention_norm.weight` |
+| GDN `gdp_{q,k,v,decay,beta,gate,out}.weight` | `layers.<m>.attention.{wq,wk,wv,w_decay,w_beta,wo_gate,wo}.weight` |
+| GDN `gdp_{q,k,v}_conv.weight` | `layers.<m>.attention.{q,k,v}_conv1d.weight` |
+| GDN `gdp_a_log`, `gdp_dt_bias`, `gdp_o_norm` | `layers.<m>.attention.decay.{A_log,dt_bias}`, `...o_norm.weight` |
+| attention `attn_{q,k,v,out}.weight` | `layers.<m>.attention.{wq,wk,wv,wo}.weight` |
+| indexer `idx_q_norm.weight/bias`, `idx_wq_b.weight`, `idx_wk.weight`, `idx_k_norm.weight/bias`, `idx_weights.weight` | `layers.<m>.attention.indexer.{q_input_norm.weight/bias, wq_b.weight, wk.weight, k_norm.weight/bias, weights_proj.weight}` |
+| `blk.<l>.ffn_{read,write,retain}.weight`, `ffn_norm.weight` | `layers.<f>.ffn_connection.*`, `...ffn_norm.weight` |
+| dense `ffn_up/ffn_down` | `layers.<f>.ffn.ffn.w1/w2.weight` |
+| MoE `moe_sc_read`, `moe_sc_norm`, `ffn_gate_inp`, `ffn_exp_probs_b`, `moe_down_proj`, `moe_up_norm`, `moe_up_proj`, `ffn_up_shexp`, `ffn_down_shexp` | `layers.<f>.{shortcut_moe_reader.read_logit, shortcut_moe_pre_norm.weight, gate.weight, router_biases, routed_expert_down_proj.weight, routed_expert_norm.weight, routed_expert_up_proj.weight, shared_experts.w1.weight, shared_experts.w2.weight}` |
+| MoE `ffn_up_exps` / `ffn_down_exps` (+ `.scales`) | `layers.<f>.experts.<e>.w1.weight` / `.weight_scale`, `w2.weight` / `.weight_scale` stacked e=0..511 |
+| globals `token_embd.weight`, `output.weight`, `output_norm.weight`, `output_wide_read.weight` | `tok_embeddings.weight`, `output.weight`, `norm.weight`, `wide_residual_readout.read_logit` |
+| MTP `mtp.eh_proj`, `enorm`, `hnorm`, `shared_head_norm`, `attn_norm`, `ffn_norm`, `moe_sc_norm`, `attn_*`, `idx_*`, `ffn_gate_inp`, `ffn_exp_probs_b`, `moe_down_proj`, `moe_up_norm`, `moe_up_proj`, `ffn_up_shexp`, `ffn_down_shexp`, `ffn_up_exps`, `ffn_down_exps` | `mtp_linear.weight`, `mtp_norm_e.weight`, `mtp_norm_h.weight`, `mtp_norm.weight`, `mtp_layers.0.attention_norm.weight`, `mtp_layers.0.ffn_norm.weight`, `mtp_layers.0.shortcut_moe_pre_norm.weight`, `mtp_layers.0.attention.{wq,wk,wv,wo}.weight`, `mtp_layers.0.attention.indexer.*`, `mtp_layers.0.gate.weight`, `mtp_layers.0.router_biases`, `mtp_layers.0.routed_expert_{down_proj,up_proj,norm}.weight`, `mtp_layers.0.shared_experts.w{1,2}.weight`, `mtp_layers.0.experts.<e>.w{1,2}.weight+weight_scale` |
+
+Forward (per token; sigmoid/silu as usual):
+- Wide residual: 3 streams `R[3][E]` initialised to the embedding replicated 3x.
+  `wr_read(R, logits, norm)`: `w_k = sigmoid(logit_k)`; `tmp = sum_k w_k R[k]`; `RMSNorm(tmp, norm, 1e-5)`.
+  `wr_write(R, u, wlog, tlog)`: `gamma_k = 1 - 0.1*sigmoid(-tlog_k)`; `w_k = 2*sigmoid(wlog_k)`;
+  `R[k] = gamma_k R[k] + w_k u`.
+- Per layer (save `R_in = R` before the mixer):
+  1. `x = read(hc_attn, attn_norm)`; `u = mixer(x)`; `write(hc_attn, u)`.
+  2. Dense FFN (if dense): `x = read(hc_ffn, ffn_norm)`; `u = ffn_down(sqrelu(ffn_up x))`; write.
+  3. MoE: `rx = read(hc_moe, pre_exp_norm)` from **R_in**; `x = read(hc_ffn, ffn_norm)` from the
+     post-mixer R; `u = moe(rx, x)`; write.
+- Output: `h = RMSNorm(wr_read(R, output_wide_read), output_norm, 1e-5)`; `logits = output.weight @ h`.
+  `h` is the hidden state fed to MTP.
+
+GDN mixer (24 v-heads, 24 qk-heads, group_rep=1, 3 householder steps, conv kernel 4):
+- projections K=E: q [24*128=3072], k [3*24*128=9216], v [3*24*64=4608], decay [24], beta [72],
+  gate [1536]; output [1536 -> 3072].
+- conv1d over 16896 channels: `y[c] = silu(sum_{t=0..2} w[c,t]*hist[t][c] + w[c,3]*x[c])` with
+  `hist[0]` = 3 steps back, `hist[2]` = 1 step back (shift per token).
+- q,k L2-normalised per 128-dim head with eps 1e-6 (`q * 1/sqrt(sum+1e-6)`), q scaled by 1/sqrt(128).
+- per v-head h: `ld = -exp(A_log[h]) * softplus(decay_raw[h] + dt_bias[h])`, `S *= exp(ld)`;
+  for u=0..2: `beta_u = sigmoid(beta_raw[h*3+u])`, `v_pred = S^T k_u`,
+  `S += k_u * beta_u*(v_u - v_pred)^T`; `o[h] = S^T q[h]`.
+- `o *= silu(gate_raw)`; grouped RMSNorm per head: 24 groups of 64 (`o_norm` [1536], eps 1e-5);
+  `out = gdp_out @ o`. State S fp32 `[24][128][64]` = 768 KiB/layer.
+- The channel order inside k/v/beta is head-major `[h][u][d]` (validated against black-box reference
+  logits; the alternative `[u][h][d]` order is a single permutation switch in the loader if needed).
+
+Attention (NoPE MQA):
+- `q = wq x` (4096), `k = wk x` (256), `v = wv x` (256), scale 1/16.
+- Indexer: `qin = LayerNorm(x, q_input_norm.w+b, 1e-6)`; `qi = wq_b qin` (4x128);
+  `ki = LayerNorm(wk x, k_norm.w+b, 1e-6)` cached per position; `wi = weights_proj x / sqrt(512)`.
+  Score(j) = `sum_h wi_h * max(dot(qi_h, ki_j), 0)`. If visible length > 2048 select top-2048 by
+  score (ties: lower index), else all visible.
+- softmax attention over selected KV rows; `o = wo @ concat_h o_h`.
+
+MoE: `logits = gate_inp @ rx` (512); `sc_e = sigmoid(logit_e) + bias_e`; top-10 by sc (ties lower e);
+weights `w_k = 3.16 * softmax_k(log_sigmoid(logit[top_k])) = 3.16*sigmoid(logit_k)/sum`;
+`latent = down_proj @ rx` (768); per expert `h = sqrelu(up_exps[e] @ latent, 16)`,
+`acc += w_k * (down_exps[e] @ h)`; `routed = up_proj @ RMSNorm(acc, routed_norm, eps)`;
+shared `sh = down_shexp @ sqrelu(up_shexp @ x, 16)`; `u = routed + sh`.
+`sqrelu(v,16) = (v = 16*tanh(v/16)) > 0 ? v^2 : 0`.
+
+MTP: given trunk `h` at pos-1 and token tok at pos:
+`x = eh_proj @ [RMSNorm(emb(tok),enorm), RMSNorm(h,hnorm)]`; `rx = RMSNorm(x, moe_sc_norm)`;
+`xn = RMSNorm(x, attn_norm)`; run MTP attention (own KV/indexer cache) -> `x += attn_out`;
+`xn2 = RMSNorm(x, ffn_norm)`; `moe(rx, xn2)` -> `x += moe_out`; `out = RMSNorm(x, shared_head_norm)`;
+`logits = output.weight @ out`.
+
+## 3. Memory / KV / active bytes
+
+- Text weights excl. MTP: 54.14 GiB; with MTP 55.74 GiB; vision 3.05 GiB excluded. Original weights
+  fit the AGX Orin 61 GiB without MTP at small context; the packed engine format can also be
+  quantized later (e.g. FP8 dense using the published `qscale_weight`, or lower-bit experts) to make
+  room for MTP and long context.
+- GDN state 32 layers ~31 MB (S 25.2 MB + conv history 6.2 MB).
+- Attention KV (8 layers, 1 kv head x 256, K+V) + indexer keys (128): fp16 = 10 KB/token for 8 layers
+  (2.68 GiB @ 262144); MTP adds 1/8. fp32 KV can be used for short-context parity.
+- Active bytes/token (BF16 dense + MXFP4 experts, 10/512 routed): output head 1.61 GB (BF16),
+  GDN dense 2.52 GB (BF16), attention dense 0.31 GB, dense FFN 0.38 GB, MoE dense 1.28 GB,
+  routed experts 1.01 GB -> ~7.1 GB/token (TF32/FP32 activations, exact weights). Byte floor at
+  177 GB/s ~40 ms -> ~25 tok/s; BF16 weights cost ~1.5x the Q8/FP8 dense variant, so an FP8 dense
+  conversion (using the published qscale) is the obvious next step for Orin speed and memory.
+
+## 4. Engine plan and gates
+
+- Module `engine/mistral5/`, binary `build/nc/nc`. Loader reads the original safetensors directory
+  directly (host/GPU) and our own packed engine format (`M5PK`, plane layout, 4096-aligned) produced
+  by `m5_convert` from the official checkpoint; the packed file is what is copied to Orin.
+- Hand kernels (fp32 activations, exact BF16/MXFP4 weights; no activation quantisation initially):
+  GEMV batch R=1..4, GDN conv/delta-product, indexer+sparse attention, MoE router/top10/experts,
+  hyper-connections, MTP draft block; whole-token CUDA graphs.
+- Correctness gates: own CPU float reference + black-box llama-nemochonk runs on the same weights
+  (greedy tokens identical; report max|dlogit|), then spec greedy == plain greedy, KLD check later.
+- MTP: draft/verify with GDN state snapshot, exact greedy acceptance; then head screen/rank,
+  adaptive stop/confidence, n-gram/suffix, cache-only catch-up.
+- Open: tokenizer (tekken pre-tokenizer; `--tokens` i32 for early tests), vision (out of scope),
+  quant support for later (FP8 dense via qscale, community quants), long-context sparse-indexer
+  validation.

@@ -33,7 +33,7 @@ std::string chat_prompt(const std::string& user, const std::string& system, bool
     std::string s;
     if (!system.empty()) s += "<|im_start|>system\n" + system + "<|im_end|>\n";
     s += "<|im_start|>user\n" + user + "<|im_end|>\n";
-    s += reasoning ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    s += reasoning ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think></think>";
     return s;
 }
 

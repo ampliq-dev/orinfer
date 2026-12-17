@@ -318,14 +318,14 @@ void mv(const WQ& w, int K, const float* x, float* y, long row0 = 0, long nr = -
         }
     } else if (w.fmt == F_FP8) {
         const uint8_t* cp = (const uint8_t*) w.p[0] + (size_t) row0 * K;
-        const uint8_t* sp = (const uint8_t*) w.p[1] + (size_t) row0 * (K / 32);
+        const uint16_t* sp = (const uint16_t*) w.p[1] + (size_t) row0 * (K / 32);
         #pragma omp parallel for schedule(static) if(nr >= 64)
         for (long r = 0; r < nr; ++r) {
             const uint8_t* cr = cp + (size_t) r * K;
-            const uint8_t* sr = sp + (size_t) r * (K / 32);
+            const uint16_t* sr = sp + (size_t) r * (K / 32);
             double acc = 0.0;
             for (int b = 0; b < K / 32; ++b) {
-                const double sc = m5q::e8m0_to_f32(sr[b]);
+                const double sc = m5q::f16_to_f32(sr[b]);
                 double s = 0.0;
                 const uint8_t* c = cr + (size_t) b * 32;
                 const float* xb = x + b * 32;

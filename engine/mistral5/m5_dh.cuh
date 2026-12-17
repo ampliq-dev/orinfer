@@ -91,6 +91,104 @@ __global__ void __launch_bounds__(256) k_dh_screen2(const uint8_t* __restrict__ 
     if (lane == 0) y[row] = acc;
 }
 
+__device__ __forceinline__ float mv_f16_f32(uint16_t h) {
+    const uint32_t s = (h >> 15) & 1u, e = (h >> 10) & 31u, m = h & 1023u;
+    if (e == 0u) { const float v = (float) m * (1.f / 16777216.f); return s ? -v : v; }
+    return __uint_as_float((s << 31) | ((e + 112u) << 23) | (m << 13));
+}
+
+__device__ __forceinline__ float mv_e4m3_f32(unsigned b) {
+    const unsigned s = (b >> 7) & 1u, e = (b >> 3) & 15u, m = b & 7u;
+    if (e == 0u) { const float v = (float) m * (1.f / 512.f); return s ? -v : v; }
+    return __uint_as_float((s << 31) | ((e + 120u) << 23) | (m << 20));
+}
+
+// FP8 head variant: build the 2-bit side table from E4M3 codes/E8M0 block scales.
+__global__ void __launch_bounds__(256) k_dh_build2_fp8(const uint8_t* __restrict__ codes, const uint16_t* __restrict__ wscales,
+                                                       long rows, uint8_t* __restrict__ ocodes, uint8_t* __restrict__ oscales) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const long row = (long) blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+    const uint8_t* cr = codes + (size_t) row * E;
+    const uint16_t* sr = wscales + (size_t) row * (E / 32);
+    uint32_t* ocr = reinterpret_cast<uint32_t*>(ocodes + (size_t) row * (E / 4));
+    uint8_t* osr = oscales + (size_t) row * (E / 16);
+    constexpr int NB16 = E / 16;
+    for (int kc = lane; kc < NB16; kc += 32) {
+        const float wsc = mv_f16_f32(sr[kc >> 1]);
+        const uint4 a = *reinterpret_cast<const uint4*>(cr + kc * 16);
+        const uint32_t u[4] = {a.x, a.y, a.z, a.w};
+        float v[16];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t w = u[i];
+            v[4 * i + 0] = mv_e4m3_f32(w & 0xFFu) * wsc;
+            v[4 * i + 1] = mv_e4m3_f32((w >> 8) & 0xFFu) * wsc;
+            v[4 * i + 2] = mv_e4m3_f32((w >> 16) & 0xFFu) * wsc;
+            v[4 * i + 3] = mv_e4m3_f32(w >> 24) * wsc;
+        }
+        float am = 0.f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) am = fmaxf(am, fabsf(v[i]));
+        unsigned e = 0; float sc;
+        if (am > 0.f) {
+            const float x = am / 3.f;
+            int ex; frexpf(x, &ex);
+            const float m = ldexpf(1.f, ex - 1);
+            int ce = (x > m) ? ex : (ex - 1);
+            int ee = 127 + ce;
+            if (ee < 0) ee = 0;
+            if (ee > 254) ee = 254;
+            e = (unsigned) ee; sc = e8m0v(e);
+        } else sc = 0.f;
+        uint32_t pack = 0;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const unsigned mag = (fabsf(v[i]) >= 2.f * sc) ? 1u : 0u;
+            const unsigned c = mag | (v[i] < 0.f ? 2u : 0u);
+            pack |= c << (2 * i);
+        }
+        ocr[kc] = pack;
+        osr[kc] = (uint8_t) e;
+    }
+}
+
+__global__ void __launch_bounds__(256) k_dh_rescore_fp8(const uint8_t* __restrict__ codes, const uint16_t* __restrict__ wscales,
+                                                        const float* __restrict__ h, const int* __restrict__ cand,
+                                                        int ncand, float* __restrict__ out) {
+    __shared__ float sLut[256];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) sLut[i] = mv_e4m3_f32((unsigned) i);
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int i = blockIdx.x * 8 + warp;
+    if (i >= ncand) return;
+    const int row = cand[i];
+    const uint8_t* cr = codes + (size_t) row * E;
+    const uint16_t* sr = wscales + (size_t) row * (E / 32);
+    float acc = 0.f;
+    for (int kc = lane; kc < E / 32; kc += 32) {
+        const uint4 c0 = *reinterpret_cast<const uint4*>(cr + kc * 32);
+        const uint4 c1 = *reinterpret_cast<const uint4*>(cr + kc * 32 + 16);
+        const uint32_t u[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+        const float sc = mv_f16_f32(sr[kc]);
+        const float4* xp = reinterpret_cast<const float4*>(h + kc * 32);
+        float s = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t w = u[j];
+            const float4 xv = xp[j];
+            s = fmaf(sLut[w & 0xFFu], xv.x, s);
+            s = fmaf(sLut[(w >> 8) & 0xFFu], xv.y, s);
+            s = fmaf(sLut[(w >> 16) & 0xFFu], xv.z, s);
+            s = fmaf(sLut[w >> 24], xv.w, s);
+        }
+        acc = fmaf(sc, s, acc);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) out[i] = acc;
+}
+
 // Top-K selection by score of n floats (ties: lower index), selected indices sorted ascending.
 __global__ void k_topk_generic(const float* __restrict__ sc, int n, int topk, int* __restrict__ sel) {
     const int tid = threadIdx.x;

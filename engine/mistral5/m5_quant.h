@@ -11,6 +11,31 @@ inline float e8m0_to_f32(uint8_t e) {
     uint32_t u = (uint32_t) e << 23; float f; memcpy(&f, &u, 4); return f;
 }
 
+inline float f16_to_f32(uint16_t h) {
+    const uint32_t s = (h >> 15) & 1u, e = (h >> 10) & 31u, m = h & 1023u;
+    if (e == 0) { const float v = (float) m * (1.f / 16777216.f); return s ? -v : v; }
+    const uint32_t bits = (s << 31) | ((e + 112u) << 23) | (m << 13);
+    float f; memcpy(&f, &bits, 4); return f;
+}
+inline uint16_t f32_to_f16(float f) {
+    uint32_t u; memcpy(&u, &f, 4);
+    const uint32_t sign = (u >> 16) & 0x8000u, exp = (u >> 23) & 0xffu, mant = u & 0x7fffffu;
+    if (exp == 255u) return (uint16_t) (sign | 0x7c00u | (mant ? 0x200u : 0u));
+    int e = (int) exp - 127 + 15;
+    if (e >= 31) return (uint16_t) (sign | 0x7c00u);
+    if (e <= 0) {
+        if (e < -10) return (uint16_t) sign;
+        uint32_t mm = mant | 0x800000u;
+        const uint32_t shift = (uint32_t) (14 - e);
+        uint32_t h = (mm + (1u << (shift - 1))) >> shift;
+        return (uint16_t) (sign | h);
+    }
+    uint32_t h = ((uint32_t) e << 10) | (mant >> 13);
+    const uint32_t rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
+    return (uint16_t) (sign | h);
+}
+
 inline float fp8_decode(uint8_t b) {
     const unsigned s = (b >> 7) & 1u, e = (b >> 3) & 15u, m = b & 7u;
     if (e == 0) { const float v = (float) m * (1.f / 512.f); return s ? -v : v; }

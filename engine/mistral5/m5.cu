@@ -240,8 +240,8 @@ struct Engine {
     }
 
     void build_dh_screen() {
-        if (m.head.fmt != F_BF16) {
-            if (verbose) printf("draft head screen: skipped (FP8 head)\n");
+        if (m.head.fmt != F_BF16 && m.head.fmt != F_FP8) {
+            if (verbose) printf("draft head screen: skipped (unsupported head fmt)\n");
             dh_screen = false;
             return;
         }
@@ -251,7 +251,10 @@ struct Engine {
         dh_cand_logits = dalloc<float>(m5dh::DH_CAND);
         dh_cand_idx = dalloc<int>(m5dh::DH_CAND);
         auto t0 = std::chrono::steady_clock::now();
-        m5dh::k_dh_build2<<<(VOCAB + 7) / 8, 256, 0, st>>>((const uint16_t*) m.head.p[0], VOCAB, dh_codes, dh_scales);
+        if (m.head.fmt == F_FP8)
+            m5dh::k_dh_build2_fp8<<<(VOCAB + 7) / 8, 256, 0, st>>>((const uint8_t*) m.head.p[0], (const uint16_t*) m.head.p[1], VOCAB, dh_codes, dh_scales);
+        else
+            m5dh::k_dh_build2<<<(VOCAB + 7) / 8, 256, 0, st>>>((const uint16_t*) m.head.p[0], VOCAB, dh_codes, dh_scales);
         M5_CK(cudaGetLastError());
         M5_CK(cudaStreamSynchronize(st));
         if (verbose) printf("draft head screen: %.1f MiB side table in %.1f ms\n", (VOCAB * (E / 4 + E / 16)) / 1048576.0,
@@ -271,14 +274,15 @@ struct Engine {
     // ------------------------------------------------------------------ full token forward (R rows)
     template <int R>
     void gemv_w(const WQ& w, const float* x, int xstride, float* y, int ystride, int K, int rows, int epi) {
-        if (w.fmt == F_FP8) k_gemv_fp8<R><<<(rows + 3) / 4, 128, 0, st>>>((const uint8_t*) w.p[0], (const uint8_t*) w.p[1], x, xstride, y, ystride, K, rows, epi);
+        if (w.fmt == F_FP8) k_gemv_fp8<R><<<(rows + 3) / 4, 128, 0, st>>>((const uint8_t*) w.p[0], (const uint16_t*) w.p[1], x, xstride, y, ystride, K, rows, epi);
         else if (w.fmt == F_BF16) k_gemv_bf16<R><<<(rows + 3) / 4, 128, 0, st>>>((const uint16_t*) w.p[0], x, xstride, y, ystride, K, rows, epi);
         else { fprintf(stderr, "gemv_w: bad fmt %d\n", w.fmt); exit(1); }
     }
 
     template <int R>
     void forward_body() {
-        k_embed<<<R, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], b.tok, R, b.streams);
+        if (m.tok_embd.fmt == F_FP8) k_embed_fp8<<<R, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], b.tok, R, b.streams);
+        else k_embed<<<R, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], b.tok, R, b.streams);
         int gidx = 0;
         for (int il = 0; il < NL; ++il) {
             const Layer& l = m.L[il];
@@ -405,12 +409,13 @@ struct Engine {
         auto gemm = [&](const WQ& w, const float* x, int ldx, float* y, int ldy, int K, int rows, int epi) {
             dim3 grid((rows + 31) / 32, (T + 255) / 256);
             if (w.fmt == F_FP8) {
-                if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], (const uint8_t*) w.p[1], x, ldx, y, ldy, K, rows, T, epi);
-                else k_gemm_fp8<<<grid, 256, 0, st>>>((const uint8_t*) w.p[0], (const uint8_t*) w.p[1], x, ldx, y, ldy, K, rows, T, epi);
+                if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], (const uint16_t*) w.p[1], x, ldx, y, ldy, K, rows, T, epi);
+                else k_gemm_fp8<<<grid, 256, 0, st>>>((const uint8_t*) w.p[0], (const uint16_t*) w.p[1], x, ldx, y, ldy, K, rows, T, epi);
             } else if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], nullptr, x, ldx, y, ldy, K, rows, T, epi);
             else k_gemm_bf16<<<grid, 256, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, T, epi);
         };
-        k_embed<<<T, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, T, pf.streams);
+        if (m.tok_embd.fmt == F_FP8) k_embed_fp8<<<T, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, T, pf.streams);
+        else k_embed<<<T, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, T, pf.streams);
         for (int il = 0; il < NL; ++il) {
             const Layer& l = m.L[il];
             if (l.ffn == 2) {
@@ -488,12 +493,13 @@ struct Engine {
                 auto gemmN = [&](const WQ& w, const float* x, int ldx, float* y, int ldy, int K, int rows, int epi) {
                     dim3 grid((rows + 31) / 32, (n + 255) / 256);
                     if (w.fmt == F_FP8) {
-                        if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], (const uint8_t*) w.p[1], x, ldx, y, ldy, K, rows, n, epi);
-                        else k_gemm_fp8<<<grid, 256, 0, st>>>((const uint8_t*) w.p[0], (const uint8_t*) w.p[1], x, ldx, y, ldy, K, rows, n, epi);
+                        if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], (const uint16_t*) w.p[1], x, ldx, y, ldy, K, rows, n, epi);
+                        else k_gemm_fp8<<<grid, 256, 0, st>>>((const uint8_t*) w.p[0], (const uint16_t*) w.p[1], x, ldx, y, ldy, K, rows, n, epi);
                     } else if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], nullptr, x, ldx, y, ldy, K, rows, n, epi);
                     else k_gemm_bf16<<<grid, 256, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, n, epi);
                 };
-                k_embed_rows<<<n, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, base_pos, start, n, pf.mf_emb);
+                if (m.tok_embd.fmt == F_FP8) k_embed_rows_fp8<<<n, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, base_pos, start, n, pf.mf_emb);
+                else k_embed_rows<<<n, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, base_pos, start, n, pf.mf_emb);
                 k_rmsnorm<<<n, 256, 0, st>>>(pf.mf_emb, M.enorm, EPS, E, n, pf.mf_emb);
                 k_gather_h_rows<<<n, 256, 0, st>>>(pf.h_out, pf.mtp_prev_h, base_pos, start, n, pf.mf_hprev);
                 k_rmsnorm<<<n, 256, 0, st>>>(pf.mf_hprev, M.hnorm, EPS, E, n, pf.mf_hn);
@@ -622,7 +628,8 @@ struct Engine {
     void launch_mtp(bool append_only) {
         const Mtp& M = m.mtp;
         if (!M.present) { fprintf(stderr, "MTP block not loaded\n"); exit(1); }
-        k_embed_row<<<1, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], b.mtp_tok, b.mtp_e);
+        if (m.tok_embd.fmt == F_FP8) k_embed_row_fp8<<<1, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], b.mtp_tok, b.mtp_e);
+        else k_embed_row<<<1, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], b.mtp_tok, b.mtp_e);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_e, M.enorm, EPS, E, 1, b.mtp_e);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_hin, M.hnorm, EPS, E, 1, b.mtp_hn);
         k_concat2<<<1, 256, 0, st>>>(b.mtp_e, b.mtp_hn, b.mtp_cat);
@@ -671,7 +678,11 @@ struct Engine {
         if (dh_screen && !mtp_force_full_logits) {
             m5dh::k_dh_screen2<<<(VOCAB + 7) / 8, 256, 0, st>>>(dh_codes, dh_scales, b.mtp_xn, dh_logits, VOCAB);
             m5dh::k_topk_generic<<<1, 256, 0, st>>>(dh_logits, VOCAB, m5dh::DH_CAND, dh_cand_idx);
-            m5dh::k_dh_rescore<<<(m5dh::DH_CAND + 7) / 8, 256, 0, st>>>((const uint16_t*) m.head.p[0], b.mtp_xn, dh_cand_idx, m5dh::DH_CAND, dh_cand_logits);
+            if (m.head.fmt == F_FP8)
+                m5dh::k_dh_rescore_fp8<<<(m5dh::DH_CAND + 7) / 8, 256, 0, st>>>((const uint8_t*) m.head.p[0], (const uint16_t*) m.head.p[1],
+                                                                                    b.mtp_xn, dh_cand_idx, m5dh::DH_CAND, dh_cand_logits);
+            else
+                m5dh::k_dh_rescore<<<(m5dh::DH_CAND + 7) / 8, 256, 0, st>>>((const uint16_t*) m.head.p[0], b.mtp_xn, dh_cand_idx, m5dh::DH_CAND, dh_cand_logits);
             k_argmax<<<1, 256, 0, st>>>(dh_cand_logits, m5dh::DH_CAND, b.mtp_argmax);
         } else {
             gemv_w<1>(m.head, b.mtp_xn, E, b.mtp_logits, VOCAB, E, VOCAB, EPI_NONE);

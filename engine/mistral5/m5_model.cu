@@ -521,7 +521,11 @@ __device__ __forceinline__ void deq_chunk(const WQ& w, int K, long row, int kc, 
         } break;
         case F_FP8: {
             const uint8_t* p = (const uint8_t*) w.p[0] + (size_t) row * K + (size_t) kc * 32;
-            const float sc = e8m0_f32(((const uint8_t*) w.p[1])[(size_t) row * nb + kc]);
+            uint16_t h = ((const uint16_t*) w.p[1])[(size_t) row * nb + kc];
+            const unsigned hs = (h >> 15) & 1u, he = (h >> 10) & 31u, hm = h & 1023u;
+            float sc;
+            if (he == 0u) { sc = (float) hm * (1.f / 16777216.f); if (hs) sc = -sc; }
+            else sc = __uint_as_float((hs << 31) | ((he + 112u) << 23) | (hm << 13));
             for (int l = 0; l < 32; ++l) {
                 const unsigned b = p[l], s = (b >> 7) & 1u, e = (b >> 3) & 15u, m = b & 7u;
                 float f;

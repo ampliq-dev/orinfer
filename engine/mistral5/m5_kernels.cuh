@@ -54,6 +54,19 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
 
 // ------------------------------------------------------------------------------- embedding
 // token id -> residual streams (R rows, HC copies of the embedding row)
+__device__ __forceinline__ float f16_f32(uint16_t h) {
+    const uint32_t s = (h >> 15) & 1u, e = (h >> 10) & 31u, m = h & 1023u;
+    if (e == 0u) { const float v = (float) m * (1.f / 16777216.f); return s ? -v : v; }
+    return __uint_as_float((s << 31) | ((e + 112u) << 23) | (m << 13));
+}
+
+__device__ __forceinline__ float e4m3_f32(unsigned b) {
+    const unsigned s = (b >> 7) & 1u, e = (b >> 3) & 15u, m = b & 7u;
+    if (e == 0u) { const float v = (float) m * (1.f / 512.f); return s ? -v : v; }
+    const uint32_t bits = (s << 31) | ((e + 120u) << 23) | (m << 20);
+    return __uint_as_float(bits);
+}
+
 __global__ void k_embed(const uint16_t* __restrict__ emb, const int* __restrict__ tok, int R, float* __restrict__ streams) {
     const int r = blockIdx.x;
     if (r >= R) return;
@@ -62,6 +75,19 @@ __global__ void k_embed(const uint16_t* __restrict__ emb, const int* __restrict_
         const float v = bf16_to_f32(row[e]);
         float* dst = streams + (size_t) r * HC * E;
         dst[e] = v; dst[E + e] = v; dst[2 * E + e] = v;
+    }
+}
+__global__ void k_embed_fp8(const uint8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
+                            const int* __restrict__ tok, int R, float* __restrict__ streams) {
+    const int r = blockIdx.x;
+    if (r >= R) return;
+    const int t = tok[r];
+    const uint8_t* cr = codes + (size_t) t * E;
+    const uint16_t* sr = scales + (size_t) t * (E / 32);
+    float* sp = streams + (size_t) r * HC * E;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) {
+        const float v = e4m3_f32(cr[e]) * f16_f32(sr[e >> 5]);
+        sp[e] = v; sp[E + e] = v; sp[2 * E + e] = v;
     }
 }
 
@@ -150,16 +176,9 @@ __global__ void k_layernorm_wb(const float* __restrict__ x, const float* __restr
 
 enum Epi { EPI_NONE = 0, EPI_SQRELU = 1, EPI_ADD = 2 };
 
-__device__ __forceinline__ float e4m3_f32(unsigned b) {
-    const unsigned s = (b >> 7) & 1u, e = (b >> 3) & 15u, m = b & 7u;
-    if (e == 0u) { const float v = (float) m * (1.f / 512.f); return s ? -v : v; }
-    const uint32_t bits = (s << 31) | ((e + 120u) << 23) | (m << 20);
-    return __uint_as_float(bits);
-}
-
 // FP8 E4M3 dense GEMV (32-value blocks with E8M0 scale byte), fp32 accum; same contract as k_gemv_bf16.
 template <int R>
-__global__ void k_gemv_fp8(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+__global__ void k_gemv_fp8(const uint8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
                            const float* __restrict__ x, int xstride, float* __restrict__ y, int ystride,
                            int K, int rows, int epi) {
     __shared__ float s_lut[256];
@@ -169,7 +188,7 @@ __global__ void k_gemv_fp8(const uint8_t* __restrict__ codes, const uint8_t* __r
     const int row = blockIdx.x * (blockDim.x >> 5) + warp;
     if (row >= rows) return;
     const uint8_t* cr = codes + (size_t) row * K;
-    const uint8_t* sr = scales + (size_t) row * (K / 32);
+    const uint16_t* sr = scales + (size_t) row * (K / 32);
     float acc[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r] = 0.f;
@@ -178,7 +197,7 @@ __global__ void k_gemv_fp8(const uint8_t* __restrict__ codes, const uint8_t* __r
         const uint4 c0 = *reinterpret_cast<const uint4*>(cr + (size_t) kc * 32);
         const uint4 c1 = *reinterpret_cast<const uint4*>(cr + (size_t) kc * 32 + 16);
         const uint32_t u[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
-        const float sc = e8m0_f32(sr[kc]);
+        const float sc = f16_f32(sr[kc]);
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             const float4* xp = reinterpret_cast<const float4*>(x + (size_t) r * xstride + (size_t) kc * 32);
@@ -334,7 +353,7 @@ __global__ void k_gemm_bf16(const void* __restrict__ wv, const float* __restrict
 
 
 // FP8 dense GEMM for prefill (same tiling/epilogue as k_gemm_bf16).
-__global__ void k_gemm_fp8(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+__global__ void k_gemm_fp8(const uint8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
                            const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy,
                            int K, int rows, int T, int epi) {
     __shared__ float sLut[256];
@@ -365,7 +384,7 @@ __global__ void k_gemm_fp8(const uint8_t* __restrict__ codes, const uint8_t* __r
             if (wr < trows) {
                 const int grow = row0 + wr;
                 const uint32_t c4 = *reinterpret_cast<const uint32_t*>(codes + (size_t) grow * K + k0 + wc * 4);
-                const float sc = e8m0_f32(scales[(size_t) grow * (K / 32) + k0 / 32]);
+                const float sc = f16_f32(scales[(size_t) grow * (K / 32) + k0 / 32]);
                 sW[(wc * 4 + 0) * 36 + wr] = sLut[c4 & 0xFFu] * sc;
                 sW[(wc * 4 + 1) * 36 + wr] = sLut[(c4 >> 8) & 0xFFu] * sc;
                 sW[(wc * 4 + 2) * 36 + wr] = sLut[(c4 >> 16) & 0xFFu] * sc;
@@ -408,7 +427,7 @@ __global__ void k_gemm_fp8(const uint8_t* __restrict__ codes, const uint8_t* __r
 
 // ------------------------------------------------------------------------------- BF16 tensor-core GEMM (prefill)
 // Same contract as k_gemm_bf16; tiles BM=256 tokens x BN=32 rows x BK=32, 8 warps, WMMA m16n16k16 BF16.
-__global__ void __launch_bounds__(256) k_gemm_bf16_tc(const void* __restrict__ wv, const uint8_t* __restrict__ wsc,
+__global__ void __launch_bounds__(256) k_gemm_bf16_tc(const void* __restrict__ wv, const uint16_t* __restrict__ wsc,
                                                        const float* __restrict__ x, int ldx,
                                                        float* __restrict__ y, int ldy, int K, int rows, int T, int epi) {
     const uint16_t* W = (const uint16_t*) wv;
@@ -445,7 +464,7 @@ __global__ void __launch_bounds__(256) k_gemm_bf16_tc(const void* __restrict__ w
             if (br < trows) {
                 if (wsc) {
                     const uint32_t c4 = *reinterpret_cast<const uint32_t*>(W8 + (size_t) grow * K + k0 + bc * 4);
-                    const float sc = e8m0_f32(wsc[(size_t) grow * (K / 32) + k0 / 32]);
+                    const float sc = f16_f32(wsc[(size_t) grow * (K / 32) + k0 / 32]);
                     sB[br][bc * 4 + 0] = __float2bfloat16(sLut[c4 & 0xFFu] * sc);
                     sB[br][bc * 4 + 1] = __float2bfloat16(sLut[(c4 >> 8) & 0xFFu] * sc);
                     sB[br][bc * 4 + 2] = __float2bfloat16(sLut[(c4 >> 16) & 0xFFu] * sc);
@@ -1306,6 +1325,24 @@ __global__ void k_moe_reduce_pf(const float* __restrict__ y_flat, const int* __r
         for (int k = 0; k < TOPK; ++k) s += y_flat[(size_t) slot_pos[r * TOPK + k] * LD + d];
         acc[(size_t) r * LD + d] = s;
     }
+}
+
+__global__ void k_embed_rows_fp8(const uint8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
+                                 const int* __restrict__ tok, int base, int start, int N, float* __restrict__ out) {
+    const int j = blockIdx.x;
+    if (j >= N) return;
+    const int t = tok[start + j - base];
+    const uint8_t* cr = codes + (size_t) t * E;
+    const uint16_t* sr = scales + (size_t) t * (E / 32);
+    float* op = out + (size_t) j * E;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) op[e] = e4m3_f32(cr[e]) * f16_f32(sr[e >> 5]);
+}
+__global__ void k_embed_row_fp8(const uint8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
+                                const int* __restrict__ tok_ptr, float* __restrict__ out) {
+    const int t = *tok_ptr;
+    const uint8_t* cr = codes + (size_t) t * E;
+    const uint16_t* sr = scales + (size_t) t * (E / 32);
+    for (int e = threadIdx.x; e < E; e += blockDim.x) out[e] = e4m3_f32(cr[e]) * f16_f32(sr[e >> 5]);
 }
 
 // ------------------------------------------------------------------------------- MTP prompt-cache fill helpers

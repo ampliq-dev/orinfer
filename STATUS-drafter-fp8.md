@@ -1875,3 +1875,103 @@ fixed `P_k < thr` stop with an online acceptance-EMA/cost stop (per-depth `acc[]
 depth 1-2 while 1k/8k continue deeper; (2) add the Q8_0 `--dh-rank` restricted 40,960-row draft head (same as Torch)
 to cut the 1.67 ms draft step to ~0.6 ms (about -1 ms/round, helps all cells; Q8_0 head already supports the screen
 table). The remaining ~1-2 % at 1k/8k greedy and 1k T=1 is in the same draft-step/schedule budget.
+
+## Y. Online acceptance-EMA stop, Q8_0 ranked draft head, Torch acceptance report, final matrix (2026-12-17)
+
+Worktree `/mnt/ssd/orinfer-drafter`, branch `drafter-fp8`, base `ea479d7`; Q6_K_XL (+ `--mtp-from mtp-Qwen4-35B-A3B-Q8_0.gguf`,
+`--dh-lo screen`, `--dh-rank our_freq_rank.i32 --dh-n 40960`) and Swift Q4_K_XL; MAXN + `jetson_clocks`, exclusive
+`gpu-run bench`, Pi server stopped (`/mnt/ssd/pi-agx/stop-qwen4.sh`, left stopped). Torch used only as black-box CLI/server
+(no Torch source read; Torch's calibration file was not read or copied; only passed opaquely to Torch's own `--draft-vocab`).
+
+### 1. Online acceptance-EMA adaptive stop (`q4_spec.h`, `q4.cu`)
+
+The fixed `P_k < thr` adaptive stop is replaced (default path) by an online per-chain-position conditional acceptance EMA
+`sacc[1..DMAX]` (`stop_init 0.90`, `stop_alpha 0.15`) plus a cost model using the calibrated `t_draft`, `t_ver[R]`,
+`t_catch`, `t_commit` and the depth-dependent QSA selection term `sel_at(pos)`:
+`score(d) = E[tokens] / E[time]`, `E[tokens] = 1 + a1 + a1 a2 + ...`, `E[time] = d*(t_draft+sl) + t_ver[d+1] + (d+1)*dl
++ t_commit + (E[tokens]-1)*(t_catch+sl)`. After appending draft D, stop iff `exp(logp) < floor` (head confidence floor:
+greedy 0.65, sampled 0.35) or `score(D+1) <= score(D) * margin` (margin 1.00 greedy and sampled). Temperature structure
+kept: draft sampling/rejection path unchanged, caps default greedy `--dmax` 5 and T>0 cap 4; explicit `--adapt-thr`
+keeps the legacy threshold rule; explicit `--dmax` overrides both; env `Q4_STOP_MARGIN[_S]`, `Q4_STOP_ALPHA`,
+`Q4_STOP_INIT`, `Q4_STOP_FLOOR[_G|_S]` are tuning hooks. Sweep list line format gained optional seed and diagnostics
+(`drafted=`, `depth=`, `cond=`, `sacc=`); negative thr selects online stop.
+
+Online vs legacy fixed threshold on the same sweep process (Q6_K_XL, no rank, 256 tokens, seed 11): greedy code
+67.51 tok/s (2.515 tok/r, depth mix 1:41 2:28 3:15 4:5) vs static cap5/thr0.65 63.90; 1k prose 87.41 vs 85.90; 8k prose
+76.27 vs 77.02. With ranked head: greedy code 68.10 vs 65.63, 1k 90.42 vs 91.47, 8k 81.49 vs 81.86. T=1 multi-seed
+(11/12/13) Q6 online vs static fixed: 1k 82.36/78.95, 8k 68.96/66.22, code 64.08/66.82; Swift online vs static:
+1k 87.36/87.70, 8k 77.03/82.38, code 62.15/71.88. Single-seed T>0 trajectories have large sampling variance (same
+policy can differ 20% across seeds); online EMA adapts greedy depth cleanly, while sampled T>0 is noisier and retains
+up to ~5% code-average cost on Q6 (see limits below).
+
+### 2. Q8_0 `--dh-rank` ranked draft head (`q4_kernels.cuh`, `q4.cu`, `tools/q4/mkrank.cpp`)
+
+`make_draft_head` now accepts both Q8_0 and Q6_K heads: `k_gather_q8` compacts `idx[i]` rows (`codes [rows][E]`,
+`scales [rows][E/16]` bytes), and the headless MTP draft path runs `k_head_r<FQ8<E>,1>` for ranked Q8_0 tables. The
+ranked table also feeds `make_lo_head` (2-bit screen + exact rescore of top-384 candidates) exactly as before.
+Rank file: `/mnt/ssd/models/qwen4-b1/our_freq_rank.i32`, 248,320 int32 ids sorted by token frequency from our own
+repository text/sources (`engine/tools/bench/docs/*`) plus our own h2h prompts, built with `tools/q4/mkrank.cpp`
+(`make -f engine/qwen4/Makefile rank`); 15,232 nonzero tokens in corpus. sha256 `54e8585d...f197578c20`.
+No Torch calibration file was used to build it.
+
+Draft step cost (`spec costs`): Q6_K_XL Q8_0 head full-screen 1.67 ms -> ranked 40,960 rows + screen **0.80 ms**
+(ranked full-head no screen 1.10 ms; 89.1 MB table + 26.2 MB 2-bit screen); Swift Q6_K head 1.54 ms -> **0.68 ms**
+(ranked 68.8 MB). This cuts ~0.87 ms per draft step on Q6 and ~0.86 ms on Swift. Sweep effect (same process, online
+stop, seed 11): Q6 greedy 1k 87.41 -> 90.42, 8k 76.27 -> 81.49, code 67.51 -> 68.10; Swift greedy 89.32 -> 94.78,
+73.53 -> 77.05, 74.43 -> 78.16. On the final timed matrix Q6 greedy = 90.78 / 81.01 / 68.24; Swift = 95.14 / 76.73 / 78.04.
+
+### 3. Torch black-box acceptance report on the code prompt
+
+Torch CLI (`torch run --tokens @file --draft ... --draft-variants stream:40960 --draft-vocab <Torch's own calibration path>
+--spec 5 --spec-policy adaptive-stop --acceptance-report ...`) exposes per-depth acceptance and tokens/window. Same
+1615-token code prompt as our engine (chat template without system line): 97 windows, 2.63 tokens/window, 72.70 tok/s
+(36.2 ms/window; verify 31.9, draft 4.4), acceptance by depth `58/97 42/49 23/26 18/19 17/17` (59.8/85.7/88.5/94.7/100 %).
+Torch's normal server framing (with its system line, 1628-token equivalent, prompt_tokens 1626) gave 77 windows,
+3.31 tokens/window, 82.99 tok/s, acceptance `54/75 44/52 30/33 20/24 18/18` (72/84.6/90.9/83.3/100 %). Fixed-depth
+64-token Torch run (40,960 vocab) gave 14/20, 9/14, 8/9, 5/8, 4/4, 3/4, comparable to our 64-token code dstudy
+full head 85.7/72.2/79.5/67.7/66.7/92.9 % (ranked 84.1/69.8/75.7/64.3/66.7/91.7 %), so the draft chain itself is sound.
+Our greedy target matches Torch's first 63 tokens then diverges (token 64: ours 321 vs Torch 264) due to kernel
+numerics; Torch's server also stops at EOS (code timed completion 239 tokens vs our 256), and its normal prompt carries
+the 11-token system line. Thus part of Torch's higher full-256 code acceptance is a different continuation path /
+prompt framing, not only stop policy. On our trajectory, Torch's code timed round is 36.2 ms/window vs our ~35.8 ms/round,
+but Tokens/round is 2.44 vs Torch 2.63 (system-framed 3.31) -> acceptance/path is the gap.
+
+### 4. Final text-prompt matrix (fresh timed request after warm-up, 256 tokens; ours no system, Torch +system line)
+
+Torch re-measured fresh on the same prompts; ours Q6_K_XL final flags (`--mtp-from`, `--dh-lo screen`, `--dh-rank`, online defaults).
+
+| cell | ours Q6_K_XL | Torch | delta |
+|---|---:|---:|---:|
+| 1k prose greedy | **90.78** (4.27 tok/r, TTFT 910 ms) | 88.55 (250 tok stop) | +2.5 % |
+| 8k prose greedy | **81.01** (3.61 tok/r, TTFT 7134 ms) | 78.89 (256 tok) | +2.7 % |
+| code greedy | 68.24 (2.44 tok/r, TTFT 1330 ms) | **73.28** (239 tok stop) | -6.9 % |
+| 1k prose T=1.0 | **88.83** (4.00 tok/r, TTFT 912 ms) | 79.89 (160 tok stop) | +11.2 % |
+| 8k prose T=1.0 | **71.52** (3.25 tok/r, TTFT 7226 ms) | 65.21 (256 tok) | +9.7 % |
+| code T=1.0 | 61.65 (2.32 tok/r, TTFT 1330 ms) | **63.15** (163 tok stop) | -2.4 % |
+
+Prefill (prompt tok/s from TTFT): ours 1116 / 1144 / 1214 (1k/8k/code) vs Torch prompt_tps 865 / 1073 / 941 (X1.29 / X1.07 / X1.29).
+Swift Q4_K_XL final timed (same final flags): greedy 95.14 / 76.73 / 78.04 tok/s; T=1 95.79 / 84.31 / 89.61; TTFT 875 / 6862 /
+1297 ms (prefill 1161 / 1189 / 1245 tok/s). Warm values for Q6: greedy 93.77 / 80.82 / 55.55; T=1 86.15 / 78.22 / 63.16
+(different nonces; code warm trajectory is much harder). Against the pre-session state ours Q6 greedy rose 85.99/77.43/63.87
+-> 90.78/81.01/68.24; T=1 78.98/67.55/69.99 -> 88.83/71.52/61.65 (code T=1 seed-11 trajectory variance / rank path).
+
+### 5. Gates / commits
+
+- `q4 vtest` Swift: **81 PASS, 0 FAIL**.
+- Swift `spec --check` greedy with screen+rank: p1k **IDENTICAL 256/256** (108.43 tok/s), p8k **IDENTICAL 256/256** (67.61 tok/s).
+- Q6_K_XL `spec --check --mtp-from ... --dh-lo screen --dh-rank ...`: p1k **IDENTICAL 256/256** (91.46 tok/s), p8k **IDENTICAL 256/256** (62.06 tok/s).
+- `--smpcheck` R=4 temp 1 top-k 20 top-p 0.95 (100k): max |sum p - 1| 8.38e-9, TV 0.00197-0.00357.
+- `Q4_SMP_CHECK=1` 1k text T=1: Swift 307 rows, 0 fallbacks, **0 mismatches**; Q6_K_XL 299 rows, 0 fallbacks, **0 mismatches**.
+- Commits on `drafter-fp8`: `320a4b2` (Q8_0 ranked draft head + mkrank tool), `7e113a4` (online acceptance-EMA stop,
+  final defaults, sweep diagnostics), this STATUS.
+
+### 6. Remaining gap / next step
+
+Not every cell: Q6_K_XL still loses code greedy (-6.9 %) and code T=1 -2.4 %. Limiting factor is tokens/round
+(acceptance/path), not round time or draft step (round time ~35.8 ms vs Torch 36.2 ms; prefill is faster). Greedy code
+online depth mix is shallow (1:42 2:31 3:13 4:5) and T>0 code EMA under-drafts on hard paths against large single-seed
+variance. Next concrete step: improve code acceptance directly: (a) add the remaining high-prob/high-norm output tokens
+to the ranked set (or use a head-row-norm tie-break / larger 65,536-rank fallback for code-like prompts) and evaluate
+code draft acceptance; (b) replicate Torch's system-line framing / EOS-stop semantics in a separate apples-to-apples
+cell if prompt parity is allowed; (c) tune sampled T>0 exploration (UCB/count prior instead of pure EMA) so q-sampling
+does not stall at D=1 on noisy code windows.

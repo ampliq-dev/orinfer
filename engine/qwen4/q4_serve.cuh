@@ -423,6 +423,11 @@ struct Server {
             // the gate learns acceptance only from drafting rounds: once it chooses plain steps it stays there, so
             // estimates from an earlier request must not carry over
             std::copy(acc0, acc0 + Spec::DMAX + 1, sp->acc);
+            sp->reset_sacc();
+            for (int i = 0; i <= Spec::DMAX; ++i) { sp->adapt_hist[i] = 0; sp->pos_att[i] = sp->pos_acc[i] = 0; }
+            sp->suf_calls = sp->suf_rounds = sp->suf_drafted = sp->suf_accepted = 0;
+            for (int i = 0; i < 5; ++i) sp->suf_att[i] = sp->suf_acc[i] = sp->suf_depth[i] = 0;
+            for (int i = 0; i < 4; ++i) sp->suf_len[i] = 0;
             std::vector<int> outv;
             while (go) {
                 poll();
@@ -528,8 +533,8 @@ static int cmd_serve(const Args& a) {
         sp = new Spec(e);
         if (a.has("adapt-thr")) { sp->adapt_thr = atof(a.str("adapt-thr").c_str()); sp->thr_set = true; }
         sp->calibrate();
-        if (mode == "adaptive") fprintf(stderr, "serve: speculation adaptive (per-round draft stop, thr greedy %.3f / sampled %.3f, DMAX %d)\n",
-                                        sp->adapt_thr, sp->adapt_thr_sample, Spec::DMAX);
+        if (mode == "adaptive") fprintf(stderr, "serve: speculation adaptive (greedy acceptance-gated confidence stop; sampled cap 6 floor %.3f; DMAX %d)\n",
+                                        sp ? sp->stop_floor_sample : 0.0, Spec::DMAX);
     }
     e.reset();
     const double pfx_gib = atof(a.str("prefix-memory-gib", "2.0").c_str());

@@ -996,6 +996,45 @@ __global__ void k_moe_reduce_pf(const float* __restrict__ y_flat, const int* __r
     }
 }
 
+// ------------------------------------------------------------------------------- MTP prompt-cache fill helpers
+__global__ void k_embed_rows(const uint16_t* __restrict__ emb, const int* __restrict__ tok, int base, int start, int N, float* __restrict__ out) {
+    const int j = blockIdx.x;
+    if (j >= N) return;
+    const int i = start + j;
+    const int t = tok[i - base];
+    const uint16_t* row = emb + (size_t) t * E;
+    float* op = out + (size_t) j * E;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) op[e] = bf16_to_f32(row[e]);
+}
+__global__ void k_gather_h_rows(const float* __restrict__ hrows, const float* __restrict__ prev_h, int base, int start, int N, float* __restrict__ out) {
+    const int j = blockIdx.x;
+    if (j >= N) return;
+    const int i = start + j;
+    const float* src = (i - 1 < base) ? prev_h : (hrows + (size_t) (i - 1 - base) * E);
+    float* op = out + (size_t) j * E;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) op[e] = src[e];
+}
+__global__ void k_concat2_rows(const float* __restrict__ a, const float* __restrict__ b, int N, float* __restrict__ out) {
+    const int j = blockIdx.x;
+    if (j >= N) return;
+    const float* ap = a + (size_t) j * E;
+    const float* bp = b + (size_t) j * E;
+    float* op = out + (size_t) j * 2 * E;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) { op[e] = ap[e]; op[E + e] = bp[e]; }
+}
+__global__ void k_mtp_store_pf(const float* __restrict__ kbuf, const float* __restrict__ vbuf, const float* __restrict__ idxk,
+                               int start, int N, float* __restrict__ kvk, float* __restrict__ kvv, float* __restrict__ idxc) {
+    const int r = blockIdx.x;
+    if (r >= N) return;
+    const int idx = start + r - 1;
+    const int tid = threadIdx.x;
+    if (tid < ATT_KVD) {
+        kvk[(size_t) idx * ATT_KVD + tid] = kbuf[(size_t) r * ATT_KVD + tid];
+        kvv[(size_t) idx * ATT_KVD + tid] = vbuf[(size_t) r * ATT_KVD + tid];
+    }
+    if (tid < IDX_D) idxc[(size_t) idx * IDX_D + tid] = idxk[(size_t) r * IDX_D + tid];
+}
+
 // ------------------------------------------------------------------------------- MTP helpers
 __global__ void k_mtp_inc_pos(int* p) { (*p)++; }
 __global__ void k_embed_row(const uint16_t* __restrict__ emb, const int* __restrict__ tok_ptr, float* __restrict__ out) {

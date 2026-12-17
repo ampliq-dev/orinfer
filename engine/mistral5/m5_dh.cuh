@@ -1,0 +1,196 @@
+// m5_dh.cuh — low-bit draft head screen for the MTP step (2-bit side table of the BF16 output head,
+// built on the device at load; the exact draft token is always a rescored BF16 row).
+#pragma once
+#include "m5_cfg.h"
+
+namespace m5dh {
+using namespace m5;
+
+constexpr int DH_CAND = 512;   // exact rescore candidate count
+
+__device__ __forceinline__ float e8m0v(unsigned e) {
+    if (e == 0u) return __uint_as_float(0x00400000u);
+    return __uint_as_float(e << 23);
+}
+
+// Quantise BF16 head rows [rows][E] to 2-bit codes (0:+1,1:+3,2:-1,3:-3) per 16-value block with an E8M0
+// scale; codes: [rows][E/4] bytes (one uint32 per 16 values), scales: [rows][E/16] bytes.
+__global__ void __launch_bounds__(256) k_dh_build2(const uint16_t* __restrict__ W, long rows,
+                                                   uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const long row = (long) blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+    const uint16_t* wr = W + (size_t) row * E;
+    uint32_t* crow = reinterpret_cast<uint32_t*>(codes + (size_t) row * (E / 4));
+    uint8_t* srow = scales + (size_t) row * (E / 16);
+    constexpr int NB = E / 16;
+    for (int kc = lane; kc < NB; kc += 32) {
+        const uint4 a = *reinterpret_cast<const uint4*>(wr + kc * 16);
+        const uint4 b = *reinterpret_cast<const uint4*>(wr + kc * 16 + 8);
+        const uint32_t u[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        float v[16];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            v[2 * i] = __uint_as_float((u[i] & 0xFFFFu) << 16);
+            v[2 * i + 1] = __uint_as_float(u[i] & 0xFFFF0000u);
+        }
+        float am = 0.f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) am = fmaxf(am, fabsf(v[i]));
+        unsigned e = 0;
+        float sc;
+        if (am > 0.f) {
+            const float x = am / 3.f;
+            int ex; frexpf(x, &ex);
+            const float m = ldexpf(1.f, ex - 1);
+            int ce = (x > m) ? ex : (ex - 1);
+            // ceil(log2(x)) = ce
+            int ee = 127 + ce;
+            if (ee < 0) ee = 0;
+            if (ee > 254) ee = 254;
+            e = (unsigned) ee;
+            sc = e8m0v(e);
+        } else { sc = 0.f; }
+        uint32_t pack = 0;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const unsigned mag = (fabsf(v[i]) >= 2.f * sc) ? 1u : 0u;
+            const unsigned c = mag | (v[i] < 0.f ? 2u : 0u);
+            pack |= c << (2 * i);
+        }
+        crow[kc] = pack;
+        srow[kc] = (uint8_t) e;
+    }
+}
+
+// Approximate logits for all rows: y[row] = dot(h, 2-bit row).
+__global__ void __launch_bounds__(256) k_dh_screen2(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+                                                    const float* __restrict__ h, float* __restrict__ y, long rows) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const long row = (long) blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+    const uint32_t* crow = reinterpret_cast<const uint32_t*>(codes + (size_t) row * (E / 4));
+    const uint8_t* srow = scales + (size_t) row * (E / 16);
+    constexpr int NB = E / 16;
+    float acc = 0.f;
+    for (int kc = lane; kc < NB; kc += 32) {
+        const uint32_t cw = crow[kc];
+        float s = 0.f;
+        const float* hp = h + kc * 16;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const unsigned c = (cw >> (2 * j)) & 3u;
+            const float mag = (c & 1u) ? 3.f : 1.f;
+            const float lev = (c & 2u) ? -mag : mag;
+            s = fmaf(lev, hp[j], s);
+        }
+        acc = fmaf(e8m0v(srow[kc]), s, acc);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[row] = acc;
+}
+
+// Top-K selection by score of n floats (ties: lower index), selected indices sorted ascending.
+__global__ void k_topk_generic(const float* __restrict__ sc, int n, int topk, int* __restrict__ sel) {
+    const int tid = threadIdx.x;
+    __shared__ int hist[16];
+    __shared__ uint32_t s_base;
+    __shared__ int s_rem, s_gt;
+    __shared__ int gt_scan[256], eq_scan[256];
+    if (tid == 0) { s_base = 0; s_rem = topk; s_gt = 0; }
+    __syncthreads();
+    for (int pass = 7; pass >= 0; --pass) {
+        const int shift = pass * 4;
+        if (tid < 16) hist[tid] = 0;
+        __syncthreads();
+        const uint32_t high_mask = (shift + 4 >= 32) ? 0u : (~0u << (shift + 4));
+        const uint32_t base = s_base;
+        for (int j = tid; j < n; j += blockDim.x) {
+            const uint32_t key = (__float_as_uint(sc[j]) & 0x80000000u) ? ~__float_as_uint(sc[j]) : (__float_as_uint(sc[j]) ^ 0x80000000u);
+            if ((key & high_mask) == (base & high_mask)) atomicAdd(&hist[(key >> shift) & 15u], 1);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int acc = 0, chosen = 0, rem = s_rem;
+            for (int d = 15; d >= 0; --d) {
+                if (acc + hist[d] >= rem) { chosen = d; s_gt += acc; s_rem = rem - acc; break; }
+                acc += hist[d];
+            }
+            s_base |= ((uint32_t) chosen) << shift;
+        }
+        __syncthreads();
+    }
+    const uint32_t thr = s_base;
+    const int eq_budget = topk - s_gt;
+    int out_count = 0, eq_seen = 0;
+    for (int base_j = 0; base_j < n; base_j += 256) {
+        const int j = base_j + tid;
+        int is_gt = 0, is_eq = 0;
+        if (j < n) {
+            const uint32_t u = __float_as_uint(sc[j]);
+            const uint32_t key = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+            is_gt = key > thr;
+            is_eq = key == thr;
+        }
+        gt_scan[tid] = is_gt;
+        eq_scan[tid] = is_eq;
+        __syncthreads();
+        for (int off = 1; off < 256; off <<= 1) {
+            const int g = gt_scan[tid] + (tid >= off ? gt_scan[tid - off] : 0);
+            const int e = eq_scan[tid] + (tid >= off ? eq_scan[tid - off] : 0);
+            __syncthreads();
+            gt_scan[tid] = g;
+            eq_scan[tid] = e;
+            __syncthreads();
+        }
+        const int gt_before = is_gt ? gt_scan[tid] - 1 : gt_scan[tid];
+        const int eq_before = is_eq ? eq_scan[tid] - 1 : eq_scan[tid];
+        const int eq_avail = eq_budget > eq_seen ? eq_budget - eq_seen : 0;
+        const bool selected = is_gt || (is_eq && eq_before < eq_avail);
+        if (selected) {
+            const int sel_eq_before = eq_before < eq_avail ? eq_before : eq_avail;
+            sel[out_count + gt_before + sel_eq_before] = j;
+        }
+        __syncthreads();
+        const int cgt = gt_scan[255], ceq = eq_scan[255];
+        const int eq_selected = eq_seen + ceq > eq_budget ? (eq_budget > eq_seen ? eq_budget - eq_seen : 0) : ceq;
+        out_count += cgt + eq_selected;
+        eq_seen += ceq;
+        __syncthreads();
+    }
+}
+
+// Exact BF16 logits for the candidate rows.
+__global__ void __launch_bounds__(256) k_dh_rescore(const uint16_t* __restrict__ W, const float* __restrict__ h,
+                                                    const int* __restrict__ cand, int ncand, float* __restrict__ out) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int i = blockIdx.x * 8 + warp;
+    if (i >= ncand) return;
+    const uint16_t* wr = W + (size_t) cand[i] * E;
+    float acc = 0.f;
+    const int nch = E / 16;
+    for (int kc = lane; kc < nch; kc += 32) {
+        const uint4* wp = reinterpret_cast<const uint4*>(wr + kc * 16);
+        const uint4 a0 = wp[0], a1 = wp[1];
+        const uint32_t u[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+        const float4* xp = reinterpret_cast<const float4*>(h + kc * 16);
+        const float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+        const float xv[16] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w,
+                              x2.x, x2.y, x2.z, x2.w, x3.x, x3.y, x3.z, x3.w};
+        float s = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float w0 = __uint_as_float((u[k] & 0xFFFFu) << 16);
+            const float w1 = __uint_as_float(u[k] & 0xFFFF0000u);
+            s = fmaf(w0, xv[2 * k], s);
+            s = fmaf(w1, xv[2 * k + 1], s);
+        }
+        acc += s;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) out[i] = acc;
+}
+
+}  // namespace m5dh

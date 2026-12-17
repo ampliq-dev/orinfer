@@ -1,6 +1,7 @@
 // m5.cu — Mistral 5 Nano engine: whole-token CUDA graph, exact fp32-activation kernels, MTP block.
 #include "m5_kernels.cuh"
 #include "m5_model.h"
+#include "m5_dh.cuh"
 
 #include <chrono>
 #include <cstring>
@@ -68,6 +69,9 @@ struct PfBuf {
     int *exp_counts = nullptr, *exp_start = nullptr, *exp_cursor = nullptr;
     int *flat_tok = nullptr, *flat_slot = nullptr, *slot_pos = nullptr; float *flat_w = nullptr;
     float *scores = nullptr; int *sel = nullptr;
+    float *mf_hprev = nullptr, *mf_emb = nullptr, *mf_hn = nullptr, *mf_cat = nullptr, *mf_x = nullptr, *mf_xn = nullptr;
+    float *mf_k = nullptr, *mf_v = nullptr, *mf_idxkraw = nullptr, *mf_idxk = nullptr;
+    float *mtp_prev_h = nullptr;
     int pf_tmax = 256;
 };
 
@@ -83,6 +87,11 @@ struct Engine {
     std::vector<int> attn_layers;
     cudaGraphExec_t g_plain = nullptr, g_verify2 = nullptr, g_mtp = nullptr, g_mtp_append = nullptr;
     bool verbose = true;
+    bool dh_screen = false, mtp_force_full_logits = false;
+    bool enable_mtp_prompt = false, pf_fill_mtp = false;
+    uint8_t *dh_codes = nullptr, *dh_scales = nullptr;
+    float *dh_logits = nullptr, *dh_cand_logits = nullptr;
+    int *dh_cand_idx = nullptr;
     int mtp_pos_host = 0;
 
     void alloc_all() {
@@ -158,6 +167,19 @@ struct Engine {
         pf.slot_pos = dalloc<int>((size_t) PT * TOPK); pf.flat_w = dalloc<float>((size_t) PT * TOPK);
         pf.scores = dalloc<float>((size_t) scored * max_ctx);
         pf.sel = dalloc<int>((size_t) PT * IDX_TOPK);
+        if (enable_mtp_prompt && m.has_mtp) {
+            pf.mtp_prev_h = dalloc<float>(E);
+            pf.mf_hprev = dalloc<float>((size_t) PT * E);
+            pf.mf_emb = dalloc<float>((size_t) PT * E);
+            pf.mf_hn = dalloc<float>((size_t) PT * E);
+            pf.mf_cat = dalloc<float>((size_t) PT * 2 * E);
+            pf.mf_x = dalloc<float>((size_t) PT * E);
+            pf.mf_xn = dalloc<float>((size_t) PT * E);
+            pf.mf_k = dalloc<float>((size_t) PT * ATT_KVD);
+            pf.mf_v = dalloc<float>((size_t) PT * ATT_KVD);
+            pf.mf_idxkraw = dalloc<float>((size_t) PT * IDX_D);
+            pf.mf_idxk = dalloc<float>((size_t) PT * IDX_D);
+        }
         ls.resize(NL);
         int gi = 0;
         for (int il = 0; il < NL; ++il) {
@@ -186,6 +208,7 @@ struct Engine {
         auto t0 = std::chrono::steady_clock::now();
         load_model(path, m, mask, 1);
         alloc_all();
+        if (dh_screen) build_dh_screen();
         reset_state();
         if (verbose) {
             size_t ffree = 0, ftotal = 0;
@@ -198,6 +221,20 @@ struct Engine {
                    m.arena_bytes / 1073741824.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             printf("device memory: free %.3f / total %.3f GiB\n", ffree / 1073741824.0, ftotal / 1073741824.0);
         }
+    }
+
+    void build_dh_screen() {
+        dh_codes = dalloc<uint8_t>((size_t) VOCAB * (E / 4));
+        dh_scales = dalloc<uint8_t>((size_t) VOCAB * (E / 16));
+        dh_logits = dalloc<float>(VOCAB);
+        dh_cand_logits = dalloc<float>(m5dh::DH_CAND);
+        dh_cand_idx = dalloc<int>(m5dh::DH_CAND);
+        auto t0 = std::chrono::steady_clock::now();
+        m5dh::k_dh_build2<<<(VOCAB + 7) / 8, 256, 0, st>>>((const uint16_t*) m.head.p[0], VOCAB, dh_codes, dh_scales);
+        M5_CK(cudaGetLastError());
+        M5_CK(cudaStreamSynchronize(st));
+        if (verbose) printf("draft head screen: %.1f MiB side table in %.1f ms\n", (VOCAB * (E / 4 + E / 16)) / 1048576.0,
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1000.0);
     }
 
     void reset_state() {
@@ -406,6 +443,33 @@ struct Engine {
             }
         }
         k_wr_read_rms<<<T, 256, 0, st>>>(pf.streams, m.out_hc.read, m.out_norm, EPS, T, pf.h_out);
+        if (pf_fill_mtp && m.has_mtp && pf.mf_emb) {
+            const int start = (base_pos == 0) ? 1 : base_pos;
+            const int n = base_pos + T - start;
+            if (n > 0) {
+                const Mtp& M = m.mtp;
+                auto gemmN = [&](const void* w, const float* x, int ldx, float* y, int ldy, int K, int rows, int epi) {
+                    dim3 grid((rows + 31) / 32, (n + 255) / 256);
+                    k_gemm_bf16<<<grid, 256, 0, st>>>(w, x, ldx, y, ldy, K, rows, n, epi);
+                };
+                k_embed_rows<<<n, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, base_pos, start, n, pf.mf_emb);
+                k_rmsnorm<<<n, 256, 0, st>>>(pf.mf_emb, M.enorm, EPS, E, n, pf.mf_emb);
+                k_gather_h_rows<<<n, 256, 0, st>>>(pf.h_out, pf.mtp_prev_h, base_pos, start, n, pf.mf_hprev);
+                k_rmsnorm<<<n, 256, 0, st>>>(pf.mf_hprev, M.hnorm, EPS, E, n, pf.mf_hn);
+                k_concat2_rows<<<n, 256, 0, st>>>(pf.mf_emb, pf.mf_hn, n, pf.mf_cat);
+                gemmN(M.eh_proj.p[0], pf.mf_cat, 2 * E, pf.mf_x, E, 2 * E, E, EPI_NONE);
+                k_rmsnorm<<<n, 256, 0, st>>>(pf.mf_x, M.attn_norm, EPS, E, n, pf.mf_xn);
+                gemmN(M.att.k.p[0], pf.mf_xn, E, pf.mf_k, ATT_KVD, E, ATT_KVD, EPI_NONE);
+                gemmN(M.att.v.p[0], pf.mf_xn, E, pf.mf_v, ATT_KVD, E, ATT_KVD, EPI_NONE);
+                gemmN(M.att.idx_wk.p[0], pf.mf_xn, E, pf.mf_idxkraw, IDX_D, E, IDX_D, EPI_NONE);
+                k_layernorm_wb<<<n, 256, 0, st>>>(pf.mf_idxkraw, M.att.idx_k_norm, M.att.idx_k_norm_b, IDX_EPS, IDX_D, n, pf.mf_idxk);
+                k_mtp_store_pf<<<n, 256, 0, st>>>(pf.mf_k, pf.mf_v, pf.mf_idxk, start, n, mtp_kvk, mtp_kvv, mtp_idxk);
+            }
+            const int newpos = base_pos + T - 1;
+            b.h_tok[0] = newpos;
+            M5_CK(cudaMemcpyAsync(b.d_mtp_pos, b.h_tok, 4, cudaMemcpyHostToDevice, st));
+            M5_CK(cudaMemcpyAsync(pf.mtp_prev_h, pf.h_out + (size_t) (T - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, st));
+        }
         // final hidden row -> b.h_out[0]; last-row logits via single-row gemv
         M5_CK(cudaMemcpyAsync(b.h_out, pf.h_out + (size_t) (T - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, st));
         k_gemv_bf16<1><<<(VOCAB + 3) / 4, 128, 0, st>>>((const uint16_t*) m.head.p[0], b.h_out, E, b.logits, VOCAB, E, VOCAB, EPI_NONE);
@@ -547,8 +611,15 @@ struct Engine {
         k_add_f32<<<(E + 255) / 256, 256, 0, st>>>(b.mtp_routed, b.mtp_shared, b.mtp_y, E);
         k_add_inplace<<<1, 256, 0, st>>>(b.mtp_x, b.mtp_y, E);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_x, M.shared_head_norm, EPS, E, 1, b.mtp_xn);
-        k_gemv_bf16<1><<<(VOCAB + 3) / 4, 128, 0, st>>>((const uint16_t*) m.head.p[0], b.mtp_xn, E, b.mtp_logits, VOCAB, E, VOCAB, EPI_NONE);
-        k_argmax<<<1, 256, 0, st>>>(b.mtp_logits, VOCAB, b.mtp_argmax);
+        if (dh_screen && !mtp_force_full_logits) {
+            m5dh::k_dh_screen2<<<(VOCAB + 7) / 8, 256, 0, st>>>(dh_codes, dh_scales, b.mtp_xn, dh_logits, VOCAB);
+            m5dh::k_topk_generic<<<1, 256, 0, st>>>(dh_logits, VOCAB, m5dh::DH_CAND, dh_cand_idx);
+            m5dh::k_dh_rescore<<<(m5dh::DH_CAND + 7) / 8, 256, 0, st>>>((const uint16_t*) m.head.p[0], b.mtp_xn, dh_cand_idx, m5dh::DH_CAND, dh_cand_logits);
+            k_argmax<<<1, 256, 0, st>>>(dh_cand_logits, m5dh::DH_CAND, b.mtp_argmax);
+        } else {
+            k_gemv_bf16<1><<<(VOCAB + 3) / 4, 128, 0, st>>>((const uint16_t*) m.head.p[0], b.mtp_xn, E, b.mtp_logits, VOCAB, E, VOCAB, EPI_NONE);
+            k_argmax<<<1, 256, 0, st>>>(b.mtp_logits, VOCAB, b.mtp_argmax);
+        }
         k_mtp_inc_pos<<<1, 1, 0, st>>>(b.d_mtp_pos);
     }
 
@@ -564,6 +635,7 @@ struct Engine {
         if (prompt.size() > 8) prefill_tokens(prompt, 0);
         else { capture_plain(); int pos = 0; for (size_t i = 0; i < prompt.size(); ++i) run_plain_graph_token(prompt[i], pos++); }
         const int pending = argmax_to_host(0);
+        mtp_force_full_logits = true;
         capture_mtp_graphs();
         const int d = mtp_draft_step(0, pending);
         logits_out.resize(VOCAB);
@@ -583,12 +655,15 @@ struct Engine {
         }
         std::vector<int> out;
         int pos = 0;
+        pf_fill_mtp = spec && enable_mtp_prompt;
         if (prompt.size() > 8) {
             prefill_tokens(prompt, 0);
             pos = (int) prompt.size();
+            pf_fill_mtp = false;
         } else {
             for (size_t i = 0; i < prompt.size(); ++i) { run_plain_graph_token(prompt[i], pos++); }
         }
+        pf_fill_mtp = false;
         int pending = argmax_to_host(0);
         out.push_back(pending);
         if (!spec) {
@@ -660,7 +735,7 @@ int main(int argc, char** argv) {
     std::vector<int> prompt;
     int ctx = 4096, gen = 0, bench = 0, depth = 0;
     bool load_only = false, use_graph = false, pp = false; int spec_n = -1;
-    std::string mtp_logits_out; bool mtp_test_mode = false;
+    std::string mtp_logits_out; bool mtp_test_mode = false, dh_screen = false, mtp_prompt = false;
     uint64_t mask = ALL_LAYERS;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
@@ -678,12 +753,16 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--spec")) { spec_n = atoi(next()); }
         else if (!strcmp(a, "--pp")) pp = true;
         else if (!strcmp(a, "--mtp-test")) mtp_test_mode = true;
+        else if (!strcmp(a, "--dh-screen")) dh_screen = true;
+        else if (!strcmp(a, "--mtp-prompt")) mtp_prompt = true;
         else if (!strcmp(a, "--mtp-logits-out")) mtp_logits_out = next();
         else if (!strcmp(a, "--layers")) mask = strtoull(next(), nullptr, 0);
         else { fprintf(stderr, "unknown arg %s\n", a); return 1; }
     }
     if (model.empty()) { fprintf(stderr, "usage: nc --model PATH [--ctx N] --tokens FILE | --tokens-csv LIST ...\n"); return 1; }
     Engine e;
+    e.dh_screen = dh_screen;
+    e.enable_mtp_prompt = mtp_prompt;
     e.init(model.c_str(), ctx, mask);
     if (load_only) return 0;
     if (!tokfile.empty()) prompt = read_tokens_file(tokfile);

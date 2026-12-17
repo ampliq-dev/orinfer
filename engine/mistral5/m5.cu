@@ -819,6 +819,8 @@ int main(int argc, char** argv) {
     bool load_only = false, use_graph = false, pp = false; int spec_n = -1;
     std::string mtp_logits_out; bool mtp_test_mode = false, dh_screen = false, mtp_prompt = false, tc_prefill = false;
     int spec_depth_cli = 1;
+    bool suite = false;
+    std::string tokfile2, tokfile3;
     uint64_t mask = ALL_LAYERS;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
@@ -826,6 +828,9 @@ int main(int argc, char** argv) {
         if (!strcmp(a, "--model") || !strcmp(a, "-m")) model = next();
         else if (!strcmp(a, "--ctx")) ctx = atoi(next());
         else if (!strcmp(a, "--tokens")) tokfile = next();
+        else if (!strcmp(a, "--tokens2")) tokfile2 = next();
+        else if (!strcmp(a, "--tokens3")) tokfile3 = next();
+        else if (!strcmp(a, "--suite")) suite = true;
         else if (!strcmp(a, "--tokens-csv")) prompt = parse_csv(next());
         else if (!strcmp(a, "--logits-out")) logits_out = next();
         else if (!strcmp(a, "--gen")) gen = atoi(next());
@@ -853,12 +858,97 @@ int main(int argc, char** argv) {
     if (spec_depth_cli < 1) spec_depth_cli = 1;
     if (spec_depth_cli > 3) spec_depth_cli = 3;
     e.spec_depth = spec_depth_cli;
-    e.snap_rows = spec_depth_cli;
+    e.snap_rows = suite ? 3 : spec_depth_cli;
+    if (suite) e.dh_screen = false;   // suite enables screen after baseline tests
     e.init(model.c_str(), ctx, mask);
     if (load_only) return 0;
     if (!tokfile.empty()) prompt = read_tokens_file(tokfile);
     if (prompt.empty()) { fprintf(stderr, "no prompt tokens (--tokens/--tokens-csv)\n"); return 1; }
-    if (prompt.size() > (size_t) ctx) { fprintf(stderr, "prompt longer than ctx\n"); return 1; }
+    if (prompt.size() > (size_t) ctx) { fprintf(stderr, "prompt longer than ctx\\n"); return 1; }
+    if (suite) {
+        const int N = 32;
+        auto tnow = []() { return std::chrono::steady_clock::now(); };
+        auto secs = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
+        // 1) eager sequential logits for prompt
+        e.reset_state();
+        {
+            auto t0 = tnow();
+            std::vector<float> all(prompt.size() * (size_t) VOCAB);
+            for (size_t i = 0; i < prompt.size(); ++i) {
+                e.b.h_tok[0] = prompt[i]; e.b.h_pos[0] = (int) i;
+                M5_CK(cudaMemcpyAsync(e.b.tok, e.b.h_tok, 4, cudaMemcpyHostToDevice, e.st));
+                M5_CK(cudaMemcpyAsync(e.b.pos, e.b.h_pos, 4, cudaMemcpyHostToDevice, e.st));
+                e.forward_body<1>(); M5_CK(cudaStreamSynchronize(e.st));
+                M5_CK(cudaMemcpy(all.data() + i * (size_t) VOCAB, e.b.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost));
+            }
+            auto t1 = tnow();
+            int am = 0; for (int v = 1; v < VOCAB; ++v) if (all[(prompt.size() - 1) * (size_t) VOCAB + v] > all[(prompt.size() - 1) * (size_t) VOCAB + am]) am = v;
+            printf("suite logits: %zu tokens, %.2f ms/tok, last argmax %d\n", prompt.size(), secs(t0, t1) * 1000.0 / prompt.size(), am);
+            if (!logits_out.empty()) { FILE* f = fopen(logits_out.c_str(), "wb"); if (f) { fwrite(all.data(), 4, all.size(), f); fclose(f); } }
+        }
+        // 2) plain greedy
+        e.enable_mtp_prompt = mtp_prompt;
+        e.spec_depth = 1;
+        auto t0 = tnow();
+        auto base = e.generate(prompt, N, false);
+        auto t1 = tnow();
+        printf("suite plain: %zu tok in %.1f ms (%.2f tok/s) first %d last %d\n", base.size(), secs(t0, t1) * 1000.0, base.size() / secs(t0, t1), base[0], base.back());
+        printf("suite plain toks:"); for (int v : base) printf(" %d", v); printf("\n");
+        // 3) spec depths
+        for (int d = 1; d <= 3; ++d) {
+            e.spec_depth = d;
+            auto s0 = tnow();
+            auto seq = e.generate(prompt, N, true);
+            auto s1 = tnow();
+            int same = 0; for (size_t i = 0; i < seq.size() && i < base.size(); ++i) same += seq[i] == base[i];
+            printf("suite spec d=%d: %zu tok in %.1f ms (%.2f tok/s) identical %d/%zu rounds %lld accepted %lld t/round %.2f\n",
+                   d, seq.size(), secs(s0, s1) * 1000.0, seq.size() / secs(s0, s1), same, seq.size(),
+                   e.spec_rounds, e.spec_accept, e.spec_rounds ? (double) (e.spec_accept + e.spec_rounds) / e.spec_rounds : 0.0);
+            printf("suite spec d=%d toks:", d); for (int v : seq) printf(" %d", v); printf("\n");
+        }
+        // 4) draft head screen (if requested)
+        if (dh_screen) {
+            e.build_dh_screen();
+            e.dh_screen = true;
+            for (int d = 1; d <= 3; ++d) {
+                e.spec_depth = d;
+                auto s0 = tnow();
+                auto seq = e.generate(prompt, N, true);
+                auto s1 = tnow();
+                int same = 0; for (size_t i = 0; i < seq.size() && i < base.size(); ++i) same += seq[i] == base[i];
+                printf("suite screen d=%d: %zu tok in %.1f ms (%.2f tok/s) identical %d/%zu rounds %lld accepted %lld t/round %.2f\n",
+                       d, seq.size(), secs(s0, s1) * 1000.0, seq.size() / secs(s0, s1), same, seq.size(),
+                       e.spec_rounds, e.spec_accept, e.spec_rounds ? (double) (e.spec_accept + e.spec_rounds) / e.spec_rounds : 0.0);
+            }
+        }
+        // 5) long prompt prefill and decode timings
+        const std::string longs[2] = {tokfile2, tokfile3};
+        for (int li = 0; li < 2; ++li) {
+            if (longs[li].empty()) continue;
+            auto toks = read_tokens_file(longs[li]);
+            if ((int) toks.size() > e.max_ctx) { printf("suite long%d: %zu tokens > ctx %d, skipped\n", li + 2, toks.size(), e.max_ctx); continue; }
+            e.spec_depth = 1;
+            e.reset_state();
+            auto s0 = tnow();
+            e.prefill_tokens(toks, 0);
+            auto s1 = tnow();
+            int am = e.argmax_to_host();
+            printf("suite prefill long%d: %zu tok in %.1f ms (%.2f tok/s) last argmax %d\n", li + 2, toks.size(), secs(s0, s1) * 1000.0, toks.size() / secs(s0, s1), am);
+            // decode 32 tokens from the prefilled state (fixed token id, queued plain graphs)
+            if ((int) toks.size() + 34 < e.max_ctx) {
+                e.capture_plain();
+                const int B = 32;
+                for (int i = 0; i < B + 1; ++i) { e.b.ring_tok[i] = toks.back(); e.b.ring_pos[i] = (int) toks.size() + i; }
+                e.step_plain_ring(0); M5_CK(cudaStreamSynchronize(e.st));
+                auto d0 = tnow();
+                for (int i = 0; i < B; ++i) e.step_plain_ring(i + 1);
+                M5_CK(cudaStreamSynchronize(e.st));
+                auto d1 = tnow();
+                printf("suite decode long%d at %zu: %.2f ms/tok (%.2f tok/s)\n", li + 2, toks.size(), secs(d0, d1) * 1000.0 / B, B / secs(d0, d1));
+            }
+        }
+        return 0;
+    }
     e.reset_state();
     if (!logits_out.empty()) {
         FILE* fo = fopen(logits_out.c_str(), "wb");

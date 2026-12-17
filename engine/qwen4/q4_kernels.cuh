@@ -1385,6 +1385,16 @@ __global__ void k_gather_q6k(WQ src, WQ dst, const int* idx, int n) {
         for (int b = threadIdx.x; b < sz[p]; b += blockDim.x)
             ((uint8_t*) dst.p[p])[(long) i * sz[p] + b] = ((const uint8_t*) src.p[p])[r * sz[p] + b];
 }
+// rows idx[i] of a Q8_0 head (codes [rows][E] bytes, half scales [rows][E/32]) -> compact row i
+__global__ void k_gather_q8(WQ src, WQ dst, const int* idx, int n) {
+    const int i = blockIdx.x;
+    if (i >= n) return;
+    const long r = idx[i];
+    const int sz[2] = {E, E / 16};
+    for (int p = 0; p < 2; ++p)
+        for (int b = threadIdx.x; b < sz[p]; b += blockDim.x)
+            ((uint8_t*) dst.p[p])[(long) i * sz[p] + b] = ((const uint8_t*) src.p[p])[r * sz[p] + b];
+}
 // argmax over the n subset logits (ties: lower subset index) -> token map[i]; pred, tok (feed), pos += 1. One block.
 __global__ void __launch_bounds__(1024) k_argmax_map(Scr s, const int* map, int n) {
     float bv = -INFINITY; int bi = 1 << 30;

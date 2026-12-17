@@ -735,7 +735,9 @@ struct Engine {
     int* dh_cand_pin = nullptr; float* dh_clog_pin = nullptr; int* dh_cnt_pin = nullptr;   // sampled draft: screen candidates on host
     std::vector<int> dh_map_host;   // row -> global token id (identity for the full head)
     void make_draft_head(const std::string& rank_file, int n) {
-        if (m.head.fmt != F_Q6_K) { fprintf(stderr, "draft head: the ranked-row gather is Q6_K only (head is %s)\n", fmt_name(m.head.fmt)); exit(1); }
+        if (m.head.fmt != F_Q6_K && m.head.fmt != F_Q8_0) {
+            fprintf(stderr, "draft head: the ranked-row gather is Q6_K/Q8_0 only (head is %s)\n", fmt_name(m.head.fmt)); exit(1);
+        }
         auto r = read_file(rank_file);
         if ((long) r.size() != (long) VOCAB * 4 || n <= 0 || n > VOCAB) { fprintf(stderr, "draft head: bad rank file / size\n"); exit(1); }
         dh_map = dalloc<int>(n);
@@ -747,13 +749,17 @@ struct Engine {
         dh_inv = dalloc<int>(VOCAB);
         CK(cudaMemcpy(dh_inv, inv.data(), (size_t) VOCAB * 4, cudaMemcpyHostToDevice));
         dh = m.head;
-        const size_t sz[4] = {E / 2, E / 4, E / 16, E / 256 * 2};
-        for (int p = 0; p < 4; ++p) dh.p[p] = dalloc<uint8_t>((size_t) n * sz[p]);
+        const bool q8 = m.head.fmt == F_Q8_0;
+        const size_t sz[4] = {q8 ? (size_t) E : (size_t) E / 2, q8 ? (size_t) E / 16 : (size_t) E / 4,
+                              q8 ? (size_t) 0 : (size_t) E / 16, q8 ? (size_t) 0 : (size_t) E / 256 * 2};
+        for (int p = 0; p < 4; ++p) dh.p[p] = sz[p] ? dalloc<uint8_t>((size_t) n * sz[p]) : nullptr;
         dh.rows = n;
-        k_gather_q6k<<<n, 128>>>(m.head, dh, dh_map, n);
+        if (q8) k_gather_q8<<<n, 128>>>(m.head, dh, dh_map, n);
+        else k_gather_q6k<<<n, 128>>>(m.head, dh, dh_map, n);
         CK(cudaDeviceSynchronize());
         dh_n = n;
-        printf("draft head: %d rows (%.1f MB)\n", n, n * 1680.0 / 1e6);
+        const double rowb = q8 ? E + E / 16 : 1680.0;
+        printf("draft head: %d rows (%.1f MB, %s)\n", n, n * rowb / 1e6, fmt_name(m.head.fmt));
     }
     // ---- low-bit draft head (q4_dhlow.cuh): a 4-bit/2-bit side copy of the same output rows (Q6_K or Q8_0),
     // built at load. dh_lo 0 = off (full head rows, unchanged path), 1 = NVFP4 argmax, 2 = NVFP4 screen + exact
@@ -857,11 +863,17 @@ struct Engine {
                 k_head_cand<<<(dh_cap + 7) / 8, 256, 0, st>>>(q6, dh_cand, dh_cnt, dh_cap, dh_clog, s.actE);
                 k_pick_cand<<<1, 1024, 0, st>>>(s, dh_cand, dh_clog, dh_cnt, dh_cap, dh_map, dh_stat);
             }
-        } else if (head && dh_n) {   // draft head: the dh_n most frequent tokens
+        } else if (head && dh_n) {   // draft head: the dh_n most frequent tokens (Q6_K or Q8_0 rows)
             hc_mix<1>(m.mtp_hc, np, false);
-            auto f = mv::FQ6K<E>::mk(dh.p[0], dh.p[1], dh.p[2], dh.p[3]);
-            const int rpb = HEAD_NW * mv::rpw_for(E / 32);
-            k_head_r<mv::FQ6K<E>, 1><<<(dh_n + rpb - 1) / rpb, HEAD_NW * 32, 0, st>>>(f, s.actE, s.logits, dh_n);
+            if (dh.fmt == F_Q8_0) {
+                auto f = mv::FQ8<E>::mk(dh.p[0], dh.p[1], nullptr, nullptr);
+                const int rpb = HEAD_NW * mv::rpw_for(E / 16);
+                k_head_r<mv::FQ8<E>, 1><<<(dh_n + rpb - 1) / rpb, HEAD_NW * 32, 0, st>>>(f, s.actE, s.logits, dh_n);
+            } else {
+                auto f = mv::FQ6K<E>::mk(dh.p[0], dh.p[1], dh.p[2], dh.p[3]);
+                const int rpb = HEAD_NW * mv::rpw_for(E / 32);
+                k_head_r<mv::FQ6K<E>, 1><<<(dh_n + rpb - 1) / rpb, HEAD_NW * 32, 0, st>>>(f, s.actE, s.logits, dh_n);
+            }
             k_argmax_map<<<1, 1024, 0, st>>>(s, dh_map, dh_n);
         } else if (head) {
             enqueue_head<1>(np, &m.mtp_hc);

@@ -33,6 +33,11 @@ $(B)/unicode.o: $(T)/unicode.cpp $(T)/*.h $(T)/unicode_tables.inc | $(B)
 $(B)/q4: $(B)/q4.o $(B)/q4_model.o $(B)/q4_front.o $(VISO) $(TOKO)
 	$(NVCC) $(NVFLAGS) $^ -o $@
 
+# token-frequency rank file for --dh-rank: make -f engine/qwen4/Makefile rank (CPU-only; rebuilds nothing else)
+rank: $(B)/mkrank
+$(B)/mkrank: tools/q4/mkrank.cpp $(D)/q4_front.h $(B)/q4_front.o $(TOKO) | $(B)
+	g++ $(CXXFLAGS) -I. $< $(B)/q4_front.o $(TOKO) -o $@
+
 # llama.cpp + libmtmd vision reference (encoder dumps): make -f engine/qwen4/Makefile vref
 LLREF ?= /data/ref-qwen4-llama
 vref: $(B)/vref

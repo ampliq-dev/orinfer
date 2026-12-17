@@ -37,7 +37,7 @@ struct Buf {
     float *logits = nullptr;
     float *gdn_qkv = nullptr, *gdn_conv = nullptr, *gdn_gate = nullptr, *gdn_decay = nullptr, *gdn_beta = nullptr, *gdn_o = nullptr;
     float *att_buf = nullptr, *att_o = nullptr, *idx_qin = nullptr, *idx_q = nullptr, *idx_kraw = nullptr, *idx_k = nullptr, *idx_w = nullptr;
-    float *rlogits = nullptr, *latent = nullptr, *acc = nullptr, *rnorm = nullptr, *routed = nullptr, *shared = nullptr, *moe_h = nullptr;
+    float *rlogits = nullptr, *latent = nullptr, *acc = nullptr, *rnorm = nullptr, *routed = nullptr, *shared = nullptr, *moe_h = nullptr, *moe_part = nullptr;
     int *moe_ids = nullptr; float *moe_wts = nullptr;
     float *ffn_h = nullptr;
     // MTP (single row)
@@ -85,7 +85,7 @@ struct Engine {
     std::vector<int> attn_layers;
     cudaGraphExec_t g_plain = nullptr, g_verify2 = nullptr, g_verify3 = nullptr, g_verify4 = nullptr, g_mtp = nullptr, g_mtp_append = nullptr;
     bool verbose = true;
-    bool dh_screen = false, mtp_force_full_logits = false;
+    bool dh_screen = false, dh4_screen = false, mtp_force_full_logits = false;
     bool enable_mtp_prompt = false, pf_fill_mtp = false, use_tc_prefill = false;
     int snap_rows = 1, spec_depth = 1;
     uint8_t *dh_codes = nullptr, *dh_scales = nullptr;
@@ -114,6 +114,7 @@ struct Engine {
         b.acc = dalloc<float>((size_t) R * LD); b.rnorm = dalloc<float>((size_t) R * LD);
         b.routed = dalloc<float>((size_t) R * E); b.shared = dalloc<float>((size_t) R * E);
         b.moe_h = dalloc<float>((size_t) R * TOPK * FF_EXP);
+        b.moe_part = dalloc<float>((size_t) R * TOPK * LD);
         b.moe_ids = dalloc<int>((size_t) R * TOPK); b.moe_wts = dalloc<float>((size_t) R * TOPK);
         b.ffn_h = dalloc<float>((size_t) R * FF_DENSE);
         b.mtp_tok = dalloc<int>(1); b.d_mtp_pos = dalloc<int>(1); b.mtp_argmax = dalloc<int>(1);
@@ -131,8 +132,8 @@ struct Engine {
         b.sel = dalloc<int>((size_t) RMAX * IDX_TOPK);
         M5_CK(cudaMallocHost(&b.h_tok, RMAX * sizeof(int)));
         M5_CK(cudaMallocHost(&b.h_pos, RMAX * sizeof(int)));
-        M5_CK(cudaMallocHost(&b.pf_h_tok, 256 * sizeof(int)));
-        M5_CK(cudaMallocHost(&b.pf_h_pos, 256 * sizeof(int)));
+        M5_CK(cudaMallocHost(&b.pf_h_tok, 512 * sizeof(int)));
+        M5_CK(cudaMallocHost(&b.pf_h_pos, 512 * sizeof(int)));
         M5_CK(cudaMallocHost(&b.ring_tok, 4096 * sizeof(int)));
         M5_CK(cudaMallocHost(&b.ring_pos, 4096 * sizeof(int)));
         ls.resize(NL);
@@ -158,7 +159,7 @@ struct Engine {
     }
 
     void alloc_pf() {
-        const int PT = 256;
+        const int PT = 512;
         int scored = (4 << 20) / max_ctx;
         if (scored < 1) scored = 1;
         if (scored > PT) scored = PT;
@@ -245,19 +246,24 @@ struct Engine {
             dh_screen = false;
             return;
         }
-        dh_codes = dalloc<uint8_t>((size_t) VOCAB * (E / 4));
-        dh_scales = dalloc<uint8_t>((size_t) VOCAB * (E / 16));
+        dh4_screen = (m.head.fmt == F_BF16);
+        const size_t side_bytes = dh4_screen ? (size_t) VOCAB * (E / 2 + (E / 16) * 2)
+                                              : (size_t) VOCAB * (E / 4 + E / 16);
+        dh_codes = dalloc<uint8_t>(dh4_screen ? (size_t) VOCAB * (E / 2) : (size_t) VOCAB * (E / 4));
+        dh_scales = dalloc<uint8_t>(dh4_screen ? (size_t) VOCAB * (E / 16) * 2 : (size_t) VOCAB * (E / 16));
         dh_logits = dalloc<float>(VOCAB);
         dh_cand_logits = dalloc<float>(m5dh::DH_CAND);
         dh_cand_idx = dalloc<int>(m5dh::DH_CAND);
         auto t0 = std::chrono::steady_clock::now();
-        if (m.head.fmt == F_FP8)
+        if (dh4_screen)
+            m5dh::k_dh_build4<<<(VOCAB + 7) / 8, 256, 0, st>>>((const uint16_t*) m.head.p[0], VOCAB, dh_codes, (uint16_t*) dh_scales);
+        else if (m.head.fmt == F_FP8)
             m5dh::k_dh_build2_fp8<<<(VOCAB + 7) / 8, 256, 0, st>>>((const uint8_t*) m.head.p[0], (const uint16_t*) m.head.p[1], VOCAB, dh_codes, dh_scales);
         else
             m5dh::k_dh_build2<<<(VOCAB + 7) / 8, 256, 0, st>>>((const uint16_t*) m.head.p[0], VOCAB, dh_codes, dh_scales);
         M5_CK(cudaGetLastError());
         M5_CK(cudaStreamSynchronize(st));
-        if (verbose) printf("draft head screen: %.1f MiB side table in %.1f ms\n", (VOCAB * (E / 4 + E / 16)) / 1048576.0,
+        if (verbose) printf("draft head screen: %.1f MiB %s side table in %.1f ms\n", side_bytes / 1048576.0, dh4_screen ? "4-bit" : "2-bit",
                             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1000.0);
     }
 
@@ -345,8 +351,9 @@ struct Engine {
                     gemv_w<R>(l.moe.latent_down, b.rx, E, b.latent, LD, E, LD, EPI_NONE);
                     k_moe_up<<<dim3((FF_EXP + 3) / 4, R), 128, 0, st>>>((const uint8_t*) l.moe.up_exps.p[0], (const uint8_t*) l.moe.up_exps.p[1],
                                                                          b.latent, b.moe_ids, R, b.moe_h);
-                    k_moe_down<<<dim3((LD + 31) / 32, R), 256, 0, st>>>((const uint8_t*) l.moe.down_exps.p[0], (const uint8_t*) l.moe.down_exps.p[1],
-                                                                       b.moe_h, b.moe_ids, b.moe_wts, R, b.acc);
+                    k_moe_down_parts<<<dim3((LD + 31) / 32, R * TOPK), 256, 0, st>>>((const uint8_t*) l.moe.down_exps.p[0], (const uint8_t*) l.moe.down_exps.p[1],
+                                                                           b.moe_h, b.moe_ids, b.moe_wts, R, b.moe_part);
+                    k_moe_reduce_parts<<<R, 256, 0, st>>>(b.moe_part, R, b.acc);
                     k_rmsnorm<<<R, 256, 0, st>>>(b.acc, l.moe.routed_norm, EPS, LD, R, b.rnorm);
                     gemv_w<R>(l.moe.latent_up, b.rnorm, LD, b.u2, E, LD, E, EPI_NONE);
                     gemv_w<R>(l.moe.up_shexp, b.xnorm, E, b.ffn_h, FF_EXP, E, FF_EXP, EPI_SQRELU);
@@ -411,8 +418,10 @@ struct Engine {
             if (w.fmt == F_FP8) {
                 if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], (const uint16_t*) w.p[1], x, ldx, y, ldy, K, rows, T, epi);
                 else k_gemm_fp8<<<grid, 256, 0, st>>>((const uint8_t*) w.p[0], (const uint16_t*) w.p[1], x, ldx, y, ldy, K, rows, T, epi);
-            } else if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], nullptr, x, ldx, y, ldy, K, rows, T, epi);
-            else k_gemm_bf16<<<grid, 256, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, T, epi);
+            } else if (use_tc_prefill) {
+                dim3 g2((rows + 127) / 128, (T + 127) / 128);
+                k_gemm_bf16_tc128<<<g2, 512, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, T, epi);
+            } else k_gemm_bf16<<<grid, 256, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, T, epi);
         };
         if (m.tok_embd.fmt == F_FP8) k_embed_fp8<<<T, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, T, pf.streams);
         else k_embed<<<T, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, T, pf.streams);
@@ -471,9 +480,9 @@ struct Engine {
                     k_moe_hist<<<(ne + 255) / 256, 256, 0, st>>>(pf.moe_ids, T, pf.exp_counts);
                     k_moe_prefix<<<1, 512, 0, st>>>(pf.exp_counts, pf.exp_start, pf.exp_cursor);
                     k_moe_scatter<<<(ne + 255) / 256, 256, 0, st>>>(pf.moe_ids, pf.moe_wts, T, pf.exp_cursor, pf.flat_tok, pf.flat_slot, pf.flat_w, pf.slot_pos);
-                    k_moe_gemm_pf<0><<<dim3((FF_EXP + 31) / 32, NEXP), 256, 0, st>>>((const uint8_t*) l.moe.up_exps.p[0], (const uint8_t*) l.moe.up_exps.p[1],
+                    k_moe_gemm_pf2<0><<<dim3((FF_EXP + 31) / 32, NEXP), 256, 0, st>>>((const uint8_t*) l.moe.up_exps.p[0], (const uint8_t*) l.moe.up_exps.p[1],
                         pf.exp_counts, pf.exp_start, pf.flat_tok, pf.flat_slot, pf.flat_w, pf.latent, pf.moe_h, T);
-                    k_moe_gemm_pf<1><<<dim3((LD + 31) / 32, NEXP), 256, 0, st>>>((const uint8_t*) l.moe.down_exps.p[0], (const uint8_t*) l.moe.down_exps.p[1],
+                    k_moe_gemm_pf2<1><<<dim3((LD + 31) / 32, NEXP), 256, 0, st>>>((const uint8_t*) l.moe.down_exps.p[0], (const uint8_t*) l.moe.down_exps.p[1],
                         pf.exp_counts, pf.exp_start, pf.flat_tok, pf.flat_slot, pf.flat_w, pf.moe_h, pf.y_flat, T);
                     k_moe_reduce_pf<<<T, 256, 0, st>>>(pf.y_flat, pf.slot_pos, T, pf.acc);
                     k_rmsnorm<<<T, 256, 0, st>>>(pf.acc, l.moe.routed_norm, EPS, LD, T, pf.rnorm);
@@ -495,8 +504,10 @@ struct Engine {
                     if (w.fmt == F_FP8) {
                         if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], (const uint16_t*) w.p[1], x, ldx, y, ldy, K, rows, n, epi);
                         else k_gemm_fp8<<<grid, 256, 0, st>>>((const uint8_t*) w.p[0], (const uint16_t*) w.p[1], x, ldx, y, ldy, K, rows, n, epi);
-                    } else if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], nullptr, x, ldx, y, ldy, K, rows, n, epi);
-                    else k_gemm_bf16<<<grid, 256, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, n, epi);
+                    } else if (use_tc_prefill) {
+                        dim3 g2((rows + 127) / 128, (n + 127) / 128);
+                        k_gemm_bf16_tc128<<<g2, 512, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, n, epi);
+                    } else k_gemm_bf16<<<grid, 256, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, n, epi);
                 };
                 if (m.tok_embd.fmt == F_FP8) k_embed_rows_fp8<<<n, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, base_pos, start, n, pf.mf_emb);
                 else k_embed_rows<<<n, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, base_pos, start, n, pf.mf_emb);
@@ -527,7 +538,7 @@ struct Engine {
     void prefill_chunk(const int* toks, int T, int base_pos) {
         if (T <= 0) return;
         if (!pf.streams) alloc_pf();
-        if (T > 256 || T > pf.pf_tmax) { fprintf(stderr, "prefill chunk %d > limit %d\n", T, std::min(256, pf.pf_tmax)); exit(1); }
+        if (T > 512 || T > pf.pf_tmax) { fprintf(stderr, "prefill chunk %d > limit %d\n", T, std::min(512, pf.pf_tmax)); exit(1); }
         for (int i = 0; i < T; ++i) { b.pf_h_tok[i] = toks[i]; b.pf_h_pos[i] = base_pos + i; }
         M5_CK(cudaMemcpyAsync(pf.tok, b.pf_h_tok, (size_t) T * 4, cudaMemcpyHostToDevice, st));
         M5_CK(cudaMemcpyAsync(pf.pos, b.pf_h_pos, (size_t) T * 4, cudaMemcpyHostToDevice, st));
@@ -538,7 +549,7 @@ struct Engine {
     }
 
     void prefill_tokens(const std::vector<int>& toks, int base_pos = 0) {
-        const int chunk = std::min(256, pf.pf_tmax);
+        const int chunk = std::min(512, pf.pf_tmax);
         for (size_t i = 0; i < toks.size();) {
             const int n = (int) std::min<size_t>(chunk, toks.size() - i);
             prefill_chunk(toks.data() + i, n, base_pos + (int) i);
@@ -666,8 +677,9 @@ struct Engine {
         gemv_w<1>(M.moe.latent_down, b.mtp_rx, E, b.mtp_latent, LD, E, LD, EPI_NONE);
         k_moe_up<<<dim3((FF_EXP + 3) / 4, 1), 128, 0, st>>>((const uint8_t*) M.moe.up_exps.p[0], (const uint8_t*) M.moe.up_exps.p[1],
                                                             b.mtp_latent, b.mtp_ids, 1, b.mtp_hall);
-        k_moe_down<<<dim3((LD + 31) / 32, 1), 256, 0, st>>>((const uint8_t*) M.moe.down_exps.p[0], (const uint8_t*) M.moe.down_exps.p[1],
-                                                           b.mtp_hall, b.mtp_ids, b.mtp_wts, 1, b.mtp_acc);
+        k_moe_down_parts<<<dim3((LD + 31) / 32, TOPK), 256, 0, st>>>((const uint8_t*) M.moe.down_exps.p[0], (const uint8_t*) M.moe.down_exps.p[1],
+                                                                   b.mtp_hall, b.mtp_ids, b.mtp_wts, 1, b.moe_part);
+        k_moe_reduce_parts<<<1, 256, 0, st>>>(b.moe_part, 1, b.mtp_acc);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_acc, M.moe.routed_norm, EPS, LD, 1, b.mtp_rnorm);
         gemv_w<1>(M.moe.latent_up, b.mtp_rnorm, LD, b.mtp_routed, E, LD, E, EPI_NONE);
         gemv_w<1>(M.moe.up_shexp, b.mtp_xn, E, b.mtp_ffn_h, FF_EXP, E, FF_EXP, EPI_SQRELU);
@@ -676,13 +688,16 @@ struct Engine {
         k_add_inplace<<<1, 256, 0, st>>>(b.mtp_x, b.mtp_y, E);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_x, M.shared_head_norm, EPS, E, 1, b.mtp_xn);
         if (dh_screen && !mtp_force_full_logits) {
-            m5dh::k_dh_screen2<<<(VOCAB + 7) / 8, 256, 0, st>>>(dh_codes, dh_scales, b.mtp_xn, dh_logits, VOCAB);
-            m5dh::k_topk_generic<<<1, 256, 0, st>>>(dh_logits, VOCAB, m5dh::DH_CAND, dh_cand_idx);
-            if (m.head.fmt == F_FP8)
+            if (dh4_screen) {
+                m5dh::k_dh_screen4<<<(VOCAB + 7) / 8, 256, 0, st>>>(dh_codes, (const uint16_t*) dh_scales, b.mtp_xn, dh_logits, VOCAB);
+                m5dh::k_topk_generic<<<1, 256, 0, st>>>(dh_logits, VOCAB, m5dh::DH_CAND, dh_cand_idx);
+                m5dh::k_dh_rescore<<<(m5dh::DH_CAND + 7) / 8, 256, 0, st>>>((const uint16_t*) m.head.p[0], b.mtp_xn, dh_cand_idx, m5dh::DH_CAND, dh_cand_logits);
+            } else {
+                m5dh::k_dh_screen2<<<(VOCAB + 7) / 8, 256, 0, st>>>(dh_codes, dh_scales, b.mtp_xn, dh_logits, VOCAB);
+                m5dh::k_topk_generic<<<1, 256, 0, st>>>(dh_logits, VOCAB, m5dh::DH_CAND, dh_cand_idx);
                 m5dh::k_dh_rescore_fp8<<<(m5dh::DH_CAND + 7) / 8, 256, 0, st>>>((const uint8_t*) m.head.p[0], (const uint16_t*) m.head.p[1],
                                                                                     b.mtp_xn, dh_cand_idx, m5dh::DH_CAND, dh_cand_logits);
-            else
-                m5dh::k_dh_rescore<<<(m5dh::DH_CAND + 7) / 8, 256, 0, st>>>((const uint16_t*) m.head.p[0], b.mtp_xn, dh_cand_idx, m5dh::DH_CAND, dh_cand_logits);
+            }
             k_argmax<<<1, 256, 0, st>>>(dh_cand_logits, m5dh::DH_CAND, b.mtp_argmax);
         } else {
             gemv_w<1>(m.head, b.mtp_xn, E, b.mtp_logits, VOCAB, E, VOCAB, EPI_NONE);

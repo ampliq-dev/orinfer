@@ -954,6 +954,266 @@ __global__ void k_moe_down(const uint8_t* __restrict__ codes, const uint8_t* __r
     }
 }
 
+// Split-expert MoE down for decode: one block = one (expert slot, 32 output rows); partials reduced after.
+__global__ void k_moe_down_parts(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+                                 const float* __restrict__ h_all, const int* __restrict__ ids, const float* __restrict__ wts,
+                                 int R, float* __restrict__ part) {
+    const int r = blockIdx.y / TOPK, k = blockIdx.y % TOPK;
+    if (r >= R) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = blockIdx.x * 32;
+    __shared__ float s_h[FF_EXP + FF_EXP / 32];
+    __shared__ float s_lut[16];
+    if (threadIdx.x < 16) s_lut[threadIdx.x] = e2m1_code(threadIdx.x);
+    const float* hp = h_all + ((size_t) r * TOPK + k) * FF_EXP;
+    for (int i = threadIdx.x; i < FF_EXP; i += blockDim.x) {
+        const int kc = i >> 5, j = i & 31;
+        s_h[kc * 33 + j] = hp[i];
+    }
+    __syncthreads();
+    const int e = ids[(size_t) r * TOPK + k];
+    const float wt = wts[(size_t) r * TOPK + k];
+#pragma unroll
+    for (int rr = 0; rr < 4; ++rr) {
+        const int row = row0 + warp * 4 + rr;
+        if (row >= LD) continue;
+        const uint8_t* cp = codes + ((size_t) e * LD + row) * (FF_EXP / 2);
+        const uint8_t* sp = scales + ((size_t) e * LD + row) * (FF_EXP / 32);
+        float dot = 0.f;
+        for (int kc = lane; kc < FF_EXP / 32; kc += 32) {
+            const int4 c4 = *reinterpret_cast<const int4*>(cp + kc * 16);
+            const uint32_t cw[4] = {(uint32_t) c4.x, (uint32_t) c4.y, (uint32_t) c4.z, (uint32_t) c4.w};
+            const float sc = e8m0_f32(sp[kc]);
+            float s = 0.f;
+            const float* xp = s_h + kc * 33;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const uint32_t byte = (cw[i] >> (8 * b)) & 0xFFu;
+                    const int idx = 2 * (4 * i + b);
+                    s = fmaf(s_lut[byte & 15u], xp[idx], s);
+                    s = fmaf(s_lut[byte >> 4], xp[idx + 1], s);
+                }
+            }
+            dot = fmaf(sc, s, dot);
+        }
+        dot = warp_sum(dot);
+        if (lane == 0) part[((size_t) r * TOPK + k) * LD + row] = wt * dot;
+    }
+}
+
+__global__ void k_moe_reduce_parts(const float* __restrict__ part, int R, float* __restrict__ out) {
+    const int r = blockIdx.x;
+    if (r >= R) return;
+    for (int row = threadIdx.x; row < LD; row += blockDim.x) {
+        float a = 0.f;
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k) a += part[((size_t) r * TOPK + k) * LD + row];
+        out[(size_t) r * LD + row] = a;
+    }
+}
+
+// Prefill expert GEMM v2: block = expert x 32 output rows x up to 16 assignment entries (two per warp).
+// Tiles K by 128, dequantises the MXFP4 weight tile once into padded shared (stride 33) per block.
+template <int MODE>  // 0 up (K=LD, ROWS=FF_EXP), 1 down (K=FF_EXP, ROWS=LD)
+__global__ void __launch_bounds__(256) k_moe_gemm_pf2(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+                                                      const int* __restrict__ counts, const int* __restrict__ start,
+                                                      const int* __restrict__ flat_tok, const int* __restrict__ flat_slot,
+                                                      const float* __restrict__ flat_w, const float* __restrict__ in,
+                                                      float* __restrict__ out, int T) {
+    (void) T;
+    const int e = blockIdx.y;
+    const int cnt = counts[e];
+    if (cnt == 0) return;
+    const int row0 = blockIdx.x * 32;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    constexpr int K = (MODE == 0) ? LD : FF_EXP;
+    constexpr int ROWS = (MODE == 0) ? FF_EXP : LD;
+    constexpr int BK = 128;
+    const int NBK = K / BK;
+    __shared__ float sWf[BK * 33];
+    __shared__ float sH[16 * BK];
+    __shared__ float sLut[16];
+    if (tid < 16) sLut[tid] = e2m1_code(tid);
+    __syncthreads();
+    const int s0 = start[e];
+    const uint8_t* ecodes = codes + ((MODE == 0) ? (size_t) e * ROWS : (size_t) e * ROWS) * (K / 2);
+    const uint8_t* escales = scales + (size_t) e * ROWS * (K / 32);
+    for (int p0 = 0; p0 < cnt; p0 += 16) {
+        const int num = (cnt - p0 < 16) ? (cnt - p0) : 16;
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int kb = 0; kb < NBK; ++kb) {
+            const int k0 = kb * BK;
+            // dequant weight tile [32 rows][BK] -> sWf[k*33 + row]
+            const int wr = tid >> 3, wc = tid & 7;       // wr 0..31 row, wc 0..7 chunk of 16 values
+            const int grow = row0 + wr;
+            if (grow < ROWS) {
+                const uint8_t* cp = ecodes + (size_t) grow * (K / 2) + k0 / 2 + wc * 8;
+                const uint32_t c0 = *reinterpret_cast<const uint32_t*>(cp);
+                const uint32_t c1 = *reinterpret_cast<const uint32_t*>(cp + 4);
+                const float sc = e8m0_f32(escales[(size_t) grow * (K / 32) + (k0 / 32) + (wc >> 1)]);
+                const uint32_t u[8] = {c0, c1, 0, 0, 0, 0, 0, 0};
+                // c0 holds 4 bytes (8 values), c1 holds next 4 bytes; unpack 16 nibbles from 8 bytes
+                const uint32_t bytes[8] = {c0 & 0xFFu, (c0 >> 8) & 0xFFu, (c0 >> 16) & 0xFFu, c0 >> 24,
+                                           c1 & 0xFFu, (c1 >> 8) & 0xFFu, (c1 >> 16) & 0xFFu, c1 >> 24};
+                (void) u;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t by = bytes[j];
+                    sWf[(wc * 16 + 2 * j) * 33 + wr] = sLut[by & 15u] * sc;
+                    sWf[(wc * 16 + 2 * j + 1) * 33 + wr] = sLut[by >> 4] * sc;
+                }
+            } else {
+#pragma unroll
+                for (int p = 0; p < 16; ++p) sWf[(wc * 16 + p) * 33 + wr] = 0.f;
+            }
+            // load input tile for entries
+            for (int idx = tid; idx < num * BK; idx += 256) {
+                const int ee = idx / BK, kk = idx - ee * BK;
+                const int p = s0 + p0 + ee;
+                const int tok = flat_tok[p], slot = flat_slot[p];
+                float hv;
+                if (MODE == 0) hv = in[(size_t) tok * LD + k0 + kk];
+                else hv = in[((size_t) tok * TOPK + slot) * FF_EXP + k0 + kk];
+                sH[ee * BK + kk] = hv;
+            }
+            __syncthreads();
+            const int e0 = warp * 4;
+            if (e0 < num) {
+                const int c = (num - e0 < 4) ? (num - e0) : 4;
+                const float4* h0 = reinterpret_cast<const float4*>(sH + (e0 + 0) * BK);
+                const float4* h1 = reinterpret_cast<const float4*>(sH + (e0 + 1) * BK);
+                const float4* h2 = reinterpret_cast<const float4*>(sH + (e0 + 2) * BK);
+                const float4* h3 = reinterpret_cast<const float4*>(sH + (e0 + 3) * BK);
+                const int nb4 = BK / 4;
+                if (c == 4) {
+                    for (int kb = 0; kb < nb4; ++kb) {
+                        const float4 a0 = h0[kb], a1 = h1[kb], a2 = h2[kb], a3 = h3[kb];
+                        const int kk = kb * 4;
+                        const float w0 = sWf[(kk + 0) * 33 + lane], w1 = sWf[(kk + 1) * 33 + lane];
+                        const float w2 = sWf[(kk + 2) * 33 + lane], w3 = sWf[(kk + 3) * 33 + lane];
+                        acc[0] = fmaf(w0, a0.x, acc[0]); acc[0] = fmaf(w1, a0.y, acc[0]); acc[0] = fmaf(w2, a0.z, acc[0]); acc[0] = fmaf(w3, a0.w, acc[0]);
+                        acc[1] = fmaf(w0, a1.x, acc[1]); acc[1] = fmaf(w1, a1.y, acc[1]); acc[1] = fmaf(w2, a1.z, acc[1]); acc[1] = fmaf(w3, a1.w, acc[1]);
+                        acc[2] = fmaf(w0, a2.x, acc[2]); acc[2] = fmaf(w1, a2.y, acc[2]); acc[2] = fmaf(w2, a2.z, acc[2]); acc[2] = fmaf(w3, a2.w, acc[2]);
+                        acc[3] = fmaf(w0, a3.x, acc[3]); acc[3] = fmaf(w1, a3.y, acc[3]); acc[3] = fmaf(w2, a3.z, acc[3]); acc[3] = fmaf(w3, a3.w, acc[3]);
+                    }
+                } else if (c == 3) {
+                    for (int kb = 0; kb < nb4; ++kb) {
+                        const float4 a0 = h0[kb], a1 = h1[kb], a2 = h2[kb];
+                        const int kk = kb * 4;
+                        const float w0 = sWf[(kk + 0) * 33 + lane], w1 = sWf[(kk + 1) * 33 + lane];
+                        const float w2 = sWf[(kk + 2) * 33 + lane], w3 = sWf[(kk + 3) * 33 + lane];
+                        acc[0] = fmaf(w0, a0.x, acc[0]); acc[0] = fmaf(w1, a0.y, acc[0]); acc[0] = fmaf(w2, a0.z, acc[0]); acc[0] = fmaf(w3, a0.w, acc[0]);
+                        acc[1] = fmaf(w0, a1.x, acc[1]); acc[1] = fmaf(w1, a1.y, acc[1]); acc[1] = fmaf(w2, a1.z, acc[1]); acc[1] = fmaf(w3, a1.w, acc[1]);
+                        acc[2] = fmaf(w0, a2.x, acc[2]); acc[2] = fmaf(w1, a2.y, acc[2]); acc[2] = fmaf(w2, a2.z, acc[2]); acc[2] = fmaf(w3, a2.w, acc[2]);
+                    }
+                } else if (c == 2) {
+                    for (int kb = 0; kb < nb4; ++kb) {
+                        const float4 a0 = h0[kb], a1 = h1[kb];
+                        const int kk = kb * 4;
+                        const float w0 = sWf[(kk + 0) * 33 + lane], w1 = sWf[(kk + 1) * 33 + lane];
+                        const float w2 = sWf[(kk + 2) * 33 + lane], w3 = sWf[(kk + 3) * 33 + lane];
+                        acc[0] = fmaf(w0, a0.x, acc[0]); acc[0] = fmaf(w1, a0.y, acc[0]); acc[0] = fmaf(w2, a0.z, acc[0]); acc[0] = fmaf(w3, a0.w, acc[0]);
+                        acc[1] = fmaf(w0, a1.x, acc[1]); acc[1] = fmaf(w1, a1.y, acc[1]); acc[1] = fmaf(w2, a1.z, acc[1]); acc[1] = fmaf(w3, a1.w, acc[1]);
+                    }
+                } else {
+                    for (int kb = 0; kb < nb4; ++kb) {
+                        const float4 a0 = h0[kb];
+                        const int kk = kb * 4;
+                        const float w0 = sWf[(kk + 0) * 33 + lane], w1 = sWf[(kk + 1) * 33 + lane];
+                        const float w2 = sWf[(kk + 2) * 33 + lane], w3 = sWf[(kk + 3) * 33 + lane];
+                        acc[0] = fmaf(w0, a0.x, acc[0]); acc[0] = fmaf(w1, a0.y, acc[0]); acc[0] = fmaf(w2, a0.z, acc[0]); acc[0] = fmaf(w3, a0.w, acc[0]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        const int row = row0 + lane;
+        const int e0 = warp * 4;
+        if (e0 < num) {
+            const int c = (num - e0 < 4) ? (num - e0) : 4;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (j >= c) break;
+                const int p = s0 + p0 + e0 + j;
+                const int tok = flat_tok[p], slot = flat_slot[p];
+                float v = acc[j];
+                if (MODE == 0) { sqrelu(v); out[((size_t) tok * TOPK + slot) * FF_EXP + row] = v; }
+                else out[(size_t) p * LD + row] = flat_w[p] * v;
+            }
+        }
+    }
+}
+
+// Dense prefill BF16 GEMM on WMMA tensor cores, tile M=128 tokens x N=128 rows, 512 threads (16 warps).
+// Epilogue: EPI_NONE, EPI_SQRELU, EPI_ADD (Y += result).
+__global__ void __launch_bounds__(512) k_gemm_bf16_tc128(const void* __restrict__ W, const float* __restrict__ x,
+                                                         int ldx, float* __restrict__ y, int ldy, int K, int rows, int T, int epi) {
+    const uint16_t* __restrict__ w = reinterpret_cast<const uint16_t*>(W);
+    const int tok0 = blockIdx.y * 128, row0 = blockIdx.x * 128, tid = threadIdx.x;
+    __shared__ __align__(32) __nv_bfloat16 sA[128][32];
+    __shared__ __align__(32) __nv_bfloat16 sB[128][32];
+    __shared__ __align__(128) float sC[16][256];
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4];
+    for (int i = 0; i < 4; ++i) wmma::fill_fragment(acc[i], 0.f);
+    const int warp = tid >> 5, lane = tid & 31, nt = warp & 7, ml = warp >> 3;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        for (int c = 0; c < 4; ++c) {
+            const int id = tid + c * 512, tok = id >> 3, kc = id & 7;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (tok0 + tok < T) v = *reinterpret_cast<const float4*>(x + (size_t) (tok0 + tok) * ldx + k0 + kc * 4);
+            sA[tok][kc * 4 + 0] = __float2bfloat16(v.x);
+            sA[tok][kc * 4 + 1] = __float2bfloat16(v.y);
+            sA[tok][kc * 4 + 2] = __float2bfloat16(v.z);
+            sA[tok][kc * 4 + 3] = __float2bfloat16(v.w);
+        }
+        for (int c = 0; c < 2; ++c) {
+            const int id = tid + c * 512, br = id >> 3, bc = id & 7;
+            if (row0 + br < rows) {
+                const uint16_t* src = w + (size_t) (row0 + br) * K + k0 + bc * 4;
+                const uint2 raw = *reinterpret_cast<const uint2*>(src);
+                sB[br][bc * 4 + 0] = __ushort_as_bfloat16((uint16_t) (raw.x & 0xFFFFu));
+                sB[br][bc * 4 + 1] = __ushort_as_bfloat16((uint16_t) (raw.x >> 16));
+                sB[br][bc * 4 + 2] = __ushort_as_bfloat16((uint16_t) (raw.y & 0xFFFFu));
+                sB[br][bc * 4 + 3] = __ushort_as_bfloat16((uint16_t) (raw.y >> 16));
+            } else {
+                sB[br][bc * 4 + 0] = __float2bfloat16(0.f); sB[br][bc * 4 + 1] = __float2bfloat16(0.f);
+                sB[br][bc * 4 + 2] = __float2bfloat16(0.f); sB[br][bc * 4 + 3] = __float2bfloat16(0.f);
+            }
+        }
+        __syncthreads();
+        for (int kk = 0; kk < 32; kk += 16) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> fb;
+            wmma::load_matrix_sync(fb, &sB[nt * 16][kk], 32);
+            for (int m = 0; m < 4; ++m) {
+                const int mt = ml + 2 * m;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fa;
+                wmma::load_matrix_sync(fa, &sA[mt * 16][kk], 32);
+                wmma::mma_sync(acc[m], fa, fb, acc[m]);
+            }
+        }
+        __syncthreads();
+    }
+    for (int m = 0; m < 4; ++m) {
+        const int mt = ml + 2 * m;
+        wmma::store_matrix_sync(&sC[warp][0], acc[m], 16, wmma::mem_row_major);
+        __syncwarp();
+        for (int idx = lane; idx < 256; idx += 32) {
+            const int tt = idx >> 4, rr = idx & 15;
+            const int t = tok0 + mt * 16 + tt, row = row0 + nt * 16 + rr;
+            if (t < T && row < rows) {
+                float v = sC[warp][idx];
+                if (epi == EPI_SQRELU) sqrelu(v);
+                else if (epi == EPI_ADD) v += y[(size_t) t * ldy + row];
+                y[(size_t) t * ldy + row] = v;
+            }
+        }
+        __syncwarp();
+    }
+}
+
 // ------------------------------------------------------------------------------- prefill: KV store / indexer selection / attention
 __global__ void k_kv_store_pf(const float* __restrict__ att_buf, const float* __restrict__ idxk, const int* __restrict__ pos,
                               int T, float* __restrict__ kvk, float* __restrict__ kvv, float* __restrict__ idx_cache) {

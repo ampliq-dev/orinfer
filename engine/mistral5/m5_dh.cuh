@@ -5,7 +5,46 @@
 
 namespace m5dh {
 using namespace m5;
+__device__ __forceinline__ float m5dh_f16_to_f32(uint16_t h) {
+    const uint32_t s = (h >> 15) & 1u, e = (h >> 10) & 31u, m = h & 1023u;
+    if (e == 0u) { const float v = (float) m * (1.f / 16777216.f); return s ? -v : v; }
+    return __uint_as_float((s << 31) | ((e + 112u) << 23) | (m << 13));
+}
+__device__ __forceinline__ uint16_t m5dh_f32_to_f16(float f) {
+    uint32_t u; memcpy(&u, &f, 4);
+    const uint32_t sign = (u >> 16) & 0x8000u, exp = (u >> 23) & 0xffu, mant = u & 0x7fffffu;
+    if (exp == 255u) return (uint16_t) (sign | 0x7c00u);
+    int e = (int) exp - 127 + 15;
+    if (e >= 31) return (uint16_t) (sign | 0x7c00u);
+    if (e <= 0) {
+        if (e < -10) return (uint16_t) sign;
+        const uint32_t mm = mant | 0x800000u;
+        const uint32_t shift = (uint32_t) (14 - e);
+        return (uint16_t) (sign | ((mm + (1u << (shift - 1))) >> shift));
+    }
+    uint32_t h = ((uint32_t) e << 10) | (mant >> 13);
+    const uint32_t rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
+    return (uint16_t) (sign | h);
+}
 
+
+
+__device__ __forceinline__ float dh_e2m1(unsigned c) {
+    const unsigned m = c & 7u, s = (c >> 3) & 1u;
+    float v;
+    switch (m) {
+        case 0: v = 0.f; break;
+        case 1: v = 0.5f; break;
+        case 2: v = 1.f; break;
+        case 3: v = 1.5f; break;
+        case 4: v = 2.f; break;
+        case 5: v = 3.f; break;
+        case 6: v = 4.f; break;
+        default: v = 6.f; break;
+    }
+    return s ? -v : v;
+}
 constexpr int DH_CAND = 512;   // exact rescore candidate count
 
 __device__ __forceinline__ float e8m0v(unsigned e) {
@@ -186,6 +225,90 @@ __global__ void __launch_bounds__(256) k_dh_rescore_fp8(const uint8_t* __restric
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
     if (lane == 0) out[i] = acc;
+}
+
+// 4-bit E2M1 screen side table for BF16 head: 16 values -> 8 code bytes + F16 scale (optimal maxabs/6).
+template <int EL>
+__device__ __forceinline__ unsigned dh_e2m1c(float v, float E) {
+    const float t = fabsf(v) / E;
+    unsigned k;
+    if (t < 0.25f) k = 0; else if (t < 0.75f) k = 1; else if (t < 1.25f) k = 2; else if (t < 1.75f) k = 3;
+    else if (t < 2.5f) k = 4; else if (t < 3.5f) k = 5; else if (t < 5.0f) k = 6; else k = 7;
+    return k | (v < 0.f ? 8u : 0u);
+}
+__global__ void __launch_bounds__(256) k_dh_build4(const uint16_t* __restrict__ W, long rows,
+                                                   uint8_t* __restrict__ codes, uint16_t* __restrict__ scales) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const long row = (long) blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+    const uint16_t* wr = W + (size_t) row * E;
+    uint8_t* cr = codes + (size_t) row * (E / 2);
+    uint16_t* sr = scales + (size_t) row * (E / 16);
+    constexpr int NB = E / 16;
+    for (int kc = lane; kc < NB; kc += 32) {
+        const uint4 a = *reinterpret_cast<const uint4*>(wr + kc * 16);
+        const uint4 b = *reinterpret_cast<const uint4*>(wr + kc * 16 + 8);
+        const uint32_t u[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        float v[16]; float am = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            v[2 * i] = __uint_as_float((u[i] & 0xFFFFu) << 16);
+            v[2 * i + 1] = __uint_as_float(u[i] & 0xFFFF0000u);
+            am = fmaxf(am, fmaxf(fabsf(v[2 * i]), fabsf(v[2 * i + 1])));
+        }
+        float sc = am / 6.f;
+        uint16_t s16 = m5dh_f32_to_f16(sc);
+        sr[kc] = s16;
+        const float scq = m5dh_f16_to_f32(s16);
+        unsigned short hw[4];
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const unsigned c0 = dh_e2m1c<0>(v[4 * g + 0], scq);
+            const unsigned c1 = dh_e2m1c<0>(v[4 * g + 1], scq);
+            const unsigned c2 = dh_e2m1c<0>(v[4 * g + 2], scq);
+            const unsigned c3 = dh_e2m1c<0>(v[4 * g + 3], scq);
+            hw[g] = (unsigned short) (c0 | (c1 << 4) | (c2 << 8) | (c3 << 12));
+        }
+        uint32_t lo = (uint32_t) hw[0] | ((uint32_t) hw[1] << 16);
+        uint32_t hi = (uint32_t) hw[2] | ((uint32_t) hw[3] << 16);
+        *reinterpret_cast<uint32_t*>(cr + kc * 8) = lo;
+        *reinterpret_cast<uint32_t*>(cr + kc * 8 + 4) = hi;
+    }
+}
+
+__global__ void __launch_bounds__(256) k_dh_screen4(const uint8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
+                                                    const float* __restrict__ h, float* __restrict__ y, long rows) {
+    __shared__ float s_lut[16];
+    if (threadIdx.x < 16) s_lut[threadIdx.x] = dh_e2m1(threadIdx.x);
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const long row = (long) blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+    const uint8_t* cr = codes + (size_t) row * (E / 2);
+    const uint16_t* sr = scales + (size_t) row * (E / 16);
+    constexpr int NB = E / 16;
+    float acc = 0.f;
+    for (int kc = lane; kc < NB; kc += 32) {
+        const uint2 cw = *reinterpret_cast<const uint2*>(cr + kc * 8);
+        const uint32_t u[2] = {cw.x, cw.y};
+        const float sc = m5dh_f16_to_f32(sr[kc]);
+        const float* hp = h + kc * 16;
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t w = u[i];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const unsigned nib = (w >> (4 * j)) & 15u;
+                const int idx = i * 8 + j;
+                s = fmaf(s_lut[nib], hp[idx], s);
+            }
+        }
+        acc = fmaf(sc, s, acc);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[row] = acc;
 }
 
 // Top-K selection by score of n floats (ties: lower index), selected indices sorted ascending.

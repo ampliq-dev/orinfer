@@ -42,6 +42,7 @@ namespace qw { using namespace dec; }
 #include <map>
 #include <functional>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -172,6 +173,7 @@ struct Engine {
     const uint8_t* ple_chunk_dev = nullptr;
     int* d_ptoks = nullptr;           // prefill chunk tokens
     int max_ctx = 4096;
+    bool idx_off = false;         // request/engine max position < IDX_TOPK: QSA indexer never used
     int kv_fmt = KV_F16, idx_fmt = KV_F16;   // compressed cache format (opt-in; 0 = F16 default)
     Dumper* D = nullptr;
     cudaGraphExec_t graph = nullptr;  // full token (logits + argmax)
@@ -201,6 +203,7 @@ struct Engine {
     void init(const char* path, int max_ctx_, const std::string& ple_path = "") {
         max_ctx = (max_ctx_ + KPOOL - 1) / KPOOL * KPOOL;
         if (max_ctx > qsa::MAX_SEL_CTX) { fprintf(stderr, "max_ctx %d > %d (engine context limit)\n", max_ctx, qsa::MAX_SEL_CTX); exit(1); }
+        idx_off = max_ctx <= IDX_TOPK;
         if (kv_fmt == KV_F16 && idx_fmt != KV_F16) { fprintf(stderr, "--kv-idx requires a compressed --kv\n"); exit(1); }
         if (kv_fmt != KV_F16) {
             if (idx_fmt == KV_F16) idx_fmt = kv_fmt;
@@ -327,7 +330,39 @@ struct Engine {
         check_formats();
         pfg::predequant_model(m);
         if (tc_verify) tc_prewarm();
+        { int iv = idx_off ? 1 : 0; CK(cudaMemcpyToSymbolAsync(q4_qsa_off, &iv, sizeof(int), 0, cudaMemcpyHostToDevice, st)); }
         CK(cudaDeviceSynchronize());
+    }
+    void set_idx_off(bool v) {
+        idx_off = v;
+        int iv = v ? 1 : 0;
+        CK(cudaMemcpyToSymbolAsync(q4_qsa_off, &iv, sizeof(int), 0, cudaMemcpyHostToDevice, st));
+        CK(cudaStreamSynchronize(st));
+    }
+    void destroy_graphs() {
+        if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; }
+        for (int i = 0; i <= RMAX; ++i) {
+            if (vgraph[i]) { CK(cudaGraphExecDestroy(vgraph[i])); vgraph[i] = nullptr; }
+            if (dgraph[i]) { CK(cudaGraphExecDestroy(dgraph[i])); dgraph[i] = nullptr; }
+            if (rgraph[i]) { CK(cudaGraphExecDestroy(rgraph[i])); rgraph[i] = nullptr; }
+        }
+        if (g_mdraft) { CK(cudaGraphExecDestroy(g_mdraft)); g_mdraft = nullptr; }
+        if (g_mcatch) { CK(cudaGraphExecDestroy(g_mcatch)); g_mcatch = nullptr; }
+        if (dgraph_step) { CK(cudaGraphExecDestroy(dgraph_step)); dgraph_step = nullptr; }
+        if (dgraph_cont) { CK(cudaGraphExecDestroy(dgraph_cont)); dgraph_cont = nullptr; }
+    }
+    // server requests may switch between long contexts (QSA enabled) and short prompts (indexer skipped); recapture the
+    // token/verify/draft graphs for the mode so the skipped indexer nodes are not even launched. cli sets idx_off before
+    // its one-time capture, so this is a no-op there.
+    void ensure_idx_off(bool v) {
+        if (idx_off == v) return;
+        CK(cudaStreamSynchronize(st));
+        destroy_graphs();
+        set_idx_off(v);
+        capture(0);
+        capture_verify();
+        capture_mtp();
+        capture_round();
     }
     // per-token buffers for RMAX rows (strides S_* of q4_kernels.cuh)
     static void alloc_scr(Scr& s) {
@@ -585,10 +620,11 @@ struct Engine {
                 gdn_enqueue_spec(L.gdn, gst[il], RMAX, s.proj, S_PROJ, R, s.pos, s.actV, s.vf, st);
             }
         } else {
-            k_mv_bf16<E, 8, R><<<IDX_PROJ / 8, 256, 0, st>>>((const uint16_t*) L.idx.p[0], IDX_PROJ, s.xnf, s.iproj, E, IDX_PROJ);
+            if (!idx_off)
+                k_mv_bf16<E, 8, R, true><<<IDX_PROJ / 8, 256, 0, st>>>((const uint16_t*) L.idx.p[0], IDX_PROJ, s.xnf, s.iproj, E, IDX_PROJ);
             for (int r = 0; r < R; ++r) {
                 const Scr q = row(r);
-                AttIO io; io.pos = q.pos; io.rpos = q.rpos; io.proj = q.proj; io.iproj = q.iproj; io.iq = iq + r * IDX_H * IDX_D;
+                AttIO io; io.pos = q.pos; io.rpos = q.rpos; io.proj = q.proj; io.iproj = idx_off ? nullptr : q.iproj; io.iq = iq + r * IDX_H * IDX_D;
                 io.out_q8 = q.actV; io.out_f32 = q.vf; io.scratch = att_scr; io.layer = il;
                 attn_enqueue(L.att, ast[il], io, st);
             }
@@ -923,10 +959,12 @@ struct Engine {
         P.blk0[ns] = nb;
         k_mv_seg<1><<<nb, SEG_NW * 32, 0, st>>>(P);
         // indexer raw-key projection only (query rows are not needed)
-        const uint16_t* idx_w = (const uint16_t*) L.idx.p[0] + (size_t) IDX_H * IDX_D * E;
-        k_mv_bf16<E, 8, 1><<<IDX_D / 8, 256, 0, st>>>(idx_w, IDX_D, s.xnf, s.iproj + IDX_H * IDX_D);
+        if (!idx_off) {
+            const uint16_t* idx_w = (const uint16_t*) L.idx.p[0] + (size_t) IDX_H * IDX_D * E;
+            k_mv_bf16<E, 8, 1, true><<<IDX_D / 8, 256, 0, st>>>(idx_w, IDX_D, s.xnf, s.iproj + IDX_H * IDX_D);
+            att::k_idx_key_pre<<<1, IDX_D, 0, st>>>(L.att, ast[MTP_LAYER], s.pos, s.rpos, s.iproj + IDX_H * IDX_D);
+        }
         att::k_att_kv_pre<<<ATT_KV, att::NT, 0, st>>>(L.att, ast[MTP_LAYER], s.pos, s.rpos, s.proj);
-        att::k_idx_key_pre<<<1, IDX_D, 0, st>>>(L.att, ast[MTP_LAYER], s.pos, s.rpos, s.iproj + IDX_H * IDX_D);
         CK(cudaGetLastError());
         std::swap(s, sm);
     }
@@ -1180,7 +1218,7 @@ struct Engine {
             CK(cudaMemcpyAsync(d_erow, mm->erow, (size_t) T * 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(d_emb, mm->emb, (size_t) nimg * E * 4, cudaMemcpyHostToDevice, st));
         }
-        pf::Ctx c{pos0, &m, gst, ast, s.pos, s.rpos, s.forced};
+        pf::Ctx c{pos0, &m, gst, ast, s.pos, s.rpos, s.forced, idx_off};
         if (D) pf::dbg().dump = [this, pos0](const char* n, int il, const float* d, int T_, int len) {
             std::vector<float> h((size_t) T_ * len);
             CK(cudaMemcpy(h.data(), d, h.size() * 4, cudaMemcpyDeviceToHost));
@@ -1202,7 +1240,7 @@ struct Engine {
             else pf::k_mtp_in_rows<false><<<T, 1024, 0, st>>>(d_ptoks, m.tok_embd, m.mtp_enorm, m.mtp_hnorm, B.X, hprev, B.mtph);
             CK(cudaMemcpyAsync(hprev, B.X + (size_t) (T - 1) * HCD, HCD * 4, cudaMemcpyDeviceToDevice, st));
             pfg::dense(m.mtp_eh, 2 * E, B.mtph, 2 * E, T * HC, B.X, E, st);
-            pf::Ctx cm{pos0, &m, gst, ast, s.pos, s.rpos, nullptr};
+            pf::Ctx cm{pos0, &m, gst, ast, s.pos, s.rpos, nullptr, idx_off};
             pf::layer(cm, B, MTP_LAYER, T, pf::PleIO{ple_chunk_dev, s.pring, ple.q8}, st);
         }
         pf::k_pos_add<<<1, 1, 0, st>>>(s.pos, s.rpos, T);
@@ -2042,7 +2080,7 @@ static int cmd_spec(const Args& a) {
     Spec sp(e);
     if (a.has("dmax")) { sp.dmax = (int) std::max(0L, std::min<long>(RMAX - 1, a.num("dmax", 5))); sp.dmax_set = true; }
     if (a.has("adapt-thr")) { sp.adapt_thr = atof(a.str("adapt-thr").c_str()); sp.thr_set = true; }
-    if (a.has("suffix-min")) sp.suffix_min = (int) a.num("suffix-min", 16);
+    if (a.has("suffix-min")) sp.suffix_min = (int) a.num("suffix-min", 8);
     if (a.has("suffix-max")) sp.suffix_max = (int) std::max(0L, std::min<long>(4, a.num("suffix-max", 4)));
     sp.calibrate();
     if (a.has("smpcheck")) {
@@ -2108,6 +2146,14 @@ static int cmd_spec(const Args& a) {
     float temp = (float) atof(a.str("temp", "0").c_str());
     uint64_t seed_cur = (uint64_t) a.num("seed", 11);
     double ttft = 0;
+    std::vector<int> stop_ids;
+    if (a.has("stop-ids")) {
+        std::stringstream ss(a.str("stop-ids"));
+        std::string item;
+        while (std::getline(ss, item, ',')) if (!item.empty()) stop_ids.push_back(atoi(item.c_str()));
+    }
+    double last_dt = 0;
+    size_t last_tokens = 0;
     auto run = [&](int mode, std::vector<int>& out) {
         sp.mode = mode;
         sp.smp.temp = temp; sp.smp.top_k = (int) a.num("top-k", 0); sp.smp.top_p = (float) atof(a.str("top-p", "1").c_str());
@@ -2115,7 +2161,7 @@ static int cmd_spec(const Args& a) {
         sp.rounds = sp.drafted = sp.accepted = sp.plain_steps = sp.emitted = 0;
         for (int i = 0; i <= Spec::DMAX; ++i) { sp.pos_att[i] = sp.pos_acc[i] = 0; sp.adapt_hist[i] = 0; }
         sp.suf_calls = sp.suf_rounds = sp.suf_drafted = sp.suf_accepted = 0;
-        for (int i = 0; i < 5; ++i) { sp.suf_att[i] = sp.suf_acc[i] = sp.suf_depth[i] = 0; }
+        for (int i = 0; i < 7; ++i) { sp.suf_att[i] = sp.suf_acc[i] = sp.suf_depth[i] = 0; }
         for (int i = 0; i < 4; ++i) sp.suf_len[i] = 0;
         sp.suf_prop_s = 0; sp.p_draft = sp.p_wall = sp.p_samp_ver = sp.p_samp_sampler = sp.p_samp_commit = sp.p_samp_catch = 0;
         sp.p_draft_n = sp.p_samp_rounds = 0; e.prof_reset();
@@ -2132,11 +2178,27 @@ static int cmd_spec(const Args& a) {
         ttft = std::chrono::duration<double>(std::chrono::steady_clock::now() - tt0).count();
         out.assign(1, x);
         auto t0 = std::chrono::steady_clock::now();
-        while ((int) out.size() < N) sp.round(x, out);
+        bool stopped = false;
+        while ((int) out.size() < N) {
+            const size_t before = out.size();
+            sp.round(x, out);
+            if (!stop_ids.empty()) {
+                for (size_t k = before; k < out.size(); ++k) {
+                    if (std::find(stop_ids.begin(), stop_ids.end(), out[k]) != stop_ids.end()) {
+                        out.resize(k + 1);
+                        stopped = true;
+                        break;
+                    }
+                }
+                if (stopped) break;
+            }
+        }
         const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         sp.p_wall = dt * 1e3;
-        out.resize(N);
-        return (N - 1) / dt;
+        if (!stopped) out.resize(N);
+        last_dt = dt;
+        last_tokens = out.size();
+        return (last_tokens > 0 ? (double) (last_tokens - 1) : 0.0) / dt;
     };
     std::vector<int> ref, outv;
     if (a.has("sweep-list")) {   // benchmark: one process, many configs/prompts (keeps the model loaded)
@@ -2192,9 +2254,10 @@ static int cmd_spec(const Args& a) {
         const int mode = md == "auto" ? -1 : (md == "adaptive" || md == "adapt") ? Spec::ADAPT : atoi(md.c_str());
         if (mode > sp.dmax) { fprintf(stderr, "mode %d > dmax %d (use --dmax N to enable R>4)\n", mode, sp.dmax); return 1; }
         const double tps = run(mode, outv);
-        printf("spec %s: %.2f tok/s, TTFT %.0f ms; rounds %ld (plain %ld), drafted %ld, accepted %ld (%.1f %%), tokens/round %.2f; acc est",
+        printf("spec %s: %.2f tok/s, TTFT %.0f ms; rounds %ld (plain %ld), drafted %ld, accepted %ld (%.1f %%), tokens/round %.2f; "
+               "decode_tokens %zu decode_s %.6f; acc est",
                md.c_str(), tps, ttft * 1e3, sp.rounds, sp.plain_steps, sp.drafted, sp.accepted, 100.0 * sp.accepted / std::max(1L, sp.drafted),
-               (double) sp.emitted / std::max(1L, sp.rounds));
+               (double) sp.emitted / std::max(1L, sp.rounds), last_tokens, last_dt);
         for (int i = 1; i <= sp.dmax; ++i) printf(" %.2f", sp.acc[i]);
         printf("\nacc per draft:");
         for (int i = 1; i <= sp.dmax; ++i) printf(" %d %.1f%% (%ld/%ld),", i, 100.0 * sp.pos_acc[i] / std::max(1L, sp.pos_att[i]), sp.pos_acc[i], sp.pos_att[i]);

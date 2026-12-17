@@ -100,6 +100,7 @@ __global__ void __launch_bounds__(NT) k_att_pre(AttW w, AttState st, const int* 
 // also the pooled key of that block: rope(rms(mean of its 4 raw keys) * ik_norm, position of its first member).
 __global__ void __launch_bounds__(IDX_D) k_idx_pre(AttW w, AttState st, const int* pos_p, const int* rpos_p, const float* __restrict__ ip,
                                                    float* __restrict__ iq) {
+    if (q4_qsa_off) return;
     const int b = blockIdx.x, t = threadIdx.x;
     const int pos = *pos_p, rpos = *rpos_p;
     __shared__ float red[IDX_D / 32];
@@ -191,6 +192,7 @@ __global__ void __launch_bounds__(NT) k_att_pre_q(AttW w, AttState st, const int
 template <int FMT>
 __global__ void __launch_bounds__(IDX_D) k_idx_pre_q(AttW w, AttState st, const int* pos_p, const int* rpos_p, const float* __restrict__ ip,
                                                      float* __restrict__ iq) {
+    if (q4_qsa_off) return;
     const int b = blockIdx.x, t = threadIdx.x;
     const int pos = *pos_p, rpos = *rpos_p;
     __shared__ float red[IDX_D / 32];
@@ -495,7 +497,7 @@ __device__ __forceinline__ void kv_dots4(const float (&q)[4][8], const uint4& kr
 __global__ void __launch_bounds__(NT3) k_att3(AttState st, const int* pos_p, const Scratch* sc, Scratch2* s2, bool qsa) {
     const int s = blockIdx.x, w = threadIdx.x >> 5, l = threadIdx.x & 31;
     const int j = w >> 1, h0 = (w & 1) * 4;
-    const int ns = qsa ? sc->nsel : -1;
+    const int ns = (qsa && !q4_qsa_off) ? sc->nsel : -1;
     const int* lst = ns >= 0 ? sc->list : nullptr;   // QSA: index i -> position lst[i]
     const int n = ns >= 0 ? ns : *pos_p + 1;
     auto P = [&](int i) { return lst ? lst[i] : i; };
@@ -591,7 +593,7 @@ template <int FMT>
 __global__ void __launch_bounds__(NT3) k_att3q(AttState st, const int* pos_p, const Scratch* sc, Scratch2* s2, bool qsa) {
     const int s = blockIdx.x, w = threadIdx.x >> 5, l = threadIdx.x & 31;
     const int j = w >> 1, h0 = (w & 1) * 4;
-    const int ns = qsa ? sc->nsel : -1;
+    const int ns = (qsa && !q4_qsa_off) ? sc->nsel : -1;
     const int* lst = ns >= 0 ? sc->list : nullptr;
     const int n = ns >= 0 ? ns : *pos_p + 1;
     auto P = [&](int i) { return lst ? lst[i] : i; };
@@ -714,6 +716,7 @@ __global__ void __launch_bounds__(NT) k_att_kv_pre(AttW w, AttState st, const in
     st.v[row] = __float2half_rn(proj[ATT_P_V + j * ATT_D + t]);
 }
 __global__ void __launch_bounds__(IDX_D) k_idx_key_pre(AttW w, AttState st, const int* pos_p, const int* rpos_p, const float* __restrict__ krp) {
+    if (q4_qsa_off) return;
     const int t = threadIdx.x;
     const int pos = *pos_p, rpos = *rpos_p;
     __shared__ float red[IDX_D / 32];

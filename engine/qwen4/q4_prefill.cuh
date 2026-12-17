@@ -69,6 +69,7 @@ struct Ctx {
     GdnState* gst; AttState* ast;
     int* pos; int* rpos;              // device scalars: cache index / rope position of the chunk's first row
     const int* forced;                // [pos][NL][TOPK] or nullptr
+    bool idx_off = false;             // max position < IDX_TOPK: skip indexer GEMM/cache writes (dense attention only)
 };
 
 
@@ -774,28 +775,30 @@ inline void layer(const Ctx& c, Buf& B, int il, int T, const PleIO& pio, cudaStr
     float* vf = D.dump ? B.vf : nullptr;
     if (!L.attn) { ProfSpan ps(PS_GDN, s); pfgdn::gdn_chunk(L.gdn, c.gst[il], B.proj, ldp, T, c.pos, B.dout, B.graw, B.vh, vf, s); }
     else {
-        { ProfSpan ps(PS_DENSE_IDX, s); pfg::dense(L.idx, E, B.ah, E, T, B.iproj, IDX_PROJ, s); }
-        ProfSpan ps(PS_ATTN, s);
         AttState& as = c.ast[il];
-        if (as.idx_fmt == 0) {
-            k_pf_ikr<<<T, IDX_D, 0, s>>>(B.iproj, T, c.pos, as.ikr);
-            k_pf_ikp<<<T, IDX_D, 0, s>>>(L.att, as, c.pos);
-        } else {
-            auto go_idx = [&](auto tag) {
-                constexpr int F = decltype(tag)::value;
-                k_pf_ikr_q<F><<<T, IDX_D, 0, s>>>(B.iproj, T, c.pos, as.q.ikr, as.q.ikrsc);
-                k_pf_ikp_q<F><<<T, IDX_D, 0, s>>>(L.att, as, c.pos);
-            };
-            switch (as.idx_fmt) {
-                case KV_FP8: go_idx(std::integral_constant<int, KV_FP8>{}); break;
-                case KV_I8: go_idx(std::integral_constant<int, KV_I8>{}); break;
-                case KV_Q3: go_idx(std::integral_constant<int, KV_Q3>{}); break;
-                case KV_Q2: go_idx(std::integral_constant<int, KV_Q2>{}); break;
-                case KV_Q4: go_idx(std::integral_constant<int, KV_Q4>{}); break;
-                default: fprintf(stderr, "bad idx_fmt %d\n", as.idx_fmt); exit(1);
+        if (!c.idx_off) {
+            { ProfSpan ps(PS_DENSE_IDX, s); pfg::dense(L.idx, E, B.ah, E, T, B.iproj, IDX_PROJ, s); }
+            if (as.idx_fmt == 0) {
+                k_pf_ikr<<<T, IDX_D, 0, s>>>(B.iproj, T, c.pos, as.ikr);
+                k_pf_ikp<<<T, IDX_D, 0, s>>>(L.att, as, c.pos);
+            } else {
+                auto go_idx = [&](auto tag) {
+                    constexpr int F = decltype(tag)::value;
+                    k_pf_ikr_q<F><<<T, IDX_D, 0, s>>>(B.iproj, T, c.pos, as.q.ikr, as.q.ikrsc);
+                    k_pf_ikp_q<F><<<T, IDX_D, 0, s>>>(L.att, as, c.pos);
+                };
+                switch (as.idx_fmt) {
+                    case KV_FP8: go_idx(std::integral_constant<int, KV_FP8>{}); break;
+                    case KV_I8: go_idx(std::integral_constant<int, KV_I8>{}); break;
+                    case KV_Q3: go_idx(std::integral_constant<int, KV_Q3>{}); break;
+                    case KV_Q2: go_idx(std::integral_constant<int, KV_Q2>{}); break;
+                    case KV_Q4: go_idx(std::integral_constant<int, KV_Q4>{}); break;
+                    default: fprintf(stderr, "bad idx_fmt %d\n", as.idx_fmt); exit(1);
+                }
             }
         }
-        const bool sel = (c.pos0 + T) / KPOOL > IDX_TOPB;   // the last row sees more than IDX_TOPB blocks
+        ProfSpan ps(PS_ATTN, s);
+        const bool sel = !c.idx_off && (c.pos0 + T) / KPOOL > IDX_TOPB;   // the last row sees more than IDX_TOPB blocks
         if (sel) {
             static bool attr = false;
             if (!attr && as.idx_fmt == 0) { CK(cudaFuncSetAttribute(qsa::k_sel_rows, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) qsa::sel_smem(qsa::MAX_SEL_CTX))); attr = true; }

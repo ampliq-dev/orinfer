@@ -281,10 +281,10 @@ struct Spec {
     long adapt_hist[DMAX + 1] = {};   // adaptive rounds by number of drafts made
     long pos_att[DMAX + 1] = {}, pos_acc[DMAX + 1] = {};   // exact per-chain-position attempts / accepts
     // suffix/n-gram proposer (adaptive greedy/sampled; fixed/auto greedy): replaces an MTP draft chain when a long context match exists
-    int suffix_min = 16, suffix_max = 4;
+    int suffix_min = 8, suffix_max = 4;
     Ngram ng;
     long suf_calls = 0, suf_rounds = 0, suf_drafted = 0, suf_accepted = 0;
-    long suf_att[5] = {}, suf_acc[5] = {}, suf_depth[5] = {}, suf_len[4] = {};
+    long suf_att[7] = {}, suf_acc[7] = {}, suf_depth[7] = {}, suf_len[4] = {};
     double suf_prop_s = 0;
     float* hl = nullptr;         // pinned [RMAX][VOCAB] logits rows (sampled mode)
     std::vector<std::pair<float, int>> dd, dr[RMAX];
@@ -453,7 +453,7 @@ struct Spec {
         if (suffix_min <= 0 || suffix_max <= 0 || smp.temp > 0.f) return false;
         const auto t0 = std::chrono::steady_clock::now();
         ng.update(e.seq);
-        int s[4]; int mlen = 0, md = 0;
+        int s[7]; int mlen = 0, md = 0;
         const int nprop = ng.propose(e.seq, x, s, std::min(suffix_max, 4), suffix_min, &mlen, &md);
         suf_prop_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         ++suf_calls;
@@ -558,7 +558,7 @@ struct Spec {
         const int p = (int) e.seq.size();
         // suffix proposal: checked against the first MTP draft token; if both agree, the suffix takes over as a
         // high-confidence multi-token proposer (the MTP row p was already written by the first draft step)
-        int s[4], nprop = 0, mlen = 0, md = 0;
+        int s[7], nprop = 0, mlen = 0, md = 0;
         if (suffix_min > 0 && suffix_max > 0) {
             const auto t0 = std::chrono::steady_clock::now();
             ng.update(e.seq);

@@ -13,6 +13,10 @@
 #include "q4_model.h"
 #include "../core/mv.cuh"
 
+// Set by the engine for requests whose maximum position stays below IDX_TOPK: QSA selection is never used, so the
+// indexer projection/cache writes can be skipped without changing any dense-attention result.
+__device__ int q4_qsa_off = 0;
+
 namespace qw {
 // pipeline kernels in qw::dec so that their names cannot collide with the mixers' own helpers (gdn.cuh, attn.cuh)
 namespace dec {
@@ -707,11 +711,12 @@ inline int seg_blocks(const WQ& w) {
 }
 
 // BF16 matrix (rows x K) times an f32 vector, one warp per row: y[r] = W[r] . x. Grid rows / NW.
-template <int K, int NW, int R = 1>
+template <int K, int NW, int R = 1, bool CHECK_OFF = false>
 __global__ void __launch_bounds__(NW * 32) k_mv_bf16(const uint16_t* __restrict__ W, int rows, const float* __restrict__ x, float* __restrict__ y,
                                                      int xs = 0, int ys = 0) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * NW + warp;
+    if (CHECK_OFF && q4_qsa_off) return;
     if (row >= rows) return;
     constexpr int IT = K / 8 / 32;
     const uint4* w = reinterpret_cast<const uint4*>(W + (size_t) row * K);

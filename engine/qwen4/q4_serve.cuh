@@ -250,7 +250,8 @@ struct Server {
     }
     // the state holds keys (logits / pred of the last position on the device); returns the reused positions. On cancel
     // the state holds a prefix of keys. S: the prompt with its rope positions and image rows (q4_mm.h).
-    int prefill(const std::vector<int>& keys, const q4mm::Seq& S, int reuse, bool with_mtp, const char*& src, PrefixEntry* from = nullptr) {
+    int prefill(const std::vector<int>& keys, const q4mm::Seq& S, int reuse, bool with_mtp, const char*& src, PrefixEntry* from = nullptr,
+                bool cache_ok = true) {
         const size_t n = keys.size();
         const bool restored = from != nullptr;
         bool from_has_mtp = false;
@@ -271,7 +272,7 @@ struct Server {
         }
         if (e.seq.size() < n) {
             PrefixPlan plan;
-            if (pc && pc->cap) {
+            if (pc && pc->cap && cache_ok) {
                 const int hint = pc->lcp_hint(keys, (int) e.seq.size());
                 plan = pc->begin(keys, S.toks, (int) e.seq.size(), (int) n, with_mtp, hint);
             }
@@ -328,9 +329,14 @@ struct Server {
         const std::string default_spec = spec_mode == "auto" ? "auto" : spec_mode == "adaptive" ? "adaptive" : "off";
         const std::string spec_req = r.str("speculation", default_spec);
         const bool use_spec = sp && spec_req != "off";
+        const int maxn = (int) r.num("max_tokens", 512);
+        // If the whole request stays below the sparse-attention threshold, the QSA indexer is dead work (dense
+        // attention only).  Its cache rows are not written, so this request neither reuses nor stores prefix-cache
+        // state and the engine state is reset afterwards.
+        const bool qsa_off = (int) ids.size() + maxn <= IDX_TOPK;
         // the prompt as a mixed sequence; image rows of spans outside the reused prefix from the cache / the tower
         // (before touching the state, so a bad image leaves it as it was)
-        const bool allow_cache = r.boolean("cache", true);
+        const bool allow_cache = r.boolean("cache", true) && !qsa_off;
         const int live_reuse = reusable(ids, allow_cache, use_spec);
         PrefixEntry* from = nullptr;
         int pc_reuse = 0;
@@ -381,11 +387,11 @@ struct Server {
         std::vector<int> stop;
         for (const auto& v : r.get("stop_ids").a) stop.push_back((int) v.n);
         const bool ignore_eos = r.boolean("ignore_eos", false);
-        const int maxn = (int) r.num("max_tokens", 512);
         cur_id = id; cur_gen = 0; cancel_cur = false;
         auto t0 = std::chrono::steady_clock::now();
         const char* src = "cold";
-        const int reused = prefill(ids, S, reuse, use_spec, src, from);
+        e.ensure_idx_off(qsa_off);
+        const int reused = prefill(ids, S, reuse, use_spec, src, from, allow_cache);
         if (pc && allow_cache && !from_prefix) ++pc->misses;
         auto t1 = std::chrono::steady_clock::now();
         const double pf_s = std::chrono::duration<double>(t1 - t0).count();
@@ -393,6 +399,7 @@ struct Server {
             emit(sj::Obj().str("ev", "done").str("id", id).str("reason", "cancel").integer("prompt_tokens", (long long) ids.size()).integer("reused", reused)
                      .str("source", src).integer("prefilled", (long long) e.seq.size() - reused).integer("gen_tokens", 0).num("prefill_s", pf_s + enc_s)
                      .num("decode_s", 0).integer("pos", (long long) e.seq.size()).raw("vision", vis_json).raw("spec", "{\"mode\":\"off\"}").done());
+            if (qsa_off) reset();
             cur_id.clear(); ++served;
             return;
         }
@@ -426,7 +433,7 @@ struct Server {
             sp->reset_sacc();
             for (int i = 0; i <= Spec::DMAX; ++i) { sp->adapt_hist[i] = 0; sp->pos_att[i] = sp->pos_acc[i] = 0; }
             sp->suf_calls = sp->suf_rounds = sp->suf_drafted = sp->suf_accepted = 0;
-            for (int i = 0; i < 5; ++i) sp->suf_att[i] = sp->suf_acc[i] = sp->suf_depth[i] = 0;
+            for (int i = 0; i < 7; ++i) sp->suf_att[i] = sp->suf_acc[i] = sp->suf_depth[i] = 0;
             for (int i = 0; i < 4; ++i) sp->suf_len[i] = 0;
             std::vector<int> outv;
             while (go) {
@@ -466,8 +473,9 @@ struct Server {
         const double dc_s = std::chrono::duration<double>(t2 - t1).count();
         emit(sj::Obj().str("ev", "done").str("id", id).str("reason", reason).integer("prompt_tokens", (long long) ids.size()).integer("reused", reused)
                  .str("source", src).integer("prefilled", (long long) ids.size() - reused).integer("gen_tokens", cur_gen).num("prefill_s", pf_s + enc_s)
-                 .num("decode_s", dc_s).num("prefill_tps", (ids.size() - reused) / std::max(pf_s, 1e-9)).num("decode_tps", std::max(cur_gen - 1, 0) / std::max(dc_s, 1e-9))
+                 .num("decode_s", dc_s).num("prefill_tps", (ids.size() - reused) / std::max(pf_s, 1e-9)).num("decode_tps", cur_gen / std::max(dc_s, 1e-9))
                  .integer("pos", (long long) e.seq.size()).integer("seed", (long long) seed).raw("vision", vis_json).raw("spec", spec_json).done());
+        if (qsa_off) reset();
         cur_id.clear(); ++served;
     }
     void run(double load_s) {

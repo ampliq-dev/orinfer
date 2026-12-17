@@ -252,14 +252,18 @@ struct Ngram {
 
 struct Spec {
     static constexpr int DMAX = RMAX - 1;
-    static constexpr int ADAPT = -2;   // per-round adaptive stop by the draft head's token probability
+    static constexpr int ADAPT = -2;   // per-round adaptive stop (online acceptance EMA + cost model; --adapt-thr = legacy)
     Engine& e;
     Sampler smp;
     int mode = -1;               // -1 auto (gate), 0..DMAX fixed
     int dmax = 5;                // greedy depth cap (R = dmax + 1); --dmax overrides both temperature policies
     double t_plain = 0, t_ver[RMAX + 1] = {}, t_draft = 0, t_catch = 0, t_commit = 0;   // ms
-    double acc[DMAX + 1] = {0, 0.75, 0.6, 0.5, 0.5, 0.5, 0.5};   // running conditional acceptance per chain position
-    double adapt_thr = 0.65;    // greedy stop when P_k = prod(draft head token probs) < (draft step + verify row) / token value (tuned 1k..32k)
+    double acc[DMAX + 1] = {0, 0.75, 0.6, 0.5, 0.5, 0.5, 0.5};   // running conditional acceptance per chain position (auto gate)
+    double sacc[DMAX + 1] = {};   // optimistic EMA for the adaptive stop (explores deep, adapts per prompt)
+    double stop_margin = 1.00, stop_margin_sample = 1.00, stop_alpha = 0.15, stop_init = 0.9;
+    double stop_floor = 0.65, stop_floor_sample = 0.35;   // per-token draft-head confidence floor (greedy / sampled)
+    void reset_sacc() { for (int i = 0; i <= DMAX; ++i) sacc[i] = i == 0 ? 0.0 : stop_init; }
+    double adapt_thr = 0.65;    // legacy explicit --adapt-thr stop: P_k = prod(draft head token probs) < thr
     // Q4_SPEC_PROF=1 host-side phase accumulators (ms/round in print), default zero
     double p_draft = 0, p_wall = 0, p_samp_ver = 0, p_samp_sampler = 0, p_samp_commit = 0, p_samp_catch = 0;
     long p_draft_n = 0, p_samp_rounds = 0;
@@ -286,7 +290,18 @@ struct Spec {
     std::vector<std::pair<float, int>> dd, dr[RMAX];
     std::vector<std::pair<float, int>> dprop[RMAX];   // draft proposal distributions (screen path, T>0)
     std::vector<SmpCand> cand_buf;
-    explicit Spec(Engine& en) : e(en) { CK(cudaHostAlloc(&hl, (size_t) RMAX * VOCAB * 4, cudaHostAllocDefault)); }
+    explicit Spec(Engine& en) : e(en) {
+        if (const char* v = getenv("Q4_STOP_MARGIN")) stop_margin = atof(v);
+        if (const char* v = getenv("Q4_STOP_MARGIN_S")) stop_margin_sample = atof(v);
+        if (!getenv("Q4_STOP_MARGIN_S")) stop_margin_sample = stop_margin;
+        if (const char* v = getenv("Q4_STOP_ALPHA")) stop_alpha = atof(v);
+        if (const char* v = getenv("Q4_STOP_INIT")) stop_init = atof(v);
+        if (const char* v = getenv("Q4_STOP_FLOOR")) { stop_floor = stop_floor_sample = atof(v); }
+        if (const char* v = getenv("Q4_STOP_FLOOR_G")) stop_floor = atof(v);
+        if (const char* v = getenv("Q4_STOP_FLOOR_S")) stop_floor_sample = atof(v);
+        reset_sacc();
+        CK(cudaHostAlloc(&hl, (size_t) RMAX * VOCAB * 4, cudaHostAllocDefault));
+    }
 
     template <class Fn> double time_ms(int n, Fn&& f) {
         cudaEvent_t a, b; CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
@@ -402,7 +417,24 @@ struct Spec {
         }
         return bd;
     }
-    void observe(int pos_i, bool ok) { acc[pos_i] = 0.92 * acc[pos_i] + 0.08 * (ok ? 1.0 : 0.0); }
+    void observe(int pos_i, bool ok) {
+        acc[pos_i] = 0.92 * acc[pos_i] + 0.08 * (ok ? 1.0 : 0.0);
+        sacc[pos_i] = (1.0 - stop_alpha) * sacc[pos_i] + stop_alpha * (ok ? 1.0 : 0.0);
+    }
+    // Online acceptance-EMA stop: expected tokens / expected time for depth d from the per-depth conditional
+    // acceptance EMAs and the measured per-step costs; continue drafting iff depth D+1 beats depth D. The draft
+    // head's token probability (P_k) is not used unless --adapt-thr is passed explicitly (legacy threshold rule).
+    bool want_more(int D, int pos) const {
+        if (D + 2 > RMAX) return false;
+        const double sl = sel_at(pos), dl = n_att * sl;
+        auto score = [&](int d) {
+            double p = 1.0, en = 1.0;
+            for (int i = 1; i <= d; ++i) { p *= sacc[i]; en += p; }
+            const double tm = d * (t_draft + sl) + t_ver[d + 1] + (d + 1) * dl + t_commit + (en - 1.0) * (t_catch + sl);
+            return en / (tm > 1e-9 ? tm : 1e-9);
+        };
+        return score(D + 1) > score(D) * (smp.temp > 0.f ? stop_margin_sample : stop_margin);
+    }
 
     // after the prompt: x = first token to feed (the prompt's prediction / sample), hprev and the MTP rows set by the
     // chunk path. One round: appends the emitted tokens to out, updates x.
@@ -580,7 +612,12 @@ struct Spec {
         for (;;) {
             d[D++] = tok;
             logp += lp;
-            if (D == dm || exp(logp) < thr) break;
+            if (D == dm) break;
+            if (thr_set) { if (exp(logp) < thr) break; }      // explicit legacy probability threshold
+            else {
+                if (exp(logp) < (smp.temp > 0.f ? stop_floor_sample : stop_floor)) break;  // draft-head confidence floor
+                if (!want_more(D, p)) break;                  // online acceptance-EMA + cost model
+            }
             { auto pt0 = std::chrono::steady_clock::now(); draft_step(false, 0, D, &tok, &lp);
               if (e.prof_on) { p_draft += ms_since(pt0); ++p_draft_n; } }
         }

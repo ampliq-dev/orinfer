@@ -2118,6 +2118,9 @@ static int cmd_spec(const Args& a) {
         for (int i = 0; i < 4; ++i) sp.suf_len[i] = 0;
         sp.suf_prop_s = 0; sp.p_draft = sp.p_wall = sp.p_samp_ver = sp.p_samp_sampler = sp.p_samp_commit = sp.p_samp_catch = 0;
         sp.p_draft_n = sp.p_samp_rounds = 0; e.prof_reset();
+        { static const double a0[Spec::DMAX + 1] = {0, 0.75, 0.6, 0.5, 0.5, 0.5, 0.5};
+          for (int i = 0; i <= Spec::DMAX; ++i) sp.acc[i] = a0[i];
+          sp.reset_sacc(); }
         sp.ng.clear();
         auto tt0 = std::chrono::steady_clock::now();
         e.reset();
@@ -2140,18 +2143,25 @@ static int cmd_spec(const Args& a) {
         if (!f) { fprintf(stderr, "cannot open %s\n", a.str("sweep-list").c_str()); return 1; }
         char line[1024];
         while (fgets(line, sizeof line, f)) {
-            char name[64], path[512]; float t = 0; int cap = 3; float thr = 0.5f;
-            if (line[0] == '#' || sscanf(line, "%63s %511s %f %d %f", name, path, &t, &cap, &thr) != 5) continue;
+            char name[64], path[512]; float t = 0; int cap = 3; float thr = 0.5f; unsigned long long sd = 0;
+            const int nf = sscanf(line, "%63s %511s %f %d %f %llu", name, path, &t, &cap, &thr, &sd);
+            if (line[0] == '#' || (nf != 5 && nf != 6)) continue;
             std::vector<char> pf = read_file(path);
             std::string body(pf.data(), pf.size());
             toks = qwfe::tokenize(qwfe::chat_prompt(body, a.str("system"), !a.has("no-think")), true);
-            temp = t; seed_cur = (uint64_t) a.num("seed", 11);
+            temp = t; seed_cur = nf == 6 ? (uint64_t) sd : (uint64_t) a.num("seed", 11);
             sp.dmax = std::max(0, std::min(RMAX - 1, cap)); sp.dmax_set = true;
-            sp.adapt_thr = thr; sp.thr_set = true;
+            sp.adapt_thr = thr; sp.thr_set = thr >= 0.0f;   // negative thr: default online acceptance-EMA stop
             const double tps = run(Spec::ADAPT, outv);
-            printf("SWEEP %s temp=%.0f cap=%d thr=%.3f tok_s=%.2f tok_round=%.3f rounds=%ld acc=%.1f%%\n",
+            printf("SWEEP %s temp=%.0f cap=%d thr=%.3f tok_s=%.2f tok_round=%.3f rounds=%ld acc=%.1f%% drafted=%.2f depth=",
                    name, t, cap, thr, tps, (double) sp.emitted / std::max(1L, sp.rounds), sp.rounds,
-                   100.0 * sp.accepted / std::max(1L, sp.drafted));
+                   100.0 * sp.accepted / std::max(1L, sp.drafted), (double) sp.drafted / std::max(1L, sp.rounds));
+            for (int i = 1; i <= sp.dmax; ++i) printf("%d:%ld ", i, sp.adapt_hist[i]);
+            printf("cond=");
+            for (int i = 1; i <= sp.dmax; ++i) printf("%.2f ", sp.pos_att[i] ? (double) sp.pos_acc[i] / sp.pos_att[i] : 0.0);
+            printf("sacc=");
+            for (int i = 1; i <= sp.dmax; ++i) printf("%.2f ", sp.sacc[i]);
+            printf("\n");
             fflush(stdout);
         }
         fclose(f);
@@ -2189,8 +2199,10 @@ static int cmd_spec(const Args& a) {
         for (int i = 1; i <= sp.dmax; ++i) printf(" %d %.1f%% (%ld/%ld),", i, 100.0 * sp.pos_acc[i] / std::max(1L, sp.pos_att[i]), sp.pos_acc[i], sp.pos_att[i]);
         printf(" mean accepted %.2f tokens/round\n", (double) sp.emitted / std::max(1L, sp.rounds));
         if (mode == Spec::ADAPT) {
-            printf("adaptive: mean drafted %.2f/round, thr %.3f, cap %d, depth rounds",
-                   (double) sp.drafted / std::max(1L, sp.rounds), sp.threshold(), sp.depth_cap());
+            printf("adaptive: mean drafted %.2f/round, ", (double) sp.drafted / std::max(1L, sp.rounds));
+            if (sp.thr_set) printf("thr %.3f, ", sp.threshold());
+            else printf("online(m %.2f, floor %.2f/%.2f), ", sp.stop_margin, sp.stop_floor, sp.stop_floor_sample);
+            printf("cap %d, depth rounds", sp.depth_cap());
             for (int i = 1; i <= Spec::DMAX; ++i) printf(" %d=%ld", i, sp.adapt_hist[i]);
             printf("\n");
         }

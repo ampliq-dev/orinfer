@@ -261,8 +261,11 @@ struct Engine {
     template <int R>
     void forward_body() {
         k_embed<<<R, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], b.tok, R, b.streams);
+        int gidx = 0;
         for (int il = 0; il < NL; ++il) {
             const Layer& l = m.L[il];
+            float* snapS = (R == 2) ? (b.snap_S + (size_t) gidx * GDN_S_ELEMS) : nullptr;
+            float* snapH = (R == 2) ? (b.snap_hist + (size_t) gidx * GDN_HIST_ELEMS) : nullptr;
             if (l.ffn == 2) {
                 const int n = R * HC * E;
                 k_copy_streams<<<(n + 255) / 256, 256, 0, st>>>(b.streams, b.streams_in, n);
@@ -275,10 +278,10 @@ struct Engine {
                 k_gemv_bf16<R><<<(GDN_H + 3) / 4, 128, 0, st>>>(l.gdn.decay.p[0], b.xnorm, E, b.gdn_decay, GDN_H, E, GDN_H, EPI_NONE);
                 k_gemv_bf16<R><<<(GDN_BETA + 3) / 4, 128, 0, st>>>(l.gdn.beta.p[0], b.xnorm, E, b.gdn_beta, GDN_BETA, E, GDN_BETA, EPI_NONE);
                 k_gemv_bf16<R><<<(GDN_OUT + 3) / 4, 128, 0, st>>>(l.gdn.gate.p[0], b.xnorm, E, b.gdn_gate, GDN_OUT, E, GDN_OUT, EPI_NONE);
-                k_gdn_conv<<<(GDN_CH + 255) / 256, 256, 0, st>>>(b.gdn_qkv, l.gdn.q_conv, l.gdn.k_conv, l.gdn.v_conv, ls[il].hist, b.gdn_conv, R);
+                k_gdn_conv<<<(GDN_CH + 255) / 256, 256, 0, st>>>(b.gdn_qkv, l.gdn.q_conv, l.gdn.k_conv, l.gdn.v_conv, ls[il].hist, b.gdn_conv, R, snapH);
                 k_gdn_l2norm<<<(R * 96 + 3) / 4, 128, 0, st>>>(b.gdn_conv, R);
                 k_gdn_delta<<<GDN_H, 256, 0, st>>>(b.gdn_conv, b.gdn_gate, b.gdn_decay, b.gdn_beta, l.gdn.a, l.gdn.dt_bias,
-                                                   l.gdn.o_norm, ls[il].S, b.gdn_o, R);
+                                                   l.gdn.o_norm, ls[il].S, b.gdn_o, R, snapS);
                 k_gemv_bf16<R><<<(E + 3) / 4, 128, 0, st>>>(l.gdn.out.p[0], b.gdn_o, GDN_OUT, b.u, E, GDN_OUT, E, EPI_NONE);
                 k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u, l.hc_attn.write, l.hc_attn.retain, R);
             } else {
@@ -328,6 +331,7 @@ struct Engine {
                     k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u2, l.hc_ffn.write, l.hc_ffn.retain, R);
                 }
             }
+            if (!l.attn) ++gidx;
         }
         k_wr_read_rms<<<R, 256, 0, st>>>(b.streams, m.out_hc.read, m.out_norm, EPS, R, b.h_out);
         k_gemv_bf16<R><<<(VOCAB + 3) / 4, 128, 0, st>>>((const uint16_t*) m.head.p[0], b.h_out, E, b.logits, VOCAB, E, VOCAB, EPI_NONE);
@@ -399,10 +403,10 @@ struct Engine {
                 gemm(l.gdn.decay.p[0], pf.xnorm, E, pf.gdn_decay, GDN_H, E, GDN_H, EPI_NONE);
                 gemm(l.gdn.beta.p[0], pf.xnorm, E, pf.gdn_beta, GDN_BETA, E, GDN_BETA, EPI_NONE);
                 gemm(l.gdn.gate.p[0], pf.xnorm, E, pf.gdn_gate, GDN_OUT, E, GDN_OUT, EPI_NONE);
-                k_gdn_conv<<<(GDN_CH + 255) / 256, 256, 0, st>>>(pf.gdn_qkv, l.gdn.q_conv, l.gdn.k_conv, l.gdn.v_conv, ls[il].hist, pf.gdn_conv, T);
+                k_gdn_conv<<<(GDN_CH + 255) / 256, 256, 0, st>>>(pf.gdn_qkv, l.gdn.q_conv, l.gdn.k_conv, l.gdn.v_conv, ls[il].hist, pf.gdn_conv, T, nullptr);
                 k_gdn_l2norm<<<(T * 96 + 3) / 4, 128, 0, st>>>(pf.gdn_conv, T);
                 k_gdn_delta<<<GDN_H, 256, 0, st>>>(pf.gdn_conv, pf.gdn_gate, pf.gdn_decay, pf.gdn_beta, l.gdn.a, l.gdn.dt_bias,
-                                                   l.gdn.o_norm, ls[il].S, pf.gdn_o, T);
+                                                   l.gdn.o_norm, ls[il].S, pf.gdn_o, T, nullptr);
                 gemm(l.gdn.out.p[0], pf.gdn_o, GDN_OUT, pf.u, E, GDN_OUT, E, EPI_NONE);
                 k_wr_write<<<T, 256, 0, st>>>(pf.streams, pf.u, l.hc_attn.write, l.hc_attn.retain, T);
             } else {
@@ -604,7 +608,13 @@ struct Engine {
         k_gemv_bf16<1><<<(IDX_H + 3) / 4, 128, 0, st>>>(M.att.idx_w.p[0], b.mtp_xn, E, b.mtp_idxw, IDX_H, E, IDX_H, EPI_NONE);
         k_layernorm_wb<<<1, 256, 0, st>>>(b.mtp_xn, M.att.idx_q_norm, M.att.idx_q_norm_b, IDX_EPS, E, 1, b.mtp_idxqin);
         k_gemv_bf16<1><<<(IDX_H * IDX_D + 3) / 4, 128, 0, st>>>(M.att.idx_wq.p[0], b.mtp_idxqin, E, b.mtp_idxq, IDX_H * IDX_D, E, IDX_H * IDX_D, EPI_NONE);
-        k_attn_dense<<<ATT_H, 32, 0, st>>>(b.mtp_attbuf, mtp_kvk, mtp_kvv, b.d_mtp_pos, nullptr, b.mtp_atto);
+        const int* mtp_sel = nullptr;
+        if (max_ctx > IDX_TOPK) {
+            k_idx_scores<<<1, 256, 0, st>>>(b.mtp_idxq, b.mtp_idxw, mtp_idxk, b.d_mtp_pos, 1, max_ctx, b.scores);
+            k_idx_select<<<1, 256, 0, st>>>(b.scores, max_ctx, b.d_mtp_pos, 1, b.sel);
+            mtp_sel = b.sel;
+        }
+        k_attn_dense<<<ATT_H, 32, 0, st>>>(b.mtp_attbuf, mtp_kvk, mtp_kvv, b.d_mtp_pos, mtp_sel, b.mtp_atto);
         k_gemv_bf16<1><<<(E + 3) / 4, 128, 0, st>>>(M.att.out.p[0], b.mtp_atto, ATT_QD, b.mtp_y, E, ATT_QD, E, EPI_NONE);
         k_add_inplace<<<1, 256, 0, st>>>(b.mtp_x, b.mtp_y, E);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_x, M.ffn_norm, EPS, E, 1, b.mtp_xn);
@@ -693,7 +703,6 @@ struct Engine {
             if (L + 2 >= max_ctx) break;
             const int draft = mtp_draft_step(hrow, pending);
             ++spec_rounds;
-            snapshot_gdn(true);
             step_verify2(pending, draft, L, L + 1);
             const int a0 = argmax_to_host(0);
             const int a1 = argmax_to_host(1);
@@ -708,8 +717,7 @@ struct Engine {
                 hrow = 1;
             } else {
                 out.push_back(a0);
-                snapshot_gdn(false);
-                run_plain_graph_token(pending, L);
+                snapshot_gdn(false);          // restore GDN state saved after verify row 0
                 L += 1;
                 pending = a0;
                 hrow = 0;

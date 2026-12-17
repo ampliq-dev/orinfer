@@ -353,9 +353,11 @@ __global__ void __launch_bounds__(256) k_gemm_bf16_tc(const void* __restrict__ w
 }
 
 // ------------------------------------------------------------------------------- GDN
-// conv1d (kernel 4, causal) + SiLU, updating per-channel history in place. Rows processed in order.
+// conv1d (kernel 4, causal) + SiLU, updating per-channel history in place. Rows processed in order;
+// if snap_hist != nullptr, saves the history after row 0 (for verify rollback).
 __global__ void k_gdn_conv(const float* __restrict__ raw, const float* __restrict__ wq, const float* __restrict__ wk,
-                           const float* __restrict__ wv, float* __restrict__ hist, float* __restrict__ out, int R) {
+                           const float* __restrict__ wv, float* __restrict__ hist, float* __restrict__ out, int R,
+                           float* __restrict__ snap_hist = nullptr) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= GDN_CH) return;
     const float* w;
@@ -370,6 +372,7 @@ __global__ void k_gdn_conv(const float* __restrict__ raw, const float* __restric
         const float s = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x;
         out[(size_t) r * GDN_CH + c] = siluf(s);
         h0 = h1; h1 = h2; h2 = x;
+        if (r == 0 && snap_hist) { snap_hist[c * 3 + 0] = h0; snap_hist[c * 3 + 1] = h1; snap_hist[c * 3 + 2] = h2; }
     }
     h[0] = h0; h[1] = h1; h[2] = h2;
 }
@@ -398,7 +401,7 @@ __global__ void k_gdn_delta(const float* __restrict__ convout, const float* __re
                             const float* __restrict__ decay, const float* __restrict__ beta,
                             const float* __restrict__ a_log, const float* __restrict__ dt_bias,
                             const float* __restrict__ o_norm, float* __restrict__ state,
-                            float* __restrict__ out, int R) {
+                            float* __restrict__ out, int R, float* __restrict__ snap_state = nullptr) {
     const int h = blockIdx.x;
     if (h >= GDN_H) return;
     const int tid = threadIdx.x;
@@ -470,6 +473,13 @@ __global__ void k_gdn_delta(const float* __restrict__ convout, const float* __re
             out[(size_t) r * GDN_OUT + h * GDN_V_D + j] = osh[j] * invsh * o_norm[h * GDN_V_D + j];
         }
         __syncthreads();
+        if (r == 0 && snap_state) {
+            float* dst = snap_state + (size_t) h * GDN_QK_D * GDN_V_D;
+            for (int ii = 0; ii < 32; ++ii) {
+                const int i = g + 4 * ii;
+                dst[(size_t) i * GDN_V_D + j] = S[(size_t) i * GDN_V_D + j];
+            }
+        }
     }
 }
 

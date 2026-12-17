@@ -1975,3 +1975,78 @@ to the ranked set (or use a head-row-norm tie-break / larger 65,536-rank fallbac
 code draft acceptance; (b) replicate Torch's system-line framing / EOS-stop semantics in a separate apples-to-apples
 cell if prompt parity is allowed; (c) tune sampled T>0 exploration (UCB/count prior instead of pure EMA) so q-sampling
 does not stall at D=1 on noisy code windows.
+
+## Z. Prompt parity (Torch system line), depth-profile explanation, final like-for-like matrix (2026-12-17)
+
+Worktree `/mnt/ssd/orinfer-drafter`, branch `drafter-fp8`, base `e5a51c7`; Q6_K_XL (`--mtp-from`, `--dh-lo screen`,
+`--dh-rank our_freq_rank.i32 --dh-n 40960`) and Swift Q4_K_XL; MAXN + `jetson_clocks`, exclusive `gpu-run bench`,
+Pi server stopped. Torch is black-box only (CLI/server outputs; its calibration file passed opaquely, never read).
+
+### 1. Prompt parity: Torch's `Reasoning effort is set to off.` system line
+
+Our `--system "Reasoning effort is set to off." --no-think` (existing `chat_prompt` in `q4_front.cpp`) now matches the
+text/system line Torch's server uses. Token counts: ours 1029/8171/1628, Torch server prompt_tokens 1027/8169/1626
+(same text + system line, +2 tokens from template/tokenization details). Torch CLI black-box confirms the line changes
+the code mode: on our exact 1615-token code prompt (`--tokens @code_own.tokens`) Torch greedy = 2.63 tok/window,
+72.70 tok/s; on our 1628-token system-line token file (`--tokens @code_sys.tokens`, same tokens our engine sees) =
+3.31 tok/window, 82.99 tok/s (verify+draft 40.0 ms/window). Torch CLI T=1 on the same files: 1.78 tok/window,
+51.69 tok/s without line -> 2.48 tok/window, 65.22 tok/s with line.
+
+Our engine on the same code text with the system line (final flags, 256 tokens, seed 11 T=1):
+- greedy code: 68.24 (no line, prior matrix) -> **78.40 tok/s**, 3.10 tok/round, 78.0 % accepted drafts, TTFT 1353 ms;
+- T=1 code: 61.65 (no line) -> **68.96 tok/s**, 3.01 tok/r, 61.7 %, TTFT 1350 ms.
+Repeat on 1k/8k prose stayed consistent: greedy 88.97/82.91 (vs 88.36/82.75 in earlier system-line sweep), T=1
+80.97/73.13 with final defaults. (All matrix numbers are fresh timed requests after a warm-up; Torch server already
+adds the line.)
+
+### 2. Depth-1..5 acceptance profile: measured under matched conditions; no MTP-conditioning bug
+
+Our earlier 85.7 % depth-1 / falling profile was `--dstudy -n 64` on the 1615-token no-system code path. Running the
+same fixed-depth 6-draft study over 256 positions (same condition as Torch's 256-token report) gives, on our
+no-system path: full head `67.8/59.9/69.6/52.1/67.6/80.0 %`; ranked 40,960 `66.3/57.7/67.7/49.2/68.8/81.8 %`;
+ranked 65,536 `67.5/59.6/69.3/51.4/69.4/80.0 %` (65,536 restores full-head acceptance at draft 0.89 vs 0.80 ms).
+With the system line, our fixed-depth 256 profile becomes **87.5/87.8/85.1/86.0/88.6/90.2 %** (rank 40,960 == full
+head exactly). Torch fixed-depth 256 (`--spec 6 --spec-policy fixed --acceptance-report`) gives 58.6/70.6/75.0/76.9/
+100/70 % on the no-system path and 68.9/86.3/77.3/63.6/81.0/82.4 % with the line on its own continuation path.
+Torch's reported rising adaptive profile (59.8/85.7/88.5/94.7/100 without line; 72/84.6/90.9/83.3/100 with line) is
+adaptive-stop selection: deeper positions are only verified when a window/short chain survives and confidence is
+high; under fixed-depth measurement neither side rises monotonically. Our draft head restriction is not the cause:
+rank 40,960 equals full head on the system-line path and loses <=2 % on the no-system path; 65,536 only recovers that
+<=2 % on no-system. MTP chain conditioning on accepted rows was checked by disabling the cache-only catch-up path
+(`Q4_MTP_FULL_CATCHUP`, temporary test): fixed-D3/D5 acceptance and tokens were identical (83.3/78.0/66.7 % and
+80.7/71.7/69.7/73.9/76.5 %), so catch-up/`hprev`/state update is sound. Dstudy vs spec round-start acceptance differs
+because round starts are selected after rejections/extra tokens (harder contexts), not an MTP bug. Draft-token choice
+stays argmax; no re-ranking change is needed because full-head acceptance is already reached on the system path.
+
+### 3. Fixes and final like-for-like matrix
+
+Fixes: (a) the matrix now uses Torch's system line for our prompts (prompt parity); (b) sampled T>0 stop no longer
+uses the legacy `P_k < floor` rule (`stop_floor_sample` 0.35 -> 0.0, commit `614681d`), leaving only the EMA
+acceptance/cost-model stop; greedy keeps floor 0.65, margins 1.00, caps 5/4. System-line matrix (fresh timed
+requests, 256 tokens; ours vs Torch server with the same text/system line):
+
+| cell | ours Q6_K_XL (+system line) | Torch server | delta |
+|---|---:|---:|---:|
+| 1k prose greedy | **88.97** (3.86 tok/r, TTFT 943 ms) | 88.55 (250 tok stop) | **+0.5 %** |
+| 8k prose greedy | **82.91** (3.56 tok/r, TTFT 7116 ms) | 78.89 (256 tok) | **+5.1 %** |
+| code greedy | **78.40** (3.10 tok/r, TTFT 1353 ms) | 73.28 (239 tok stop) | **+7.0 %** |
+| 1k prose T=1.0 | **80.97** (3.60 tok/r, TTFT 943 ms) | 79.89 (160 tok stop) | **+1.4 %** |
+| 8k prose T=1.0 | **73.13** (3.31 tok/r, TTFT 7094 ms) | 65.21 (256 tok) | **+12.1 %** |
+| code T=1.0 | **68.96** (3.01 tok/r, TTFT 1350 ms) | 63.15 (163 tok stop) | **+9.2 %** |
+
+Prefill (prompt tok/s from TTFT): ours 1077 / 1146 / 1194 vs Torch prompt_tps 865 / 1073 / 941 (+24.5 / +6.8 /
++26.8 %). Against Torch CLI on the exact same 1628-token code token file, our T=1 is **68.96 vs 65.22** (win), but
+our greedy code 78.40 is still below Torch CLI's 82.99 (-5.5 %); fixed-D3 greedy ceiling is 81.24 tok/s (round 41.3
+ms vs Torch CLI 40.0 ms; our target continuation diverges from Torch's at token 2 on this token sequence, so the
+paths and prompt-copy opportunities differ). On the Torch server matrix all six cells are now ahead; against the
+raw-token Torch CLI greedy cell the remaining gap is round overhead/adaptive draft path (~2.5 ms fixed-D3 vs CLI),
+not acceptance of target tokens (our fixed-depth acceptance is >= Torch's).
+
+Gates (final binary): `q4 vtest` Swift **81 PASS, 0 FAIL**; Swift `spec --check` greedy with screen+rank p1k/p8k
+**IDENTICAL 256/256**; Q6_K_XL `spec --check --mtp-from+screen+rank` p1k/p8k **IDENTICAL 256/256**; `--smpcheck`
+R=4 temp1 top-k20 top-p.95 (100k) max|sum p-1| 8.38e-9, TV 0.00197-0.00357; `Q4_SMP_CHECK=1` 1k text T=1
+(with system line): Q6 319 rows / Swift 332 rows, 0 fallbacks, **0 mismatches**.
+Commits on `drafter-fp8`: `320a4b2` (Q8_0 rank + mkrank), `7e113a4` (online EMA stop), `e5a51c7` (STATUS Y),
+`614681d` (sampled floor off), and this STATUS Z. Remaining next step for the raw CLI greedy cell: trim ~1.5 ms/round
+of verify/adaptive overhead (or make greedy depth selection use the single-graph draft path without losing the
+confidence floor) to cross 82.99 tok/s; matrix cell is already ahead like-for-like.

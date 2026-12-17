@@ -558,7 +558,22 @@ struct Engine {
     }
 
     // greedy generation (spec=false plain, spec=true MTP draft/verify); returns generated tokens
+    // prompt -> pending token -> one MTP draft, returns mtp logits on host
+    void mtp_test(const std::vector<int>& prompt, std::vector<float>& logits_out, int* tok_out) {
+        reset_state();
+        if (prompt.size() > 8) prefill_tokens(prompt, 0);
+        else { capture_plain(); int pos = 0; for (size_t i = 0; i < prompt.size(); ++i) run_plain_graph_token(prompt[i], pos++); }
+        const int pending = argmax_to_host(0);
+        capture_mtp_graphs();
+        const int d = mtp_draft_step(0, pending);
+        logits_out.resize(VOCAB);
+        M5_CK(cudaMemcpy(logits_out.data(), b.mtp_logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost));
+        if (tok_out) *tok_out = d;
+    }
+
+    long long spec_rounds = 0, spec_accept = 0;
     std::vector<int> generate(const std::vector<int>& prompt, int ngen, bool spec) {
+        spec_rounds = spec_accept = 0;
         reset_state();
         capture_plain();
         if (spec) {
@@ -590,11 +605,13 @@ struct Engine {
         while ((int) out.size() < ngen) {
             if (L + 2 >= max_ctx) break;
             const int draft = mtp_draft_step(hrow, pending);
+            ++spec_rounds;
             snapshot_gdn(true);
             step_verify2(pending, draft, L, L + 1);
             const int a0 = argmax_to_host(0);
             const int a1 = argmax_to_host(1);
             if (a0 == draft) {
+                ++spec_accept;
                 out.push_back(draft);
                 L += 2;
                 if ((int) out.size() >= ngen) break;
@@ -643,6 +660,7 @@ int main(int argc, char** argv) {
     std::vector<int> prompt;
     int ctx = 4096, gen = 0, bench = 0, depth = 0;
     bool load_only = false, use_graph = false, pp = false; int spec_n = -1;
+    std::string mtp_logits_out; bool mtp_test_mode = false;
     uint64_t mask = ALL_LAYERS;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
@@ -659,6 +677,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--graph")) use_graph = true;
         else if (!strcmp(a, "--spec")) { spec_n = atoi(next()); }
         else if (!strcmp(a, "--pp")) pp = true;
+        else if (!strcmp(a, "--mtp-test")) mtp_test_mode = true;
+        else if (!strcmp(a, "--mtp-logits-out")) mtp_logits_out = next();
         else if (!strcmp(a, "--layers")) mask = strtoull(next(), nullptr, 0);
         else { fprintf(stderr, "unknown arg %s\n", a); return 1; }
     }
@@ -688,6 +708,17 @@ int main(int argc, char** argv) {
         fclose(fo);
         return 0;
     }
+    if (mtp_test_mode) {
+        std::vector<float> ml; int dtok = -1;
+        auto t0 = std::chrono::steady_clock::now();
+        e.mtp_test(prompt, ml, &dtok);
+        auto t1 = std::chrono::steady_clock::now();
+        int am = 0; for (int v = 1; v < VOCAB; ++v) if (ml[v] > ml[am]) am = v;
+        printf("mtp test: draft %d argmax %d logit %.4f (%.1f ms)\n", dtok, am, ml[am],
+               std::chrono::duration<double>(t1 - t0).count() * 1000.0);
+        if (!mtp_logits_out.empty()) { FILE* f = fopen(mtp_logits_out.c_str(), "wb"); if (!f) { perror("mtp"); return 1; } fwrite(ml.data(), 4, VOCAB, f); fclose(f); }
+        return 0;
+    }
     if (pp) {
         e.reset_state();
         auto t0 = std::chrono::steady_clock::now();
@@ -710,6 +741,9 @@ int main(int argc, char** argv) {
         fprintf(stderr, "%s: %zu tokens in %.1f ms (%.2f tok/s)\n", spec ? "spec" : "plain", toks.size(),
                 std::chrono::duration<double>(t1 - t0).count() * 1000.0,
                 toks.size() / std::chrono::duration<double>(t1 - t0).count());
+        if (spec) fprintf(stderr, "spec rounds %lld, accepted drafts %lld (%.1f%%), tokens/round %.2f\n",
+                          e.spec_rounds, e.spec_accept, e.spec_rounds ? 100.0 * e.spec_accept / e.spec_rounds : 0.0,
+                          e.spec_rounds ? (double) (e.spec_accept + e.spec_rounds) / e.spec_rounds : 0.0);
         return 0;
     }
     if (bench > 0) {

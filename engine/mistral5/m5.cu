@@ -50,8 +50,10 @@ struct Buf {
     float *mtp_hall = nullptr, *mtp_ffn_h = nullptr, *mtp_logits = nullptr;
     int *mtp_ids = nullptr; float *mtp_wts = nullptr;
     float *snap_S = nullptr, *snap_hist = nullptr;
+    float *scores = nullptr; int *sel = nullptr;
     int *h_tok = nullptr, *h_pos = nullptr;
     int *pf_h_tok = nullptr, *pf_h_pos = nullptr;
+    int *ring_tok = nullptr, *ring_pos = nullptr;   // pinned async inputs for benchmark launches
 };
 
 struct PfBuf {
@@ -119,10 +121,14 @@ struct Engine {
         b.mtp_ids = dalloc<int>(TOPK); b.mtp_wts = dalloc<float>(TOPK);
         b.snap_S = dalloc<float>((size_t) gdn_layers.size() * GDN_S_ELEMS);
         b.snap_hist = dalloc<float>((size_t) gdn_layers.size() * GDN_HIST_ELEMS);
+        b.scores = dalloc<float>((size_t) RMAX * max_ctx);
+        b.sel = dalloc<int>((size_t) RMAX * IDX_TOPK);
         M5_CK(cudaMallocHost(&b.h_tok, RMAX * sizeof(int)));
         M5_CK(cudaMallocHost(&b.h_pos, RMAX * sizeof(int)));
         M5_CK(cudaMallocHost(&b.pf_h_tok, 256 * sizeof(int)));
         M5_CK(cudaMallocHost(&b.pf_h_pos, 256 * sizeof(int)));
+        M5_CK(cudaMallocHost(&b.ring_tok, 4096 * sizeof(int)));
+        M5_CK(cudaMallocHost(&b.ring_pos, 4096 * sizeof(int)));
         // prefill buffers (PF_T = 256 tokens; indexer score scratch <= 4M floats)
         const int PT = 256;
         int scored = (4 << 20) / max_ctx;
@@ -237,8 +243,15 @@ struct Engine {
                 for (int r = 0; r < R; ++r) {
                     k_kv_store<<<1, 256, 0, st>>>(b.att_buf + (size_t) r * (ATT_QD + 2 * ATT_KVD), b.idx_k + (size_t) r * IDX_D,
                                                   b.pos + r, ls[il].kvk, ls[il].kvv, ls[il].idxk);
+                    const int* selp = nullptr;
+                    if (max_ctx > IDX_TOPK) {
+                        k_idx_scores<<<1, 256, 0, st>>>(b.idx_q + (size_t) r * IDX_H * IDX_D, b.idx_w + (size_t) r * IDX_H, ls[il].idxk,
+                                                        b.pos + r, 1, max_ctx, b.scores + (size_t) r * max_ctx);
+                        k_idx_select<<<1, 256, 0, st>>>(b.scores + (size_t) r * max_ctx, max_ctx, b.pos + r, 1, b.sel + (size_t) r * IDX_TOPK);
+                        selp = b.sel + (size_t) r * IDX_TOPK;
+                    }
                     k_attn_dense<<<ATT_H, 32, 0, st>>>(b.att_buf + (size_t) r * (ATT_QD + 2 * ATT_KVD), ls[il].kvk, ls[il].kvv,
-                                                       b.pos + r, b.att_o + (size_t) r * ATT_QD);
+                                                       b.pos + r, selp, b.att_o + (size_t) r * ATT_QD);
                 }
                 k_gemv_bf16<R><<<(E + 3) / 4, 128, 0, st>>>(l.att.out.p[0], b.att_o, ATT_QD, b.u, E, ATT_QD, E, EPI_NONE);
                 k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u, l.hc_attn.write, l.hc_attn.retain, R);
@@ -298,6 +311,11 @@ struct Engine {
         b.h_tok[0] = tok; b.h_pos[0] = pos;
         M5_CK(cudaMemcpyAsync(b.tok, b.h_tok, 4, cudaMemcpyHostToDevice, st));
         M5_CK(cudaMemcpyAsync(b.pos, b.h_pos, 4, cudaMemcpyHostToDevice, st));
+        M5_CK(cudaGraphLaunch(g_plain, st));
+    }
+    void step_plain_ring(int slot) {
+        M5_CK(cudaMemcpyAsync(b.tok, b.ring_tok + slot, 4, cudaMemcpyHostToDevice, st));
+        M5_CK(cudaMemcpyAsync(b.pos, b.ring_pos + slot, 4, cudaMemcpyHostToDevice, st));
         M5_CK(cudaGraphLaunch(g_plain, st));
     }
 
@@ -400,6 +418,8 @@ struct Engine {
         M5_CK(cudaMemcpyAsync(pf.pos, b.pf_h_pos, (size_t) T * 4, cudaMemcpyHostToDevice, st));
         prefill_body(T, base_pos);
         M5_CK(cudaGetLastError());
+        // keep the shared pf buffers and pinned input staging safe across chunks
+        M5_CK(cudaStreamSynchronize(st));
     }
 
     void prefill_tokens(const std::vector<int>& toks, int base_pos = 0) {
@@ -505,7 +525,7 @@ struct Engine {
         k_gemv_bf16<1><<<(IDX_H + 3) / 4, 128, 0, st>>>(M.att.idx_w.p[0], b.mtp_xn, E, b.mtp_idxw, IDX_H, E, IDX_H, EPI_NONE);
         k_layernorm_wb<<<1, 256, 0, st>>>(b.mtp_xn, M.att.idx_q_norm, M.att.idx_q_norm_b, IDX_EPS, E, 1, b.mtp_idxqin);
         k_gemv_bf16<1><<<(IDX_H * IDX_D + 3) / 4, 128, 0, st>>>(M.att.idx_wq.p[0], b.mtp_idxqin, E, b.mtp_idxq, IDX_H * IDX_D, E, IDX_H * IDX_D, EPI_NONE);
-        k_attn_dense<<<ATT_H, 32, 0, st>>>(b.mtp_attbuf, mtp_kvk, mtp_kvv, b.d_mtp_pos, b.mtp_atto);
+        k_attn_dense<<<ATT_H, 32, 0, st>>>(b.mtp_attbuf, mtp_kvk, mtp_kvv, b.d_mtp_pos, nullptr, b.mtp_atto);
         k_gemv_bf16<1><<<(E + 3) / 4, 128, 0, st>>>(M.att.out.p[0], b.mtp_atto, ATT_QD, b.mtp_y, E, ATT_QD, E, EPI_NONE);
         k_add_inplace<<<1, 256, 0, st>>>(b.mtp_x, b.mtp_y, E);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_x, M.ffn_norm, EPS, E, 1, b.mtp_xn);
@@ -701,10 +721,12 @@ int main(int argc, char** argv) {
         int pos = depth;
         cudaEvent_t ev0, ev1;
         M5_CK(cudaEventCreate(&ev0)); M5_CK(cudaEventCreate(&ev1));
-        e.step_plain(prompt[0], pos++);
+        if (bench + 2 >= 4096) { fprintf(stderr, "bench count too large\n"); return 1; }
+        for (int i = 0; i < bench + 2; ++i) { e.b.ring_tok[i] = prompt[0]; e.b.ring_pos[i] = depth + i; }
+        e.step_plain_ring(0);
         M5_CK(cudaStreamSynchronize(e.st));
         M5_CK(cudaEventRecord(ev0, e.st));
-        for (int i = 0; i < bench; ++i) e.step_plain(prompt[0], pos++);
+        for (int i = 0; i < bench; ++i) e.step_plain_ring(i + 1);
         M5_CK(cudaEventRecord(ev1, e.st));
         M5_CK(cudaEventSynchronize(ev1));
         float ms = 0; M5_CK(cudaEventElapsedTime(&ms, ev0, ev1));

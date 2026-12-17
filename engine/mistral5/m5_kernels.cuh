@@ -407,14 +407,22 @@ __global__ void k_kv_store(const float* __restrict__ att_buf, const float* __res
     if (tid < IDX_D) idx_cache[(size_t) p * IDX_D + tid] = idx_k[tid];
 }
 
-// dense (non-sparse) single-token attention over positions 0..*pos_ptr for one head? grid = 16 heads, one warp each
+// single-token attention for one head per block (grid 16 heads, one warp each); uses top-k selection list when
+// visible length > IDX_TOPK (sel_ptr != nullptr)
 __global__ void k_attn_dense(const float* __restrict__ q_row, const float* __restrict__ kv_k, const float* __restrict__ kv_v,
-                             const int* __restrict__ pos_ptr, float* __restrict__ o_row) {
+                             const int* __restrict__ pos_ptr, const int* __restrict__ sel_ptr, float* __restrict__ o_row) {
     const int head = blockIdx.x;
     if (head >= ATT_H) return;
     const int lane = threadIdx.x & 31;
     const int p = *pos_ptr;
-    const int n = p + 1;
+    const int nvis = p + 1;
+    const bool sparse = (sel_ptr != nullptr) && (nvis > IDX_TOPK);
+    const int n = sparse ? IDX_TOPK : nvis;
+    __shared__ int sSel[IDX_TOPK];
+    if (sparse) {
+        for (int i = lane; i < IDX_TOPK; i += 32) sSel[i] = sel_ptr[i];
+        __syncwarp();
+    }
     const float* qh = q_row + head * ATT_D + lane * 8;
     float q[8];
     {
@@ -425,7 +433,8 @@ __global__ void k_attn_dense(const float* __restrict__ q_row, const float* __res
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     float m = -INFINITY, lsum = 0.f;
     const float scale = 1.0f / 16.0f;
-    for (int j = 0; j < n; ++j) {
+    for (int s = 0; s < n; ++s) {
+        const int j = sparse ? sSel[s] : s;
         const float* kj = kv_k + (size_t) j * ATT_KVD + lane * 8;
         const float4 k0 = *reinterpret_cast<const float4*>(kj);
         const float4 k1 = *reinterpret_cast<const float4*>(kj + 4);

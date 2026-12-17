@@ -687,7 +687,6 @@ int main(int argc, char** argv) {
     std::vector<float> logits(VOCAB);
     FILE* fo = logits_out.empty() ? nullptr : fopen(logits_out.c_str(), "wb");
     std::vector<int> generated;
-    int last = prompt.empty() ? 1 : prompt.back();
     for (size_t i = 0; i < prompt.size(); ++i) {
         float h[E];
         forward_token(C, prompt[i], (int) i, logits.data(), h);
@@ -696,6 +695,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "ref pos %zu tok %d -> argmax %d logit %.4f\n", i, prompt[i], am, logits[am]);
     }
     if (fo) fclose(fo);
+    int pending0 = 0; for (int v = 1; v < VOCAB; ++v) if (logits[v] > logits[pending0]) pending0 = v;
     if (mtp_test) {
         if (!R.m.has_mtp) { fprintf(stderr, "ref: no MTP block\n"); return 1; }
         int pending = 0; for (int v = 1; v < VOCAB; ++v) if (logits[v] > logits[pending]) pending = v;
@@ -706,12 +706,16 @@ int main(int argc, char** argv) {
         fprintf(stderr, "ref MTP draft tok %d -> argmax %d logit %.4f\n", tok_use, am, ml[am]);
         if (!mtp_out.empty()) { FILE* fm = fopen(mtp_out.c_str(), "wb"); if (fm) { fwrite(ml.data(), 4, VOCAB, fm); fclose(fm); } }
     }
-    for (int g = 0; g < gen; ++g) {
-        float h[E];
-        forward_token(C, last, (int) prompt.size() + g, logits.data(), h);
-        int am = 0; for (int v = 1; v < VOCAB; ++v) if (logits[v] > logits[am]) am = v;
-        generated.push_back(am); last = am;
-        fprintf(stderr, "ref gen %d -> %d\n", g, am);
+    if (gen > 0) {
+        int last = pending0;
+        generated.push_back(last);
+        for (int g = 1; g < gen; ++g) {
+            float h[E];
+            forward_token(C, last, (int) prompt.size() + g - 1, logits.data(), h);
+            int am = 0; for (int v = 1; v < VOCAB; ++v) if (logits[v] > logits[am]) am = v;
+            generated.push_back(am); last = am;
+            fprintf(stderr, "ref gen %d -> %d\n", g, am);
+        }
     }
     if (!generated.empty()) {
         printf("gen:");

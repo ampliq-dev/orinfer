@@ -261,7 +261,7 @@ struct Spec {
     double acc[DMAX + 1] = {0, 0.75, 0.6, 0.5, 0.5, 0.5, 0.5};   // running conditional acceptance per chain position (auto gate)
     double sacc[DMAX + 1] = {};   // optimistic EMA for the adaptive stop (explores deep, adapts per prompt)
     double stop_margin = 1.00, stop_margin_sample = 1.00, stop_alpha = 0.15, stop_init = 0.9;
-    double stop_floor = 0.65, stop_floor_sample = 0.35;   // per-token draft-head confidence floor (greedy / sampled)
+    double stop_floor = 0.65, stop_floor_sample = 0.0;    // per-token draft-head confidence floor (greedy / sampled; 0 = cost model only)
     void reset_sacc() { for (int i = 0; i <= DMAX; ++i) sacc[i] = i == 0 ? 0.0 : stop_init; }
     double adapt_thr = 0.65;    // legacy explicit --adapt-thr stop: P_k = prod(draft head token probs) < thr
     // Q4_SPEC_PROF=1 host-side phase accumulators (ms/round in print), default zero

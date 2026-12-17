@@ -256,12 +256,12 @@ struct Spec {
     Engine& e;
     Sampler smp;
     int mode = -1;               // -1 auto (gate), 0..DMAX fixed
-    int dmax = 5;                // greedy depth cap (R = dmax + 1); --dmax overrides both temperature policies
+    int dmax = 6;                // greedy depth cap (R = dmax + 1); --dmax overrides both temperature policies
     double t_plain = 0, t_ver[RMAX + 1] = {}, t_draft = 0, t_catch = 0, t_commit = 0;   // ms
     double acc[DMAX + 1] = {0, 0.75, 0.6, 0.5, 0.5, 0.5, 0.5};   // running conditional acceptance per chain position (auto gate)
     double sacc[DMAX + 1] = {};   // optimistic EMA for the adaptive stop (explores deep, adapts per prompt)
     double stop_margin = 1.00, stop_margin_sample = 1.00, stop_alpha = 0.15, stop_init = 0.9;
-    double stop_floor = 0.65, stop_floor_sample = 0.0;    // per-token draft-head confidence floor (greedy / sampled; 0 = cost model only)
+    double stop_floor = 0.65, stop_floor_sample = 0.60; // draft-head chain confidence floor (greedy / sampled; 0 = cost model only)
     void reset_sacc() { for (int i = 0; i <= DMAX; ++i) sacc[i] = i == 0 ? 0.0 : stop_init; }
     double adapt_thr = 0.65;    // legacy explicit --adapt-thr stop: P_k = prod(draft head token probs) < thr
     // Q4_SPEC_PROF=1 host-side phase accumulators (ms/round in print), default zero
@@ -272,7 +272,7 @@ struct Spec {
     }
     // T>0 defaults retuned for the temperature-matched sampled draft (q(d) is the sampled token's proposal
     // probability); explicit --adapt-thr/--dmax override both temperature policies.
-    int dmax_sample = 4;
+    int dmax_sample = 6;
     double adapt_thr_sample = 0.45;
     bool dmax_set = false, thr_set = false;
     int depth_cap() const { return smp.temp > 0.f && !dmax_set ? dmax_sample : dmax; }
@@ -403,6 +403,16 @@ struct Spec {
             if (pos < sel_pos[k]) return sel_ms[k - 1] + (sel_ms[k] - sel_ms[k - 1]) * (pos - sel_pos[k - 1]) / (sel_pos[k] - sel_pos[k - 1]);
         return sel_ms[n_sel - 1];
     }
+    // Verify cost at the prompt's actual depth: t_ver[] is calibrated at 64 tokens (small context); from ~512
+    // tokens on, every verify row pays the longer attention read too (~1.05 ms/row - 1.1 ms measured at 1k..8k).
+    double ver_ms(int R, int pos) const {
+        double v = t_ver[R];
+        if (pos >= 512) {
+            const double e = 1.05 * R - 1.1;
+            if (e > 0) v += e;
+        }
+        return v;
+    }
     int choose(int pos) const {
         if (mode >= 0) return mode;
         const double sl = sel_at(pos), dl = n_att * sl;   // per MTP row, per trunk row
@@ -412,7 +422,7 @@ struct Spec {
         double pr = 1, en = 1;
         for (int D = 1; D <= dm; ++D) {
             pr *= acc[D]; en += pr;
-            const double tm = D * (t_draft + sl) + t_ver[D + 1] + (D + 1) * dl + t_commit + (en - 1) * (t_catch + sl);
+            const double tm = D * (t_draft + sl) + ver_ms(D + 1, pos) + (D + 1) * dl + t_commit + (en - 1) * (t_catch + sl);
             if (en / tm > best) { best = en / tm; bd = D; }
         }
         return bd;
@@ -430,7 +440,7 @@ struct Spec {
         auto score = [&](int d) {
             double p = 1.0, en = 1.0;
             for (int i = 1; i <= d; ++i) { p *= sacc[i]; en += p; }
-            const double tm = d * (t_draft + sl) + t_ver[d + 1] + (d + 1) * dl + t_commit + (en - 1.0) * (t_catch + sl);
+            const double tm = d * (t_draft + sl) + ver_ms(d + 1, pos) + (d + 1) * dl + t_commit + (en - 1.0) * (t_catch + sl);
             return en / (tm > 1e-9 ? tm : 1e-9);
         };
         return score(D + 1) > score(D) * (smp.temp > 0.f ? stop_margin_sample : stop_margin);
@@ -607,16 +617,34 @@ struct Spec {
             x = y[n - 1];
             return;
         }
-        const int dm = depth_cap();
+        const int dm0 = depth_cap();
         const double thr = threshold();
+        int dm = dm0;
+        bool per_tok = false;
+        double floor_eff = smp.temp > 0.f ? stop_floor_sample : stop_floor;
+        // Adaptive confidence policy: greedy uses observed acceptance at the first three chain positions to pick
+        // the regime (high: cap 6 and per-token draft confidence >= 0.74; lower: cap 4 and cumulative chain confidence
+        // >= 0.69).  Sampled use a deterministic cumulative confidence floor (cap 6, 0.60): the targeted-policy T=1
+        // throughput is then independent of context-size calibration and identical between CLI and server.
+        const bool dual = !thr_set;
+        if (dual) {
+            if (smp.temp > 0.f) { dm = std::min(dm0, 6); floor_eff = stop_floor_sample; per_tok = false; }
+            else {
+                double ca = 0.0, cn = 0.0;
+                for (int i = 1; i <= 3; ++i) { ca += pos_acc[i]; cn += pos_att[i]; }
+                const double score = (ca + 4.0 * 0.85) / (cn + 4.0);
+                if (score >= 0.84) { dm = std::min(dm0, 6); floor_eff = 0.74; per_tok = true; }
+                else { dm = std::min(dm0, 4); floor_eff = 0.69; per_tok = false; }
+            }
+        }
         for (;;) {
             d[D++] = tok;
             logp += lp;
             if (D == dm) break;
             if (thr_set) { if (exp(logp) < thr) break; }      // explicit legacy probability threshold
             else {
-                if (exp(logp) < (smp.temp > 0.f ? stop_floor_sample : stop_floor)) break;  // draft-head confidence floor
-                if (!want_more(D, p)) break;                  // online acceptance-EMA + cost model
+                if (exp(per_tok ? lp : logp) < floor_eff) break;  // draft-head confidence floor
+                if (!dual && !want_more(D, p)) break;             // online acceptance-EMA + cost model
             }
             { auto pt0 = std::chrono::steady_clock::now(); draft_step(false, 0, D, &tok, &lp);
               if (e.prof_on) { p_draft += ms_since(pt0); ++p_draft_n; } }

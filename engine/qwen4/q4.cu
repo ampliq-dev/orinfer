@@ -1050,7 +1050,8 @@ struct Engine {
             if (!cont) k_draft_prep<<<1, 256, 0, st>>>(sm.pos, sm.rpos, s.pos, s.rpos, hprev, hin);
             else k_hin_copy<<<1, 256, 0, st>>>(hin, sm.X);
             mtp_enqueue(true);
-            k_draft_lp<<<1, 1024, 0, st>>>(sm.logits, nlog, inv, sm.pred, lp_dev);
+            if (dh_lo >= 2) k_draft_lp_cand<<<1, 256, 0, st>>>(dh_clog, dh_cnt, dh_cap, lp_dev);
+            else k_draft_lp<<<1, 1024, 0, st>>>(sm.logits, nlog, inv, sm.pred, lp_dev);
             CK(cudaGetLastError());
             CK(cudaStreamEndCapture(st, &g));
             CK(cudaGraphInstantiate(cont ? &dgraph_cont : &dgraph_step, g, 0));

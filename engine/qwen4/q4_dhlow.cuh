@@ -288,6 +288,29 @@ __global__ void __launch_bounds__(1024) k_pick_cand(Scr s, const int* cand, cons
     }
 }
 
+// greedy adaptive draft confidence from the exact rescored candidate logits (top-384 of the screen):
+// log probability of the selected argmax token under the candidate distribution (tail beyond the candidates is
+// negligible for the chosen token probability).
+__global__ void __launch_bounds__(256) k_draft_lp_cand(const float* __restrict__ clog, const int* __restrict__ cnt,
+                                                      int cap, float* out) {
+    const int n = min(cnt[0], cap);
+    const int t = threadIdx.x, lane = t & 31, wid = t >> 5;
+    float mx = -INFINITY;
+    for (int i = t; i < n; i += 256) mx = fmaxf(mx, clog[i]);
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+    __shared__ float sh[8];
+    if (lane == 0) sh[wid] = mx;
+    __syncthreads();
+    if (t == 0) { float m = -INFINITY; for (int w = 0; w < 8; ++w) m = fmaxf(m, sh[w]); sh[0] = m; }
+    __syncthreads();
+    const float bm = sh[0];
+    float s = 0.f;
+    for (int i = t; i < n; i += 256) s += expf(clog[i] - bm);
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+    if (lane == 0) sh[wid] = s;
+    __syncthreads();
+    if (t == 0) { float ss = 0.f; for (int w = 0; w < 8; ++w) ss += sh[w]; *out = -logf(ss > 0.f ? ss : 1.f); }
+}
 // ---------------------------------------------------------------------------------------------- 2/3-bit screens
 // Same table rows (Q6_K or Q8_0), same per-16 UE4M3 block scale, but codes at 2 or 3 bits per weight:
 //   bits=2: 16 values -> 4 code bytes + 1 scale byte; codes map to int8 levels {+1,+3,-1,-3}

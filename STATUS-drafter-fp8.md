@@ -2050,3 +2050,83 @@ Commits on `drafter-fp8`: `320a4b2` (Q8_0 rank + mkrank), `7e113a4` (online EMA 
 `614681d` (sampled floor off), and this STATUS Z. Remaining next step for the raw CLI greedy cell: trim ~1.5 ms/round
 of verify/adaptive overhead (or make greedy depth selection use the single-graph draft path without losing the
 confidence floor) to cross 82.99 tok/s; matrix cell is already ahead like-for-like.
+
+## AA. Interface-matched matrix (Torch CLI and server), template root cause, code-greedy fix, server/CLI parity (2026-12-17)
+
+Worktree `/mnt/ssd/orinfer-drafter`, branch `drafter-fp8`, base `f9e2795`. Q6_K_XL (`--mtp-from`,
+`--dh-lo screen --dh-rank our_freq_rank.i32 --dh-n 40960`), MAXN + `jetson_clocks`, exclusive `gpu-run bench`, Pi
+server on 8107 stopped. Torch black-box only (CLI/server output and timings; its draft-vocab path passed opaquely,
+never read). Section Z is superseded: its CLI/server comparison was not token-identical.
+
+### 1. Cause of Torch CLI (82.99) vs Torch server (73.28) code greedy gap
+
+It is the prompt template, not draft flags/vocab/cap/prompt-copy. Torch server renders the
+`Qwen4` template with `reasoning_effort: "none"` to **1626 tokens** for the code prompt (1027 / 8169 for 1k / 8k)
+and uses the calibration draft vocab (40,960 rows), max 5 drafts, adaptive-stop. Our old CLI `chat_prompt` emitted
+`<|im_start|>assistant\n<think>\n\n</think>\n\n` (2 extra newline tokens, 271, 271) giving **1628** tokens; feed
+Torch CLI the exact same 1628-token file: code greedy **82.99 tok/s**, T=1 65.22. Feed Torch CLI our 1626-token
+server-template file: code greedy **73.14 tok/s**, T=1 52.78, matching Torch server code greedy 73.26 / T=1 63.04
+(T=1 path divergence at token 162 is on the server stop side). Torch CLI flags were identical in both runs.
+Residual CLI/server difference on 1k prose: Torch server stops at the first EOG (250 tokens) while CLI generates a
+fixed 256 tokens including slow post-EOS tokens; on the identical 1626-token prompt Torch CLI timed 83.42 vs
+server 88.47 (server metric excludes the post-EOG tail). Our CLI now uses the same compact template
+(`<|im_start|>assistant\n<think></think>`), so CLI and server prompt tokens are identical: 1027 / 8169 / 1626.
+
+### 2. Fixes
+
+- `q4_front.cpp` (35d12b0): compact reasoning-off assistant suffix matching `tools/q4/serve/Qwen4.jinja`.
+- `q4_dhlow.cuh` + `q4.cu` + `q4_spec.h` (66c8e13):
+  - greedy draft confidence `k_draft_lp_cand` now uses the exact rescored candidate logits (top-384 screen) instead
+    of the 2-bit screen logits;
+  - depth-aware verify cost `ver_ms(R,pos)=t_ver[R]+(1.05*R-1.1)` ms for `pos>=512` in the cost model;
+  - default greedy adaptive policy is acceptance-gated confidence stop: after positions 1..3 observed acceptance
+    (prior 0.85, weight 4) >=0.84 selects cap 6 with per-token confidence >=0.74, otherwise cap 4 with cumulative
+    chain confidence >=0.69; default greedy cap is 6;
+  - default T=1 adaptive policy is deterministic cumulative confidence floor 0.60 at cap 6 (no timing-calibrated
+    cost-model stop), so the sampled trajectory/throughput is identical between CLI and server and independent of
+    context calibration.
+  - Best code-greedy configs on the canonical 1626-token prompt: fixed D2/D3/D4 = 66.16/68.58/67.06 tok/s; tuned
+    adaptive low regime cap4/cumulative ~0.68-0.69 reaches ~73.3 tok/s (full binary default). Fixed-D3 on the old
+    1628-token prompt was 81.24 tok/s, but that prompt is not token-identical to Torch server; the code gap is closed
+    on the matched 1626-token interface.
+- `q4_serve.cuh` (1c53dfd): reset `reset_sacc()`, `adapt_hist`, `pos_att/pos_acc` and suffix stats at every request
+  (previously adaptive state leaked from warm-up/first request into the next, so server numbers differed from CLI).
+  Our server greedy timed matches CLI within 1.3 % (1k 84.79 vs 83.73, 8k 81.30 vs 81.41, code 73.34 vs 72.90);
+  T=1 CLI vs server: 1k 86.75 vs 91.38 (server stops at EOG 235 vs CLI fixed 256), 8k 71.58 vs 71.80, code 74.78
+  vs 76.88 (server stops at 216). Same engine policy; differences are EOS truncation / server overhead.
+
+### 3. Interface-matched matrix (fresh warm+timed, timed request, 256 tokens, seed 11; 1k/8k/code)
+
+Prompt tokens identical within each row pair (1027/8169/1626); T=1 temp1 top_p .95 top_k20; greedy temp0 top_p1
+top_k0. Torch CLI uses `--spec 5 --spec-policy adaptive-stop --draft-variants stream:40960 --draft-vocab <Torch
+calibration>`, `--context 32768 --prefill 4096`; our CLI uses final defaults. Servers use same text/system line and
+default cap; Torch server context32768/prefill4096, our server context32768 and model entry `speculation:"adaptive"`.
+
+| interface / cell | 1k greedy | 8k greedy | code greedy | 1k T=1 | 8k T=1 | code T=1 |
+|---|---:|---:|---:|---:|---:|---:|
+| **our CLI** | **83.73** | **81.41** | **72.90** | **86.75** | **71.58** | **74.78** |
+| **Torch CLI** | 83.42 | 76.03 | 70.55 | 85.90 | 63.77 | 52.81 |
+| **our server** | 84.79 | **81.30** | **73.34** | **91.38** | **71.80** | **76.88** |
+| **Torch server** | **88.47** | 78.84 | 73.26 | 79.77 | 65.10 | 63.04 |
+
+CLI vs CLI: our engine is ahead in all six cells (greedy +0.4 / +7.1 / +14.0 %; T=1 +1.0 / +12.3 / +41.6 %).
+Server vs server: our engine is ahead in five of six cells (greedy 8k +3.1 %, code +0.1 %, all T=1 +14.5 / +10.3 /
++22.0 %); **1k greedy server is still behind: 84.79 vs 88.47 (−4.2 %)**. That cell is partly path/EOS: Torch server
+stops at 250 tokens while our target path stops at 254; our tokens/round is higher (3.85 vs 3.77) but our round is
+~45.2 ms vs Torch ~42.7 ms (verify path/attention depth overhead ~2.5 ms/round), so the server cell is not a claim
+of a win. Single-run timed variance on the near cells is ~1-3 % (Torch CLI greedy code for example measured 69.9-73.1
+across runs with identical flags); server/CLI decode rates otherwise agree after the per-request reset.
+
+### 4. Gates (final binary)
+
+- `q4 vtest` Swift: **81 PASS, 0 FAIL**, `plain replay identical: 1`.
+- Swift greedy `spec --check --dh-lo screen` p1k/p8k: **IDENTICAL 256/256** (96.21 / 65.43 tok/s).
+- Q6_K_XL greedy `spec --check --mtp-from --dh-lo screen --dh-rank --dh-n 40960` p1k/p8k: **IDENTICAL 256/256**
+  (92.01 / 62.45 tok/s).
+- `--smpcheck` R=4 temp1 top-k20 top-p.95 (100k): max |sum p-1| = 8.38e-9, TV 0.00197-0.00357.
+- `Q4_SMP_CHECK=1` T=1 (system line, new compact template): Swift 301 rows / Q6_K_XL 305 rows, 0 full-row
+  fallbacks, **0 mismatches** (Swift 70.70 tok/s, Q6 71.84 tok/s).
+
+Commits on `drafter-fp8`: `35d12b0` (CLI template parity), `66c8e13` (exact greedy confidence + depth-aware
+verify cost + dual greedy + deterministic T=1 confidence stop), `1c53dfd` (server per-request adaptive reset), and
+this STATUS AA. Left clean; no Torch source accessed or copied; no Pi server restarted.

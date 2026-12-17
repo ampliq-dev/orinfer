@@ -886,6 +886,15 @@ int main(int argc, char** argv) {
             printf("suite logits: %zu tokens, %.2f ms/tok, last argmax %d\n", prompt.size(), secs(t0, t1) * 1000.0 / prompt.size(), am);
             if (!logits_out.empty()) { FILE* f = fopen(logits_out.c_str(), "wb"); if (f) { fwrite(all.data(), 4, all.size(), f); fclose(f); } }
         }
+        // 1b) MTP draft logits (parity vs CPU reference)
+        if (!mtp_logits_out.empty()) {
+            std::vector<float> ml; int dt = -1;
+            e.mtp_test(prompt, ml, &dt);
+            int am = 0; for (int v = 1; v < VOCAB; ++v) if (ml[v] > ml[am]) am = v;
+            printf("suite mtp: draft %d argmax %d logit %.4f\n", dt, am, ml[am]);
+            FILE* f = fopen(mtp_logits_out.c_str(), "wb"); if (f) { fwrite(ml.data(), 4, VOCAB, f); fclose(f); }
+            e.mtp_force_full_logits = false;
+        }
         // 2) plain greedy
         e.enable_mtp_prompt = mtp_prompt;
         e.spec_depth = 1;

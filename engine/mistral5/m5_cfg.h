@@ -25,6 +25,8 @@ constexpr int GDN_H = 24, GDN_QK_D = 128, GDN_V_D = 64, GDN_NH = 3, GDN_CONV = 4
 constexpr int GDN_QD = GDN_H * GDN_QK_D /*3072*/, GDN_KD = GDN_NH * GDN_H * GDN_QK_D /*9216*/;
 constexpr int GDN_VD = GDN_H * GDN_NH * GDN_V_D /*4608*/, GDN_CH = GDN_QD + GDN_KD + GDN_VD /*16896*/;
 constexpr int GDN_OUT = GDN_H * GDN_V_D /*1536*/, GDN_BETA = GDN_H * GDN_NH /*72*/;
+constexpr size_t GDN_S_ELEMS = (size_t) GDN_H * GDN_QK_D * GDN_V_D;
+constexpr size_t GDN_HIST_ELEMS = (size_t) GDN_CH * 3;
 constexpr int RMAX = 4;
 
 // ---------------------------------------------------------------- weight formats (device planes)

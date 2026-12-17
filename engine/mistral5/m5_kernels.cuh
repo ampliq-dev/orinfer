@@ -352,12 +352,88 @@ __global__ void __launch_bounds__(256) k_gemm_bf16_tc(const void* __restrict__ w
     }
 }
 
+
+// Wider tensor-core tile BM=256 tokens x BN=64 rows (8 accum fragments per warp).
+__global__ void __launch_bounds__(256) k_gemm_bf16_tc2(const void* __restrict__ wv, const float* __restrict__ x, int ldx,
+                                                        float* __restrict__ y, int ldy, int K, int rows, int T, int epi) {
+    const uint16_t* W = (const uint16_t*) wv;
+    const int row0 = blockIdx.x * 64, tok0 = blockIdx.y * 256;
+    const int tid = threadIdx.x;
+    __shared__ __align__(32) __nv_bfloat16 sA[256][32];
+    __shared__ __align__(32) __nv_bfloat16 sB[64][32];
+    __shared__ __align__(128) float sC[8][256];
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) wmma::fill_fragment(acc[i], 0.f);
+    const int warp = tid >> 5, lane = tid & 31;
+    const int nt = warp & 3;       // 4 N-tiles of 16 rows
+    const int ml = warp >> 2;      // 2 M-lanes, 8 M-tiles each
+    const int nrows = (rows - row0 < 64) ? (rows - row0) : 64;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        for (int c = 0; c < 8; ++c) {
+            const int id = tid + c * 256;
+            const int tok = id >> 3, kc = id & 7;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (tok0 + tok < T) v = *reinterpret_cast<const float4*>(x + (size_t) (tok0 + tok) * ldx + k0 + kc * 4);
+            sA[tok][kc * 4 + 0] = __float2bfloat16(v.x);
+            sA[tok][kc * 4 + 1] = __float2bfloat16(v.y);
+            sA[tok][kc * 4 + 2] = __float2bfloat16(v.z);
+            sA[tok][kc * 4 + 3] = __float2bfloat16(v.w);
+        }
+        for (int c = 0; c < 2; ++c) {
+            const int id = tid + c * 256;      // 512 chunks of 4 bf16 = 64 rows * 8 chunks
+            const int br = id >> 3, bc = id & 7;
+            if (br < nrows) {
+                const uint16_t* src = W + (size_t) (row0 + br) * K + k0 + bc * 4;
+                sB[br][bc * 4 + 0] = __ushort_as_bfloat16(src[0]);
+                sB[br][bc * 4 + 1] = __ushort_as_bfloat16(src[1]);
+                sB[br][bc * 4 + 2] = __ushort_as_bfloat16(src[2]);
+                sB[br][bc * 4 + 3] = __ushort_as_bfloat16(src[3]);
+            } else {
+                sB[br][bc * 4 + 0] = __float2bfloat16(0.f); sB[br][bc * 4 + 1] = __float2bfloat16(0.f);
+                sB[br][bc * 4 + 2] = __float2bfloat16(0.f); sB[br][bc * 4 + 3] = __float2bfloat16(0.f);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 16) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> fb;
+            wmma::load_matrix_sync(fb, &sB[nt * 16][kk], 32);
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                const int mt = ml + 2 * m;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fa;
+                wmma::load_matrix_sync(fa, &sA[mt * 16][kk], 32);
+                wmma::mma_sync(acc[m], fa, fb, acc[m]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        const int mt = ml + 2 * m;
+        wmma::store_matrix_sync(&sC[warp][0], acc[m], 16, wmma::mem_row_major);
+        __syncwarp();
+        for (int idx = lane; idx < 256; idx += 32) {
+            const int tt = idx >> 4, rr = idx & 15;
+            const int t = tok0 + mt * 16 + tt, row = row0 + nt * 16 + rr;
+            if (t < T && row < rows) {
+                float v = sC[warp][idx];
+                if (epi == EPI_SQRELU) sqrelu(v);
+                else if (epi == EPI_ADD) v += y[(size_t) t * ldy + row];
+                y[(size_t) t * ldy + row] = v;
+            }
+        }
+        __syncwarp();
+    }
+}
+
 // ------------------------------------------------------------------------------- GDN
 // conv1d (kernel 4, causal) + SiLU, updating per-channel history in place. Rows processed in order;
 // if snap_hist != nullptr, saves the history after row 0 (for verify rollback).
 __global__ void k_gdn_conv(const float* __restrict__ raw, const float* __restrict__ wq, const float* __restrict__ wk,
                            const float* __restrict__ wv, float* __restrict__ hist, float* __restrict__ out, int R,
-                           float* __restrict__ snap_hist = nullptr) {
+                           float* __restrict__ snap_hist, int snap_count) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= GDN_CH) return;
     const float* w;
@@ -372,7 +448,10 @@ __global__ void k_gdn_conv(const float* __restrict__ raw, const float* __restric
         const float s = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x;
         out[(size_t) r * GDN_CH + c] = siluf(s);
         h0 = h1; h1 = h2; h2 = x;
-        if (r == 0 && snap_hist) { snap_hist[c * 3 + 0] = h0; snap_hist[c * 3 + 1] = h1; snap_hist[c * 3 + 2] = h2; }
+        if (snap_hist && r < snap_count) {
+            float* sp = snap_hist + (size_t) r * GDN_HIST_ELEMS + c * 3;
+            sp[0] = h0; sp[1] = h1; sp[2] = h2;
+        }
     }
     h[0] = h0; h[1] = h1; h[2] = h2;
 }
@@ -401,7 +480,7 @@ __global__ void k_gdn_delta(const float* __restrict__ convout, const float* __re
                             const float* __restrict__ decay, const float* __restrict__ beta,
                             const float* __restrict__ a_log, const float* __restrict__ dt_bias,
                             const float* __restrict__ o_norm, float* __restrict__ state,
-                            float* __restrict__ out, int R, float* __restrict__ snap_state = nullptr) {
+                            float* __restrict__ out, int R, float* __restrict__ snap_state, int snap_count) {
     const int h = blockIdx.x;
     if (h >= GDN_H) return;
     const int tid = threadIdx.x;
@@ -473,8 +552,8 @@ __global__ void k_gdn_delta(const float* __restrict__ convout, const float* __re
             out[(size_t) r * GDN_OUT + h * GDN_V_D + j] = osh[j] * invsh * o_norm[h * GDN_V_D + j];
         }
         __syncthreads();
-        if (r == 0 && snap_state) {
-            float* dst = snap_state + (size_t) h * GDN_QK_D * GDN_V_D;
+        if (snap_state && r < snap_count) {
+            float* dst = snap_state + (size_t) r * GDN_S_ELEMS + (size_t) h * GDN_QK_D * GDN_V_D;
             for (int ii = 0; ii < 32; ++ii) {
                 const int i = g + 4 * ii;
                 dst[(size_t) i * GDN_V_D + j] = S[(size_t) i * GDN_V_D + j];

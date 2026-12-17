@@ -29,8 +29,6 @@ struct LayerState {
     float* kvv = nullptr;
     float* idxk = nullptr;   // [max_ctx][IDX_D]
 };
-constexpr size_t GDN_S_ELEMS = (size_t) GDN_H * GDN_QK_D * GDN_V_D;
-constexpr size_t GDN_HIST_ELEMS = (size_t) GDN_CH * 3;
 
 struct Buf {
     int *tok = nullptr, *pos = nullptr, *argmax = nullptr;
@@ -85,10 +83,11 @@ struct Engine {
     float *mtp_kvk = nullptr, *mtp_kvv = nullptr, *mtp_idxk = nullptr;
     std::vector<int> gdn_layers;      // layer ids
     std::vector<int> attn_layers;
-    cudaGraphExec_t g_plain = nullptr, g_verify2 = nullptr, g_mtp = nullptr, g_mtp_append = nullptr;
+    cudaGraphExec_t g_plain = nullptr, g_verify2 = nullptr, g_verify3 = nullptr, g_verify4 = nullptr, g_mtp = nullptr, g_mtp_append = nullptr;
     bool verbose = true;
     bool dh_screen = false, mtp_force_full_logits = false;
     bool enable_mtp_prompt = false, pf_fill_mtp = false, use_tc_prefill = false;
+    int snap_rows = 1, spec_depth = 1;
     uint8_t *dh_codes = nullptr, *dh_scales = nullptr;
     float *dh_logits = nullptr, *dh_cand_logits = nullptr;
     int *dh_cand_idx = nullptr;
@@ -128,8 +127,8 @@ struct Engine {
         b.mtp_hall = dalloc<float>((size_t) TOPK * FF_EXP); b.mtp_ffn_h = dalloc<float>(FF_DENSE);
         b.mtp_logits = dalloc<float>(VOCAB);
         b.mtp_ids = dalloc<int>(TOPK); b.mtp_wts = dalloc<float>(TOPK);
-        b.snap_S = dalloc<float>((size_t) gdn_layers.size() * GDN_S_ELEMS);
-        b.snap_hist = dalloc<float>((size_t) gdn_layers.size() * GDN_HIST_ELEMS);
+        b.snap_S = dalloc<float>((size_t) gdn_layers.size() * snap_rows * GDN_S_ELEMS);
+        b.snap_hist = dalloc<float>((size_t) gdn_layers.size() * snap_rows * GDN_HIST_ELEMS);
         b.scores = dalloc<float>((size_t) RMAX * max_ctx);
         b.sel = dalloc<int>((size_t) RMAX * IDX_TOPK);
         M5_CK(cudaMallocHost(&b.h_tok, RMAX * sizeof(int)));
@@ -264,8 +263,9 @@ struct Engine {
         int gidx = 0;
         for (int il = 0; il < NL; ++il) {
             const Layer& l = m.L[il];
-            float* snapS = (R == 2) ? (b.snap_S + (size_t) gidx * GDN_S_ELEMS) : nullptr;
-            float* snapH = (R == 2) ? (b.snap_hist + (size_t) gidx * GDN_HIST_ELEMS) : nullptr;
+            float* snapS = (R > 1) ? (b.snap_S + (size_t) gidx * snap_rows * GDN_S_ELEMS) : nullptr;
+            float* snapH = (R > 1) ? (b.snap_hist + (size_t) gidx * snap_rows * GDN_HIST_ELEMS) : nullptr;
+            const int snap_count = R - 1;
             if (l.ffn == 2) {
                 const int n = R * HC * E;
                 k_copy_streams<<<(n + 255) / 256, 256, 0, st>>>(b.streams, b.streams_in, n);
@@ -278,10 +278,10 @@ struct Engine {
                 k_gemv_bf16<R><<<(GDN_H + 3) / 4, 128, 0, st>>>(l.gdn.decay.p[0], b.xnorm, E, b.gdn_decay, GDN_H, E, GDN_H, EPI_NONE);
                 k_gemv_bf16<R><<<(GDN_BETA + 3) / 4, 128, 0, st>>>(l.gdn.beta.p[0], b.xnorm, E, b.gdn_beta, GDN_BETA, E, GDN_BETA, EPI_NONE);
                 k_gemv_bf16<R><<<(GDN_OUT + 3) / 4, 128, 0, st>>>(l.gdn.gate.p[0], b.xnorm, E, b.gdn_gate, GDN_OUT, E, GDN_OUT, EPI_NONE);
-                k_gdn_conv<<<(GDN_CH + 255) / 256, 256, 0, st>>>(b.gdn_qkv, l.gdn.q_conv, l.gdn.k_conv, l.gdn.v_conv, ls[il].hist, b.gdn_conv, R, snapH);
+                k_gdn_conv<<<(GDN_CH + 255) / 256, 256, 0, st>>>(b.gdn_qkv, l.gdn.q_conv, l.gdn.k_conv, l.gdn.v_conv, ls[il].hist, b.gdn_conv, R, snapH, snap_count);
                 k_gdn_l2norm<<<(R * 96 + 3) / 4, 128, 0, st>>>(b.gdn_conv, R);
                 k_gdn_delta<<<GDN_H, 256, 0, st>>>(b.gdn_conv, b.gdn_gate, b.gdn_decay, b.gdn_beta, l.gdn.a, l.gdn.dt_bias,
-                                                   l.gdn.o_norm, ls[il].S, b.gdn_o, R, snapS);
+                                                   l.gdn.o_norm, ls[il].S, b.gdn_o, R, snapS, snap_count);
                 k_gemv_bf16<R><<<(E + 3) / 4, 128, 0, st>>>(l.gdn.out.p[0], b.gdn_o, GDN_OUT, b.u, E, GDN_OUT, E, EPI_NONE);
                 k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u, l.hc_attn.write, l.hc_attn.retain, R);
             } else {
@@ -403,10 +403,10 @@ struct Engine {
                 gemm(l.gdn.decay.p[0], pf.xnorm, E, pf.gdn_decay, GDN_H, E, GDN_H, EPI_NONE);
                 gemm(l.gdn.beta.p[0], pf.xnorm, E, pf.gdn_beta, GDN_BETA, E, GDN_BETA, EPI_NONE);
                 gemm(l.gdn.gate.p[0], pf.xnorm, E, pf.gdn_gate, GDN_OUT, E, GDN_OUT, EPI_NONE);
-                k_gdn_conv<<<(GDN_CH + 255) / 256, 256, 0, st>>>(pf.gdn_qkv, l.gdn.q_conv, l.gdn.k_conv, l.gdn.v_conv, ls[il].hist, pf.gdn_conv, T, nullptr);
+                k_gdn_conv<<<(GDN_CH + 255) / 256, 256, 0, st>>>(pf.gdn_qkv, l.gdn.q_conv, l.gdn.k_conv, l.gdn.v_conv, ls[il].hist, pf.gdn_conv, T, nullptr, 0);
                 k_gdn_l2norm<<<(T * 96 + 3) / 4, 128, 0, st>>>(pf.gdn_conv, T);
                 k_gdn_delta<<<GDN_H, 256, 0, st>>>(pf.gdn_conv, pf.gdn_gate, pf.gdn_decay, pf.gdn_beta, l.gdn.a, l.gdn.dt_bias,
-                                                   l.gdn.o_norm, ls[il].S, pf.gdn_o, T, nullptr);
+                                                   l.gdn.o_norm, ls[il].S, pf.gdn_o, T, nullptr, 0);
                 gemm(l.gdn.out.p[0], pf.gdn_o, GDN_OUT, pf.u, E, GDN_OUT, E, EPI_NONE);
                 k_wr_write<<<T, 256, 0, st>>>(pf.streams, pf.u, l.hc_attn.write, l.hc_attn.retain, T);
             } else {
@@ -515,30 +515,32 @@ struct Engine {
         M5_CK(cudaStreamSynchronize(st));
     }
 
-    void snapshot_gdn(bool save) {
-        int i = 0;
+    void snapshot_restore_gdn(int row) {
+        int gi = 0;
         for (int il : gdn_layers) {
-            float* sS = b.snap_S + (size_t) i * GDN_S_ELEMS;
-            float* sH = b.snap_hist + (size_t) i * GDN_HIST_ELEMS;
-            if (save) {
-                M5_CK(cudaMemcpyAsync(sS, ls[il].S, GDN_S_ELEMS * 4, cudaMemcpyDeviceToDevice, st));
-                M5_CK(cudaMemcpyAsync(sH, ls[il].hist, GDN_HIST_ELEMS * 4, cudaMemcpyDeviceToDevice, st));
-            } else {
-                M5_CK(cudaMemcpyAsync(ls[il].S, sS, GDN_S_ELEMS * 4, cudaMemcpyDeviceToDevice, st));
-                M5_CK(cudaMemcpyAsync(ls[il].hist, sH, GDN_HIST_ELEMS * 4, cudaMemcpyDeviceToDevice, st));
-            }
-            ++i;
+            const float* sS = b.snap_S + ((size_t) gi * snap_rows + row) * GDN_S_ELEMS;
+            const float* sH = b.snap_hist + ((size_t) gi * snap_rows + row) * GDN_HIST_ELEMS;
+            M5_CK(cudaMemcpyAsync(ls[il].S, sS, GDN_S_ELEMS * 4, cudaMemcpyDeviceToDevice, st));
+            M5_CK(cudaMemcpyAsync(ls[il].hist, sH, GDN_HIST_ELEMS * 4, cudaMemcpyDeviceToDevice, st));
+            ++gi;
         }
+        M5_CK(cudaStreamSynchronize(st));
     }
 
-    void capture_verify2() {
+    template <int R>
+    void capture_verify_t(cudaGraphExec_t* dst) {
         M5_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-        forward_body<2>();
+        forward_body<R>();
         cudaGraph_t g = nullptr;
         M5_CK(cudaStreamEndCapture(st, &g));
-        M5_CK(cudaGraphInstantiate(&g_verify2, g, 0));
+        M5_CK(cudaGraphInstantiate(dst, g, 0));
         M5_CK(cudaGraphDestroy(g));
         M5_CK(cudaStreamSynchronize(st));
+    }
+    void capture_verify(int depth) {
+        if (depth == 1) capture_verify_t<2>(&g_verify2);
+        else if (depth == 2) capture_verify_t<3>(&g_verify3);
+        else capture_verify_t<4>(&g_verify4);
     }
     void capture_mtp_graphs() {
         if (!m.has_mtp) return;
@@ -553,11 +555,13 @@ struct Engine {
             M5_CK(cudaStreamSynchronize(st));
         }
     }
-    void step_verify2(int t0, int t1, int p0, int p1) {
-        b.h_tok[0] = t0; b.h_tok[1] = t1; b.h_pos[0] = p0; b.h_pos[1] = p1;
-        M5_CK(cudaMemcpyAsync(b.tok, b.h_tok, 8, cudaMemcpyHostToDevice, st));
-        M5_CK(cudaMemcpyAsync(b.pos, b.h_pos, 8, cudaMemcpyHostToDevice, st));
-        M5_CK(cudaGraphLaunch(g_verify2, st));
+    void step_verify(int depth, const int* toks, const int* ps) {
+        const int R = depth + 1;
+        for (int r = 0; r < R; ++r) { b.h_tok[r] = toks[r]; b.h_pos[r] = ps[r]; }
+        M5_CK(cudaMemcpyAsync(b.tok, b.h_tok, (size_t) R * 4, cudaMemcpyHostToDevice, st));
+        M5_CK(cudaMemcpyAsync(b.pos, b.h_pos, (size_t) R * 4, cudaMemcpyHostToDevice, st));
+        cudaGraphExec_t gr = depth == 1 ? g_verify2 : depth == 2 ? g_verify3 : g_verify4;
+        M5_CK(cudaGraphLaunch(gr, st));
         M5_CK(cudaStreamSynchronize(st));
     }
     int mtp_draft_step(int hrow, int tok) {
@@ -582,6 +586,10 @@ struct Engine {
     void mtp_copy_hidden(int hrow) {
         // copy h_out row into mtp_hin (device-to-device)
         M5_CK(cudaMemcpyAsync(b.mtp_hin, b.h_out + (size_t) hrow * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, st));
+    }
+    void mtp_copy_feedback() {
+        // previous MTP normalized output (mtp_xn) becomes hidden input of the next draft depth
+        M5_CK(cudaMemcpyAsync(b.mtp_hin, b.mtp_xn, (size_t) E * 4, cudaMemcpyDeviceToDevice, st));
     }
     // full draft (with head -> argmax) or append-only (write KV/idx key, advance mtp_pos)
     void launch_mtp(bool append_only) {
@@ -672,7 +680,7 @@ struct Engine {
         capture_plain();
         if (spec) {
             if (!m.has_mtp) { fprintf(stderr, "spec requested but MTP block not loaded\n"); exit(1); }
-            capture_verify2();
+            capture_verify(spec_depth);
             capture_mtp_graphs();
         }
         std::vector<int> out;
@@ -699,29 +707,45 @@ struct Engine {
         }
         int L = (int) prompt.size();
         int hrow = 0;
+        const int D = spec_depth;
+        int mtp_base = (enable_mtp_prompt && prompt.size() > 8) ? (int) prompt.size() - 1 : 0;
         while ((int) out.size() < ngen) {
-            if (L + 2 >= max_ctx) break;
-            const int draft = mtp_draft_step(hrow, pending);
-            ++spec_rounds;
-            step_verify2(pending, draft, L, L + 1);
-            const int a0 = argmax_to_host(0);
-            const int a1 = argmax_to_host(1);
-            if (a0 == draft) {
-                ++spec_accept;
-                out.push_back(draft);
-                L += 2;
-                if ((int) out.size() >= ngen) break;
-                out.push_back(a1);
-                mtp_append_step(0, draft);
-                pending = a1;
-                hrow = 1;
-            } else {
-                out.push_back(a0);
-                snapshot_gdn(false);          // restore GDN state saved after verify row 0
-                L += 1;
-                pending = a0;
-                hrow = 0;
+            if (L + D >= max_ctx) break;
+            std::vector<int> drafts(D), vtoks(D + 1), vpos(D + 1);
+            for (int i = 0; i < D; ++i) {
+                if (i == 0) mtp_copy_hidden(hrow);
+                else mtp_copy_feedback();
+                const int tok = (i == 0) ? pending : drafts[i - 1];
+                b.h_tok[0] = tok;
+                M5_CK(cudaMemcpyAsync(b.mtp_tok, b.h_tok, 4, cudaMemcpyHostToDevice, st));
+                M5_CK(cudaGraphLaunch(g_mtp, st));
+                M5_CK(cudaStreamSynchronize(st));
+                int v = -1;
+                M5_CK(cudaMemcpy(&v, b.mtp_argmax, 4, cudaMemcpyDeviceToHost));
+                drafts[i] = v;
             }
+            ++spec_rounds;
+            vtoks[0] = pending;
+            for (int i = 0; i < D; ++i) vtoks[i + 1] = drafts[i];
+            for (int i = 0; i <= D; ++i) vpos[i] = L + i;
+            step_verify(D, vtoks.data(), vpos.data());
+            int a[4];
+            for (int i = 0; i <= D; ++i) a[i] = argmax_to_host(i);
+            int k = 0;
+            while (k < D && a[k] == drafts[k]) ++k;
+            spec_accept += k;
+            for (int i = 0; i < k; ++i) out.push_back(drafts[i]);
+            out.push_back(a[k]);
+            if ((int) out.size() >= ngen) { out.resize(ngen); break; }
+            if (k < D) snapshot_restore_gdn(k);
+            const int new_base = mtp_base + 1 + k;
+            b.h_pos[0] = mtp_base + 1;
+            M5_CK(cudaMemcpyAsync(b.d_mtp_pos, b.h_pos, 4, cudaMemcpyHostToDevice, st));
+            for (int i = 0; i < k; ++i) mtp_append_step(i, drafts[i]);
+            mtp_base = new_base;
+            L += k + 1;
+            pending = a[k];
+            hrow = k;
         }
         return out;
     }
@@ -756,6 +780,7 @@ int main(int argc, char** argv) {
     int ctx = 4096, gen = 0, bench = 0, depth = 0;
     bool load_only = false, use_graph = false, pp = false; int spec_n = -1;
     std::string mtp_logits_out; bool mtp_test_mode = false, dh_screen = false, mtp_prompt = false, tc_prefill = false;
+    int spec_depth_cli = 1;
     uint64_t mask = ALL_LAYERS;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
@@ -776,6 +801,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--dh-screen")) dh_screen = true;
         else if (!strcmp(a, "--mtp-prompt")) mtp_prompt = true;
         else if (!strcmp(a, "--tc-prefill")) tc_prefill = true;
+        else if (!strcmp(a, "--spec-depth")) spec_depth_cli = atoi(next());
         else if (!strcmp(a, "--mtp-logits-out")) mtp_logits_out = next();
         else if (!strcmp(a, "--layers")) mask = strtoull(next(), nullptr, 0);
         else { fprintf(stderr, "unknown arg %s\n", a); return 1; }
@@ -785,6 +811,10 @@ int main(int argc, char** argv) {
     e.dh_screen = dh_screen;
     e.enable_mtp_prompt = mtp_prompt;
     e.use_tc_prefill = tc_prefill;
+    if (spec_depth_cli < 1) spec_depth_cli = 1;
+    if (spec_depth_cli > 3) spec_depth_cli = 3;
+    e.spec_depth = spec_depth_cli;
+    e.snap_rows = spec_depth_cli;
     e.init(model.c_str(), ctx, mask);
     if (load_only) return 0;
     if (!tokfile.empty()) prompt = read_tokens_file(tokfile);

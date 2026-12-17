@@ -60,7 +60,7 @@ bash /mnt/ssd/pi-agx/start-qwen4.sh
 
 - Все четыре движка проверяют черновики целыми строками: greedy — бит-в-бит, sampled — то же распределение.
 - MTP: онлайн-EMA и пороги (greedy cap 6/0.74, T>0 cap 6/0.60), 2-битный экран (Q6_K и Q8_0), ранжированная голова 40 960, суффикс/n-gram, DFlash2 (`--drafter dflash2`, только greedy), сэмплирование черновиков с температурой цели.
-- F16 KV до 262 144; `--kv fp8` и 1M (KV 1.93 GiB на 131k); prefix cache (`--prefix-memory-gib`); indexer-off до 2048; `--prefill-int8`, `--vi8`, `--kv fp8` — opt-in с KLD (+0.046 / +0.027 / +0.00011).
+- F16 KV до 262 144; `--kv fp8` и 1M (KV 1.65 GiB на 131k); prefix cache (`--prefix-memory-gib`); indexer-off до 2048; `--prefill-int8`, `--vi8`, `--kv fp8` — opt-in с KLD (+0.046 / +0.027 / +0.00011).
 - Ограничения: одна плата AGX Orin 64 GB (sm_87), dev preview, не контейнер, одна модель на процесс, QSA prefill квадратичен на глубине.
 
 ## Документация

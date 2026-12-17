@@ -2130,3 +2130,90 @@ across runs with identical flags); server/CLI decode rates otherwise agree after
 Commits on `drafter-fp8`: `35d12b0` (CLI template parity), `66c8e13` (exact greedy confidence + depth-aware
 verify cost + dual greedy + deterministic T=1 confidence stop), `1c53dfd` (server per-request adaptive reset), and
 this STATUS AA. Left clean; no Torch source accessed or copied; no Pi server restarted.
+
+## AB. Metric parity, dense-request indexer-off fast path, final interface matrix (2026-12-17)
+
+Worktree `/mnt/ssd/orinfer-drafter`, branch `drafter-fp8`, base commit `57f16e0`; Q6_K_XL + Dec-7 MTP head
+(`--mtp-from`, `--dh-lo screen`, `--dh-rank our_freq_rank.i32 --dh-n 40960`); MAXN + `jetson_clocks`; exclusive
+`gpu-run bench`; Pi server on 8107 stopped before all benchmarks (left stopped). Torch black-box only.
+
+### 1. EOS / token accounting rule (matches Torch server)
+
+Torch server black-box (varying max_tokens, streaming, cached-prompt probes): it stops at the first EOG token, keeps
+that token in `usage.completion_tokens`, and excludes any post-EOS tail. `torch.prompt_seconds` is prefill time (TTFT
+basis; `prompt_tokens_per_second = (prompt_tokens - cached_tokens) / prompt_seconds`); early EOS does not change
+prefill/TTFT. `torch.decode_seconds` covers generation after prefill through the last completion token and
+`decode_tokens_per_second = completion_tokens / decode_seconds` (including the final EOG; verified by max_tokens
+1..200 probes where tps = completion_tokens / decode_seconds exactly). There is no separate `ttft` field in the
+non-streaming response; our server's `prompt_ms` matches the same prefill scope and `ttft_ms` adds the engine
+pipe/first-token event (<1 ms in measurements).
+
+Our server now reports `decode_tps = cur_gen / decode_s` (all completion tokens including EOG; previously
+`cur_gen-1`), stops at EOG, and skips post-EOS tail. Our CLI gained `--stop-ids` and prints
+`decode_tokens <N> decode_s <s>`; the final matrix uses one rule for all four interfaces: **tok/s =
+completion_tokens / decode_seconds**, prompt tokens and decode tokens reported separately:
+
+| prompt | tokens | decode_tokens: 1k greedy / 8k greedy / code greedy / 1k T=1 / 8k T=1 / code T=1 |
+|---|---|---|
+| 1k / 8k / code | 1027 / 8169 / 1626 | see table below (N in brackets) |
+
+CLI EOS stops use the exact tokenizer EOG ids `248044,248046,248063,248064,248065` for both engines. Torch CLI needs
+`--spec 5 --spec-policy adaptive-stop` to match its server (without `--spec` it is plain 44.80 tok/s on 1k); with
+`--spec 5`, the five stop ids and **default greedy flags** it matches the server (1k greedy 250 tokens, 66 windows,
+88.56 tok/s vs server 88.45; code 239 tokens, 73.09 vs 73.09). Passing explicit `--temperature 0 --top-p 1 --top-k 0
+--seed 11` to Torch CLI slows greedy by ~2 ms/window (86.4); the final CLI greedy cells use each CLI's default greedy
+path, T=1 cells use temp1 top_p .95 top_k 20 seed11 on both.
+
+### 2. Dense-request indexer-off fast path (bit-exact)
+
+When a request's maximum position stays below `IDX_TOPK = 2048`, QSA selection is never used (dense attention over
+all visible positions), so the QSA indexer is dead work. CLI enables it automatically when `max_ctx <= 2048`
+(default `--tokens` max_ctx: 1k 1348 and code 1946 -> on; 8k 8512 -> off). Server enables it per request when
+`prompt_tokens + max_tokens <= 2048` (1k 1283, code 1882 -> on; 8k off), disables prefix-cache reuse/save for that
+request, resets engine state after it, and recaptures the decode graphs in the indexer-off mode on a mode switch
+(`ensure_idx_off`, so the dead indexer nodes are not launched at all). Skipped work: dense `L.idx` GEMM, prefill
+`k_pf_ikr/k_pf_ikp`, decode `k_mv_bf16` indexer projection + `k_idx_pre` + QSA token score/selection, MTP indexer
+key write; `k_att3` is forced dense. Results are bit-identical because these buffers are never read by dense
+attention. Gain on 1k greedy: server 84.79 -> **86.96** tok/s (+2.6 %), verify R=4 ~36.5 -> 35.6 ms, 1k server
+prefill/TTFT 1.50 s -> 0.90 s; verified by `spec --check` IDENTICAL on Swift and Q6_K_XL p1k (idx-off active) and
+p8k (idx on), plus `vtest` 81 PASS.
+
+### 3. Final interface-matched matrix (fresh warm-ups, timed 256-token requests, EOS stop, unified tok/s rule)
+
+Value = tok/s (decode_tokens). Prompt tokens: 1k 1027, 8k 8169, code 1626. Torch server: context 32768, prefill 4096,
+default shipped draft/vocab, adaptive-stop max5, prefix cache default off. Our server: context 32768, prefill4096,
+`--prefix-memory-gib 0` (same as Torch default), `--dh-lo screen --dh-rank ... --dh-n 40960`, adaptive mode. Both
+CLIs use the five EOG stop ids; Torch CLI `--spec 5 --spec-policy adaptive-stop --draft-variants stream:40960
+--draft-vocab <Torch calibration>`.
+
+| interface | 1k greedy | 8k greedy | code greedy | 1k T=1 | 8k T=1 | code T=1 |
+|---|---:|---:|---:|---:|---:|---:|
+| **our CLI** | 87.42 (254) | **80.53** (256) | **74.68** (256) | **79.79** (256) | **71.97** (256) | **63.32** (147) |
+| **Torch CLI** | **88.92** (250) | 77.98 (256) | 73.40 (239) | 77.39 (160) | 63.93 (256) | 59.98 (163) |
+| **our server** | 86.96 (254) | **80.06** (256) | **73.92** (256) | **81.97** (244) | **70.61** (256) | **66.85** (166) |
+| **Torch server** | **88.45** (250) | 78.86 (256) | 73.09 (239) | 79.77 (160) | 65.09 (256) | 63.07 (163) |
+
+Server vs CLI parity: our CLI and server agree within 0.5 % on 1k greedy (87.42 vs 86.96; a second server run gave
+87.02), 0.6–1.0 % on code/8k greedy; T=1 target paths differ slightly between host/device sampler prefilter, so
+completion lengths (256 vs 244 on 1k T=1) and throughput vary; all T=1 cells are wins. The remaining 0.5 % server
+host overhead is the per-token JSON event write/flush inside `decode_s` (template/prep, adaptive reset, prefix cache
+are outside or disabled); batching token events per round was tested and did not improve wall time, so reverted.
+
+Verdict: **we win 5 of 6 cells on CLI-vs-CLI and 5 of 6 on server-vs-server**. The remaining loss on both interfaces
+is **1k greedy**: our CLI 87.42 vs Torch CLI 88.92 (−1.7 %), our server 86.96 vs Torch server 88.45 (−1.7 %).
+Cause: 1k greedy decode is verify/head/glue-bound: both run 66 windows on the timed prompt, ours 44.26 ms/window vs
+Torch 42.83 ms/window (ours 254 vs Torch 250 completion tokens; tokens/window 3.85 vs3.77), i.e. ~1.4 ms/window of
+core verify/dense/expert/head/glue + GDN commit work remains; policy tuning on 1k (cap6/per-token .74 vs cap5 and
+floor .70/.78, cumulative/D6 gates) peaked at the used default; async GDN commit overlap was tested and gave no gain
+because the draft chain is memory-bandwidth-bound (reverted). Everything else (code greedy, 8k greedy, all T=1 on
+both interfaces) is ahead.
+
+### 4. Gates / commits
+
+- `q4 vtest` Swift: **81 PASS, 0 FAIL**, plain replay identical 1.
+- `spec --check`: Swift p1k/p8k **IDENTICAL 256/256** (101.29 / 65.60 tok/s); Q6_K_XL p1k/p8k **IDENTICAL 256/256**
+  (92.03 / 62.01 tok/s).
+- `--smpcheck` R=4 temp1 top-k20 top-p.95 (100k): max |sum p-1| = 8.38e-9, TV 0.00197-0.00357.
+- `Q4_SMP_CHECK=1` T=1: Swift 315 rows / Q6 338 rows, 0 full-row fallbacks, **0 mismatches**.
+- Commits on `drafter-fp8`: `57f16e0` (dense-request indexer-off fast path + graph recapture; server EOS/decode
+  accounting; CLI stop-ids/decode reporting), plus this STATUS AB.

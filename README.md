@@ -10,9 +10,8 @@ The table below compares orinfer with llama.cpp on the same machine and the same
 | GigaChat4-37B-A4B, Q4_K_M | 66.2 / 41.2 at 1k → 50.0 / 33.2 at 256k | 1 194 / 663 at 1k → 339 / 153 at 256k |
 | Ornith-1.5-35B-A3B, Q4_K_M | 76.3 / 58.6 at 1k → 19.3 / 19.2 at 256k | 1 435 / 821 at 1k → 501 / 473 at 256k |
 | Qwen4-35B-A3B, UD-Q4_K_XL | 59.8 / 43.1 +spec (46.8–47.0 / 31.4 plain) at 1k → 51.2 / 32.0 +spec (39.7 / 21.3 plain) at 256k | 1 155 / 663 at 1k → 677 / 589 at 256k |
-| Qwen4-35B-A3B, **Swift Q4_K_XL** (current defaults) | **102.5** +spec (46.7 plain) at 1k → 66.3 at 8k → 70.2 at 32k → 73.9 at 256k⁵ | 1 311 at 1k → 934 at 64k → 663 at 256k |
 
-The four depth tables are below. All tests ran on this machine with `jetson_clocks` and an exclusive GPU.
+The benchmark tables are below. All tests ran on this machine with `jetson_clocks` and an exclusive GPU.
 
 ## Quick start
 
@@ -92,10 +91,6 @@ The decode tests generate 256 tokens at temperature 0. `+spec` means speculative
 | | 8 192 | 45.7 | **57.8**³ | 30.9 | 45.4 | 1.48× |
 | | 65 536 | 44.0 | **55.0**⁴ | 27.7 | 36.9 | 1.59× |
 | | 256 000 | 39.7 | **51.2**⁴ | 21.3 | 32.0⁴ | 1.86× |
-| **Qwen4 Swift Q4_K_XL** | 1 024 | 46.7 | **102.5**⁵ | — | — | — |
-| | 8 192 | 45.4 | **66.3**⁵ | — | — | — |
-| | 65 536 | — | **60.9**⁵ | — | — | — |
-| | 256 000 | — | **73.9**⁵ | — | — | — |
 
 Prefill (prompt evaluation), tok/s:
 
@@ -107,7 +102,6 @@ Prefill (prompt evaluation), tok/s:
 | GigaChat4 FP8 | **1 223** / 649 (1.88×) | **966** / 584 (1.65×) | **666** / 356 (1.87×) | **342** / 157 (2.18×) |
 | Inkling UD-IQ4_XS | **666** / 171 (3.9×) | **657** / 120 (5.5×) | **470** / 39 (12.1×) | — |
 | Qwen4 UD-Q4_K_XL | **1 155** / 663 (1.74×) | **1 153** / 709 (1.63×) | **918** / 660 (1.39×) | **677** / 589 (1.15×)⁴ |
-| **Qwen4 Swift Q4_K_XL** | **1 311** | **1 299** | **934** | **663** |
 
 ¹ The Ornith llama.cpp +spec figure at 65k/256k was measured on degenerate, repeating output. There the drafter predicts the next token almost perfectly. The acceptance of orinfer on that text is 87.5%, so the number inflates to 63 while the text loops. On prose, the 65k acceptance is 21–67%, and each drafted row costs 0.52–0.59 of a plain step. Thus speculation is a loss, and the gate keeps the request plain (41.9 = plain decode).
 
@@ -117,32 +111,35 @@ Prefill (prompt evaluation), tok/s:
 
 ⁴ The Qwen4 65k / 256k values come from the HTTP server (bundle 2fc8470; `--ctx` 66 560 / 257 024, one run per cell). The engine process has peak memory 33.0 / 38.7 GB. The llama-server VmHWM is 45.6–46.2 GB including mapped file pages. The QSA block selection grows with depth and runs on all SMs in decode. The gate counts its measured cost per row, so `auto` drafts at depth (63% acceptance at 65k). The 256k prompt repeats its source text after ~161k tokens. Thus every drafter accepts almost everything there (orinfer 89% at b601917, llama.cpp 100%), and the +spec figures at 256k are optimistic for prose. Both engines recall a planted fact at positions 19k and 76k of 65k / 255k prompts.
 
-⁵ Qwen4 Swift Q4_K_XL is the current configuration. It uses a 2-bit draft screen, a temperature-aware adaptive stop, a hybrid suffix/n-gram proposer, cache-only catch-up and a prefix cache. The adaptive stop uses T=0 thr 0.50 / dmax 5 and T>0 thr 0.45 / cap 3. The Swift row above is greedy. At T=1.0 (top_p 0.95, top_k 20), the values are 1k 74.3, 4k 63.4, 8k 67.9, 16k 63.4, 32k 61.9, 64k 61.9, 128k 57.8 and 256k 71.4. The test did not measure the llama.cpp column again on this fine-tune. The UD-Q4_K_XL rows above keep the original comparison. The 256k prompt ends in templated code, so its acceptance is high (95.9 %) and the 256k +spec figure is optimistic for prose.
+The Qwen4 UD-Q4_K_XL rows above are the first-release comparison. The Qwen4 section gives the current defaults and final text-prompt matrix.
 
 See [docs/inkling-bench.md](docs/inkling-bench.md) for details on Inkling at depth.
 
 Caveats: the GigaChat4 FP8 runs use the native FP8 weights from the publisher. The llama.cpp runs use its Q8_0 conversion, so the weights are not the same. On Ornith, the llama.cpp text diverges from the orinfer text at token 3–8.
 
-## Qwen4: current defaults (Swift Q4_K_XL)
+## Qwen4: current defaults (Q6_K_XL and Swift Q4_K_XL)
 
-The Qwen4 rows above (UD-Q4_K_XL) are the first-release configuration. The engine defaults changed after that release. The arithmetic did not change, and the greedy output is still bit-identical to plain decode. The Swift-Qwen4-35B-A3B Q4_K_XL file is a fine-tune with 3.06 GB/token. The numbers for this file are:
+The Qwen4 rows above (UD-Q4_K_XL) are the first-release configuration. The engine defaults changed after that release. The arithmetic did not change, and greedy output is still bit-identical to plain decode. The current Q6_K_XL setup uses the Dec-7 MTP head from a separate GGUF (`--mtp-from`), the 2-bit draft screen and the ranked draft head. The Swift-Qwen4-35B-A3B Q4_K_XL file is a fine-tune.
 
-| depth | greedy | T=1.0 | prompt |
-|---|---:|---:|---|
-| 1k | **102.5** | 74.3 | docs |
-| 4k | 77.8 | 63.4 | docs |
-| 8k | 66.3 | 67.9 | docs |
-| 16k | 69.6 | 63.4 | docs |
-| 32k | 70.2 | 61.9 | docs |
-| 64k | 60.9 | 61.9 | docs (code: 68.2 / 61.3) |
-| 128k | 68.4 | 57.8 | code |
-| 256k | 73.9 | 71.4 | code (templated tail: acceptance inflated) |
+The text-prompt matrix uses the same prompts for both engines. The 1k prompt is the README prefix (~4 KB). The 8k prompt is README+DESIGN+STATUS. The code prompt is the `engine/qwen4/q4.cu` prefix (~4 KB).
+Both engines use the system line `Reasoning effort is set to off.`
+Both engines use the instruction `Summarize the text above in one paragraph.`
+A nonce is added to each prompt. Tests generate 256 tokens; prompt tokens are 1027 / 8169 / 1626. T=1 uses temp 1, top_p 0.95, top_k 20 and seed 11. tok/s = completion_tokens / decode_seconds, with EOG included.
 
-- **Speculation:** adaptive MTP with a temperature-aware policy. At T=0, the draft stops when the probability of the draft head falls below 0.50 and can continue to 5 drafts. At T>0, the threshold is 0.45 with at most 3 drafts. The probability of the draft head overestimates acceptance at a temperature above zero. The draft head is a 2-bit screen of all 248,320 rows with an exact rescore of the top 384 (1.54 ms/step, was 2.31). At T>0, the drafter samples each draft token from the draft head with the same temperature, top-k and top-p as the target. Verification uses lossless rejection sampling, so the output distribution does not change. A hybrid suffix/n-gram proposer (8-grams, up to 4 tokens) takes over on repeated text. It gives 118.8 tok/s on a repeated JSONL prompt and 127.1 tok/s at T=1.0 on that prompt. It is neutral on prose and code.
-- **Round:** catch-up is cache-only (0.43 ms, was 1.28), and commit is 0.85 ms. Verify for R=2/3/4 is 24.7/28.3/31.6 ms. R=5..7 exist behind `--dmax` and pay only where acceptance holds (1k). The round at 1k is 45.8 ms for 4.64 tokens.
-- **Context:** The F16 KV cache extends to 262,144 tokens (`--ctx`). A prompt/prefix cache (`--prefix-memory-gib`, serve default 2 GiB) changes the 8k prompt time from 8.6 s to 0.009 s. `--kv fp8` halves the KV (3.86 -> 1.93 GiB at 131k) and loads `--ctx 1048576`. The 512k prefill takes 2,341 s because the QSA scan is quadratic. `--kv i8|q3|q2` exist but fail the KLD gate.
-- **Prefill:** 1 311/1 415/1 299 tok/s at 1k/2k/8k (f16 pre-dequant of the dense weights, cp.async 128x128 GEMMs, fused hc epilogue). The values 934/817/663 at 64k/128k/256k show that attention rather than the experts dominates.
-- **Gates:** `q4 vtest` passes 81/81. `q4 spec --check` is IDENTICAL 256/256 at 1k and 8k. The KLD of the default path is unchanged. Quality-affecting paths are opt-in: `--prefill-int8` (+0.046 KLD), `--vi8 dense|expert|all` (+0.027), and `--drafter dflash2` (block-8 DFlash2, greedy only: 82.2 tok/s at 1k, 38.0 at 8k).
+| interface | 1k greedy | 8k greedy | code greedy | 1k T=1 | 8k T=1 | code T=1 |
+|---|---:|---:|---:|---:|---:|---:|
+| **orinfer CLI (Q6_K_XL)** | **88.99** | **81.80** | **75.06** | **81.13** | **73.11** | **63.95** |
+| Torch CLI | 88.93 | 78.27 | 73.42 | 77.38 | 64.02 | 60.01 |
+| **orinfer server (Q6_K_XL)** | **89.02** | **81.25** | **74.24** | **84.08** | **73.10** | **69.22** |
+| Torch server | 88.46 | 78.78 | 73.20 | 79.38 | 65.01 | 63.08 |
+
+The Q6_K_XL head-to-head uses a different engine (Torch) with the same quant files and the same prompts. Torch is a black box. Each cell has one warm-up request and one timed request. The orinfer CLI uses `--mtp-from FILE --dh-lo screen --dh-rank RANK --dh-n 40960`. Both servers use context 32768, prefill 4096 and prefix cache off. The Torch CLI uses `--spec 5 --spec-policy adaptive-stop` and its default greedy flags. STATUS-drafter-fp8.md §Y reports Swift Q4_K_XL on the same text prompts. Greedy values are 95.14 / 76.73 / 78.04 tok/s. T=1.0 values are 95.79 / 84.31 / 89.61 tok/s.
+
+- **Speculation:** The adaptive stop uses an online acceptance EMA with confidence floors. For greedy output, the cap is 6 drafts and the per-token floor is 0.74. When acceptance is low, the policy uses cap 4 and a cumulative chain floor of 0.69. At T>0, a deterministic cumulative floor of 0.60 applies with cap 6. This path has no timing-dependent model. `--dmax` and `--adapt-thr` still exist. `--adapt-thr` selects the old static threshold rule (T=0 threshold 0.65). The draft head uses a 2-bit screen and an exact rescore of the top 384. This works for both Q6_K and Q8_0 output heads. The ranked draft head (`--dh-rank`) uses a 40 960-row list from the project corpus frequency. It does not use Torch calibration data. It cuts the draft step to about 0.7–0.8 ms. For Q6_K_XL, `--mtp-from` loads the Dec-7 MTP head from a separate GGUF. At T>0, the drafter samples each draft token from the draft head with the same temperature, top-k and top-p as the target. Verification uses lossless rejection sampling, so the output distribution does not change. A hybrid suffix/n-gram proposer (8-grams, up to 4 tokens) takes over on repeated text.
+- **Round:** Catch-up is cache-only. At 1k, the greedy window is 43.15 ms. The HC verify kernels are faster: `hc_mix_f` R=7 falls from 3.15 to 0.93 ms/window, and `hc_di` R=7 falls from 2.6 to 0.71 ms/window. The total GPU window falls from 43.95 to 43.15 ms.
+- **Context:** The F16 KV cache extends to 262 144 tokens (`--ctx`). A prefix cache (`--prefix-memory-gib`) reuses prompt prefixes. `--kv fp8` halves the KV cache and enables `--ctx 1048576`. `--kv i8`, `--kv q3` and `--kv q2` fail the KLD gate. For requests with prompt + max_tokens <= 2048, an indexer-off fast path is bit-identical. It adds 2.6 % at 1k greedy and cuts TTFT from 1.50 to 0.90 s.
+- **Prefill:** Prefill runs at 1 077–1 214 tok/s on the 1k–8k–code prompts. It runs at 934 / 817 / 663 tok/s at 64k / 128k / 256k. Attention dominates at these depths.
+- **Gates:** `q4 vtest` passes 81/81. `q4 spec --check` is IDENTICAL 256/256 on Swift and on Q6_K_XL (with `--mtp-from`, screen and rank). Sampler checks report 0 mismatches. The KLD of the default path is unchanged. Quality-affecting paths are opt-in: `--prefill-int8` (+0.046 KLD), `--vi8 dense|expert|all` (+0.027 KLD) and `--drafter dflash2`. `--drafter dflash2` is greedy only: 82.2 tok/s at 1k and 38.0 at 8k. `--kv fp8` adds +0.00011 KLD.
 
 ## Model benchmark screenshots
 
@@ -236,7 +233,7 @@ Some Qwen4 defaults point to paths outside a fresh checkout. Each default has an
 
 - **Build:** `engine/qwen4/Makefile` takes `stb_image.h` from `STB` (default `/data/ref-qwen4-llama/vendor/stb`). Set this variable to a directory that holds `stb_image.h` (the path must not contain spaces): `make -f engine/qwen4/Makefile -j12 STB=/path/to/stb`.
 - **Model:** `--model` defaults to a path under `/data/models/qwen4-35b-a3b/`. Pass `--model FILE-00001-of-00002.gguf`. The engine reads the per-layer token table from split 2. To find this split, change that suffix to `-00002-of-00002.gguf`. If the file has a different name or location, pass `--ple FILE`.
-- **Draft head:** The engine uses the draft head only when the MTP drafter is loaded (`q4 spec`, or `q4 serve --spec off|auto`; `--spec none` does not load it). `--dh-rank F` selects a reduced MTP draft head. Without this flag, the draft head is the full output head (a working baseline, but not the benchmark configuration). `F` must hold all 248,320 token ids as int32 in rank order (best first). The engine uses the first `--dh-n` of them (`q4 serve` default 65,536, `q4 spec` 32,768). `--dh-lo nv4|screen|screen4|screen2|screen3` (`q4 spec`, `q4 serve`) builds a low-bit copy of that table at load and drafts from it. The default `screen` uses a 2-bit screen of all rows and performs an exact rescore of the top 384 on the Q6_K rows. Thus the draft tokens are unchanged (STATUS-drafter-fp8.md §F, §R). `--dmax N` caps the adaptive depth, `--adapt-thr` sets the stop probability, and `--prefix-memory-gib G` sets the prefix cache.
+- **Draft head:** The engine loads the draft head only with the MTP drafter (`q4 spec`, or `q4 serve --spec off|auto`). `--spec none` does not load it. `--dh-rank F` selects a reduced MTP draft head. `F` holds all 248,320 token ids as int32 in rank order (best first). The engine uses the first `--dh-n` ids (`q4 serve` default 65,536, `q4 spec` 32,768). Without `--dh-rank`, the draft head is the full output head. The list can come from the project corpus frequency (`make -f engine/qwen4/Makefile rank`). `--dh-lo nv4|screen|screen4|screen2|screen3` builds a low-bit copy at load. The default `screen` uses a 2-bit screen and an exact rescore of the top 384. It works for Q6_K and Q8_0 output heads. The draft tokens are unchanged (STATUS-drafter-fp8.md §R). For Q6_K_XL, `--mtp-from FILE` loads the Dec-7 MTP head from a separate GGUF. `--dmax N` caps the adaptive depth. `--adapt-thr` selects the old static stop threshold. `--prefix-memory-gib G` sets the prefix cache.
 - **HTTP server:** `tools/q4/serve/run_server.py` uses the server directory that `ORINFER_SERVE` names. Without that variable, it uses a `server.py` next to it, or else `/data/orinfer-gserve/serve` (the `gigachat4-serve` branch checkout).
 
 ## Reproduce the numbers

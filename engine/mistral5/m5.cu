@@ -188,12 +188,15 @@ struct Engine {
         alloc_all();
         reset_state();
         if (verbose) {
+            size_t ffree = 0, ftotal = 0;
+            cudaMemGetInfo(&ffree, &ftotal);
             double kb = 0;
             for (int il : attn_layers) kb += 3.0 * max_ctx * (2 * ATT_KVD + IDX_D) * 4;
             if (m.has_mtp) kb += (double) max_ctx * (2 * ATT_KVD + IDX_D) * 4;
             printf("state: %.1f MB KV (ctx %d) + %.1f MB GDN, total %.2f GiB weights; load+alloc %.1f s\n",
                    kb / 1e6, max_ctx, gdn_layers.size() * (GDN_S_ELEMS + GDN_HIST_ELEMS) * 4.0 / 1e6,
                    m.arena_bytes / 1073741824.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            printf("device memory: free %.3f / total %.3f GiB\n", ffree / 1073741824.0, ftotal / 1073741824.0);
         }
     }
 

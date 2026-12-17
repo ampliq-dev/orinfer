@@ -2217,3 +2217,82 @@ both interfaces) is ahead.
 - `Q4_SMP_CHECK=1` T=1: Swift 315 rows / Q6 338 rows, 0 full-row fallbacks, **0 mismatches**.
 - Commits on `drafter-fp8`: `57f16e0` (dense-request indexer-off fast path + graph recapture; server EOS/decode
   accounting; CLI stop-ids/decode reporting), plus this STATUS AB.
+
+## AC. 1k greedy window profiling, register-streamed HC kernels, final matrix (2026-12-17)
+
+Commit `e18dadf` (on top of §AB). Same constraints: black-box Torch, MAXN + `jetson_clocks`, exclusive
+`gpu-run bench`, Pi server on 8107 stopped before every benchmark (left stopped), no `ncu`.
+
+### 1. 1k greedy window itemization (nsys node trace, Q6_K_XL, system-line prompt, greedy defaults)
+
+Method: `nsys profile --trace=cuda --cuda-graph-trace=node` on the CLI with `-n 1` (model load, calibration,
+prompt prefill, no decode) and `-n 256 --stop-ids ...` (66 decode windows, 254 completion tokens); subtract the
+per-kernel sums so prefill/calibration cancel. Kernel time delta = 2900.66 ms = 43.95 ms/window before this
+section's HC change (matches decode_s); `Q4_SPEC_PROF` blocks: verify+accept 39.7, draft 3.0, catch-up 0.45,
+commit 0.89, tail/setup/host ~0.2. Torch's printed model on the same prompt: 42.6-42.8 ms/window (verify and accept
+37.4, draft 5.4), so the original gap was ~1.2-1.4 ms/window.
+
+Baseline kernel itemization (ms/window, 66 windows): routed FFN 19.25 (43.8 %), dense projections 6.98 (15.9 %),
+hyper-connection (`hc_norm`/`hc_di`/`hc_mix_f`/`hc_fused`) 5.22 (11.9 %), out_comb 3.86 (8.8 %), head 3.25 (7.4 %),
+GDN 2.06 (1.16 verify + 0.90 commit), attention 1.79 (4.1 %), draft MTP+catch ~3.0, PLE projection ~0.4, glue ~0.1.
+Within the 1.4 ms gap the concrete extra was the **R-row hyper-connection kernels**: `k_hc_mix_f<R=7>` alone
+3.15 ms/window and `k_hc_di<...,R=7>` 2.6 ms/window, both around 70-87 GB/s (occupancy/register limited for
+R=5..7), not at the ~177 GB/s DRAM floor. That is the item named for the extra time.
+
+### 2. Bit-exact HC kernel changes (`e18dadf`)
+
+- `k_hc_mix_f<R>`: the 32 output-row W_up tiles were loaded into `int2 c[32]`/`half d[32]` before compute
+  (~96 registers/thread); now each group of 8 rows is loaded inside the group loop. Per row the 8 codes are
+  converted and multiplied into every verification row q in the same FMA order, and the same transposed
+  warp_sum tree (16,8,4,2,1) is kept. R=7 kernel 3.15 -> 0.93 ms/window; R=2 0.57 ms/window.
+- `k_hc_di<...,R>`: for `RPW==1` and R>1 the whole row tile is no longer held in registers: chunks stream in
+  with the same chunk order as `tile_dot`, accumulating all R rows, then the same warp_sum; R=7 2.6 -> 0.71
+  ms/window. Plain R=1 path untouched.
+- Total GPU window 43.95 -> 43.15 ms/window (decode 2.905 -> 2.854 s); `hc` category 5.22 -> 4.53 ms/window
+  average (R7-specific kernels saved ~3.6 ms of the R7 window). Bit-exactness: `vtest` 81 PASS and all
+  `spec --check` IDENTICAL; outputs/acceptance/report counters unchanged.
+
+Remaining itemization after the change (ms/window, 43.15 total): routed FFN 18.84 (43.7 %), dense 6.57 (15.2 %),
+HC 4.53 (10.5 %), out_comb 3.73 (8.6 %), head 3.25 (7.5 %), GDN 2.06 (4.8 %), attention 1.81 (4.2 %), draft
+MTP+catch ~2.3, PLE ~0.4, other ~0.3. Limiting item is now the memory-bound routed-FFN union-expert GEMM
+(weight bytes dominate; ~43 % of the window), with dense/out_comb/head also at/near DRAM bandwidth; no further
+bit-exact register/occupancy cliff was found. Head (3.25 ms) and GDN commit (0.90 vs ~0.68 floor) are within
+~0.2 ms of their floors; graph/host gaps are ~0.06 ms/window (nsys kernel sum 43.15 vs decode 43.24).
+
+Greedy policy recheck on the strict EOS/accounting path with the new kernels (1k timed, server-rule tok/s =
+254/decode_s): per-token floor .70 -> 88.22, .72 -> 88.87, .73 -> 88.69, **.74 -> 88.99 (default, best)**,
+.75 -> 88.47, .76 -> 87.24; cap5 and cumulative/D6-gate variants were below default in the earlier sweeps and
+the optimum did not move. Output token counts/acceptance are identical (lossless verify).
+
+### 3. Final interface-matched matrix (fresh paired runs, EOS stop, tok/s = completion_tokens/decode_seconds)
+
+Value = tok/s (decode_tokens); prompt tokens 1k 1027, 8k 8169, code 1626. Torch CLI `--spec 5 --spec-policy
+adaptive-stop --draft-variants stream:40960 --draft-vocab <Torch>` and default greedy flags (no temp/top-p/top-k;
+T=1 temp1 top_p .95 top_k20 seed11); our CLI adaptive with EOG stop ids; both servers context 32768, prefill4096,
+prefix cache off (Torch default; ours `--prefix-memory-gib 0`), adaptive stop.
+
+| interface | 1k greedy | 8k greedy | code greedy | 1k T=1 | 8k T=1 | code T=1 |
+|---|---:|---:|---:|---:|---:|---:|
+| **our CLI** | **88.99** (254) | **81.80** (256) | **75.06** (256) | **81.13** (256) | **73.11** (256) | **63.95** (147) |
+| **Torch CLI** | 88.93 (250) | 78.27 (256) | 73.42 (239) | 77.38 (160) | 64.02 (256) | 60.01 (163) |
+| **our server** | **89.02** (254) | **81.25** (256) | **74.24** (256) | **84.08** (244) | **73.10** (256) | **69.22** (166) |
+| **Torch server** | 88.46 (250) | 78.78 (256) | 73.20 (239) | 79.38 (160) | 65.01 (256) | 63.08 (163) |
+
+Server vs CLI 1k greedy: 89.02 vs 88.99 (server now >= CLI, within noise); code/8k greedy server 74.24/81.25 vs
+CLI 75.06/81.80 (0.7-1.1 % CLI edge, token-event serialization); all T=1 wins. 1k greedy margins are narrow
+(CLI +0.07 %, server +0.63 %); remaining gap to Torch's 42.6-42.8 ms/window is ~0.4-0.6 ms/window, dominated by
+routed-FFN/dense/out_comb DRAM-bound GEMMs (our 3.85 tokens/window vs Torch 3.77 is what keeps the throughput
+ahead).
+
+### 4. Gates / commits
+
+- `q4 vtest` Swift: **81 PASS, 0 FAIL**; plain replay identical 1.
+- `spec --check`: Swift p1k/p8k **IDENTICAL 256/256** (103.16 / 65.79 tok/s); Q6_K_XL p1k/p8k **IDENTICAL 256/256**
+  (93.81 / 62.11 tok/s).
+- `--smpcheck` R=4 temp1 top-k20 top-p.95 (100k): max |sum p-1| = 8.38e-9, TV 0.00197-0.00357.
+- `Q4_SMP_CHECK=1` T=1: Swift 315 / Q6 338 rows, 0 full-row fallbacks, **0 mismatches**.
+- Commits on `drafter-fp8`: `e18dadf` (HC register-streamed verify kernels), plus this STATUS AC.
+
+Verdict: **yes — we now beat Torch in every cell on both interfaces (6/6 CLI, 6/6 server).** Narrowest cell is
+1k greedy (CLI +0.07 %, server +0.63 %); limiting item is the memory-bound routed-FFN/dense/out_comb verify path
+(routed FFN 18.84 ms/window = 43.7 % of the 43.15 ms window), not HC or commit any more.

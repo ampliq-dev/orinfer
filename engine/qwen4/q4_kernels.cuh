@@ -174,6 +174,28 @@ __global__ void __launch_bounds__(NW * 32, 4) k_hc_di(F f, const int8_t* act, fl
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * NW + warp) * RPW;
     if (row0 >= ROWS) return;
+    if constexpr (RPW == 1 && R > 1) {
+        // One row per warp: stream the row's weight chunks and accumulate all R activations in the same chunk order
+        // as tile_dot (bit-identical); holding one weight chunk instead of the whole row lowers register pressure.
+        constexpr int ITER = F::CPR / 32;
+        float acc[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) acc[r] = 0.f;
+#pragma unroll
+        for (int it = 0; it < ITER; ++it) {
+            const int kc = lane + 32 * it;
+            typename F::R w;
+            f.load(row0, kc, w);
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] += f.dot(w, mv::Act<HCD>{act + r * S_ACTN}, kc);
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float v = warp_sum(acc[r]);
+            if (lane == 0) lo[r * S_LO + row0] = v * (1.f / HC);
+        }
+        return;
+    }
     mv::Tile<F, RPW> t;
     mv::tile_load<F, HCD, RPW>(f, row0, t);
 #pragma unroll
@@ -252,14 +274,6 @@ __global__ void __launch_bounds__(128) k_hc_mix_f(const int8_t* __restrict__ cod
     __shared__ float z[R][HC_LR];
     __shared__ float v[R][HC][32];
     for (int k = threadIdx.x; k < R * HC_LR; k += 128) z[k / HC_LR][k % HC_LR] = silu(lo[(k / HC_LR) * S_LO + k % HC_LR]);
-    int2 c[32];
-    half d[32];
-#pragma unroll
-    for (int r = 0; r < 32; ++r) {
-        const long row = (long) warp * E + i0 + r;
-        c[r] = mv::ldg_side(reinterpret_cast<const int2*>(codes + row * HC_LR) + lane);
-        d[r] = mv::ldg_side(scales + row * (HC_LR / 32) + (lane >> 2));
-    }
     __syncthreads();
     float zz[R][8];
 #pragma unroll
@@ -267,22 +281,26 @@ __global__ void __launch_bounds__(128) k_hc_mix_f(const int8_t* __restrict__ cod
 #pragma unroll
         for (int j = 0; j < 8; ++j) zz[q][j] = z[q][lane * 8 + j];
     float gv[R];
-    // rows in groups of 8: per row the 8 codes are converted once and multiplied into every row q's chain (same FMA
-    // order as before), then each q's 8 partials are reduced at once: offsets 16, 8, 4 "transposed" (a lane keeps the
-    // rows whose bit matches its lane bit and adds the partner's partial of the same row), then 2, 1 as a butterfly.
-    // That is warp_sum's pairing at every level (IEEE addition commutes), so lane l of group l / 8 ends with
-    // warp_sum of row l, bit for bit.
+    // rows in groups of 8, loaded group by group (keeps registers low enough for occupancy; the arithmetic per row
+    // is identical to loading all 32 rows up front): the 8 codes are converted once and multiplied into every row
+    // q's chain (same FMA order), then each q's 8 partials are reduced at once: offsets 16, 8, 4 "transposed"
+    // (a lane keeps the rows whose bit matches its lane bit and adds the partner's partial of the same row), then 2,
+    // 1 as a butterfly. That is warp_sum's pairing at every level (IEEE addition commutes), so lane l of group
+    // l / 8 ends with warp_sum of row l, bit for bit.
 #pragma unroll
     for (int g = 0; g < 4; ++g) {
         float pv[R][8];
 #pragma unroll
         for (int rr = 0; rr < 8; ++rr) {
             const int r = 8 * g + rr;
-            const unsigned w0 = (unsigned) c[r].x ^ 0x80808080u, w1 = (unsigned) c[r].y ^ 0x80808080u;
+            const long row = (long) warp * E + i0 + r;
+            const int2 c = mv::ldg_side(reinterpret_cast<const int2*>(codes + row * HC_LR) + lane);
+            const half d = mv::ldg_side(scales + row * (HC_LR / 32) + (lane >> 2));
+            const unsigned w0 = (unsigned) c.x ^ 0x80808080u, w1 = (unsigned) c.y ^ 0x80808080u;
             float f[8];
 #pragma unroll
             for (int j = 0; j < 4; ++j) { f[j] = s8f(w0, j); f[4 + j] = s8f(w1, j); }
-            const float dd = __half2float(d[r]);
+            const float dd = __half2float(d);
 #pragma unroll
             for (int q = 0; q < R; ++q) {
                 float a = 0.f;

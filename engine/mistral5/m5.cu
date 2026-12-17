@@ -240,6 +240,11 @@ struct Engine {
     }
 
     void build_dh_screen() {
+        if (m.head.fmt != F_BF16) {
+            if (verbose) printf("draft head screen: skipped (FP8 head)\n");
+            dh_screen = false;
+            return;
+        }
         dh_codes = dalloc<uint8_t>((size_t) VOCAB * (E / 4));
         dh_scales = dalloc<uint8_t>((size_t) VOCAB * (E / 16));
         dh_logits = dalloc<float>(VOCAB);
@@ -399,8 +404,10 @@ struct Engine {
     void prefill_body(int T, int base_pos) {
         auto gemm = [&](const WQ& w, const float* x, int ldx, float* y, int ldy, int K, int rows, int epi) {
             dim3 grid((rows + 31) / 32, (T + 255) / 256);
-            if (w.fmt == F_FP8) k_gemm_fp8<<<grid, 256, 0, st>>>((const uint8_t*) w.p[0], (const uint8_t*) w.p[1], x, ldx, y, ldy, K, rows, T, epi);
-            else if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, T, epi);
+            if (w.fmt == F_FP8) {
+                if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], (const uint8_t*) w.p[1], x, ldx, y, ldy, K, rows, T, epi);
+                else k_gemm_fp8<<<grid, 256, 0, st>>>((const uint8_t*) w.p[0], (const uint8_t*) w.p[1], x, ldx, y, ldy, K, rows, T, epi);
+            } else if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], nullptr, x, ldx, y, ldy, K, rows, T, epi);
             else k_gemm_bf16<<<grid, 256, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, T, epi);
         };
         k_embed<<<T, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, T, pf.streams);
@@ -480,8 +487,10 @@ struct Engine {
                 const Mtp& M = m.mtp;
                 auto gemmN = [&](const WQ& w, const float* x, int ldx, float* y, int ldy, int K, int rows, int epi) {
                     dim3 grid((rows + 31) / 32, (n + 255) / 256);
-                    if (w.fmt == F_FP8) k_gemm_fp8<<<grid, 256, 0, st>>>((const uint8_t*) w.p[0], (const uint8_t*) w.p[1], x, ldx, y, ldy, K, rows, n, epi);
-                    else if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, n, epi);
+                    if (w.fmt == F_FP8) {
+                        if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], (const uint8_t*) w.p[1], x, ldx, y, ldy, K, rows, n, epi);
+                        else k_gemm_fp8<<<grid, 256, 0, st>>>((const uint8_t*) w.p[0], (const uint8_t*) w.p[1], x, ldx, y, ldy, K, rows, n, epi);
+                    } else if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], nullptr, x, ldx, y, ldy, K, rows, n, epi);
                     else k_gemm_bf16<<<grid, 256, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, n, epi);
                 };
                 k_embed_rows<<<n, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, base_pos, start, n, pf.mf_emb);

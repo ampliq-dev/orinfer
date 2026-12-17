@@ -408,14 +408,19 @@ __global__ void k_gemm_fp8(const uint8_t* __restrict__ codes, const uint8_t* __r
 
 // ------------------------------------------------------------------------------- BF16 tensor-core GEMM (prefill)
 // Same contract as k_gemm_bf16; tiles BM=256 tokens x BN=32 rows x BK=32, 8 warps, WMMA m16n16k16 BF16.
-__global__ void __launch_bounds__(256) k_gemm_bf16_tc(const void* __restrict__ wv, const float* __restrict__ x, int ldx,
+__global__ void __launch_bounds__(256) k_gemm_bf16_tc(const void* __restrict__ wv, const uint8_t* __restrict__ wsc,
+                                                       const float* __restrict__ x, int ldx,
                                                        float* __restrict__ y, int ldy, int K, int rows, int T, int epi) {
     const uint16_t* W = (const uint16_t*) wv;
+    const uint8_t* W8 = (const uint8_t*) wv;
     const int row0 = blockIdx.x * 32, tok0 = blockIdx.y * 256;
     const int tid = threadIdx.x;
     __shared__ __align__(32) __nv_bfloat16 sA[256][32];
     __shared__ __align__(32) __nv_bfloat16 sB[32][32];
     __shared__ __align__(128) float sC[8][256];
+    __shared__ float sLut[256];
+    for (int i = tid; i < 256; i += blockDim.x) sLut[i] = e4m3_f32((unsigned) i);
+    __syncthreads();
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) wmma::fill_fragment(acc[i], 0.f);
@@ -436,12 +441,22 @@ __global__ void __launch_bounds__(256) k_gemm_bf16_tc(const void* __restrict__ w
         }
         {
             const int br = tid >> 3, bc = tid & 7;
+            const int grow = row0 + br;
             if (br < trows) {
-                const uint16_t* src = W + (size_t) (row0 + br) * K + k0 + bc * 4;
-                sB[br][bc * 4 + 0] = __ushort_as_bfloat16(src[0]);
-                sB[br][bc * 4 + 1] = __ushort_as_bfloat16(src[1]);
-                sB[br][bc * 4 + 2] = __ushort_as_bfloat16(src[2]);
-                sB[br][bc * 4 + 3] = __ushort_as_bfloat16(src[3]);
+                if (wsc) {
+                    const uint32_t c4 = *reinterpret_cast<const uint32_t*>(W8 + (size_t) grow * K + k0 + bc * 4);
+                    const float sc = e8m0_f32(wsc[(size_t) grow * (K / 32) + k0 / 32]);
+                    sB[br][bc * 4 + 0] = __float2bfloat16(sLut[c4 & 0xFFu] * sc);
+                    sB[br][bc * 4 + 1] = __float2bfloat16(sLut[(c4 >> 8) & 0xFFu] * sc);
+                    sB[br][bc * 4 + 2] = __float2bfloat16(sLut[(c4 >> 16) & 0xFFu] * sc);
+                    sB[br][bc * 4 + 3] = __float2bfloat16(sLut[c4 >> 24] * sc);
+                } else {
+                    const uint16_t* src = W + (size_t) grow * K + k0 + bc * 4;
+                    sB[br][bc * 4 + 0] = __ushort_as_bfloat16(src[0]);
+                    sB[br][bc * 4 + 1] = __ushort_as_bfloat16(src[1]);
+                    sB[br][bc * 4 + 2] = __ushort_as_bfloat16(src[2]);
+                    sB[br][bc * 4 + 3] = __ushort_as_bfloat16(src[3]);
+                }
             } else {
                 sB[br][bc * 4 + 0] = __float2bfloat16(0.f); sB[br][bc * 4 + 1] = __float2bfloat16(0.f);
                 sB[br][bc * 4 + 2] = __float2bfloat16(0.f); sB[br][bc * 4 + 3] = __float2bfloat16(0.f);

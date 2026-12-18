@@ -89,8 +89,8 @@ Qwen4 — текущая основная работа: UD-Q6_K_XL + Dec-7 MTP (
 ```bash
 export DATA=/data
 export MODELS=$DATA/models
-export Q6=$DATA/torch-prefix/share/torch/models/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf
-export MTP=$DATA/torch-prefix/share/torch/models/mtp-Qwen4-35B-A3B-Q8_0.gguf
+export Q6=Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf
+export MTP=mtp-Qwen4-35B-A3B-Q8_0.gguf
 make -j12
 ./build/q4/q4 gen --model $Q6 --mtp-from $MTP -p "Explain attention."
 ./build/orinfer $MODELS/Inkling-2-Mini-UD-IQ4_XS.gguf gen -p "Write a haiku about the sea."

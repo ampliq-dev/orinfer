@@ -203,3 +203,73 @@ with voice running. Converter: `--q6-patch --q6-head` (mixed format; `F_Q6_0` = 
 - T=1 rejection: exact distribution check passes (TV 0.00510 at 32 candidates, 100k trials).
 - Prefill target >=700-800 tok/s: not met (528/483). Decode target >=30-32: met lower end
   (30.20 at depth 1027, 31.23 at depth 2).
+
+
+## Round 3 (adaptive/graph prebuild + Sampler + trade-off table; final on Q6h)
+
+### Adaptive / MTP graph runtime
+- **Graphs are captured once at load** via `Engine::prepare_spec_runtime()` (called after `init`
+  in main): g_plain, g_verify2/g_verify3/g_verify4 (snap_rows forced >=3), g_mtp, g_mtp_append.
+  `generate` no longer recaptures graphs per request; `build_dh_screen` invalidates and the next
+  generate rebuilds them. Calibration (`plain/ver2/ver3/ver4/draft/append`) is done once at load
+  from the captured graphs (not per request): measured **plain 32.01 ms, ver2 41.91, ver3 50.10,
+  ver4 58.35, draft 4.58, append 0.18 ms**; therefore auto-mode request timing pays no
+  recapture/calibration overhead. Load 31.9 s (prebuild+calibration included in startup).
+- Greedy adaptive estimator: smoothed posterior acceptance (prior counts 6/4/3, init
+  0.85/0.45/0.35) instead of sensitive EMA; hysteresis 0.85; probe every 16th round when off
+  (spec>0.8*plain). Confidence floor kept (cumulative draft log-prob via k_lse_part/k_lse_final;
+  0.65 greedy / 0.60 sampled).
+- Host `Sampler::dist` optimized: histogram threshold selection instead of nth_element over the
+  full 262k cut set (real-logit dist 1.44 ms vs ~5-7 ms); fixed sampled spec still slower than
+  plain because of draft/verify host dists + rejection overhead.
+- T>0 adaptive policy: confirms sampled fixed d1 does not pay (prompt10 24.36 vs plain 26.77
+  tok/s; prompt2 21.53 vs 28.82; d2 19.57/20.73), so adaptive T>0 uses exact plain sampling
+  with zero speculative overhead (same tokens/timing as sampled plain); greedy adaptive uses
+  spec when it pays. Confidence floor/rejection sampling remain in the fixed/adaptive spec path
+  and smpcheck verifies exactness.
+
+### Adaptive results (Q6h, Qwen4 stopped, voice running)
+- Prompt10 (32 tokens, full `--suite`): plain 27.92 tok/s; fixed d1 **28.01** (21 rounds,
+  accepted 11, 1.52 t/round), d2 25.91 (18/13, 1.72), d3 25.58 (15/17, 2.13);
+  **auto greedy 28.05 tok/s** (identical 32/32, 21 rounds, accepted 11, **plain_rounds 0**) —
+  matches/beats fixed d1 (target 27.3 met). T=1: sampled plain 26.77, **sampled auto 26.77**
+  (identical tokens, plain fallback); fixed sampled d1 24.36, d2 19.57.
+- Prompt2 (high acceptance): plain 30.19-30.23; fixed d1 **31.79** (20/11, 1.55), d2 29.0
+  (17/16), d3 27.1 (15/18); **auto greedy 31.78 tok/s** (identical 32/32, 20 rounds, accepted 11,
+  plain_rounds 0; target 30.9 met); T=1 sampled plain 28.82 / auto 28.85 (identical tokens),
+  fixed sampled d1 21.53, d2 20.73.
+- Low-acceptance check (random 10-token prompt): fixed d1 23.12 tok/s (accept 5/26), auto
+  **24.56** (plain 25.31; 30 rounds, accepted 1, plain_rounds 18, Dhist [18,12,0,0]) — gate
+  turns mostly plain and beats fixed d1 by 6%, but residual probes still take 12/30 rounds and
+  auto is 3% below plain on this adversarial prompt (note for further threshold tuning).
+
+### Q6 vs Q8 KLD / speed trade-off (prompt10 doc and prompt2 short doc)
+| dense format | KLD doc10 (GPU full-vocab) | KLD doc2 (2 rows) | steady decode depth1027 | verdict |
+|---|---|---|---|---|
+| Q6 dense + Q6 head + Q8 embed (current) | mean 0.004699 (max 0.015700, top64 0.003895) | mean **0.020149** (rows 0.027355/0.012942); CPU 0.020979 | **30.22 tok/s** (33.09 ms); depth2 31.23 | doc2 >0.01; combined 12-row mean **0.00727** passes |
+| Q6 dense + Q8 head + Q8 embed | CPU weight-only mean 0.003646; GPU mean 0.003739 (earlier) | CPU mean **0.020067** (rows 0.023683/0.016451); headQ6 contributes only ~0.0009 | 29.04 tok/s (34.44 ms, earlier Q6 suite) | does NOT fix doc2 (<0.01 not met); ~1.2 tok/s slower |
+| Q8 dense (head+embed Q8) | CPU mean 0.001323; GPU mean 0.004397 (round1) | CPU mean **0.006801**; GPU last-row 0.008420 (round1) | 25.25 tok/s (round1; current code not re-benchmarked, ~26) | both docs <0.01; ~4-5 tok/s slower |
+| BF16 original | 0 | 0 | ~12.8 tok/s | reference |
+
+Conclusion: Q6 dense + Q8 head/embed does not bring the 2-token doc under 0.01 (CPU 0.0201),
+so we kept Q6+Q6head (30.2 tok/s, combined mean 0.00727). If a strict per-document <=0.01 gate
+on the 2-token doc is required, Q8 (doc2 0.0068) is the passing option at ~25-26 tok/s; owner
+decision requested.
+
+### Prefill round 3
+- Final measured: p1k **528.90 tok/s** (1027 tok / 1941.8 ms), p8k **483.66 tok/s**
+  (8192 tok / 16937.5 ms); argmax 2834/1046. BF16 activation cache/down job2/B-order retained.
+- Microbench evidence on the remaining bottleneck: k_moe_gemm_tc `TEST=1` (skip MXFP4 dequant)
+  saves only ~1.8 ms/layer (up) / 3.5 ms/layer (down) => even zero-cost dequant caps p1k at
+  ~570 tok/s (<600); skipping B-loads saves up 3.4 / down 5.5 ms/layer but shared-B / job-block /
+  BM256 variants lost occupancy/serialized and were slower (17 ms vs 13 ms up). Vectorized
+  dequant/overlap would not reach 600 alone; accepted **~529 tok/s** and documented that the
+  remaining barrier is MoE B-activation duplication + dequant/pipeline at ~121 GB/s.
+
+### Final gates / runtime (round 3)
+- Greedy spec==plain 32/32 at d1/d2/d3 and adaptive, prompt10 and prompt2.
+- T=1 exactness: `--smpcheck --temp 1 --top-k 32` (Q6h, prompt2, 100k trials):
+  `|sum p-1| 4.66e-9`, **TV 0.00510**, max|dP| 0.00082 (after Sampler histogram optimization).
+- Sampled plain vs auto tokens/timing identical (26.77/26.77 prompt10; 28.82/28.85 prompt2).
+- Load 31.9 s, arena 50.256 GiB, device free 6.64 GiB, VmHWM 53,055,268 kB, MemAvailable
+  7,205,420 kB with voice running. Qwen4 stopped (inactive), voice up.

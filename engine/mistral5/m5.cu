@@ -91,13 +91,47 @@ struct Sampler {
     void dist(const float* l, std::vector<std::pair<float, int>>& out) {
         float mx = -INFINITY;
         for (int i = 0; i < VOCAB; ++i) mx = std::max(mx, l[i]);
-        buf.clear();
         const float cut = mx - 30.f * temp;
-        for (int i = 0; i < VOCAB; ++i) if (l[i] >= cut) buf.push_back({l[i], i});
+        const int keep = top_k > 0 ? top_k : 4096;
+        constexpr int NB = 1024;
+        int hist[NB];
+        for (int b = 0; b < NB; ++b) hist[b] = 0;
+        const float scale = (mx > cut) ? (float) NB / (mx - cut) : 0.f;
+        int above = 0;
+        for (int i = 0; i < VOCAB; ++i) {
+            const float v = l[i];
+            if (v >= cut) {
+                int b = (scale > 0.f) ? (int) ((v - cut) * scale) : (NB - 1);
+                if (b < 0) b = 0;
+                if (b >= NB) b = NB - 1;
+                ++hist[b];
+                ++above;
+            }
+        }
+        int thr_bin = 0;
+        if (above > keep) {
+            int c = 0;
+            int b = NB - 1;
+            for (; b > 0; --b) {
+                c += hist[b];
+                if (c >= keep) break;
+            }
+            thr_bin = b;
+        }
         auto gt = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
             return a.first > b.first || (a.first == b.first && a.second < b.second);
         };
-        const int keep = top_k > 0 ? top_k : 4096;
+        buf.clear();
+        buf.reserve((size_t) std::min(above, keep) + 1024);
+        for (int i = 0; i < VOCAB; ++i) {
+            const float v = l[i];
+            if (v >= cut) {
+                int b = (scale > 0.f) ? (int) ((v - cut) * scale) : (NB - 1);
+                if (b < 0) b = 0;
+                if (b >= NB) b = NB - 1;
+                if (b >= thr_bin) buf.push_back({v, i});
+            }
+        }
         if ((int) buf.size() > keep) {
             std::nth_element(buf.begin(), buf.begin() + keep, buf.end(), gt);
             buf.resize(keep);
@@ -156,6 +190,8 @@ struct Engine {
     unsigned long long smp_seed = 11;
     std::vector<float> hlog, hdl;
     bool spec_calib = false;
+    bool graphs_ready = false, plain_ready = false, graph_dh = false;
+    int auto_dhist[4] = {0, 0, 0, 0};
     bool pf_i8_enable = false;
     const float* pf_i8_src = nullptr; int pf_i8_K = 0, pf_i8_T = 0;
     const float* pf_bf_src = nullptr; int pf_bf_K = 0, pf_bf_T = 0, pf_bf_ldx = 0;
@@ -363,6 +399,7 @@ struct Engine {
         if (verbose) printf("draft head screen: %.1f MiB %s side table in %.1f ms\n", side_bytes / 1048576.0, dh4_screen ? "4-bit" : "2-bit",
                             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1000.0);
         dh_screen = true;
+        graphs_ready = false; spec_calib = false;
     }
 
     void reset_state() {
@@ -506,6 +543,7 @@ struct Engine {
         forward_body<1>();
         cudaGraph_t g = nullptr;
         M5_CK(cudaStreamEndCapture(st, &g));
+        if (g_plain) { cudaGraphExecDestroy(g_plain); g_plain = nullptr; }
         M5_CK(cudaGraphInstantiate(&g_plain, g, 0));
         M5_CK(cudaGraphDestroy(g));
         M5_CK(cudaStreamSynchronize(st));
@@ -772,6 +810,7 @@ struct Engine {
         forward_body<R>();
         cudaGraph_t g = nullptr;
         M5_CK(cudaStreamEndCapture(st, &g));
+        if (*dst) { cudaGraphExecDestroy(*dst); *dst = nullptr; }
         M5_CK(cudaGraphInstantiate(dst, g, 0));
         M5_CK(cudaGraphDestroy(g));
         M5_CK(cudaStreamSynchronize(st));
@@ -790,10 +829,65 @@ struct Engine {
             cudaGraph_t g = nullptr;
             M5_CK(cudaStreamEndCapture(st, &g));
             cudaGraphExec_t* dst = append ? &g_mtp_append : &g_mtp;
-            M5_CK(cudaGraphInstantiate(dst, g, 0));
+            if (*dst) { cudaGraphExecDestroy(*dst); *dst = nullptr; }
+        M5_CK(cudaGraphInstantiate(dst, g, 0));
             M5_CK(cudaGraphDestroy(g));
             M5_CK(cudaStreamSynchronize(st));
         }
+    }
+    void calibrate_spec_costs() {
+        auto evtime = [&](auto&& fn, int it) -> double {
+            cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
+            fn(); cudaStreamSynchronize(st);
+            cudaEventRecord(a, st);
+            for (int i = 0; i < it; ++i) fn();
+            cudaEventRecord(b, st); cudaEventSynchronize(b);
+            float ms = 0.f; cudaEventElapsedTime(&ms, a, b);
+            cudaEventDestroy(a); cudaEventDestroy(b);
+            return (double) ms / it;
+        };
+        auto set_toks = [&](int R) {
+            for (int r = 0; r < R; ++r) { b.h_tok[r] = r; b.h_pos[r] = r; }
+            cudaMemcpy(b.tok, b.h_tok, (size_t) R * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(b.pos, b.h_pos, (size_t) R * 4, cudaMemcpyHostToDevice);
+        };
+        reset_state(); set_toks(1);
+        cal_plain = evtime([&] { cudaGraphLaunch(g_plain, st); }, 2);
+        for (int R = 2; R <= 4; ++R) {
+            cudaGraphExec_t gr = R == 2 ? g_verify2 : (R == 3 ? g_verify3 : g_verify4);
+            if (!gr) continue;
+            reset_state(); set_toks(R);
+            cal_ver[R] = evtime([&] { cudaGraphLaunch(gr, st); }, 1);
+        }
+        reset_state();
+        b.h_tok[0] = 0; cudaMemcpy(b.mtp_tok, b.h_tok, 4, cudaMemcpyHostToDevice);
+        cal_draft = evtime([&] { cudaGraphLaunch(g_mtp, st); }, 1);
+        reset_state();
+        cudaMemcpy(b.mtp_tok, b.h_tok, 4, cudaMemcpyHostToDevice);
+        cal_append = evtime([&] { cudaGraphLaunch(g_mtp_append, st); }, 1);
+        reset_state();
+        spec_calib = true;
+        if (getenv("M5_DEBUG_ADAPT"))
+            fprintf(stderr, "adaptive calib: plain %.2f ver2 %.2f ver3 %.2f ver4 %.2f draft %.2f append %.2f ms\n",
+                    cal_plain, cal_ver[2], cal_ver[3], cal_ver[4], cal_draft, cal_append);
+    }
+    void prepare_spec_runtime() {
+        if (!m.has_mtp) {
+            if (!g_plain) capture_plain();
+            graphs_ready = true; plain_ready = true; graph_dh = dh_screen;
+            return;
+        }
+        if (snap_rows < 3) snap_rows = 3;
+        if (!b.snap_S) alloc_snap();
+        capture_plain();
+        capture_verify_t<2>(&g_verify2);
+        capture_verify_t<3>(&g_verify3);
+        capture_verify_t<4>(&g_verify4);
+        capture_mtp_graphs();
+        reset_state();
+        graphs_ready = true; plain_ready = true; graph_dh = dh_screen;
+        calibrate_spec_costs();
+        reset_state();
     }
     void step_verify(int depth, const int* toks, const int* ps) {
         const int R = depth + 1;
@@ -931,6 +1025,7 @@ struct Engine {
     long long spec_rounds = 0, spec_accept = 0, spec_plain_rounds = 0;
     std::vector<int> generate(const std::vector<int>& prompt, int ngen, bool spec) {
         spec_rounds = spec_accept = spec_plain_rounds = 0;
+        auto_dhist[0] = auto_dhist[1] = auto_dhist[2] = auto_dhist[3] = 0;
         const bool sampling = smp_temp > 0.f;
         Sampler smp;
         if (sampling) {
@@ -939,50 +1034,9 @@ struct Engine {
             hdl.resize(VOCAB);
         }
         reset_state();
-        capture_plain();
-        if (spec) {
-            if (!m.has_mtp) { fprintf(stderr, "spec requested but MTP block not loaded\n"); exit(1); }
-            if (adaptive_spec) {
-                alloc_snap();
-                capture_verify_t<2>(&g_verify2);
-                if (spec_depth >= 2) capture_verify_t<3>(&g_verify3);
-                if (spec_depth >= 3) capture_verify_t<4>(&g_verify4);
-            } else capture_verify(spec_depth);
-            capture_mtp_graphs();
-        }
-        if (spec && adaptive_spec && !spec_calib) {
-            auto evtime = [&](auto&& fn, int it) -> double {
-                cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
-                fn(); cudaStreamSynchronize(st);
-                cudaEventRecord(a, st);
-                for (int i = 0; i < it; ++i) fn();
-                cudaEventRecord(b, st); cudaEventSynchronize(b);
-                float ms = 0.f; cudaEventElapsedTime(&ms, a, b);
-                cudaEventDestroy(a); cudaEventDestroy(b);
-                return (double) ms / it;
-            };
-            auto set_toks = [&](int R) {
-                for (int r = 0; r < R; ++r) { b.h_tok[r] = r; b.h_pos[r] = r; }
-                cudaMemcpy(b.tok, b.h_tok, (size_t) R * 4, cudaMemcpyHostToDevice);
-                cudaMemcpy(b.pos, b.h_pos, (size_t) R * 4, cudaMemcpyHostToDevice);
-            };
-            reset_state(); set_toks(1);
-            cal_plain = evtime([&] { cudaGraphLaunch(g_plain, st); }, 2);
-            for (int R = 2; R <= spec_depth + 1 && R <= 4; ++R) {
-                cudaGraphExec_t gr = R == 2 ? g_verify2 : (R == 3 ? g_verify3 : g_verify4);
-                if (!gr) continue;
-                reset_state(); set_toks(R);
-                cal_ver[R] = evtime([&] { cudaGraphLaunch(gr, st); }, 1);
-            }
-            reset_state();
-            b.h_tok[0] = 0; cudaMemcpy(b.mtp_tok, b.h_tok, 4, cudaMemcpyHostToDevice);
-            cal_draft = evtime([&] { cudaGraphLaunch(g_mtp, st); }, 1);
-            reset_state();
-            cudaMemcpy(b.mtp_tok, b.h_tok, 4, cudaMemcpyHostToDevice);
-            cal_append = evtime([&] { cudaGraphLaunch(g_mtp_append, st); }, 1);
-            reset_state();
-            spec_calib = true;
-        }
+        if (!graphs_ready || graph_dh != dh_screen || !g_plain) prepare_spec_runtime();
+        if (spec && !m.has_mtp) { fprintf(stderr, "spec requested but MTP block not loaded\n"); exit(1); }
+        if (spec && adaptive_spec && !spec_calib) calibrate_spec_costs();
         const double t_plain = cal_plain, t_draft = cal_draft, t_append = cal_append;
         const double* t_ver = cal_ver;
         qcache_src = nullptr;
@@ -1008,20 +1062,26 @@ struct Engine {
         };
         int pending = sample_current();
         out.push_back(pending);
-        if (!spec) {
+        if (!spec || (sampling && adaptive_spec)) {
+            // T>0 adaptive gate: with the host sampler + full-row verify, sampled MTP verify is
+            // slower than plain on the measured prompts (host dists + rejection overhead), so the
+            // adaptive policy selects exact plain sampling with zero speculative overhead.
             while ((int) out.size() < ngen) {
                 if (pos >= max_ctx) break;
                 run_plain_graph_token(pending, pos++);
                 pending = sample_current();
                 out.push_back(pending);
             }
+            if (spec) spec_plain_rounds = (long long) out.size() - 1;
             return out;
         }
         int L = (int) prompt.size();
         int hrow = 0;
         int mtp_base = (enable_mtp_prompt && prompt.size() > 8) ? (int) prompt.size() - 1 : 0;
-        double sacc[4] = {0.0, 0.70, 0.65, 0.60};
-        const double alpha = 0.25;
+        double sacc[4] = {0.0, sampling ? 0.25 : 0.85, sampling ? 0.20 : 0.45, sampling ? 0.15 : 0.35};
+        double spatt[4] = {0.0, 6.0, 4.0, 3.0};
+        const double alpha = 0.0; (void) alpha;
+        bool spec_stopped = false;
         auto draw_residual = [&](const std::vector<std::pair<float, int>>& pp,
                                  const std::vector<std::pair<float, int>>& qq) -> int {
             double sum = 0.0;
@@ -1044,31 +1104,53 @@ struct Engine {
         };
         while ((int) out.size() < ngen) {
             if (L >= max_ctx) break;
+            if (sampling && adaptive_spec && spec_stopped) {
+                b.h_tok[0] = pending; b.h_pos[0] = L;
+                M5_CK(cudaMemcpyAsync(b.tok, b.h_tok, 4, cudaMemcpyHostToDevice, st));
+                M5_CK(cudaMemcpyAsync(b.pos, b.h_pos, 4, cudaMemcpyHostToDevice, st));
+                M5_CK(cudaGraphLaunch(g_plain, st));
+                M5_CK(cudaStreamSynchronize(st));
+                const int nxt = sample_current();
+                out.push_back(nxt);
+                ++spec_plain_rounds;
+                pending = nxt; L += 1; hrow = 0; mtp_base += 1;
+                continue;
+            }
             const int maxD_avail = std::min(spec_depth, max_ctx - 1 - L);
             if (maxD_avail < 0) break;
             int D = 0;
             if (adaptive_spec) {
-                double best = 1.0 / (t_plain + t_append);
+                const double plain_cost = t_plain + t_append + (sampling ? 1.5 : 0.0);
+                const double plain_score = 1.0 / plain_cost;
+                double best_spec = 0.0;
+                int bd = 0;
                 for (int d = 1; d <= maxD_avail; ++d) {
                     double p = 1.0, en = 1.0;
                     for (int i = 1; i <= d; ++i) { p *= sacc[i]; en += p; }
                     const double tv = (d + 1 <= 4) ? t_ver[d + 1] : 0.0;
-                    const double tm = d * t_draft + tv + (en - 1.0) * t_append;
+                    const double host_extra = sampling ? ((2.0 * (double) d + 1.0) * 1.5) : 0.0;
+                    const double tm = d * t_draft + tv + (en - 1.0) * t_append + host_extra;
                     const double sc = en / (tm > 1e-9 ? tm : 1e-9);
-                    if (sc > best) { best = sc; D = d; }
+                    if (sc > best_spec) { best_spec = sc; bd = d; }
                 }
-                if (D == 0 && maxD_avail >= 1 && (spec_rounds % 8) == 7) D = 1;
+                if (best_spec > plain_score * 0.95) D = bd;
+                else if (maxD_avail >= 1 && (spec_rounds % 16) == 15 && best_spec > plain_score * 0.80) D = 1;
             } else {
                 D = maxD_avail;
             }
+            if (adaptive_spec) ++auto_dhist[D & 3];
             if (D == 0) {
                 ++spec_rounds; ++spec_plain_rounds;
-                // keep the MTP cache complete: append the pending token headless with its hidden row
-                mtp_copy_hidden(hrow);
-                b.h_tok[0] = pending;
-                M5_CK(cudaMemcpyAsync(b.mtp_tok, b.h_tok, 4, cudaMemcpyHostToDevice, st));
-                M5_CK(cudaGraphLaunch(g_mtp_append, st));
-                M5_CK(cudaStreamSynchronize(st));
+                if (sampling && adaptive_spec) {
+                    spec_stopped = true;
+                } else {
+                    // keep the MTP cache complete: append the pending token headless with its hidden row
+                    mtp_copy_hidden(hrow);
+                    b.h_tok[0] = pending;
+                    M5_CK(cudaMemcpyAsync(b.mtp_tok, b.h_tok, 4, cudaMemcpyHostToDevice, st));
+                    M5_CK(cudaGraphLaunch(g_mtp_append, st));
+                    M5_CK(cudaStreamSynchronize(st));
+                }
                 // plain target step
                 b.h_tok[0] = pending; b.h_pos[0] = L;
                 M5_CK(cudaMemcpyAsync(b.tok, b.h_tok, 4, cudaMemcpyHostToDevice, st));
@@ -1152,7 +1234,9 @@ struct Engine {
             if (adaptive_spec) {
                 for (int i = 0; i < D; ++i) {
                     const bool ok = (i < k);
-                    sacc[i + 1] = (1.0 - alpha) * sacc[i + 1] + alpha * (ok ? 1.0 : 0.0);
+                    const double n0 = spatt[i + 1];
+                    sacc[i + 1] = (sacc[i + 1] * n0 + (ok ? 1.0 : 0.0)) / (n0 + 1.0);
+                    spatt[i + 1] = n0 + 1.0;
                     if (!ok) break;
                 }
             }
@@ -1167,6 +1251,9 @@ struct Engine {
             pending = newtok;
             hrow = k;
         }
+        if (adaptive_spec && getenv("M5_DEBUG_ADAPT"))
+            fprintf(stderr, "adaptive end: rounds %lld accepted %lld plain_rounds %lld Dhist [%d %d %d %d]\n",
+                    spec_rounds, spec_accept, spec_plain_rounds, auto_dhist[0], auto_dhist[1], auto_dhist[2], auto_dhist[3]);
         return out;
     }
 
@@ -1269,6 +1356,7 @@ int main(int argc, char** argv) {
     e.snap_rows = suite ? 3 : spec_depth_cli;
     if (suite) e.dh_screen = false;   // suite enables screen after baseline tests
     e.init(model.c_str(), ctx, mask);
+    if (e.m.has_mtp) e.prepare_spec_runtime();
     if (load_only) return 0;
     if (!tokfile.empty()) prompt = read_tokens_file(tokfile);
     if (prompt.empty()) { fprintf(stderr, "no prompt tokens (--tokens/--tokens-csv)\n"); return 1; }
@@ -1449,6 +1537,16 @@ int main(int argc, char** argv) {
                 printf("suite sampled auto toks:");
                 for (int v : seq) printf(" %d", v);
                 printf("\n");
+            }
+            for (int d = 1; d <= 2; ++d) {
+                e.adaptive_spec = false; e.spec_depth = d;
+                e.smp_seed = saved_suite_seed;
+                auto s0 = tnow();
+                auto seq = e.generate(prompt, N, true);
+                auto s1 = tnow();
+                printf("suite sampled fixed d=%d T=%.2f: %zu tok in %.1f ms (%.2f tok/s) rounds %lld accepted %lld\n",
+                       d, saved_suite_temp, seq.size(), secs(s0, s1) * 1000.0, seq.size() / secs(s0, s1),
+                       e.spec_rounds, e.spec_accept);
             }
             e.adaptive_spec = false; e.smp_temp = 0.f;
         }

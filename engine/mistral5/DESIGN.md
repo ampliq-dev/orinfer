@@ -204,3 +204,25 @@ MTP: given trunk `h` at pos-1 and token tok at pos:
   scaling epilogue), BM256, job-block up, MMA-column skip, GDN G16, attention NW32, down4 —
   measured and rejected. Prefill remains 528.5 tok/s (p1k) / 483.5 tok/s (p8k); MoE B duplication
   and dequant are the main remaining barriers to 700-800.
+
+
+## Round 3 addendum
+
+- **Prebuilt MTP/verify graphs**: `prepare_spec_runtime()` captures g_plain, g_verify2/3/4
+  (snap_rows >= 3), g_mtp, g_mtp_append once after load; one-time cost calibration is done at
+  load (plain 32.0, ver2 41.9, ver3 50.1, ver4 58.4, draft 4.6, append 0.18 ms). Generate
+  reuses graphs; adaptive request overhead is negligible. Greedy acceptance uses a smoothed
+  posterior (prior counts, hysteresis 0.85, probe every 16th round), with the draft confidence
+  floor (0.65/0.60) retained. T>0 adaptive selects exact plain sampling because sampled
+  draft/verify host distribution work makes fixed sampled d1 slower than plain on measured
+  prompts; fixed sampled spec/rejection remains available and smpcheck passes.
+- **Sampler**: histogram-bin top-k selection on host (262k scan x2, 1024 bins, nth_element only
+  on the threshold-bin superset) reduces real-logit dist from ~5-7 ms to 1.44 ms; plain/auto T=1
+  tokens and timing identical.
+- **KLD/speed trade-off**: Q6 dense + Q8 head/embedding gives CPU doc10 0.00365 and doc2 0.0201
+  (>0.01) — does not fix the short doc; Q8 dense gives doc2 0.0068 (passes) at ~25-26 tok/s;
+  Q6+Q6 head gives doc10 0.00470, doc2 0.0201, combined 12-row 0.00727, decode 30.2 tok/s.
+  Chosen current path Q6h; owner decision requested for strict per-doc short-doc gate.
+- **Prefill bottleneck quantified**: MoE dequant is only 1.8/3.5 ms/layer (no-dequant test caps
+  p1k ~570 tok/s), B duplication is 3.4/5.5 ms/layer; shared-B/job-block/BM256 attempts were
+  slower due to occupancy/serialization; accepted 528.9 tok/s p1k / 483.7 p8k.

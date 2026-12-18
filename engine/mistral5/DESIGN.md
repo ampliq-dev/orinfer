@@ -137,25 +137,29 @@ MTP: given trunk `h` at pos-1 and token tok at pos:
 
 ## 3. Memory / KV / active bytes
 
-- Packed engine model: 55.681 GiB with MTP (trunk-only mask 53.940 GiB); text weights excl. MTP
-  54.14 GiB; MTP 1.75 GiB; vision 3.05 GiB excluded. Original BF16 full+MTP fits the 61.4 GiB Orin
-  at ctx 8192 with voice/Qwen4 stopped (measured device free 3.535 GiB after load/alloc, host
-  VmHWM 58.7 GB, load 19.5 s). Optional own FP8 companion (51.250 GiB, KLD 0.0059 mean) exists for
-  sm_89+ / memory headroom but on sm_87 FP8 has no tensor cores and is slower than BF16.
-- GDN state 32 layers ~31 MB (S 25.2 MB + conv history 6.2 MB).
-- Attention KV (8 layers, 1 kv head x 256, K+V) + indexer keys (128): fp32 tensors; at ctx 8192
-  measured state 524.3 MB KV + 31.7 MB GDN (MTP KV included).
-- Active bytes/token (BF16 dense + MXFP4 experts, 10/512 routed), measured from the packed model:
-  output head 1.61 GB (BF16), GDN dense **3.95 GB**, attention dense 0.52 GB, dense FFN 0.60 GB,
-  MoE dense 1.82 GB, routed experts 0.97 GB -> **9.47 GB/token** (8.82 GiB). At the measured
-  177 GB/s read bandwidth the memory floor is 53.5 ms/token = **18.7 tok/s upper bound** for BF16;
-  F16 dense has the same 2 B/weight size and the same memory floor. Reaching 20+ tok/s on Orin
-  requires a half-size lossy dense companion (Q8_0/int8 tensor cores or FP8 on sm_89+); the FP8
-  companion KLD 0.0059 passes the current <=0.01 gate but is scalar-slow on sm_87.
-- Prefill path: 512-token chunks, dense BF16 WMMA tile 128x128 (512 threads, ~5.5 TFLOP/s),
-  union-of-experts MoE `k_moe_gemm_pf2` (BK=128 dequant to padded shared, entries grouped 4/warp).
-  Measured Orin prefill 146 tok/s at 1k and 8k. Draft screen: 4-bit E2M1/F16 side table (480 MiB)
-  for BF16 head + exact rescore; 2-bit for FP8 head.
+- Packed engine model: 55.681 GiB with MTP (trunk-only 53.940 GiB), text weights excl. MTP
+  54.14 GiB, MTP 1.75 GiB, vision 3.05 GiB excluded. Original BF16 full+MTP fits the 61.4 GiB
+  Orin at ctx 8192 with Qwen4 stopped (device free 3.535 GiB after load, VmHWM 58.7 GB, load
+  19.5 s). Own **Q8_0 dense companion** (`F_Q8_0`: int8 codes + F16 scale per 32 values, 443
+  tensors = 5.022 GiB patch, routed experts stay MXFP4) reduces the packed plan to **51.250 GiB**
+  (device free 5.647 GiB, VmHWM 54.1 GB, load 34.9 s); it is the Orin speed path and passes the
+  added mean-KLD <= 0.01 gate (CPU-ref weight-only 0.00132; GPU decode path 0.0044 on the 10-token
+  doc, 0.0084 last row on prompt-2). Optional FP8 companion (51.250 GiB, KLD 0.0059) remains for
+  sm_89+ / comparison; F16 dense has the same 2 B/weight size as BF16 and no byte saving.
+- GDN state 32 layers ~31 MB; attention KV (8 layers + MTP) + indexer keys are fp32 tensors; at
+  ctx 8192 measured state 524.3 MB KV + 31.7 MB GDN.
+- Active bytes/token measured from the packed model: BF16 original **9.47 GB** (8.82 GiB): head
+  1.61, GDN dense 3.95, attention 0.52, dense FFN 0.60, MoE dense 1.82, routed experts 0.97 GB;
+  byte floor at 177 GB/s = 53.5 ms -> 18.7 tok/s BF16 ceiling. Q8_0 dense reduces dense bytes to
+  ~4.52 GB, plus MXFP4 experts 0.94 GB = **5.46 GB/token**, floor 30.8 ms -> **32.5 tok/s Q8
+  ceiling**; measured steady decode at depth 1027 is 39.6 ms (25.25 tok/s).
+- Prefill path: 1024-token chunks, dense BF16 WMMA fast kernel (BM128 x BN128 x BK64, cp.async
+  double buffer, 20.4 TFLOP/s microbench), grouped MXFP4 expert GEMM BM128 x BN32 with BF16
+  tensor cores and in-shared dequant, register-state GDN delta kernel; Q8 companion uses
+  int8*F16 dequant-to-BF16 dense GEMM and DP4A decode GEMV. Measured Orin prefill: BF16 532 tok/s
+  (p1k) / 513 tok/s (p8k); Q8 538 tok/s (p1k) / 490 tok/s (p8k).
+- Draft screen: 4-bit E2M1/F16 side table (480 MiB) for the BF16 head, exact rescore; Q8 head uses
+  the full Q8 head (screen skipped). Decode host Sampler + exact rejection sampling for T>0.
 
 ## 4. Engine plan and gates
 
@@ -167,7 +171,9 @@ MTP: given trunk `h` at pos-1 and token tok at pos:
   hyper-connections, MTP draft block; whole-token CUDA graphs.
 - Correctness gates: own CPU float reference + black-box llama-nemochonk runs on the same weights
   (greedy tokens identical; report max|dlogit|); spec greedy == plain greedy (verified 32/32 at
-  depths 1-3); default Orin BF16 path KLD vs CPU ref 0.000000; T>0 rejection sampling still open.
+  depths 1-3 and adaptive); Q8 final path added mean KLD 0.0044 (10-token doc) / 0.0084 (prompt-2
+  last row) <= 0.01; T>0 uses exact rejection sampling and passes an MC `--smpcheck` (TV 0.033 at
+  100k trials/4096 candidates, max|dP| 0.0011); adaptive gate uses measured costs + EMA acceptance.
 - MTP: draft/verify with GDN state snapshot, exact greedy acceptance; then head screen/rank,
   adaptive stop/confidence, n-gram/suffix, cache-only catch-up.
 - Open: tokenizer (tekken pre-tokenizer; `--tokens` i32 for early tests), vision (out of scope),

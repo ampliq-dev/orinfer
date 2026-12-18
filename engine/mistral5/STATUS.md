@@ -9,113 +9,115 @@ tensors). No external converted checkpoint or reference engine binary is used as
 ## Done
 
 - **M1 design + loader.** `DESIGN.md` (architecture, tensor map, forward math, memory, plan).
-  Verified official storage: dense BF16, router biases F32, routed experts U8 MXFP4 (OCP packed
-  adjacent nibbles) + U8 UE8M0 `weight_scale`, 112 optional FP8 `qscale_weight` F32 tensors ignored
-  (original-precision BF16 dense path). Own converter `m5_convert` -> packed engine file `M5PK`
-  (`m5_nano.m5pk`, 55.68 GiB incl. MTP; trunk-only mask 53.94 GiB). Loader `m5_model.cu` reads
-  either the official safetensors directory directly (host mmap/H2D, vectors widened BF16->F32,
-  experts stacked) or M5PK via O_DIRECT staging. Converter/packed loader verified bit-identical on
-  tensor hashes (token_embd, output_norm, GDN q, routed expert up/down).
-- **Kernels.** Own sm_87 kernels in `m5_kernels.cuh`: BF16 GEMV R=1..4, BF16 GEMM (chunk prefill),
-  hyper-connection read/write, RMS/LayerNorm, GDN conv + L2 + delta-product, dense/sparse decode
-  attention, prefill attention, indexer top-2048 radix selection, router/top10, MoE up/down (decode
-  R rows and union GEMM for prefill), MTP forward/append. Unit-tested on the 4090 against CPU
-  reference: wr_read_rms 4.8e-7, gemv_bf16 5.7e-6, GDN conv/L2 7.5e-8, GDN delta 2.8e-9 (state
-  3.5e-10), attention 1.2e-7, sparse decode attention 1.4e-7, router weights 3e-8, MoE up/down
-  6e-7/4.8e-7, GEMM 5.2e-6, indexer select exact, MoE union up/down 1.9e-6/1.6e-7.
-  Later optimisations: inline E4M3 decode (removed shared-LUT bank conflicts), padded stride-33
-  shared layouts for MoE GEMV, split-expert MoE down decode (`k_moe_down_parts` + reduce;
-  0.136 ms/layer vs 0.369 ms), MoE prefill `k_moe_gemm_pf2` (BK=128, padded shared dequant,
-  entries grouped 4/warp, 512-token prompt chunks), dense BF16 WMMA prefill tile M=128 x N=128
-  (`k_gemm_bf16_tc128`, 512 threads; ~5.5 TFLOP/s on Orin), attention indexer/screen fixes.
-- **CPU float reference** (`m5_ref`, own implementation from the documented math, double
-  accumulation). On the 10-token prompt `2599,15327,47938,142486,148678,2584,1327,58479,17234,1046`
-  it gives 10/10 greedy argmax agreement with the black-box llama oracle; max|dlogit| 0.08-0.58,
-  cosine 0.9996-0.99998 (oracle uses its own activation/KV quantisation). 8-token greedy
-  continuation `7806 1284 1923 7510 1032 1049 1058 27169` matches the oracle argmax at all 8
-  positions exactly. On the 27-token prompt `1077,3747,...` it gives 27/27 argmax agreement with the
-  oracle, max|dlogit| 1.29, full-vocab KL 0.0015 mean / 0.0097 max. MTP reference hook
-  (`--mtp-test`) implemented for GPU parity.
-- **Prefill + MTP.** Chunk prefill (T<=512, BF16 WMMA tensor-core path enabled by default,
-  `--no-tc-prefill` for the scalar path), union-of-experts MoE GEMM, indexer top-2048 radix
-  selection, flash-style sparse attention, MTP prompt-cache fill (`--mtp-prompt`). Multi-depth MTP
-  draft/verify (depths 1-3, recursive MTP hidden feedback, prompt cache fill, per-row GDN snapshots
-  so a rejection never re-runs a target token, target-hidden catch-up append, per-depth CUDA
-  graphs). Draft-head screen (`--dh-screen`): 4-bit E2M1/F16 side table for the BF16 head (480 MiB,
-  built on device in 15 ms; screen 3.5 ms + top-512 radix 2.9 ms + exact rescore 0.016 ms vs
-  9.0 ms full BF16 head GEMV), exact rescore with candidate-slot -> token-id mapping
-  (`k_argmax_cand`); the old 2-bit/E8M0 table remains for an FP8 head. Greedy screen == plain and
-  == full-head spec token-for-token and acceptance-for-acceptance. Sparse decode indexer selection
-  for context >2048.
-- **FP8 companion** (own quant of the official BF16 dense weights, kept for sm_89+ / comparison,
-  not used by the Orin sm_87 flow). Format `F_FP8`: E4M3 codes per weight + F16 block scale per 32
-  values; all BF16 matrices including token_embd and output head are quantised (experts stay exact
-  MXFP4). Stored as 5.02 GiB patch (`m5_nano_fp8.patch`) via `M5_PATCH`/`--patch`; packed plan
-  55.681 -> **51.250 GiB** (trunk 49.578 GiB). Accuracy vs BF16 reference, final F16-scale patch
-  (10-token prompt): greedy argmax 10/10, max|dlogit| 1.11, mean|dlogit| 0.117, full-vocab KL mean
-  **0.00588** (max 0.01935), top-64 KL mean **0.00512** (max 0.01832); 2-token full KL 0.015/0.012.
-  This passes the updated gate (added mean KLD <= 0.01) but fails the earlier <= 0.005 gate. On
-  sm_87 FP8 runs on scalar CUDA cores (no FP8 tensor cores), measured much slower than BF16
-  (7.62 tok/s decode / 48.5 tok/s prefill in the earlier suite), so the Orin default stays BF16.
+  Official storage: dense BF16, router biases F32, routed experts U8 MXFP4 + U8 UE8M0 scale.
+  Own converter `m5_convert` -> packed `M5PK` (`m5_nano.m5pk`, 55.68 GiB incl. MTP; trunk mask
+  53.94 GiB). Converter/packed loader verified bit-identical on tensor hashes. Vision out of scope.
+- **CPU float reference** (`m5_ref`, double accumulation): 10-token prompt 10/10 greedy argmax
+  vs the black-box oracle (max|dlogit| 0.08-0.58); 27-token prompt 27/27 argmax, full-vocab KL
+  0.0015 mean; supports BF16, MXFP4, FP8 and Q8_0 patch overrides; MTP hook.
+- **Optimised prefill kernels (BF16 tensor cores, own code).**
+  - `k_gemm_bf16_fast<128>`: dense BF16 GEMM, BM=128 rows x BN=128 tokens, BK=64, cp.async
+    double-buffered raw BF16 weights/activations, `mma.sync.m16n8k16` BF16 + ldmatrix; microbench
+    **20.4 TFLOP/s** on Orin (previous WMMA tile 5.5 TFLOP/s). Activations are converted per
+    input to a BF16 scratch (`k_f32_to_bf16_rows`).
+  - `k_moe_gemm_tc<MODE,32>`: grouped MXFP4 expert GEMM, jobs of up to 32 assignments per expert
+    (`k_moe_jobs`), BM=128 x BN=32, MXFP4 codes+E8M0 scales dequantised to BF16 in shared memory
+    and multiplied with `mma.sync` BF16. Up writes BF16 `h_all`, down writes weighted `y_flat`
+    then `k_moe_reduce_pf`.
+  - `k_gdn_delta_reg<8>`: chunked GDN delta-product with the 24x128x64 state held in registers
+    (4.0 ms/layer for R=512 vs 7.7 ms/layer with global state); `k_gdn_delta_reg<4>` for R=1.
+  - Prompt chunks up to 1024 tokens (`prefill_tokens` calls `alloc_pf` before choosing the chunk;
+    earlier code silently used 256). `--tc-prefill` is on by default; `--no-tc-prefill` for the
+    old scalar path. `--pp --logits-out` dumps the prefill last-row logits.
+- **Q8_0 companion (Orin speed path).** Own quant of all 443 BF16 dense tensors (GDN projections,
+  attention q/k/v/o and indexer, MoE latent/shared projections, dense FFN, token embeddings,
+  output head, MTP dense; routed experts remain exact MXFP4). Format `F_Q8_0`: signed int8 codes
+  [rows][K] + F16 scale per 32 values; 5.022 GiB patch produced by
+  `m5_convert ... --q8-patch`, loaded via `M5_PATCH`/`--patch`. Packed plan 55.681 -> **51.250 GiB**.
+  - Decode: per-32-group int8 activation quant (`k_quant_q8_x`, split over blocks) + DP4A GEMV
+    (`k_gemv_q8_dp4a<R>`, 8 dp4a per block, weight/activation scales applied per block); quantised
+    input vectors cached per layer via pointer identity (reset at layer boundaries).
+  - Prefill: `k_gemm_q8_fast<64>` dequantises int8*F16 to BF16 shared and uses BF16 mma with
+    double-buffered staging.
+  - Q8_0 head uses the full Q8 head for MTP drafts (the 4-bit BF16-head screen is skipped).
+  - Patch on Orin: `/home/orin/m5_nano_q8.patch` (eMMC; `/mnt/ssd` is full at the moment), host copy
+    `/home/ampliq/d/jetson/work/m5_nano_q8.patch`.
+- **Decode kernels optimised.** `k_attn_dense` now uses 16 warps per head (block 512, one block per
+  head, shared online-softmax reduction): depth-1027 attention cost dropped 13.8 -> 1.0 ms/token.
+  Decode indexer scores split over 16 blocks (`k_idx_scores_tok`), multi-block argmax
+  (`k_argmax_part` + `k_argmax_final`: 0.67 -> <0.01 ms), split-block activation quant
+  (1.93 -> 0.42 ms), block-1024 R=1 hyper-connection read/write kernels (2.24 -> 1.09 ms),
+  single-warp router top-k for R=1, split-expert MoE down (`k_moe_down_parts` + reduce).
+- **MTP / sampling.** Multi-depth MTP (d1-d3), prompt-cache fill (`--mtp-prompt`), GDN per-row
+  snapshots, catch-up append, CUDA graphs. Draft-head screen for BF16 head is 4-bit E2M1/F16
+  (480 MiB side table, 3.5 ms screen + 2.9 ms top-512 + 0.016 ms rescore vs 9.0 ms full head GEMV)
+  with exact rescore and candidate->token id mapping. Sampling: host `Sampler`
+  (temperature/top-k/top-p) and exact rejection sampling in speculative rounds (draft q_i,
+  accept min(1,p/q), residual p-q on rejection, final draw from p_D when all accepted); CLI
+  `--temp --top-k --top-p --seed --mode auto|plain|1|2|3`; adaptive mode uses measured graph
+  costs + per-position acceptance EMA + probe every 8th plain round (`--mode auto`), with a
+  D=0 round keeping the MTP cache complete via headless append. `--smpcheck` runs a Monte Carlo
+  check of the sampled rejection step against the exact target distribution.
+- **Gates and tests.** Unit tests on the 4090 for kernels; CPU ref + oracle agreement; BF16 prefill
+  last-row parity; `--suite` covers eager logits, MTP draft logits, plain/spec d1-d3, adaptive,
+  screen, T=1 sampled plain/auto, long prefill/decode.
 
-## Orin results (original BF16 dense + MXFP4 experts, no lossy quant)
+## Orin results (MAXN + jetson_clocks, Qwen4 stopped, voice running)
 
-Command: `GPU_RUN_GB=56 gpu-run model bash -c 'sudo jetson_clocks; ./build/nc/nc --model
-/mnt/ssd/models/m5_nano.m5pk --ctx 8192 --tokens /mnt/ssd/m5test/m5_10.ids --logits-out
-/tmp/gpu_orig_10.bin --mtp-logits-out /tmp/gpu_orig_mtp10.bin --tokens2 /mnt/ssd/m5test/p1k.ids
---tokens3 /mnt/ssd/m5test/p8k.ids --suite --spec-depth 3 --mtp-prompt --dh-screen'`
-(this run used the explicit `--tc-prefill` flag; `--tc-prefill` is now default-on for BF16).
-Voice and Qwen4 were stopped; one process for all benchmarks (process exit leaks ~8 GiB nvgpu
-memory until reboot).
+### Q8_0 final default speed path (patch 51.250 GiB, ctx 8192)
+- Load/memory: `arena 51.250 GiB`, `1139` tensors `55.03 GB` in **34.9 s**, formats
+  `[F32 x638] [MXFP4 x58] [Q8_0 x443]`, `state 524.3 MB KV + 31.7 MB GDN`, device free **5.647 GiB**
+  /61.404 GiB, host `VmHWM 54,093,964 kB`, `MemAvailable 6,166,768 kB` (with voice running).
+- Prefill: p1k `1027` tok in 1909.9 ms = **537.73 tok/s** (argmax 2834); p8k `8192` tok in
+  16725.3 ms = **489.80 tok/s** (argmax 1046). BF16 original prefill: 532.39 tok/s (p1k),
+  512.53 tok/s (p8k), arena 55.681 GiB, load 19.5 s, device free 3.535 GiB, VmHWM 58,730,744 kB.
+- Decode steady state at depth 1027 (`--bench 32 --depth 1027`): **39.60 ms/token = 25.25 tok/s**
+  (BF16 original was ~78 ms/token at the same depth before attention/argmax/wr optimisations).
+  Whole-prompt `--suite` plain gen (includes prompt-10 prefill): 32 tok in 1473.1 ms =
+  21.72 tok/s. Node-graph nsys decode breakdown per token: Q8 DP4A dense 26.8 ms, MoE up 4.7 ms,
+  MoE down 3.9 ms, attention 1.0 ms, GDN 0.9 ms, quant 0.42 ms, hc read/write 1.09 ms, router
+  0.53 ms, norms/other ~1 ms. Q8 active dense+expert bytes = **5.46 GB/token**; memory floor at
+  177 GB/s is 30.8 ms (32.5 tok/s ceiling), so 25.25 tok/s is ~78% of the byte ceiling.
+- KLD vs original BF16 reference (same docs):
+  - Q8 CPU reference (weights quantised, FP32 activations) on the 10-token doc: full-vocab KLD
+    mean **0.001323** max 0.004183; top-64 mean 0.000970 max 0.003043; argmax 10/10.
+  - GPU Q8 decode path (weights + per-32 int8 activations) vs BF16 CPU ref, 10-token doc:
+    argmax 10/10, max|dlogit| 12.21, mean|d| 0.133, full-vocab KLD mean **0.004397** max 0.014422,
+    top-64 mean 0.002451 max 0.010148. Prompt-2 last row: argmax same, KLD 0.008420, top-64
+    0.005315. Mean over the 11 measured rows = **0.00476** (gate: added mean <= 0.01).
+- MTP (Q8 full head, `--mtp-prompt`, ctx 8192): greedy plain 21.72 tok/s; spec fixed d=1
+  **20.77** tok/s (24 rounds, accepted 7, 1.29 t/round); d=2 **20.26** (20/11, 1.55); d=3
+  **18.65** (18/13, 1.72); all **identical 32/32** to plain greedy. Adaptive `--mode auto` greedy:
+  identical 32/32, 31 rounds, 0 accepted, `plain_rounds 26` (gate correctly fell back to plain on
+  the low-acceptance prompt; 16.18 tok/s including the one-time graph calibration).
+  T=1 sampled: plain **21.32** tok/s; adaptive auto **21.38** tok/s (17 rounds, 15 accepted,
+  plain_rounds 0, 1.88 t/round). `--smpcheck` T=1 on prompt-2 (100k trials, 4096 candidates):
+  `|sum p-1| 5.75e-9`, TV 0.03283, max|dP| 0.00114 (4096 candidates; Monte Carlo noise scale),
+  and with `--top-k 32`: TV 0.00574, max|dP| 0.00158 over 100k trials.
+  MTP prompt-cache fill positions audited (entry index p-1 for target token p; d_mtp_pos=base+T-1;
+  catch-up uses verify hidden rows); MTP draft logits on prompt-2 are bit-identical to CPU ref;
+  prompt-10 empty-cache MTP argmax 34 matches CPU ref (full KLD 0.003994, top-64 0.001702).
+  Acceptance is prompt-dependent (prompt-10 d1 29%, prompt-2 d1 55%) and intrinsic; the adaptive
+  gate disables spec when the EMA estimate says it loses.
 
-- **Load/memory:** arena 55.681 GiB, state 524.3 MB KV (ctx 8192) + 31.7 MB GDN, 1139 tensors
-  59.79 GB loaded in **19.5 s**; after arena device free 3.700 GiB, after load/alloc device free
-  **3.535 GiB** of 61.404 GiB total; host `VmHWM 58,730,744 kB` (~56.0 GiB); `MemAvailable
-  3,963,080 kB`. Dynamic buffers added later: block-4 screen table 480 MiB (total 503 MB), prefill
-  chunk-512 buffers, 3-row GDN snapshots; memguard floor 2.5 GB was not hit. Operational note: the
-  gpu-run wrapper admits a 56 GB job only with >=60 GiB MemAvailable; after reboot (~59.98 GiB) we
-  used `drop_caches` + `compact_memory` and temporarily lowered `vm.min_free_kbytes` to 8192 for
-  admission, restoring 45056 inside the job (`min_free_kbytes` is back to 45056).
-- **Parity/KLD (default path):** GPU suite logits on the 10-token prompt vs CPU BF16 float
-  reference: **10/10 argmax, max|dlogit| 0.0000, mean 0.0000, full-vocab KLD mean/max 0.000000,
-  top-64 KLD 0.000000**. MTP draft logits (empty MTP cache, prompt 10) GPU draft 34 / argmax 34 /
-  logit 15.7733 vs CPU ref draft 34 / argmax 34 / logit 15.6755: max|d| 0.3565, mean 0.0518,
-  full-vocab KLD 0.001723, top-64 0.001268 (difference comes from BF16 tensor-core prefill
-  activation rounding in the trunk hidden fed to the draft; 2-token sequential MTP logits are
-  bit-identical, max|d| 0.0000, logit 12.3682). Greedy plain == spec **32/32 identical** at depth
-  1, 2, 3 and at all screen depths. T>0 temperature sampling / rejection sampling is not
-  implemented in this engine yet; all checks above are greedy (T=0).
-- **Decode (plain):** 2-token prompt ctx 4096: 32 tok in 2096.6 ms = **15.26 tok/s**
-  (65.5 ms/tok); 10-token prompt ctx 8192: 32 tok in 2383.1 ms = **13.43 tok/s** (74.5 ms/tok);
-  after 1027-token prefill: **77.99 ms/tok = 12.82 tok/s**.
-  Measured active bytes/token of the original model = **9.47 GB** (8.82 GiB): head 1.61, GDN dense
-  3.95, attention 0.52, dense FFN 0.60, MoE dense 1.82, routed experts 0.97 GB. At the measured
-  ~177 GB/s read bandwidth the memory floor is 53.5 ms/tok = **18.7 tok/s upper bound** for BF16
-  (F16 dense is also 2 B/weight, same floor); observed 13-15 tok/s includes GDN/attention/indexer
-  and MoE kernels. Reaching 20+ tok/s requires a lossy half-size dense companion (FP8 currently
-  passes KLD<=0.01 but is slow on sm_87; Q8_0/int8 tensor cores are not implemented).
-- **Prefill (TC128 + MoE prefill v2, chunk 512):** p1k 1027 tok in 7036.0 ms = **145.96 tok/s**
-  (last argmax 2834); p8k 8192 tok in 56101.8 ms = **146.02 tok/s** (last argmax 1046).
-- **MTP/spec (10-token prompt, ctx 8192, `--mtp-prompt`):** plain 13.43 tok/s;
-  full head d=1 11.67 tok/s, rounds 24, accepted 7 (1.29 tok/round);
-  d=2 9.76 tok/s, rounds 20, accepted 11 (1.55); d=3 7.95 tok/s, rounds 19, accepted 12 (1.63);
-  4-bit screen d=1 **12.01 tok/s** (rounds 24, accepted 7), d=2 **10.11** (20/11), d=3 **8.28**
-  (19/12), all identical tokens/rounds/acceptance to full-head spec. Prompt 2 ctx 4096 baseline:
-  plain 15.26 tok/s; full d=1 15.48 (20 rounds, accepted 11, 1.55), d=2 14.06 (15/17, 2.13),
-  d=3 10.75 (15/18, 2.20). Acceptance is prompt-dependent (29% at d=1 on prompt 10, 55% on prompt
-  2); on prompt 10 spec is slower than plain despite the screen, so it is not a default win.
+### BF16 original path (kept as the exact/reference path)
+- Earlier measurements: prefill 532.4 (p1k) / 512.5 (p8k) tok/s with the new fast kernels;
+  decode 13-15 tok/s at 9.47 GB/token active bytes (BF16 memory floor 53.5 ms = 18.7 tok/s);
+  greedy plain==spec 32/32; screen 4-bit reproduces full-head acceptance exactly; prompt-2
+  MTP drafts bit-identical to CPU ref. The same attention/argmax/hc/GDN optimisations apply to
+  the BF16 path too.
 
-## Open / next
+## Open / operational notes
 
-- T>0 sampling and rejection-sampling validation (greedy spec exactness is verified).
-- Decode >18.7 tok/s on BF16 original is impossible at 9.47 GB/token; options are a fast Q8_0/int8
-  dense companion (measure KLD vs BF16 on the same docs, gate <=0.01) or an sm_89+ FP8 path.
-- Prefill 146 tok/s: remaining cost is MoE union GEMM (dequant/compute ~30/31 ms per layer per
-  chunk) and ~5.5 TFLOP/s BF16 WMMA dense; tensor-core MXFP4-dense expert GEMM would raise it
-  toward memory-bound ~hundreds-1000+ tok/s.
-- Tokenizer: `engine/tok` supports qwen35/o200k/gigachat4 splitters and GGUF vocab+merges; the
-  official release ships `tekken.json` (n4-v6/tekken pretokenizer, 262144 tokens, 532391 merges
-  reconstructed from ranks in converted GGUFs). `--tokens FILE` (i32) is used for all current
-  tests; native tekken support is pending.
-- Vision tensors (`vision_encoder.*`, `patch_merger.*`, `vision_language_adapter.*`,
-  `pre_mm_projector_norm.*`, 3.05 GiB) are out of scope and never loaded.
+- Adaptive gate has EMA acceptance + measured-cost D selection + probe; a per-draft log-probability
+  confidence floor (Qwen4 stop_floor style) is not implemented.
+- Q8 decode is near the 5.46 GB/token Q8_0 ceiling; 30+ tok/s would need lower-bit dense (Q6/Q5)
+  or faster MoE/head kernels; BF16 original is byte-floor limited to 18.7 tok/s.
+- `--temp` sampling uses a host pre-filter/full-row sampler; acceptable for testing but not tuned
+  for 4096-token streams.
+- `/mnt/ssd` is at 100% (other models); the 5.1 GB Q8 patch lives on eMMC
+  (`/home/orin/m5_nano_q8.patch`) and loads in 34.9 s.
+- Qwen4/Qwen4 server are stopped per owner instruction; voice server is up (`127.0.0.1:8765`,
+  PID in `/mnt/ssd/voice/server_agx.pid`).
+- Tokenizer: `--tokens FILE` (i32) is used for all tests; native tekken support pending.
+- Native MTP prompt-cache fill uses target `h_out`; MTP logits match CPU reference.

@@ -58,23 +58,23 @@ struct Writer {
 static inline uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
 
 
-// Write an FP8 dense patch M5PK: every BF16 matrix except token_embd quantised to FP8 E4M3 with
-// per-32-block E8M0 scales (same scale formula as the official qscale_weight metadata).
-static int write_fp8_patch(m5st::Dir& st, const std::vector<m5hf::TensorSpec>& specs, const std::string& out, bool keep_embed, bool keep_head) {
+// Write a dense patch M5PK (F_FP8 E4M3 or F_Q8_0 int8, both with per-32-block F16 scales).
+static int write_dense_patch(m5st::Dir& st, const std::vector<m5hf::TensorSpec>& specs, const std::string& out,
+                             int patch_fmt, bool keep_embed, bool keep_head) {
     std::vector<m5hf::TensorSpec> sel;
     uint64_t out_bytes = 0;
     for (auto& s : specs) {
         if (s.fmt != F_BF16) continue;
         if (keep_embed && s.internal == "token_embd.weight") continue;
         if (keep_head && s.internal == "output.weight") continue;
-        if (s.K % 32 != 0) { fprintf(stderr, "fp8 patch: %s K=%d not multiple of 32\n", s.internal.c_str(), s.K); return 1; }
+        if (s.K % 32 != 0) { fprintf(stderr, "dense patch: %s K=%d not multiple of 32\n", s.internal.c_str(), s.K); return 1; }
         const auto* ti = st.find(s.src[0]);
-        if (!ti || ti->dtype != m5st::DT_BF16) { fprintf(stderr, "fp8 patch: missing BF16 source %s\n", s.src[0].c_str()); return 1; }
-        if (ti->rows != s.rows || ti->row_elems != s.K) { fprintf(stderr, "fp8 patch: bad shape %s\n", s.internal.c_str()); return 1; }
+        if (!ti || ti->dtype != m5st::DT_BF16) { fprintf(stderr, "dense patch: missing BF16 source %s\n", s.src[0].c_str()); return 1; }
+        if (ti->rows != s.rows || ti->row_elems != s.K) { fprintf(stderr, "dense patch: bad shape %s\n", s.internal.c_str()); return 1; }
         out_bytes += (uint64_t) s.rows * s.K + (uint64_t) s.rows * (s.K / 32) * 2;
         sel.push_back(s);
     }
-    fprintf(stderr, "fp8 patch: %zu tensors, output %.3f GiB\n", sel.size(), (out_bytes + (sel.size() + 4) * 128) / 1073741824.0);
+    fprintf(stderr, "%s patch: %zu tensors, output %.3f GiB\n", fmt_name(patch_fmt), sel.size(), (out_bytes + (sel.size() + 4) * 128) / 1073741824.0);
     // directory
     std::vector<EntryOut> ents(sel.size());
     uint64_t dir_bytes = sizeof(PackHeader);
@@ -87,7 +87,7 @@ static int write_fp8_patch(m5st::Dir& st, const std::vector<m5hf::TensorSpec>& s
     for (size_t i = 0; i < sel.size(); ++i) {
         auto& s = sel[i];
         PackEntry& e = ents[i].e;
-        e.fmt = (uint8_t) F_FP8; e.K = (uint32_t) s.K; e.rows = (uint64_t) s.rows;
+        e.fmt = (uint8_t) patch_fmt; e.K = (uint32_t) s.K; e.rows = (uint64_t) s.rows;
         e.bytes0 = (uint64_t) s.rows * s.K;
         e.bytes1 = (uint64_t) s.rows * (s.K / 32) * 2;
         off = align_up(off, 4096); e.off0 = off; off += e.bytes0;
@@ -140,10 +140,22 @@ static int write_fp8_patch(m5st::Dir& st, const std::vector<m5hf::TensorSpec>& s
                         memcpy(&wf[j], &u, 4);
                         mx = fmaxf(mx, fabsf(wf[j]));
                     }
-                    const float sc0 = mx / 448.f;
-                    sr[b] = m5q::f32_to_f16(sc0);
-                    const float sc = m5q::f16_to_f32(sr[b]);
-                    for (int j = 0; j < 32; ++j) c[(size_t) b * 32 + j] = m5q::fp8_encode(sc > 0.f ? wf[j] / sc : 0.f);
+                    if (patch_fmt == F_FP8) {
+                        const float sc0 = mx / 448.f;
+                        sr[b] = m5q::f32_to_f16(sc0);
+                        const float sc = m5q::f16_to_f32(sr[b]);
+                        for (int j = 0; j < 32; ++j) c[(size_t) b * 32 + j] = m5q::fp8_encode(sc > 0.f ? wf[j] / sc : 0.f);
+                    } else {
+                        const float sc0 = mx / 127.f;
+                        sr[b] = m5q::f32_to_f16(sc0);
+                        const float sc = m5q::f16_to_f32(sr[b]);
+                        for (int j = 0; j < 32; ++j) {
+                            long q = sc > 0.f ? lrintf(wf[j] / sc) : 0;
+                            if (q > 127) q = 127;
+                            if (q < -127) q = -127;
+                            c[(size_t) b * 32 + j] = (uint8_t) (int8_t) q;
+                        }
+                    }
                 }
             }
             wr.put(codebuf.data(), codebuf.size());
@@ -155,7 +167,7 @@ static int write_fp8_patch(m5st::Dir& st, const std::vector<m5hf::TensorSpec>& s
     if (::ftruncate(fd, (off_t) file_bytes) != 0) { perror("ftruncate"); return 1; }
     ::close(fd);
     auto t1 = std::chrono::steady_clock::now();
-    fprintf(stderr, "wrote fp8 patch %s: %.3f GiB in %.1f s\n", out.c_str(), file_bytes / 1073741824.0,
+    fprintf(stderr, "wrote %s patch %s: %.3f GiB in %.1f s\n", fmt_name(patch_fmt), out.c_str(), file_bytes / 1073741824.0,
             std::chrono::duration<double>(t1 - t0).count());
     return 0;
 }
@@ -169,11 +181,12 @@ int main(int argc, char** argv) {
     }
     const std::string dir = argv[1];
     const std::string out = argv[2];
-    bool with_mtp = true, list_only = false, fp8_patch = false, keep_embed = false, keep_head = false;
+    bool with_mtp = true, list_only = false, fp8_patch = false, q8_patch = false, keep_embed = false, keep_head = false;
     for (int i = 3; i < argc; ++i) {
         if (!strcmp(argv[i], "--no-mtp")) with_mtp = false;
         else if (!strcmp(argv[i], "--list")) list_only = true;
         else if (!strcmp(argv[i], "--fp8-patch")) fp8_patch = true;
+        else if (!strcmp(argv[i], "--q8-patch")) q8_patch = true;
         else if (!strcmp(argv[i], "--keep-embed")) keep_embed = true;
         else if (!strcmp(argv[i], "--keep-head")) keep_head = true;
         else { fprintf(stderr, "unknown arg %s\n", argv[i]); return 1; }
@@ -183,7 +196,8 @@ int main(int argc, char** argv) {
     if (!st.open(dir)) { fprintf(stderr, "cannot open safetensors in %s\n", dir.c_str()); return 1; }
     fprintf(stderr, "scan: %zu tensors in %zu shards\n", st.tensors.size(), st.shards.size());
     auto specs = m5hf::nano_tensors(with_mtp);
-    if (fp8_patch) return write_fp8_patch(st, specs, out, keep_embed, keep_head);
+    if (fp8_patch) return write_dense_patch(st, specs, out, F_FP8, keep_embed, keep_head);
+    if (q8_patch) return write_dense_patch(st, specs, out, F_Q8_0, keep_embed, keep_head);
     // validate sources and account bytes
     uint64_t src_bytes = 0, out_bytes = 0;
     for (auto& s : specs) {

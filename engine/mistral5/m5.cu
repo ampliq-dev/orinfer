@@ -9,6 +9,7 @@
 #include <vector>
 #include <algorithm>
 #include <random>
+#include <unordered_map>
 
 using namespace m5;
 using namespace m5k;
@@ -32,12 +33,14 @@ struct LayerState {
 
 struct Buf {
     int *tok = nullptr, *pos = nullptr, *argmax = nullptr;
+    float *argmax_pv = nullptr; int *argmax_pi = nullptr;
     float *streams = nullptr, *streams_in = nullptr;
     float *xnorm = nullptr, *xnorm2 = nullptr, *rx = nullptr, *u = nullptr, *u2 = nullptr, *h_out = nullptr;
     float *logits = nullptr;
     float *gdn_qkv = nullptr, *gdn_conv = nullptr, *gdn_gate = nullptr, *gdn_decay = nullptr, *gdn_beta = nullptr, *gdn_o = nullptr;
     float *att_buf = nullptr, *att_o = nullptr, *idx_qin = nullptr, *idx_q = nullptr, *idx_kraw = nullptr, *idx_k = nullptr, *idx_w = nullptr;
     float *rlogits = nullptr, *latent = nullptr, *acc = nullptr, *rnorm = nullptr, *routed = nullptr, *shared = nullptr, *moe_h = nullptr, *moe_part = nullptr;
+    int8_t *xq = nullptr; float *xs = nullptr;
     int *moe_ids = nullptr; float *moe_wts = nullptr;
     float *ffn_h = nullptr;
     // MTP (single row)
@@ -76,6 +79,61 @@ struct PfBuf {
     int pf_tmax = 1024;
 };
 
+// Host sampler (temperature / top-k / top-p), matching Qwen4's Sampler semantics; used for
+// greedy (argmax) or T>0 sampling/rejection sampling in the spec loop.
+struct Sampler {
+    float temp = 0.f, top_p = 1.f;
+    int top_k = 0;
+    std::mt19937_64 rng{11};
+    std::vector<std::pair<float, int>> buf;
+    void dist(const float* l, std::vector<std::pair<float, int>>& out) {
+        float mx = -INFINITY;
+        for (int i = 0; i < VOCAB; ++i) mx = std::max(mx, l[i]);
+        buf.clear();
+        const float cut = mx - 30.f * temp;
+        for (int i = 0; i < VOCAB; ++i) if (l[i] >= cut) buf.push_back({l[i], i});
+        auto gt = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        };
+        const int keep = top_k > 0 ? top_k : 4096;
+        if ((int) buf.size() > keep) {
+            std::nth_element(buf.begin(), buf.begin() + keep, buf.end(), gt);
+            buf.resize(keep);
+        }
+        std::sort(buf.begin(), buf.end(), gt);
+        double sum = 0.0;
+        for (auto& c : buf) { c.first = expf((c.first - mx) / temp); sum += c.first; }
+        out.clear();
+        double acc = 0.0;
+        for (auto& c : buf) {
+            out.push_back({(float) (c.first / sum), c.second});
+            acc += c.first / sum;
+            if (acc >= top_p) break;
+        }
+        double s2 = 0.0;
+        for (auto& c : out) s2 += c.first;
+        for (auto& c : out) c.first = (float) (c.first / s2);
+    }
+    int draw(const std::vector<std::pair<float, int>>& d, int skip = -1) {
+        double tot = 0.0;
+        for (auto& c : d) if (c.second != skip) tot += c.first;
+        double u = std::uniform_real_distribution<double>(0.0, tot)(rng), a = 0.0;
+        int last = -1;
+        for (auto& c : d) {
+            if (c.second == skip) continue;
+            last = c.second;
+            a += c.first;
+            if (u < a) return c.second;
+        }
+        return last;
+    }
+    double uni() { return std::uniform_real_distribution<double>(0.0, 1.0)(rng); }
+};
+static float dist_prob(const std::vector<std::pair<float, int>>& d, int tok) {
+    for (auto& c : d) if (c.second == tok) return c.first;
+    return 0.f;
+}
+
 struct Engine {
     Model m;
     cudaStream_t st = nullptr;
@@ -90,6 +148,14 @@ struct Engine {
     bool verbose = true;
     bool dh_screen = false, dh4_screen = false, mtp_force_full_logits = false;
     bool enable_mtp_prompt = false, pf_fill_mtp = false, use_tc_prefill = false;
+    bool adaptive_spec = false;
+    float smp_temp = 0.f, smp_topp = 1.f;
+    int smp_topk = 0;
+    unsigned long long smp_seed = 11;
+    std::vector<float> hlog, hdl;
+    bool spec_calib = false;
+    double cal_plain = 0.0, cal_ver[5] = {0, 0, 0, 0, 0}, cal_draft = 0.0, cal_append = 0.0;
+    const float* qcache_src = nullptr; int qcache_K = 0;
     int snap_rows = 1, spec_depth = 1;
     uint8_t *dh_codes = nullptr, *dh_scales = nullptr;
     float *dh_logits = nullptr, *dh_cand_logits = nullptr;
@@ -100,6 +166,8 @@ struct Engine {
         const int R = RMAX;
         const size_t n22 = (size_t) R * HC * E;
         b.tok = dalloc<int>(R); b.pos = dalloc<int>(R); b.argmax = dalloc<int>(R);
+        b.argmax_pv = dalloc<float>((size_t) (R + 1) * 64);
+        b.argmax_pi = dalloc<int>((size_t) (R + 1) * 64);
         b.streams = dalloc<float>(n22); b.streams_in = dalloc<float>(n22);
         b.xnorm = dalloc<float>((size_t) R * E); b.xnorm2 = dalloc<float>((size_t) R * E);
         b.rx = dalloc<float>((size_t) R * E); b.u = dalloc<float>((size_t) R * E); b.u2 = dalloc<float>((size_t) R * E);
@@ -118,7 +186,9 @@ struct Engine {
         b.routed = dalloc<float>((size_t) R * E); b.shared = dalloc<float>((size_t) R * E);
         b.moe_h = dalloc<float>((size_t) R * TOPK * FF_EXP);
         b.moe_part = dalloc<float>((size_t) R * TOPK * LD);
-        b.moe_ids = dalloc<int>((size_t) R * TOPK); b.moe_wts = dalloc<float>((size_t) R * TOPK);
+        b.moe_ids = dalloc<int>((size_t) R * TOPK);
+        b.xq = dalloc<int8_t>((size_t) R * FF_DENSE);
+        b.xs = dalloc<float>((size_t) R * (FF_DENSE / 32)); b.moe_wts = dalloc<float>((size_t) R * TOPK);
         b.ffn_h = dalloc<float>((size_t) R * FF_DENSE);
         b.mtp_tok = dalloc<int>(1); b.d_mtp_pos = dalloc<int>(1); b.mtp_argmax = dalloc<int>(1);
         b.mtp_hin = dalloc<float>(E); b.mtp_e = dalloc<float>(E); b.mtp_hn = dalloc<float>(E);
@@ -227,6 +297,8 @@ struct Engine {
             const int sm128 = 2 * (128 + 128) * 72 * 2, sm64 = 2 * (128 + 64) * 72 * 2;
             M5_CK(cudaFuncSetAttribute(k_gemm_bf16_fast<128>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm128));
             M5_CK(cudaFuncSetAttribute(k_gemm_bf16_fast<64>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm64));
+            const int smq8 = 2 * (128 + 64) * 72 * 2;
+            M5_CK(cudaFuncSetAttribute(k_gemm_q8_fast<64>, cudaFuncAttributeMaxDynamicSharedMemorySize, smq8));
         }
         if (dh_screen) build_dh_screen();
         reset_state();
@@ -255,7 +327,7 @@ struct Engine {
 
     void build_dh_screen() {
         if (m.head.fmt != F_BF16 && m.head.fmt != F_FP8) {
-            if (verbose) printf("draft head screen: skipped (unsupported head fmt)\n");
+            if (verbose) printf("draft head screen: skipped (head fmt %s; full head used)\n", fmt_name(m.head.fmt));
             dh_screen = false;
             return;
         }
@@ -278,6 +350,7 @@ struct Engine {
         M5_CK(cudaStreamSynchronize(st));
         if (verbose) printf("draft head screen: %.1f MiB %s side table in %.1f ms\n", side_bytes / 1048576.0, dh4_screen ? "4-bit" : "2-bit",
                             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1000.0);
+        dh_screen = true;
     }
 
     void reset_state() {
@@ -294,16 +367,27 @@ struct Engine {
     template <int R>
     void gemv_w(const WQ& w, const float* x, int xstride, float* y, int ystride, int K, int rows, int epi) {
         if (w.fmt == F_FP8) k_gemv_fp8<R><<<(rows + 3) / 4, 128, 0, st>>>((const uint8_t*) w.p[0], (const uint16_t*) w.p[1], x, xstride, y, ystride, K, rows, epi);
+        else if (w.fmt == F_Q8_0) {
+            if (qcache_src != x || qcache_K != K) {
+                k_quant_q8_x<<<dim3((K / 32 + 7) / 8, R), 256, 0, st>>>(x, xstride, K, R, b.xq, b.xs);
+                qcache_src = x; qcache_K = K;
+            }
+            k_gemv_q8_dp4a<R><<<(rows + 3) / 4, 128, 0, st>>>((const int8_t*) w.p[0], (const uint16_t*) w.p[1],
+                                                             b.xq, K, b.xs, K / 32, y, ystride, K, rows, epi);
+        }
         else if (w.fmt == F_BF16) k_gemv_bf16<R><<<(rows + 3) / 4, 128, 0, st>>>((const uint16_t*) w.p[0], x, xstride, y, ystride, K, rows, epi);
         else { fprintf(stderr, "gemv_w: bad fmt %d\n", w.fmt); exit(1); }
     }
 
     template <int R>
     void forward_body() {
+        qcache_src = nullptr;
         if (m.tok_embd.fmt == F_FP8) k_embed_fp8<<<R, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], b.tok, R, b.streams);
+        else if (m.tok_embd.fmt == F_Q8_0) k_embed_q8<<<R, 256, 0, st>>>((const int8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], b.tok, R, b.streams);
         else k_embed<<<R, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], b.tok, R, b.streams);
         int gidx = 0;
         for (int il = 0; il < NL; ++il) {
+            qcache_src = nullptr;
             const Layer& l = m.L[il];
             float* snapS = (R > 1) ? (b.snap_S + (size_t) gidx * snap_rows * GDN_S_ELEMS) : nullptr;
             float* snapH = (R > 1) ? (b.snap_hist + (size_t) gidx * snap_rows * GDN_HIST_ELEMS) : nullptr;
@@ -312,7 +396,8 @@ struct Engine {
                 const int n = R * HC * E;
                 k_copy_streams<<<(n + 255) / 256, 256, 0, st>>>(b.streams, b.streams_in, n);
             }
-            k_wr_read_rms<<<R, 256, 0, st>>>(b.streams, l.hc_attn.read, l.attn_norm, EPS, R, b.xnorm);
+            if (R == 1) k_wr_read_rms1<<<1, 1024, 0, st>>>(b.streams, l.hc_attn.read, l.attn_norm, EPS, b.xnorm);
+            else k_wr_read_rms<<<R, 256, 0, st>>>(b.streams, l.hc_attn.read, l.attn_norm, EPS, R, b.xnorm);
             if (!l.attn) {
                 gemv_w<R>(l.gdn.q, b.xnorm, E, b.gdn_qkv, GDN_CH, E, GDN_QD, EPI_NONE);
                 gemv_w<R>(l.gdn.k, b.xnorm, E, b.gdn_qkv + GDN_QD, GDN_CH, E, GDN_KD, EPI_NONE);
@@ -322,10 +407,13 @@ struct Engine {
                 gemv_w<R>(l.gdn.gate, b.xnorm, E, b.gdn_gate, GDN_OUT, E, GDN_OUT, EPI_NONE);
                 k_gdn_conv<<<(GDN_CH + 255) / 256, 256, 0, st>>>(b.gdn_qkv, l.gdn.q_conv, l.gdn.k_conv, l.gdn.v_conv, ls[il].hist, b.gdn_conv, R, snapH, snap_count);
                 k_gdn_l2norm<<<(R * 96 + 3) / 4, 128, 0, st>>>(b.gdn_conv, R);
-                k_gdn_delta<<<GDN_H, 256, 0, st>>>(b.gdn_conv, b.gdn_gate, b.gdn_decay, b.gdn_beta, l.gdn.a, l.gdn.dt_bias,
-                                                   l.gdn.o_norm, ls[il].S, b.gdn_o, R, snapS, snap_count);
+                if (R == 1) k_gdn_delta_reg<4><<<GDN_H, 256, 0, st>>>(b.gdn_conv, b.gdn_gate, b.gdn_decay, b.gdn_beta, l.gdn.a, l.gdn.dt_bias,
+                                                                       l.gdn.o_norm, ls[il].S, b.gdn_o, 1, nullptr, 0);
+                else k_gdn_delta<<<GDN_H, 256, 0, st>>>(b.gdn_conv, b.gdn_gate, b.gdn_decay, b.gdn_beta, l.gdn.a, l.gdn.dt_bias,
+                                                        l.gdn.o_norm, ls[il].S, b.gdn_o, R, snapS, snap_count);
                 gemv_w<R>(l.gdn.out, b.gdn_o, GDN_OUT, b.u, E, GDN_OUT, E, EPI_NONE);
-                k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u, l.hc_attn.write, l.hc_attn.retain, R);
+                if (R == 1) k_wr_write1<<<1, 1024, 0, st>>>(b.streams, b.u, l.hc_attn.write, l.hc_attn.retain);
+                else k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u, l.hc_attn.write, l.hc_attn.retain, R);
             } else {
                 gemv_w<R>(l.att.q, b.xnorm, E, b.att_buf, ATT_QD + 2 * ATT_KVD, E, ATT_QD, EPI_NONE);
                 gemv_w<R>(l.att.k, b.xnorm, E, b.att_buf + ATT_QD, ATT_QD + 2 * ATT_KVD, E, ATT_KVD, EPI_NONE);
@@ -340,27 +428,32 @@ struct Engine {
                                                   b.pos + r, ls[il].kvk, ls[il].kvv, ls[il].idxk);
                     const int* selp = nullptr;
                     if (max_ctx > IDX_TOPK) {
-                        k_idx_scores<<<1, 256, 0, st>>>(b.idx_q + (size_t) r * IDX_H * IDX_D, b.idx_w + (size_t) r * IDX_H, ls[il].idxk,
-                                                        b.pos + r, 1, max_ctx, b.scores + (size_t) r * max_ctx);
+                        k_idx_scores_tok<<<16, 256, 0, st>>>(b.idx_q + (size_t) r * IDX_H * IDX_D, b.idx_w + (size_t) r * IDX_H, ls[il].idxk,
+                                                             b.pos + r, max_ctx, b.scores + (size_t) r * max_ctx);
                         k_idx_select<<<1, 256, 0, st>>>(b.scores + (size_t) r * max_ctx, max_ctx, b.pos + r, 1, b.sel + (size_t) r * IDX_TOPK);
                         selp = b.sel + (size_t) r * IDX_TOPK;
                     }
-                    k_attn_dense<<<ATT_H, 32, 0, st>>>(b.att_buf + (size_t) r * (ATT_QD + 2 * ATT_KVD), ls[il].kvk, ls[il].kvv,
+                    k_attn_dense<<<ATT_H, 512, 0, st>>>(b.att_buf + (size_t) r * (ATT_QD + 2 * ATT_KVD), ls[il].kvk, ls[il].kvv,
                                                        b.pos + r, selp, b.att_o + (size_t) r * ATT_QD);
                 }
                 gemv_w<R>(l.att.out, b.att_o, ATT_QD, b.u, E, ATT_QD, E, EPI_NONE);
-                k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u, l.hc_attn.write, l.hc_attn.retain, R);
+                if (R == 1) k_wr_write1<<<1, 1024, 0, st>>>(b.streams, b.u, l.hc_attn.write, l.hc_attn.retain);
+                else k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u, l.hc_attn.write, l.hc_attn.retain, R);
             }
             if (l.ffn > 0) {
-                k_wr_read_rms<<<R, 256, 0, st>>>(b.streams, l.hc_ffn.read, l.ffn_norm, EPS, R, b.xnorm);
+                if (R == 1) k_wr_read_rms1<<<1, 1024, 0, st>>>(b.streams, l.hc_ffn.read, l.ffn_norm, EPS, b.xnorm);
+                else k_wr_read_rms<<<R, 256, 0, st>>>(b.streams, l.hc_ffn.read, l.ffn_norm, EPS, R, b.xnorm);
                 if (l.ffn == 1) {
                     gemv_w<R>(l.ffn_up, b.xnorm, E, b.ffn_h, FF_DENSE, E, FF_DENSE, EPI_SQRELU);
                     gemv_w<R>(l.ffn_down, b.ffn_h, FF_DENSE, b.u2, E, FF_DENSE, E, EPI_NONE);
-                    k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u2, l.hc_ffn.write, l.hc_ffn.retain, R);
+                    if (R == 1) k_wr_write1<<<1, 1024, 0, st>>>(b.streams, b.u2, l.hc_ffn.write, l.hc_ffn.retain);
+                    else k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u2, l.hc_ffn.write, l.hc_ffn.retain, R);
                 } else {
-                    k_wr_read_rms<<<R, 256, 0, st>>>(b.streams_in, l.hc_moe.read, l.pre_exp_norm, EPS, R, b.rx);
+                    if (R == 1) k_wr_read_rms1<<<1, 1024, 0, st>>>(b.streams_in, l.hc_moe.read, l.pre_exp_norm, EPS, b.rx);
+                    else k_wr_read_rms<<<R, 256, 0, st>>>(b.streams_in, l.hc_moe.read, l.pre_exp_norm, EPS, R, b.rx);
                     gemv_w<R>(l.moe.gate_inp, b.rx, E, b.rlogits, NEXP, E, NEXP, EPI_NONE);
-                    k_router_topk<<<R, 256, 0, st>>>(b.rlogits, l.moe.exp_b, R, b.moe_ids, b.moe_wts);
+                    if (R == 1) k_router_topk1<<<1, 32, 0, st>>>(b.rlogits, l.moe.exp_b, b.moe_ids, b.moe_wts);
+                    else k_router_topk<<<R, 256, 0, st>>>(b.rlogits, l.moe.exp_b, R, b.moe_ids, b.moe_wts);
                     gemv_w<R>(l.moe.latent_down, b.rx, E, b.latent, LD, E, LD, EPI_NONE);
                     k_moe_up<<<dim3((FF_EXP + 3) / 4, R), 128, 0, st>>>((const uint8_t*) l.moe.up_exps.p[0], (const uint8_t*) l.moe.up_exps.p[1],
                                                                          b.latent, b.moe_ids, R, b.moe_h);
@@ -371,15 +464,19 @@ struct Engine {
                     gemv_w<R>(l.moe.latent_up, b.rnorm, LD, b.u2, E, LD, E, EPI_NONE);
                     gemv_w<R>(l.moe.up_shexp, b.xnorm, E, b.ffn_h, FF_EXP, E, FF_EXP, EPI_SQRELU);
                     gemv_w<R>(l.moe.down_shexp, b.ffn_h, FF_EXP, b.u2, E, FF_EXP, E, EPI_ADD);
-                    k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u2, l.hc_ffn.write, l.hc_ffn.retain, R);
+                    if (R == 1) k_wr_write1<<<1, 1024, 0, st>>>(b.streams, b.u2, l.hc_ffn.write, l.hc_ffn.retain);
+                    else k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u2, l.hc_ffn.write, l.hc_ffn.retain, R);
                 }
             }
             if (!l.attn) ++gidx;
         }
-        k_wr_read_rms<<<R, 256, 0, st>>>(b.streams, m.out_hc.read, m.out_norm, EPS, R, b.h_out);
+        if (R == 1) k_wr_read_rms1<<<1, 1024, 0, st>>>(b.streams, m.out_hc.read, m.out_norm, EPS, b.h_out);
+        else k_wr_read_rms<<<R, 256, 0, st>>>(b.streams, m.out_hc.read, m.out_norm, EPS, R, b.h_out);
         gemv_w<R>(m.head, b.h_out, E, b.logits, VOCAB, E, VOCAB, EPI_NONE);
-        for (int r = 0; r < R; ++r)
-            k_argmax<<<1, 256, 0, st>>>(b.logits + (size_t) r * VOCAB, VOCAB, b.argmax + r);
+        for (int r = 0; r < R; ++r) {
+            k_argmax_part<<<64, 256, 0, st>>>(b.logits + (size_t) r * VOCAB, VOCAB, b.argmax_pv + r * 64, b.argmax_pi + r * 64);
+            k_argmax_final<<<1, 256, 0, st>>>(b.argmax_pv + r * 64, b.argmax_pi + r * 64, 64, b.argmax + r);
+        }
     }
 
     void run_forward(int R) {
@@ -426,6 +523,7 @@ struct Engine {
     }
 
     void prefill_body(int T, int base_pos) {
+        qcache_src = nullptr;
         auto gemm = [&](const WQ& w, const float* x, int ldx, float* y, int ldy, int K, int rows, int epi) {
             dim3 grid((rows + 31) / 32, (T + 255) / 256);
             if (w.fmt == F_BF16 && use_tc_prefill && ldx == K && (K % 64) == 0) {
@@ -436,7 +534,15 @@ struct Engine {
                 k_gemm_bf16_fast<128><<<g, 256, sm, st>>>(w.p[0], pf.xbf, K, y, ldy, K, rows, T, epi);
                 return;
             }
-            if (w.fmt == F_FP8) {
+            if (w.fmt == F_Q8_0 && ldx == K && (K % 64) == 0) {
+                const int n4 = T * (K / 4);
+                k_f32_to_bf16_rows<<<(n4 + 255) / 256, 256, 0, st>>>(x, ldx, K, T, pf.xbf);
+                const int smq8 = 2 * (128 + 64) * 72 * 2;
+                dim3 g((T + 63) / 64, (rows + 127) / 128);
+                k_gemm_q8_fast<64><<<g, 256, smq8, st>>>((const int8_t*) w.p[0], (const uint16_t*) w.p[1], pf.xbf, K, y, ldy, K, rows, T, epi);
+            } else if (w.fmt == F_Q8_0) {
+                k_gemm_q8<<<grid, 256, 0, st>>>((const int8_t*) w.p[0], (const uint16_t*) w.p[1], x, ldx, y, ldy, K, rows, T, epi);
+            } else if (w.fmt == F_FP8) {
                 if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], (const uint16_t*) w.p[1], x, ldx, y, ldy, K, rows, T, epi);
                 else k_gemm_fp8<<<grid, 256, 0, st>>>((const uint8_t*) w.p[0], (const uint16_t*) w.p[1], x, ldx, y, ldy, K, rows, T, epi);
             } else if (use_tc_prefill) {
@@ -445,6 +551,7 @@ struct Engine {
             } else k_gemm_bf16<<<grid, 256, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, T, epi);
         };
         if (m.tok_embd.fmt == F_FP8) k_embed_fp8<<<T, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, T, pf.streams);
+        else if (m.tok_embd.fmt == F_Q8_0) k_embed_q8<<<T, 256, 0, st>>>((const int8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, T, pf.streams);
         else k_embed<<<T, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, T, pf.streams);
         for (int il = 0; il < NL; ++il) {
             const Layer& l = m.L[il];
@@ -540,7 +647,9 @@ struct Engine {
                 const Mtp& M = m.mtp;
                 auto gemmN = [&](const WQ& w, const float* x, int ldx, float* y, int ldy, int K, int rows, int epi) {
                     dim3 grid((rows + 31) / 32, (n + 255) / 256);
-                    if (w.fmt == F_FP8) {
+                    if (w.fmt == F_Q8_0) {
+                        k_gemm_q8<<<grid, 256, 0, st>>>((const int8_t*) w.p[0], (const uint16_t*) w.p[1], x, ldx, y, ldy, K, rows, n, epi);
+                    } else if (w.fmt == F_FP8) {
                         if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], (const uint16_t*) w.p[1], x, ldx, y, ldy, K, rows, n, epi);
                         else k_gemm_fp8<<<grid, 256, 0, st>>>((const uint8_t*) w.p[0], (const uint16_t*) w.p[1], x, ldx, y, ldy, K, rows, n, epi);
                     } else if (use_tc_prefill) {
@@ -549,6 +658,7 @@ struct Engine {
                     } else k_gemm_bf16<<<grid, 256, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, n, epi);
                 };
                 if (m.tok_embd.fmt == F_FP8) k_embed_rows_fp8<<<n, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, base_pos, start, n, pf.mf_emb);
+                else if (m.tok_embd.fmt == F_Q8_0) k_embed_rows_q8<<<n, 256, 0, st>>>((const int8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, base_pos, start, n, pf.mf_emb);
                 else k_embed_rows<<<n, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, base_pos, start, n, pf.mf_emb);
                 k_rmsnorm<<<n, 256, 0, st>>>(pf.mf_emb, M.enorm, EPS, E, n, pf.mf_emb);
                 k_gather_h_rows<<<n, 256, 0, st>>>(pf.h_out, pf.mtp_prev_h, base_pos, start, n, pf.mf_hprev);
@@ -570,7 +680,8 @@ struct Engine {
         // final hidden row -> b.h_out[0]; last-row logits via single-row gemv
         M5_CK(cudaMemcpyAsync(b.h_out, pf.h_out + (size_t) (T - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, st));
         gemv_w<1>(m.head, b.h_out, E, b.logits, VOCAB, E, VOCAB, EPI_NONE);
-        k_argmax<<<1, 256, 0, st>>>(b.logits, VOCAB, b.argmax);
+        k_argmax_part<<<64, 256, 0, st>>>(b.logits, VOCAB, b.argmax_pv, b.argmax_pi);
+        k_argmax_final<<<1, 256, 0, st>>>(b.argmax_pv, b.argmax_pi, 64, b.argmax);
     }
 
     // prefill T tokens at positions [base_pos, base_pos+T); state updated; b.h_out[0]/logits/argmax hold last row
@@ -677,9 +788,11 @@ struct Engine {
     }
     // full draft (with head -> argmax) or append-only (write KV/idx key, advance mtp_pos)
     void launch_mtp(bool append_only) {
+        qcache_src = nullptr;
         const Mtp& M = m.mtp;
         if (!M.present) { fprintf(stderr, "MTP block not loaded\n"); exit(1); }
         if (m.tok_embd.fmt == F_FP8) k_embed_row_fp8<<<1, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], b.mtp_tok, b.mtp_e);
+        else if (m.tok_embd.fmt == F_Q8_0) k_embed_row_q8<<<1, 256, 0, st>>>((const int8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], b.mtp_tok, b.mtp_e);
         else k_embed_row<<<1, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], b.mtp_tok, b.mtp_e);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_e, M.enorm, EPS, E, 1, b.mtp_e);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_hin, M.hnorm, EPS, E, 1, b.mtp_hn);
@@ -703,17 +816,17 @@ struct Engine {
         gemv_w<1>(M.att.idx_wq, b.mtp_idxqin, E, b.mtp_idxq, IDX_H * IDX_D, E, IDX_H * IDX_D, EPI_NONE);
         const int* mtp_sel = nullptr;
         if (max_ctx > IDX_TOPK) {
-            k_idx_scores<<<1, 256, 0, st>>>(b.mtp_idxq, b.mtp_idxw, mtp_idxk, b.d_mtp_pos, 1, max_ctx, b.scores);
+            k_idx_scores_tok<<<16, 256, 0, st>>>(b.mtp_idxq, b.mtp_idxw, mtp_idxk, b.d_mtp_pos, max_ctx, b.scores);
             k_idx_select<<<1, 256, 0, st>>>(b.scores, max_ctx, b.d_mtp_pos, 1, b.sel);
             mtp_sel = b.sel;
         }
-        k_attn_dense<<<ATT_H, 32, 0, st>>>(b.mtp_attbuf, mtp_kvk, mtp_kvv, b.d_mtp_pos, mtp_sel, b.mtp_atto);
+        k_attn_dense<<<ATT_H, 512, 0, st>>>(b.mtp_attbuf, mtp_kvk, mtp_kvv, b.d_mtp_pos, mtp_sel, b.mtp_atto);
         gemv_w<1>(M.att.out, b.mtp_atto, ATT_QD, b.mtp_y, E, ATT_QD, E, EPI_NONE);
         k_add_inplace<<<1, 256, 0, st>>>(b.mtp_x, b.mtp_y, E);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_x, M.ffn_norm, EPS, E, 1, b.mtp_xn);
         // MoE
         gemv_w<1>(M.moe.gate_inp, b.mtp_rx, E, b.mtp_rlogits, NEXP, E, NEXP, EPI_NONE);
-        k_router_topk<<<1, 256, 0, st>>>(b.mtp_rlogits, M.moe.exp_b, 1, b.mtp_ids, b.mtp_wts);
+        k_router_topk1<<<1, 32, 0, st>>>(b.mtp_rlogits, M.moe.exp_b, b.mtp_ids, b.mtp_wts);
         gemv_w<1>(M.moe.latent_down, b.mtp_rx, E, b.mtp_latent, LD, E, LD, EPI_NONE);
         k_moe_up<<<dim3((FF_EXP + 3) / 4, 1), 128, 0, st>>>((const uint8_t*) M.moe.up_exps.p[0], (const uint8_t*) M.moe.up_exps.p[1],
                                                             b.mtp_latent, b.mtp_ids, 1, b.mtp_hall);
@@ -741,7 +854,8 @@ struct Engine {
             m5dh::k_argmax_cand<<<1, 256, 0, st>>>(dh_cand_logits, dh_cand_idx, m5dh::DH_CAND, b.mtp_argmax);
         } else {
             gemv_w<1>(m.head, b.mtp_xn, E, b.mtp_logits, VOCAB, E, VOCAB, EPI_NONE);
-            k_argmax<<<1, 256, 0, st>>>(b.mtp_logits, VOCAB, b.mtp_argmax);
+            k_argmax_part<<<64, 256, 0, st>>>(b.mtp_logits, VOCAB, b.argmax_pv + RMAX * 64, b.argmax_pi + RMAX * 64);
+            k_argmax_final<<<1, 256, 0, st>>>(b.argmax_pv + RMAX * 64, b.argmax_pi + RMAX * 64, 64, b.mtp_argmax);
         }
         k_mtp_inc_pos<<<1, 1, 0, st>>>(b.d_mtp_pos);
     }
@@ -766,16 +880,64 @@ struct Engine {
         if (tok_out) *tok_out = d;
     }
 
-    long long spec_rounds = 0, spec_accept = 0;
+    long long spec_rounds = 0, spec_accept = 0, spec_plain_rounds = 0;
     std::vector<int> generate(const std::vector<int>& prompt, int ngen, bool spec) {
-        spec_rounds = spec_accept = 0;
+        spec_rounds = spec_accept = spec_plain_rounds = 0;
+        const bool sampling = smp_temp > 0.f;
+        Sampler smp;
+        if (sampling) {
+            smp.temp = smp_temp; smp.top_p = smp_topp; smp.top_k = smp_topk; smp.rng.seed(smp_seed);
+            if (hlog.size() < (size_t) RMAX * VOCAB) hlog.resize((size_t) RMAX * VOCAB);
+            hdl.resize(VOCAB);
+        }
         reset_state();
         capture_plain();
         if (spec) {
             if (!m.has_mtp) { fprintf(stderr, "spec requested but MTP block not loaded\n"); exit(1); }
-            capture_verify(spec_depth);
+            if (adaptive_spec) {
+                alloc_snap();
+                capture_verify_t<2>(&g_verify2);
+                if (spec_depth >= 2) capture_verify_t<3>(&g_verify3);
+                if (spec_depth >= 3) capture_verify_t<4>(&g_verify4);
+            } else capture_verify(spec_depth);
             capture_mtp_graphs();
         }
+        if (spec && adaptive_spec && !spec_calib) {
+            auto evtime = [&](auto&& fn, int it) -> double {
+                cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
+                fn(); cudaStreamSynchronize(st);
+                cudaEventRecord(a, st);
+                for (int i = 0; i < it; ++i) fn();
+                cudaEventRecord(b, st); cudaEventSynchronize(b);
+                float ms = 0.f; cudaEventElapsedTime(&ms, a, b);
+                cudaEventDestroy(a); cudaEventDestroy(b);
+                return (double) ms / it;
+            };
+            auto set_toks = [&](int R) {
+                for (int r = 0; r < R; ++r) { b.h_tok[r] = r; b.h_pos[r] = r; }
+                cudaMemcpy(b.tok, b.h_tok, (size_t) R * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(b.pos, b.h_pos, (size_t) R * 4, cudaMemcpyHostToDevice);
+            };
+            reset_state(); set_toks(1);
+            cal_plain = evtime([&] { cudaGraphLaunch(g_plain, st); }, 2);
+            for (int R = 2; R <= spec_depth + 1 && R <= 4; ++R) {
+                cudaGraphExec_t gr = R == 2 ? g_verify2 : (R == 3 ? g_verify3 : g_verify4);
+                if (!gr) continue;
+                reset_state(); set_toks(R);
+                cal_ver[R] = evtime([&] { cudaGraphLaunch(gr, st); }, 1);
+            }
+            reset_state();
+            b.h_tok[0] = 0; cudaMemcpy(b.mtp_tok, b.h_tok, 4, cudaMemcpyHostToDevice);
+            cal_draft = evtime([&] { cudaGraphLaunch(g_mtp, st); }, 1);
+            reset_state();
+            cudaMemcpy(b.mtp_tok, b.h_tok, 4, cudaMemcpyHostToDevice);
+            cal_append = evtime([&] { cudaGraphLaunch(g_mtp_append, st); }, 1);
+            reset_state();
+            spec_calib = true;
+        }
+        const double t_plain = cal_plain, t_draft = cal_draft, t_append = cal_append;
+        const double* t_ver = cal_ver;
+        qcache_src = nullptr;
         std::vector<int> out;
         int pos = 0;
         pf_fill_mtp = spec && enable_mtp_prompt;
@@ -787,24 +949,92 @@ struct Engine {
             for (size_t i = 0; i < prompt.size(); ++i) { run_plain_graph_token(prompt[i], pos++); }
         }
         pf_fill_mtp = false;
-        int pending = argmax_to_host(0);
+        auto sample_current = [&]() -> int {
+            if (sampling) {
+                M5_CK(cudaMemcpy(hlog.data(), b.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost));
+                std::vector<std::pair<float, int>> d;
+                smp.dist(hlog.data(), d);
+                return smp.draw(d);
+            }
+            return argmax_to_host(0);
+        };
+        int pending = sample_current();
         out.push_back(pending);
         if (!spec) {
             while ((int) out.size() < ngen) {
                 if (pos >= max_ctx) break;
                 run_plain_graph_token(pending, pos++);
-                pending = argmax_to_host(0);
+                pending = sample_current();
                 out.push_back(pending);
             }
             return out;
         }
         int L = (int) prompt.size();
         int hrow = 0;
-        const int D = spec_depth;
         int mtp_base = (enable_mtp_prompt && prompt.size() > 8) ? (int) prompt.size() - 1 : 0;
+        double sacc[4] = {0.0, 0.70, 0.65, 0.60};
+        const double alpha = 0.25;
+        auto draw_residual = [&](const std::vector<std::pair<float, int>>& pp,
+                                 const std::vector<std::pair<float, int>>& qq) -> int {
+            double sum = 0.0;
+            for (auto& c : pp) {
+                const double v = (double) c.first - (double) dist_prob(qq, c.second);
+                if (v > 0.0) sum += v;
+            }
+            if (!(sum > 0.0)) return smp.draw(pp);
+            const double u = smp.uni() * sum;
+            double a = 0.0;
+            int last = -1;
+            for (auto& c : pp) {
+                const double v = (double) c.first - (double) dist_prob(qq, c.second);
+                if (v > 0.0) {
+                    last = c.second; a += v;
+                    if (u < a) return last;
+                }
+            }
+            return last;
+        };
         while ((int) out.size() < ngen) {
-            if (L + D >= max_ctx) break;
+            if (L >= max_ctx) break;
+            const int maxD_avail = std::min(spec_depth, max_ctx - 1 - L);
+            if (maxD_avail < 0) break;
+            int D = 0;
+            if (adaptive_spec) {
+                double best = 1.0 / (t_plain + t_append);
+                for (int d = 1; d <= maxD_avail; ++d) {
+                    double p = 1.0, en = 1.0;
+                    for (int i = 1; i <= d; ++i) { p *= sacc[i]; en += p; }
+                    const double tv = (d + 1 <= 4) ? t_ver[d + 1] : 0.0;
+                    const double tm = d * t_draft + tv + (en - 1.0) * t_append;
+                    const double sc = en / (tm > 1e-9 ? tm : 1e-9);
+                    if (sc > best) { best = sc; D = d; }
+                }
+                if (D == 0 && maxD_avail >= 1 && (spec_rounds % 8) == 7) D = 1;
+            } else {
+                D = maxD_avail;
+            }
+            if (D == 0) {
+                ++spec_rounds; ++spec_plain_rounds;
+                // keep the MTP cache complete: append the pending token headless with its hidden row
+                mtp_copy_hidden(hrow);
+                b.h_tok[0] = pending;
+                M5_CK(cudaMemcpyAsync(b.mtp_tok, b.h_tok, 4, cudaMemcpyHostToDevice, st));
+                M5_CK(cudaGraphLaunch(g_mtp_append, st));
+                M5_CK(cudaStreamSynchronize(st));
+                // plain target step
+                b.h_tok[0] = pending; b.h_pos[0] = L;
+                M5_CK(cudaMemcpyAsync(b.tok, b.h_tok, 4, cudaMemcpyHostToDevice, st));
+                M5_CK(cudaMemcpyAsync(b.pos, b.h_pos, 4, cudaMemcpyHostToDevice, st));
+                M5_CK(cudaGraphLaunch(g_plain, st));
+                M5_CK(cudaStreamSynchronize(st));
+                const int nxt = sample_current();
+                out.push_back(nxt);
+                if ((int) out.size() >= ngen) { out.resize(ngen); break; }
+                pending = nxt; L += 1; hrow = 0; mtp_base += 1;
+                continue;
+            }
             std::vector<int> drafts(D), vtoks(D + 1), vpos(D + 1);
+            std::vector<std::vector<std::pair<float, int>>> qdist(D);
             for (int i = 0; i < D; ++i) {
                 if (i == 0) mtp_copy_hidden(hrow);
                 else mtp_copy_feedback();
@@ -813,22 +1043,54 @@ struct Engine {
                 M5_CK(cudaMemcpyAsync(b.mtp_tok, b.h_tok, 4, cudaMemcpyHostToDevice, st));
                 M5_CK(cudaGraphLaunch(g_mtp, st));
                 M5_CK(cudaStreamSynchronize(st));
-                int v = -1;
-                M5_CK(cudaMemcpy(&v, b.mtp_argmax, 4, cudaMemcpyDeviceToHost));
-                drafts[i] = v;
+                if (sampling) {
+                    M5_CK(cudaMemcpy(hdl.data(), b.mtp_logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost));
+                    smp.dist(hdl.data(), qdist[i]);
+                    const int d = smp.draw(qdist[i]);
+                    if (d < 0) { fprintf(stderr, "sampler: empty draft distribution\n"); exit(1); }
+                    drafts[i] = d;
+                } else {
+                    int v = -1;
+                    M5_CK(cudaMemcpy(&v, b.mtp_argmax, 4, cudaMemcpyDeviceToHost));
+                    drafts[i] = v;
+                }
             }
             ++spec_rounds;
             vtoks[0] = pending;
             for (int i = 0; i < D; ++i) vtoks[i + 1] = drafts[i];
             for (int i = 0; i <= D; ++i) vpos[i] = L + i;
             step_verify(D, vtoks.data(), vpos.data());
-            int a[4];
-            for (int i = 0; i <= D; ++i) a[i] = argmax_to_host(i);
-            int k = 0;
-            while (k < D && a[k] == drafts[k]) ++k;
+            int k = 0, newtok = -1;
+            if (sampling) {
+                M5_CK(cudaMemcpy(hlog.data(), b.logits, (size_t) (D + 1) * VOCAB * 4, cudaMemcpyDeviceToHost));
+                std::vector<std::vector<std::pair<float, int>>> pd(D + 1);
+                for (int i = 0; i <= D; ++i) smp.dist(hlog.data() + (size_t) i * VOCAB, pd[i]);
+                for (int i = 0; i <= D; ++i) {
+                    if (i == D) { newtok = smp.draw(pd[D]); break; }
+                    const float pdd = dist_prob(pd[i], drafts[i]);
+                    const float qdd = dist_prob(qdist[i], drafts[i]);
+                    const double ac = qdd > 0.f ? std::min(1.0, (double) pdd / (double) qdd) : 0.0;
+                    if (smp.uni() < ac) { ++k; continue; }
+                    newtok = draw_residual(pd[i], qdist[i]);
+                    break;
+                }
+                if (newtok < 0) { fprintf(stderr, "sampler: residual draw failed\n"); exit(1); }
+            } else {
+                int a[4];
+                for (int i = 0; i <= D; ++i) a[i] = argmax_to_host(i);
+                while (k < D && a[k] == drafts[k]) ++k;
+                newtok = a[k];
+            }
             spec_accept += k;
             for (int i = 0; i < k; ++i) out.push_back(drafts[i]);
-            out.push_back(a[k]);
+            out.push_back(newtok);
+            if (adaptive_spec) {
+                for (int i = 0; i < D; ++i) {
+                    const bool ok = (i < k);
+                    sacc[i + 1] = (1.0 - alpha) * sacc[i + 1] + alpha * (ok ? 1.0 : 0.0);
+                    if (!ok) break;
+                }
+            }
             if ((int) out.size() >= ngen) { out.resize(ngen); break; }
             if (k < D) snapshot_restore_gdn(k);
             const int new_base = mtp_base + 1 + k;
@@ -837,11 +1099,12 @@ struct Engine {
             for (int i = 0; i < k; ++i) mtp_append_step(i, drafts[i]);
             mtp_base = new_base;
             L += k + 1;
-            pending = a[k];
+            pending = newtok;
             hrow = k;
         }
         return out;
     }
+
 };
 
 static std::vector<int> read_tokens_file(const std::string& p) {
@@ -873,7 +1136,11 @@ int main(int argc, char** argv) {
     int ctx = 4096, gen = 0, bench = 0, depth = 0;
     bool load_only = false, use_graph = false, pp = false; int spec_n = -1;
     std::string mtp_logits_out; bool mtp_test_mode = false, dh_screen = false, mtp_prompt = false, tc_prefill = true;
+    bool smpcheck_mode = false;
     int spec_depth_cli = 1;
+    float temp_cli = 0.f, top_p_cli = 1.f; int top_k_cli = 0; unsigned long long seed_cli = 11;
+    std::string mode_cli;
+    bool mode_explicit_depth = false;
     bool suite = false;
     std::string tokfile2, tokfile3;
     uint64_t mask = ALL_LAYERS;
@@ -900,20 +1167,40 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--mtp-prompt")) mtp_prompt = true;
         else if (!strcmp(a, "--tc-prefill")) tc_prefill = true;
         else if (!strcmp(a, "--no-tc-prefill")) tc_prefill = false;
-        else if (!strcmp(a, "--spec-depth")) spec_depth_cli = atoi(next());
+        else if (!strcmp(a, "--spec-depth")) { spec_depth_cli = atoi(next()); mode_explicit_depth = true; }
+        else if (!strcmp(a, "--temp")) temp_cli = (float) atof(next());
+        else if (!strcmp(a, "--top-k")) top_k_cli = atoi(next());
+        else if (!strcmp(a, "--top-p")) top_p_cli = (float) atof(next());
+        else if (!strcmp(a, "--seed")) seed_cli = strtoull(next(), nullptr, 10);
+        else if (!strcmp(a, "--mode")) mode_cli = next();
+        else if (!strcmp(a, "--smpcheck")) smpcheck_mode = true;
         else if (!strcmp(a, "--patch")) setenv("M5_PATCH", next(), 1);
         else if (!strcmp(a, "--mtp-logits-out")) mtp_logits_out = next();
         else if (!strcmp(a, "--layers")) mask = strtoull(next(), nullptr, 0);
         else { fprintf(stderr, "unknown arg %s\n", a); return 1; }
     }
     if (model.empty()) { fprintf(stderr, "usage: nc --model PATH [--ctx N] --tokens FILE | --tokens-csv LIST ...\n"); return 1; }
+    bool mode_auto = false, mode_plain = false;
+    int mode_depth = 0;
+    if (!mode_cli.empty()) {
+        if (mode_cli == "auto") mode_auto = true;
+        else if (mode_cli == "plain") mode_plain = true;
+        else { mode_depth = atoi(mode_cli.c_str()); if (mode_depth < 1 || mode_depth > 3) { fprintf(stderr, "bad --mode %s\n", mode_cli.c_str()); return 1; } }
+    }
+    if (mode_depth > 0) spec_depth_cli = mode_depth;
+    if (mode_plain) spec_n = -1;
+    if ((mode_auto || mode_depth > 0) && spec_n <= 0) spec_n = gen;
+    if (mode_auto && !mode_explicit_depth) spec_depth_cli = 3;
+    if (spec_depth_cli < 1) spec_depth_cli = 1;
+    if (spec_depth_cli > 3) spec_depth_cli = 3;
+    if (temp_cli > 0.f && dh_screen) { printf("draft head screen disabled for T>0 sampling (full head used)\n"); dh_screen = false; }
     Engine e;
     e.dh_screen = dh_screen;
     e.enable_mtp_prompt = mtp_prompt;
     e.use_tc_prefill = tc_prefill;
-    if (spec_depth_cli < 1) spec_depth_cli = 1;
-    if (spec_depth_cli > 3) spec_depth_cli = 3;
     e.spec_depth = spec_depth_cli;
+    e.adaptive_spec = mode_auto && !suite;
+    e.smp_temp = temp_cli; e.smp_topk = top_k_cli; e.smp_topp = top_p_cli; e.smp_seed = seed_cli;
     e.snap_rows = suite ? 3 : spec_depth_cli;
     if (suite) e.dh_screen = false;   // suite enables screen after baseline tests
     e.init(model.c_str(), ctx, mask);
@@ -921,8 +1208,78 @@ int main(int argc, char** argv) {
     if (!tokfile.empty()) prompt = read_tokens_file(tokfile);
     if (prompt.empty()) { fprintf(stderr, "no prompt tokens (--tokens/--tokens-csv)\n"); return 1; }
     if (prompt.size() > (size_t) ctx) { fprintf(stderr, "prompt longer than ctx\\n"); return 1; }
+    if (smpcheck_mode) {
+        if (!(temp_cli > 0.f)) { fprintf(stderr, "smpcheck needs --temp > 0\n"); return 1; }
+        e.hlog.resize((size_t) RMAX * VOCAB); e.hdl.resize(VOCAB);
+        e.smp_temp = temp_cli; e.smp_topk = top_k_cli; e.smp_topp = top_p_cli; e.smp_seed = seed_cli;
+        e.mtp_force_full_logits = true;
+        e.reset_state();
+        e.capture_plain();
+        int pos = 0;
+        if (prompt.size() > 8) e.prefill_tokens(prompt, 0);
+        else for (size_t i = 0; i < prompt.size(); ++i) e.run_plain_graph_token(prompt[i], pos++);
+        e.capture_mtp_graphs();
+        int pending = e.argmax_to_host(0);
+        M5_CK(cudaMemcpy(e.hlog.data(), e.b.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost));
+        e.mtp_draft_step(0, pending);
+        M5_CK(cudaMemcpy(e.hdl.data(), e.b.mtp_logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost));
+        Sampler smp, sim;
+        smp.temp = temp_cli; smp.top_p = top_p_cli; smp.top_k = top_k_cli; smp.rng.seed(seed_cli);
+        sim.temp = temp_cli; sim.top_p = top_p_cli; sim.top_k = top_k_cli; sim.rng.seed(987654321);
+        std::vector<std::pair<float, int>> pd, qd;
+        smp.dist(e.hlog.data(), pd);
+        smp.dist(e.hdl.data(), qd);
+        double ps = 0; for (auto& c : pd) ps += c.first;
+        std::unordered_map<int, float> pm, qm;
+        for (auto& c : pd) pm[c.second] = c.first;
+        for (auto& c : qd) qm[c.second] = c.first;
+        std::unordered_map<int, long long> cnt;
+        const long trials = 100000;
+        for (long t = 0; t < trials; ++t) {
+            const int d = sim.draw(qd);
+            const float pdd = pm.count(d) ? pm[d] : 0.f;
+            const float qdd = qm.count(d) ? qm[d] : 0.f;
+            const double ac = qdd > 0.f ? std::min(1.0, (double) pdd / (double) qdd) : 0.0;
+            int tok;
+            if (sim.uni() < ac) tok = d;
+            else {
+                double sum = 0.0;
+                for (auto& c : pd) { double v = (double) c.first - (qm.count(c.second) ? (double) qm[c.second] : 0.0); if (v > 0) sum += v; }
+                if (!(sum > 0)) tok = sim.draw(pd);
+                else {
+                    double u = sim.uni() * sum, a = 0.0;
+                    tok = -1;
+                    for (auto& c : pd) {
+                        double v = (double) c.first - (qm.count(c.second) ? (double) qm[c.second] : 0.0);
+                        if (v > 0) { a += v; if (u < a) { tok = c.second; break; } }
+                    }
+                    if (tok < 0) tok = pd.back().second;
+                }
+            }
+            ++cnt[tok];
+        }
+        double tv = 0, md = 0;
+        for (auto& c : pd) {
+            const double pe = (double) (cnt.count(c.second) ? cnt[c.second] : 0) / (double) trials;
+            tv += fabs(pe - c.first);
+            md = std::max(md, fabs(pe - c.first));
+        }
+        for (auto& kv : cnt) if (!pm.count(kv.first)) tv += (double) kv.second / (double) trials;
+        tv *= 0.5;
+        printf("smpcheck: temp %.2f top-k %d top-p %.3f candidates p=%zu q=%zu |sum p-1|=%.3g trials=%ld TV=%.5f max|dP|=%.5f\n",
+               temp_cli, top_k_cli, top_p_cli, pd.size(), qd.size(), fabs(ps - 1.0), trials, tv, md);
+        if (!logits_out.empty()) {
+            FILE* f = fopen(logits_out.c_str(), "wb");
+            if (f) { fwrite(e.hlog.data(), 4, VOCAB, f); fclose(f); }
+        }
+        return 0;
+    }
     if (suite) {
         const int N = 32;
+        const float saved_suite_temp = e.smp_temp;
+        const unsigned long long saved_suite_seed = e.smp_seed;
+        e.smp_temp = 0.f;
+        e.adaptive_spec = false;
         auto tnow = []() { return std::chrono::steady_clock::now(); };
         auto secs = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
         // 1) eager sequential logits for prompt
@@ -971,11 +1328,25 @@ int main(int argc, char** argv) {
                    e.spec_rounds, e.spec_accept, e.spec_rounds ? (double) (e.spec_accept + e.spec_rounds) / e.spec_rounds : 0.0);
             printf("suite spec d=%d toks:", d); for (int v : seq) printf(" %d", v); printf("\n");
         }
+        // 3b) greedy adaptive gate (auto mode, max depth 3)
+        {
+            e.adaptive_spec = true;
+            e.spec_depth = 3;
+            auto s0 = tnow();
+            auto seq = e.generate(prompt, N, true);
+            auto s1 = tnow();
+            int same = 0; for (size_t i = 0; i < seq.size() && i < base.size(); ++i) same += seq[i] == base[i];
+            printf("suite auto greedy: %zu tok in %.1f ms (%.2f tok/s) identical %d/%zu rounds %lld accepted %lld plain_rounds %lld\n",
+                   seq.size(), secs(s0, s1) * 1000.0, seq.size() / secs(s0, s1), same, seq.size(),
+                   e.spec_rounds, e.spec_accept, e.spec_plain_rounds);
+            e.adaptive_spec = false;
+            e.spec_depth = 1;
+        }
         // 4) draft head screen (if requested)
         if (dh_screen) {
             e.build_dh_screen();
-            e.dh_screen = true;
-            for (int d = 1; d <= 3; ++d) {
+            if (!e.dh_screen) printf("suite screen: skipped (head fmt %s; full head used)\n", fmt_name(e.m.head.fmt));
+            for (int d = 1; d <= 3 && e.dh_screen; ++d) {
                 e.spec_depth = d;
                 auto s0 = tnow();
                 auto seq = e.generate(prompt, N, true);
@@ -985,6 +1356,36 @@ int main(int argc, char** argv) {
                        d, seq.size(), secs(s0, s1) * 1000.0, seq.size() / secs(s0, s1), same, seq.size(),
                        e.spec_rounds, e.spec_accept, e.spec_rounds ? (double) (e.spec_accept + e.spec_rounds) / e.spec_rounds : 0.0);
             }
+        }
+        // 4b) sampled T>0 checks (plain vs adaptive rejection sampling)
+        if (saved_suite_temp > 0.f) {
+            e.smp_temp = saved_suite_temp; e.smp_seed = saved_suite_seed;
+            e.adaptive_spec = false;
+            {
+                e.spec_depth = 1;
+                auto s0 = tnow();
+                auto seq = e.generate(prompt, N, false);
+                auto s1 = tnow();
+                printf("suite sampled plain T=%.2f: %zu tok in %.1f ms (%.2f tok/s) first %d last %d\n",
+                       saved_suite_temp, seq.size(), secs(s0, s1) * 1000.0, seq.size() / secs(s0, s1), seq[0], seq.back());
+                printf("suite sampled plain toks:");
+                for (int v : seq) printf(" %d", v);
+                printf("\n");
+            }
+            {
+                e.adaptive_spec = true; e.spec_depth = 3;
+                e.smp_seed = saved_suite_seed;
+                auto s0 = tnow();
+                auto seq = e.generate(prompt, N, true);
+                auto s1 = tnow();
+                printf("suite sampled auto T=%.2f: %zu tok in %.1f ms (%.2f tok/s) rounds %lld accepted %lld plain_rounds %lld\n",
+                       saved_suite_temp, seq.size(), secs(s0, s1) * 1000.0, seq.size() / secs(s0, s1),
+                       e.spec_rounds, e.spec_accept, e.spec_plain_rounds);
+                printf("suite sampled auto toks:");
+                for (int v : seq) printf(" %d", v);
+                printf("\n");
+            }
+            e.adaptive_spec = false; e.smp_temp = 0.f;
         }
         // 5) long prompt prefill and decode timings
         const std::string longs[2] = {tokfile2, tokfile3};

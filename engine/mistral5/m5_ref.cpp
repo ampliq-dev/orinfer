@@ -94,7 +94,7 @@ struct RModel {
         if (it == pk.map.end()) { fprintf(stderr, "ref: missing %s\n", n.c_str()); exit(1); }
         const Entry& e = it->second;
         int use = fmt;
-        if (fmt == F_BF16 && (int) e.e.fmt == F_FP8) use = F_FP8;
+        if (fmt == F_BF16 && ((int) e.e.fmt == F_FP8 || (int) e.e.fmt == F_Q8_0)) use = (int) e.e.fmt;
         if ((int) e.e.fmt != use || (int) e.e.K != K || (int) e.e.rows != rows) { fprintf(stderr, "ref: bad shape %s\n", n.c_str()); exit(1); }
         WQ w; w.fmt = use; w.rows = (int) rows; w.p[0] = e.p0; w.p[1] = e.p1;
         return w;
@@ -316,6 +316,24 @@ void mv(const WQ& w, int K, const float* x, float* y, long row0 = 0, long nr = -
             }
             y[r] = (float) acc;
         }
+    } else if (w.fmt == F_Q8_0) {
+        const int8_t* cp = (const int8_t*) w.p[0] + (size_t) row0 * K;
+        const uint16_t* sp = (const uint16_t*) w.p[1] + (size_t) row0 * (K / 32);
+        #pragma omp parallel for schedule(static) if(nr >= 64)
+        for (long r = 0; r < nr; ++r) {
+            const int8_t* cr = cp + (size_t) r * K;
+            const uint16_t* sr = sp + (size_t) r * (K / 32);
+            double acc = 0.0;
+            for (int b = 0; b < K / 32; ++b) {
+                const double sc = m5q::f16_to_f32(sr[b]);
+                double s = 0.0;
+                const int8_t* c = cr + (size_t) b * 32;
+                const float* xb = x + b * 32;
+                for (int j = 0; j < 32; ++j) s += (double) c[j] * xb[j];
+                acc += sc * s;
+            }
+            y[r] = (float) acc;
+        }
     } else if (w.fmt == F_FP8) {
         const uint8_t* cp = (const uint8_t*) w.p[0] + (size_t) row0 * K;
         const uint16_t* sp = (const uint16_t*) w.p[1] + (size_t) row0 * (K / 32);
@@ -375,7 +393,11 @@ void wr_write(float* R, const float* u, const float* wlog, const float* tlog) {
 }
 
 void embed_row(const WQ& emb, int tok, float* out) {
-    if (emb.fmt == F_FP8) {
+    if (emb.fmt == F_Q8_0) {
+        const int8_t* cr = (const int8_t*) emb.p[0] + (size_t) tok * E;
+        const uint16_t* sr = (const uint16_t*) emb.p[1] + (size_t) tok * (E / 32);
+        for (int e = 0; e < E; ++e) out[e] = (float) cr[e] * m5q::f16_to_f32(sr[e >> 5]);
+    } else if (emb.fmt == F_FP8) {
         const uint8_t* cr = (const uint8_t*) emb.p[0] + (size_t) tok * E;
         const uint16_t* sr = (const uint16_t*) emb.p[1] + (size_t) tok * (E / 32);
         for (int e = 0; e < E; ++e) out[e] = m5q::fp8_decode(cr[e]) * m5q::f16_to_f32(sr[e >> 5]);

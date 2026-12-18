@@ -85,8 +85,40 @@ struct Pack {
     }
 };
 
+inline bool ref_group_match(const std::string& n, const char* groups) {
+    if (!groups || !*groups) return false;
+    auto has = [&](const char* tag) {
+        std::string t = std::string(",") + groups + ",";
+        return t.find(std::string(",") + tag + ",") != std::string::npos;
+    };
+    const bool mtp = n.rfind("mtp.", 0) == 0;
+    if (n == "token_embd.weight") return has("embed");
+    if (n == "output.weight") return has("head");
+    if (mtp) return has("mtp");
+    if (n.find(".gdp_q.") != std::string::npos) return has("gdn") || has("gdn_q");
+    if (n.find(".gdp_k.") != std::string::npos) return has("gdn") || has("gdn_k");
+    if (n.find(".gdp_v.") != std::string::npos) return has("gdn") || has("gdn_v");
+    if (n.find(".gdp_out.") != std::string::npos) return has("gdn") || has("gdn_out");
+    if (n.find(".gdp_gate.") != std::string::npos) return has("gdn") || has("gdn_gate");
+    if (n.find(".gdp_decay.") != std::string::npos || n.find(".gdp_beta.") != std::string::npos) return has("gdn");
+    if (n.find(".idx_") != std::string::npos) return has("idx");
+    if (n.find(".attn_") != std::string::npos) {
+        if (n.find(".attn_q.") != std::string::npos) return has("attn") || has("attn_q");
+        if (n.find(".attn_output.") != std::string::npos) return has("attn") || has("attn_out");
+        if (n.find(".attn_k.") != std::string::npos || n.find(".attn_v.") != std::string::npos) return has("attn") || has("attn_kv");
+        return has("attn");
+    }
+    if (n.find(".ffn_gate_inp.") != std::string::npos) return has("moe") || has("moe_gate");
+    if (n.find(".moe_down_proj.") != std::string::npos || n.find(".moe_up_proj.") != std::string::npos) return has("moe") || has("moe_latent");
+    if (n.find(".ffn_up_shexp.") != std::string::npos || n.find(".ffn_down_shexp.") != std::string::npos) return has("moe") || has("moe_shared");
+    if ((n.size() > 14 && n.compare(n.size() - 14, 14, ".ffn_up.weight") == 0) ||
+        (n.size() > 16 && n.compare(n.size() - 16, 16, ".ffn_down.weight") == 0)) return has("ffn");
+    return false;
+}
+
 struct RModel {
     Pack pk;
+    Pack pk2;
     Model m;
     std::unordered_map<std::string, const Entry*> byname;
     WQ mat(const std::string& n, int fmt, int K, long rows) {
@@ -110,6 +142,16 @@ struct RModel {
         if (!pk.open(path)) { fprintf(stderr, "ref: cannot open %s\n", path); exit(1); }
         const char* pp = getenv("M5_PATCH");
         if (pp && *pp && !pk.open_patch(pp)) { fprintf(stderr, "ref: cannot open patch %s\n", pp); exit(1); }
+        const char* pp2 = getenv("M5_PATCH2");
+        const char* grp = getenv("M5_UPGRADE");
+        if (pp2 && *pp2 && grp && *grp) {
+            if (!pk2.open(pp2)) { fprintf(stderr, "ref: cannot open patch2 %s\n", pp2); exit(1); }
+            int nu = 0;
+            for (auto& kv : pk2.map) {
+                if (ref_group_match(kv.first, grp)) { pk.map[kv.first] = kv.second; ++nu; }
+            }
+            fprintf(stderr, "ref: upgraded %d tensors to patch2 groups [%s]\n", nu, grp);
+        }
         Model& M = m;
         M.tok_embd = mat("token_embd.weight", F_BF16, E, VOCAB);
         M.head = mat("output.weight", F_BF16, E, VOCAB);

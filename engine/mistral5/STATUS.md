@@ -273,3 +273,74 @@ decision requested.
 - Sampled plain vs auto tokens/timing identical (26.77/26.77 prompt10; 28.82/28.85 prompt2).
 - Load 31.9 s, arena 50.256 GiB, device free 6.64 GiB, VmHWM 53,055,268 kB, MemAvailable
   7,205,420 kB with voice running. Qwen4 stopped (inactive), voice up.
+
+
+## Round 4 (selective Q8 mixed companion)
+
+### Tensor-group sensitivity on the 2-token doc (CPU ref, base Q6h, upgrading one group to Q8_0)
+Base doc2 KLD mean 0.020979. Drop = base - group KLD (positive is better). Added bytes are
+Q8-Q6 active bytes/token (Q8 1.0625 B/weight vs Q6 0.8125 B/weight, delta 0.25 B/weight).
+
+| group | tensors | added bytes/token | doc2 KLD mean | drop |
+|---|---|---|---|---|
+| GDN (all gdp_*) | 224 | 0.4931 GB | 0.011864 | 0.009115 |
+| attention q/k/v/o | 32 | 0.0535 GB | 0.018533 | 0.002446 |
+| indexer (idx_*) | 24 | 0.0040 GB | 0.020979 | 0.000000 |
+| MoE dense (gate+latent down/up+shared) | 140 | 0.2202 GB | 0.012454 | 0.008525 |
+| dense FFN | 8 | 0.0755 GB | 0.019047 | 0.001931 |
+| output head | 1 | 0.2013 GB | 0.020067 | 0.000911 |
+| embeddings | 1 | 0.0000 GB (already Q8) | 0.020979 | 0 |
+| MTP dense | 13 | 0.0198 GB | 0.020979 | 0 (not used for prompt logits) |
+
+Notable subgroups: GDN out projections alone (`gdp_out`, 32 tensors, 0.0377 GB) drop **0.007630**
+(doc2 0.013349); GDN q/k/v/gate individually can worsen KLD (error cancellation, e.g. gdp_q alone
+increases to 0.024410); MoE shared 0.001820/0.176 GB, MoE gate 0.001699/0.011 GB, MoE
+latent 0.000426/0.033 GB.
+Combinations: GDN+MoE 0.004923 (0.713 GB); **GDN-out+MoE 0.006785 (0.2579 GB)**;
+attn+ffn+MoE+head without GDN 0.010699 (fails); GDN+attn+ffn 0.009537; GDN-out+MoE+head
+0.005669 (0.459 GB, but decode would drop below 28).
+
+### Chosen mixed companion
+- **Q8_0 upgraded (172 tensors):** all 32 GDN `*.gdp_out.weight` + all 140 non-MTP MoE dense
+  tensors (`*.ffn_gate_inp.weight`, `*.moe_down_proj.weight`, `*.moe_up_proj.weight`,
+  `*.ffn_up_shexp.weight`, `*.ffn_down_shexp.weight`). Everything else stays Q6_0 except
+  embedding (already Q8_0). Head stays Q6_0; attn/ffn/gdn q/k/v stay Q6_0.
+- Added active bytes/token **0.25795 GB (246 MiB)**; patch formats `[Q6_0 x270] [Q8_0 x173]`.
+- Final Orin patch: `/home/orin/m5_nano_q6sel.patch` (5,622,456,320 B; assembled in-place by
+  appending delta Q8 planes for the 172 tensors and updating their directory entries; host base
+  q6h + delta `/home/ampliq/d/jetson/work/m5_nano_q6sel_delta.patch` retained). Loader already
+  supports per-tensor Q6_0/Q8_0 (mixed format); `m5_ref` gained `M5_PATCH2` + `M5_UPGRADE` group
+  overlay for the sensitivity sweep.
+
+### Final mixed-patch measurements (Orin, MAXN + jetson_clocks, Qwen4 stopped, voice running)
+- Memory/load: arena **50.496 GiB** (1139 tensors), 54.22 GB loaded in **32.6 s**, formats
+  `[F32 x638] [MXFP4 x58] [Q6_0 x270] [Q8_0 x173]`, device free **6.394 GiB**,
+  `VmHWM 53,307,168 kB`, `MemAvailable 6,956,068 kB`.
+- **Decode steady depth 1027: 34.93 ms/token = 28.63 tok/s** (Q6h was 33.09 ms / 30.22;
+  +1.84 ms for +0.258 GB, effective ~140 GB/s). Depth 2 (prompt2): **33.46 ms = 29.88 tok/s**.
+  Suite plain prompt10 (incl. prefill): 26.87 tok/s.
+- **Prefill**: p1k **528.43 tok/s** (1027 / 1943.5 ms), p8k **485.76 tok/s**
+  (8192 / 16864.3 ms); argmax 2834/1046.
+- **KLD vs original BF16 (GPU full-vocab)**:
+  - doc10: argmax **10/10**, max|d| 1.2436, mean|d| 0.0878, full-vocab KLD mean **0.003520**
+    max 0.014706, top-64 mean 0.003192 max 0.014621 (CPU mixed ref mean 0.002241; Q6h GPU was
+    0.004699).
+  - doc2 (2 rows): GPU KLD **0.010641 / 0.005784, mean 0.008212** (CPU ref 0.006785;
+    Q6h GPU was 0.020149). Hard gate <0.01 passes; soft target ≤0.008 is missed by 0.00021 on
+    GPU (CPU is below 0.008). Adding Q8 head would bring CPU doc2 to 0.00567 / ~0.007 GPU but
+    costs +0.201 GB and drops decode to ~27.5 tok/s, below the 28 tok/s floor.
+  - Combined 12 rows GPU mean = (10*0.003520 + 0.008212)/12 = **0.003898** (≤0.008, ≤0.01).
+- **Gates (mixed patch)**:
+  - Greedy spec==plain 32/32 at d1/d2/d3 and adaptive on prompt10 and prompt2. Prompt10:
+    plain 26.87; fixed d1 26.38 (22 rounds, accepted 10), d2 25.72, d3 25.47; auto greedy
+    **26.43** (22/10, plain_rounds 0, identical 32/32). Prompt2: plain 28.89; fixed d1
+    **31.08** (20/12), d2 30.85, d3 25.69; auto greedy **31.08** (20/12, plain_rounds 0,
+    identical 32/32). (Lower absolute prompt10 tok/s than Q6h is the expected byte cost of
+    selective Q8; auto matches fixed d1 in both.)
+  - T=1: prompt10 sampled plain 25.83 / auto 25.84 (identical tokens); prompt2 plain 27.66 /
+    auto 27.68 (identical tokens); fixed sampled d1 kept for distribution parity.
+  - `--smpcheck --temp 1 --top-k 32` (mixed patch, prompt2, 100k trials): `|sum p-1| 2.79e-9`,
+    **TV 0.00596**, max|dP| 0.00121.
+- Low-acceptance residual loss unchanged from round 3 (random prompt auto 3% below plain due to
+  learning/probe rounds); not changed in round 4 because tighter prior/off thresholds risked
+  prompt10/prompt2 auto staying above fixed d1.

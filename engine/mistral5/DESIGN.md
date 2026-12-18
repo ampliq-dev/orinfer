@@ -226,3 +226,21 @@ MTP: given trunk `h` at pos-1 and token tok at pos:
 - **Prefill bottleneck quantified**: MoE dequant is only 1.8/3.5 ms/layer (no-dequant test caps
   p1k ~570 tok/s), B duplication is 3.4/5.5 ms/layer; shared-B/job-block/BM256 attempts were
   slower due to occupancy/serialization; accepted 528.9 tok/s p1k / 483.7 p8k.
+
+
+## Round 4 addendum
+
+- **Selective Q8 mixed companion**: per-tensor `F_Q6_0`/`F_Q8_0` patch support already existed in
+  the loader (`m5_model.cu`), converter (`m5_convert --q6-patch --q6-head`) and CPU ref; `m5_ref`
+  can overlay a second patch (`M5_PATCH2`) by group tags (`M5_UPGRADE`) for sensitivity sweeps.
+  Chosen set upgrades 172 tensors (32 `*.gdp_out` + 140 MoE dense: gate/latent down/up/shared)
+  to Q8_0; everything else remains Q6_0 except embedding Q8_0. Added active bytes 0.258 GB/token
+  (246 MiB); final patch `/home/orin/m5_nano_q6sel.patch` with formats Q6_0 x270 / Q8_0 x173,
+  arena 50.496 GiB, load 32.6 s. GPU KLD doc10 mean 0.003520, doc2 mean 0.008212 (below 0.01
+  hard gate; CPU 0.006785; soft 0.008 target narrowly missed on GPU by 0.00021). Decode
+  34.93 ms / 28.63 tok/s at depth 1027, 29.88 at depth2; prefill 528.4 / 485.8 tok/s.
+- Sensitivity details (doc2 CPU mean drop): GDN 0.009115/0.493 GB, MoE 0.008525/0.220 GB,
+  attention 0.002446/0.0535 GB, FFN 0.001931/0.0755 GB, head 0.000911/0.201 GB, idx/MTP 0;
+  GDN-out alone 0.007630/0.0377 GB; GDN q/k/v/gate individually can worsen KLD (cancellation).
+  GDN-out+MoE 0.006785 at 0.258 GB is the smallest group-level set reaching the soft target on
+  CPU; adding Q8 head yields 0.005669 but costs another 0.201 GB and pushes decode <28 tok/s.

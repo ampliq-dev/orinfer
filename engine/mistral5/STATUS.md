@@ -62,12 +62,12 @@ tensors). No external converted checkpoint or reference engine binary is used as
   last-row parity; `--suite` covers eager logits, MTP draft logits, plain/spec d1-d3, adaptive,
   screen, T=1 sampled plain/auto, long prefill/decode.
 
-## Orin results (MAXN + jetson_clocks, Qwen4 stopped, voice running)
+## Orin results (MAXN + jetson_clocks, Qwen4 stopped)
 
 ### Q8_0 final default speed path (patch 51.250 GiB, ctx 8192)
 - Load/memory: `arena 51.250 GiB`, `1139` tensors `55.03 GB` in **34.9 s**, formats
   `[F32 x638] [MXFP4 x58] [Q8_0 x443]`, `state 524.3 MB KV + 31.7 MB GDN`, device free **5.647 GiB**
-  /61.404 GiB, host `VmHWM 54,093,964 kB`, `MemAvailable 6,166,768 kB` (with voice running).
+  /61.404 GiB, host `VmHWM 54,093,964 kB`, `MemAvailable 6,166,768 kB`.
 - Prefill: p1k `1027` tok in 1909.9 ms = **537.73 tok/s** (argmax 2834); p8k `8192` tok in
   16725.3 ms = **489.80 tok/s** (argmax 1046). BF16 original prefill: 532.39 tok/s (p1k),
   512.53 tok/s (p8k), arena 55.681 GiB, load 19.5 s, device free 3.535 GiB, VmHWM 58,730,744 kB.
@@ -117,8 +117,7 @@ tensors). No external converted checkpoint or reference engine binary is used as
   for 4096-token streams.
 - `/mnt/ssd` is at 100% (other models); the 5.1 GB Q8 patch lives on eMMC
   (`/home/orin/m5_nano_q8.patch`) and loads in 34.9 s.
-- Qwen4/Qwen4 server are stopped per owner instruction; voice server is up (`127.0.0.1:8765`,
-  PID in `/mnt/ssd/voice/server_agx.pid`).
+- Qwen4 and its server are stopped per owner instruction.
 - Tokenizer: `--tokens FILE` (i32) is used for all tests; native tekken support pending.
 - Native MTP prompt-cache fill uses target `h_out`; MTP logits match CPU reference.
 
@@ -130,7 +129,7 @@ Final chosen Orin patch: **Q6_0 + Q6 head**, embedding kept Q8_0:
 formats `[F32 x638] [MXFP4 x58] [Q6_0 x442] [Q8_0 x1]`), host copy
 `/home/ampliq/d/jetson/work/m5_nano_q6h.patch` (4.027 GiB). Arena **50.256 GiB**, load 53.96 GB
 in **31.4 s**, device free **6.609 GiB**, `VmHWM 53,055,268 kB`, `MemAvailable 7,176,036 kB`
-with voice running. Converter: `--q6-patch --q6-head` (mixed format; `F_Q6_0` = signed 6-bit packed
+Converter: `--q6-patch --q6-head` (mixed format; `F_Q6_0` = signed 6-bit packed
 8x4 values in 24 B per 32-value group + F16 scale per group).
 
 ### New kernels / changes
@@ -159,7 +158,7 @@ with voice running. Converter: `--q6-patch --q6-head` (mixed format; `F_Q6_0` = 
   (17 ms vs 13 ms; occupancy/serialization), runtime MMA-column skip (up regressed), GDN G16,
   attention NW32 (same 0.06 ms/layer), down4 (same).
 
-### Final Orin numbers (Q6+Q6head, MAXN + jetson_clocks, Qwen4 stopped, voice running)
+### Final Orin numbers (Q6+Q6head, MAXN + jetson_clocks, Qwen4 stopped)
 - **Decode steady depth 1027**: **33.11 ms/token = 30.20 tok/s** (round 1 Q8: 39.60 ms /
   25.25 tok/s; original BF16 ~78 ms / 12.8 tok/s). Depth 2 (prompt2): **32.02 ms = 31.23 tok/s**.
   Active bytes: dense `Q6 2.81 GB + head Q6 0.654 GB` + MXFP4 experts 0.94 GB = **4.40 GB/token**;
@@ -228,7 +227,7 @@ with voice running. Converter: `--q6-patch --q6-head` (mixed format; `F_Q6_0` = 
   spec when it pays. Confidence floor/rejection sampling remain in the fixed/adaptive spec path
   and smpcheck verifies exactness.
 
-### Adaptive results (Q6h, Qwen4 stopped, voice running)
+### Adaptive results (Q6h, Qwen4 stopped)
 - Prompt10 (32 tokens, full `--suite`): plain 27.92 tok/s; fixed d1 **28.01** (21 rounds,
   accepted 11, 1.52 t/round), d2 25.91 (18/13, 1.72), d3 25.58 (15/17, 2.13);
   **auto greedy 28.05 tok/s** (identical 32/32, 21 rounds, accepted 11, **plain_rounds 0**) —
@@ -272,7 +271,7 @@ decision requested.
   `|sum p-1| 4.66e-9`, **TV 0.00510**, max|dP| 0.00082 (after Sampler histogram optimization).
 - Sampled plain vs auto tokens/timing identical (26.77/26.77 prompt10; 28.82/28.85 prompt2).
 - Load 31.9 s, arena 50.256 GiB, device free 6.64 GiB, VmHWM 53,055,268 kB, MemAvailable
-  7,205,420 kB with voice running. Qwen4 stopped (inactive), voice up.
+  7,205,420 kB. Qwen4 stopped (inactive).
 
 
 ## Round 4 (selective Q8 mixed companion)
@@ -312,7 +311,7 @@ attn+ffn+MoE+head without GDN 0.010699 (fails); GDN+attn+ffn 0.009537; GDN-out+M
   supports per-tensor Q6_0/Q8_0 (mixed format); `m5_ref` gained `M5_PATCH2` + `M5_UPGRADE` group
   overlay for the sensitivity sweep.
 
-### Final mixed-patch measurements (Orin, MAXN + jetson_clocks, Qwen4 stopped, voice running)
+### Final mixed-patch measurements (Orin, MAXN + jetson_clocks, Qwen4 stopped)
 - Memory/load: arena **50.496 GiB** (1139 tensors), 54.22 GB loaded in **32.6 s**, formats
   `[F32 x638] [MXFP4 x58] [Q6_0 x270] [Q8_0 x173]`, device free **6.394 GiB**,
   `VmHWM 53,307,168 kB`, `MemAvailable 6,956,068 kB`.
@@ -400,5 +399,45 @@ attn+ffn+MoE+head without GDN 0.010699 (fails); GDN+attn+ffn 0.009537; GDN-out+M
 - `--smpcheck --temp 1 --top-k 32` (mixed patch, prompt2, 100k): `|sum p-1| 2.79e-9`,
   **TV 0.00596**, max|dP| 0.00121.
 - Memory/load: arena 50.496 GiB, formats Q6_0 x270 / Q8_0 x173, loaded 54.22 GB in ~32.6 s,
-  device free 6.535 GiB after arena, VmHWM 53,307,640 kB, MemAvailable 6,917,796 kB with voice.
-- Qwen4 stopped, voice running. Low-acceptance residual probe loss unchanged in round 5.
+  device free 6.535 GiB after arena, VmHWM 53,307,640 kB, MemAvailable 6,917,796 kB.
+- Qwen4 stopped. Low-acceptance residual probe loss unchanged in round 5.
+
+
+## Round 6 (max context, depth tables, README)
+
+### Exact context memory
+- KV + indexer per token: (8 attention layers + 1 MTP layer) x (K 256 + V 256 +
+  indexer key 128) floats x 4 B = **23,040 B/token (22.5 KiB/token)**. At ctx 8192 this is
+  188.7 MB. The old `state:` line printed 524.3 MB because of a 3x overcount; fixed in code.
+- Fixed state: GDN 31.65 MB; MTP verify snapshots (3 rows) 94.96 MB; prefill buffers with
+  PT=2048 = **1.480 GiB** without `--mtp-prompt` (1.650 GiB with `--mtp-prompt`); score buffer
+  capped at 16M floats (64 MiB for ctx >= 8192); small logits/state ~10 MB.
+  Q6sel arena = 50.496 GiB of 61.404 GiB total.
+- Memory budget: max context **262,144 (256k)**, KV 6,039.8 MB; after state device free
+  3.245 GiB, VmHWM 59,029,724 kB, MemAvailable 3,645,360 kB. Ceiling is about 310k tokens
+  before the memguard 2.5 GB floor; 512k is impossible (KV alone 12.08 GB).
+- Long prefill at 256k crosses the 2.5 GB memguard floor (32k prompt with
+  `M5_PF_SCORED=512`: killed at MemAvailable 1,516,700 kB; default 64-token chunk reached
+  ~1.8 GB). The verified **long-prefill** context is 192k (`--ctx 196608`): state KV
+  4,529.8 MB, device free 4.689 GiB, VmHWM 57,550,092 kB, MemAvailable 5,170,680 kB;
+  unique 32k prompt prefill **72,431.8 ms = 452.40 tok/s**, decode at depth 32k
+  greedy **26.63 tok/s**, T=1 **25.27 tok/s**.
+- 128k context (`--ctx 131584`): prefill 415,110.8 ms = 315.75 tok/s; decode at depth 128k
+  greedy **17.59 tok/s** (56.84 ms/tok), T=1 **17.10 tok/s** (58.46 ms/tok); state KV
+  3,031.7 MB, device free 6.085 GiB, VmHWM 56,086,032 kB, MemAvailable 6,634,660 kB.
+
+### Decode depth tables (Q6sel, MTP off, tokens/round 1.00)
+- Added `--post-prefill-gen N`: prefill a unique prompt once, back up GDN state, HC streams and
+  logits, then measure greedy and T=1 (temp 1.0, top_p 0.95, top_k 20, seed 11) from the same
+  prefill; 16 tokens timed. `M5_PF_SCORED` overrides the score-buffer row cap for long prefills.
+- Prompts: unique pseudo-word text, tokenized with the model's tekken tokenizer through the
+  black-box `llama-nemochonk` oracle (`/mnt/ssd/m5test/m5_u*.ids`); no repeated token pattern.
+- Results:
+  - 1k (ctx 4096): greedy 32.24, T=1 30.45 tok/s (prefill 552.26 tok/s)
+  - 4k (ctx 4608): greedy 30.76, T=1 29.13 (prefill 565.90)
+  - 8k (ctx 8448): greedy 30.04, T=1 28.29 (prefill 536.04)
+  - 32k (ctx 32832): greedy 26.64, T=1 25.30 (prefill 472.78)
+  - 128k (ctx 131584, pre-max standard): greedy 17.59, T=1 17.10 (prefill 315.75)
+  - near-max long prefill (ctx 196608, 32k prompt): prefill 452.40, decode greedy 26.63, T=1 25.27
+- README.md / README.ru.md updated: five MoE models, NemoChonk Performance block, decode tables,
+  max-context budget and limits. Commit hash recorded in the final report.

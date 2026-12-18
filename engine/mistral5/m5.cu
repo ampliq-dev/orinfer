@@ -278,6 +278,12 @@ struct Engine {
         int scored = (16 << 20) / max_ctx;
         if (scored < 1) scored = 1;
         if (scored > PT) scored = PT;
+        if (const char* ev = getenv("M5_PF_SCORED")) {
+            int x = atoi(ev);
+            if (x < 1) x = 1;
+            if (x > PT) x = PT;
+            scored = x;
+        }
         pf.pf_tmax = scored;
         pf.tok = dalloc<int>(PT); pf.pos = dalloc<int>(PT);
         pf.streams = dalloc<float>((size_t) PT * HC * E); pf.streams_in = dalloc<float>((size_t) PT * HC * E);
@@ -355,8 +361,7 @@ struct Engine {
             size_t ffree = 0, ftotal = 0;
             cudaMemGetInfo(&ffree, &ftotal);
             double kb = 0;
-            for (int il : attn_layers) kb += 3.0 * max_ctx * (2 * ATT_KVD + IDX_D) * 4;
-            if (m.has_mtp) kb += (double) max_ctx * (2 * ATT_KVD + IDX_D) * 4;
+            kb = (double) (attn_layers.size() + (m.has_mtp ? 1 : 0)) * max_ctx * (2 * ATT_KVD + IDX_D) * 4;
             printf("state: %.1f MB KV (ctx %d) + %.1f MB GDN, total %.2f GiB weights; load+alloc %.1f s\n",
                    kb / 1e6, max_ctx, gdn_layers.size() * (GDN_S_ELEMS + GDN_HIST_ELEMS) * 4.0 / 1e6,
                    m.arena_bytes / 1073741824.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -1038,7 +1043,7 @@ struct Engine {
     }
 
     long long spec_rounds = 0, spec_accept = 0, spec_plain_rounds = 0;
-    std::vector<int> generate(const std::vector<int>& prompt, int ngen, bool spec) {
+    std::vector<int> generate(const std::vector<int>& prompt, int ngen, bool spec, bool prefill_done = false) {
         spec_rounds = spec_accept = spec_plain_rounds = 0;
         auto_dhist[0] = auto_dhist[1] = auto_dhist[2] = auto_dhist[3] = 0;
         const bool sampling = smp_temp > 0.f;
@@ -1048,24 +1053,31 @@ struct Engine {
             if (hlog.size() < (size_t) RMAX * VOCAB) hlog.resize((size_t) RMAX * VOCAB);
             hdl.resize(VOCAB);
         }
-        reset_state();
-        if (!graphs_ready || graph_dh != dh_screen || !g_plain) prepare_spec_runtime();
-        if (spec && !m.has_mtp) { fprintf(stderr, "spec requested but MTP block not loaded\n"); exit(1); }
-        if (spec && adaptive_spec && !spec_calib) calibrate_spec_costs();
+        if (!prefill_done) {
+            reset_state();
+            if (!graphs_ready || graph_dh != dh_screen || !g_plain) prepare_spec_runtime();
+            if (spec && !m.has_mtp) { fprintf(stderr, "spec requested but MTP block not loaded\n"); exit(1); }
+            if (spec && adaptive_spec && !spec_calib) calibrate_spec_costs();
+        }
         const double t_plain = cal_plain, t_draft = cal_draft, t_append = cal_append;
         const double* t_ver = cal_ver;
         qcache_src = nullptr;
         std::vector<int> out;
         int pos = 0;
-        pf_fill_mtp = spec && enable_mtp_prompt;
-        if (prompt.size() > 8) {
-            prefill_tokens(prompt, 0);
+        if (prefill_done) {
             pos = (int) prompt.size();
             pf_fill_mtp = false;
         } else {
-            for (size_t i = 0; i < prompt.size(); ++i) { run_plain_graph_token(prompt[i], pos++); }
+            pf_fill_mtp = spec && enable_mtp_prompt;
+            if (prompt.size() > 8) {
+                prefill_tokens(prompt, 0);
+                pos = (int) prompt.size();
+                pf_fill_mtp = false;
+            } else {
+                for (size_t i = 0; i < prompt.size(); ++i) { run_plain_graph_token(prompt[i], pos++); }
+            }
+            pf_fill_mtp = false;
         }
-        pf_fill_mtp = false;
         auto sample_current = [&]() -> int {
             if (sampling) {
                 M5_CK(cudaMemcpy(hlog.data(), b.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost));
@@ -1301,7 +1313,7 @@ int main(int argc, char** argv) {
     std::string model, tokfile, logits_out;
     std::vector<int> prompt;
     int ctx = 4096, gen = 0, bench = 0, depth = 0;
-    bool load_only = false, use_graph = false, pp = false; int spec_n = -1;
+    bool load_only = false, use_graph = false, pp = false; int spec_n = -1; int post_gen = 0;
     std::string mtp_logits_out; bool mtp_test_mode = false, dh_screen = false, mtp_prompt = false, tc_prefill = true;
     bool smpcheck_mode = false;
     int spec_depth_cli = 1;
@@ -1324,6 +1336,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--logits-out")) logits_out = next();
         else if (!strcmp(a, "--gen")) gen = atoi(next());
         else if (!strcmp(a, "--bench")) bench = atoi(next());
+        else if (!strcmp(a, "--post-prefill-gen")) post_gen = atoi(next());
         else if (!strcmp(a, "--depth")) depth = atoi(next());
         else if (!strcmp(a, "--load-only")) load_only = true;
         else if (!strcmp(a, "--graph")) use_graph = true;
@@ -1591,6 +1604,61 @@ int main(int argc, char** argv) {
                 printf("suite decode long%d at %zu: %.2f ms/tok (%.2f tok/s)\n", li + 2, toks.size(), secs(d0, d1) * 1000.0 / B, B / secs(d0, d1));
             }
         }
+        return 0;
+    }
+    if (post_gen > 0) {
+        auto tnow = []() { return std::chrono::steady_clock::now(); };
+        auto secs = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
+        e.adaptive_spec = false;
+        e.spec_depth = 1;
+        e.reset_state();
+        auto p0 = tnow();
+        e.prefill_tokens(prompt, 0);
+        auto p1 = tnow();
+        int am = e.argmax_to_host();
+        // Back up the state that plain decode changes in place: GDN S/hist, HC streams, logits.
+        size_t gtot = 0;
+        for (int il : e.gdn_layers) gtot += GDN_S_ELEMS + GDN_HIST_ELEMS;
+        float* gbak = nullptr; float* sbak = nullptr; float* lbak = nullptr;
+        M5_CK(cudaMalloc(&gbak, gtot * 4));
+        M5_CK(cudaMalloc(&sbak, (size_t) RMAX * HC * E * 4));
+        M5_CK(cudaMalloc(&lbak, (size_t) VOCAB * 4));
+        size_t goff = 0;
+        for (int il : e.gdn_layers) {
+            M5_CK(cudaMemcpy(gbak + goff, e.ls[il].S, GDN_S_ELEMS * 4, cudaMemcpyDeviceToDevice));
+            goff += GDN_S_ELEMS;
+            M5_CK(cudaMemcpy(gbak + goff, e.ls[il].hist, GDN_HIST_ELEMS * 4, cudaMemcpyDeviceToDevice));
+            goff += GDN_HIST_ELEMS;
+        }
+        M5_CK(cudaMemcpy(sbak, e.b.streams, (size_t) RMAX * HC * E * 4, cudaMemcpyDeviceToDevice));
+        M5_CK(cudaMemcpy(lbak, e.b.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToDevice));
+        auto restore = [&]() {
+            size_t off2 = 0;
+            for (int il : e.gdn_layers) {
+                M5_CK(cudaMemcpy(e.ls[il].S, gbak + off2, GDN_S_ELEMS * 4, cudaMemcpyDeviceToDevice));
+                off2 += GDN_S_ELEMS;
+                M5_CK(cudaMemcpy(e.ls[il].hist, gbak + off2, GDN_HIST_ELEMS * 4, cudaMemcpyDeviceToDevice));
+                off2 += GDN_HIST_ELEMS;
+            }
+            M5_CK(cudaMemcpy(e.b.streams, sbak, (size_t) RMAX * HC * E * 4, cudaMemcpyDeviceToDevice));
+            M5_CK(cudaMemcpy(e.b.logits, lbak, (size_t) VOCAB * 4, cudaMemcpyDeviceToDevice));
+            M5_CK(cudaStreamSynchronize(e.st));
+        };
+        e.smp_temp = 0.f; e.smp_topk = 0; e.smp_topp = 1.f; e.smp_seed = 11;
+        auto d0 = tnow();
+        auto seqg = e.generate(prompt, post_gen, false, true);
+        auto d1 = tnow();
+        restore();
+        e.smp_temp = 1.0f; e.smp_topk = 20; e.smp_topp = 0.95f; e.smp_seed = 11;
+        auto s0 = tnow();
+        auto seqs = e.generate(prompt, post_gen, false, true);
+        auto s1 = tnow();
+        const double pt = secs(p0, p1), dg = secs(d0, d1), ds = secs(s0, s1);
+        printf("postprefill: ctx %d prompt %zu prefill %.1f ms (%.2f tok/s) argmax %d | greedy %zu tok %.1f ms (%.2f tok/s, %.2f ms/tok) tpr 1.00 | T1 %zu tok %.1f ms (%.2f tok/s, %.2f ms/tok) tpr 1.00\n",
+               e.max_ctx, prompt.size(), pt * 1000.0, prompt.size() / pt, am,
+               seqg.size(), dg * 1000.0, seqg.size() / dg, dg * 1000.0 / seqg.size(),
+               seqs.size(), ds * 1000.0, seqs.size() / ds, ds * 1000.0 / seqs.size());
+        cudaFree(gbak); cudaFree(sbak); cudaFree(lbak);
         return 0;
     }
     e.reset_state();

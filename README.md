@@ -1,6 +1,6 @@
 # orinfer
 
-orinfer is a C++/CUDA inference engine for four MoE models on one Jetson AGX Orin 64 GB. The system uses JetPack 7.2, L4T R39.2, CUDA 13.2 and sm_87. The models are Inkling-2-Mini (26.4B), GigaChat4-37B-A4B, Ornith-1.5-35B-A3B and Qwen4-35B-A3B. orinfer uses GGUF weights, hand-written CUDA kernels and whole-token CUDA graphs. It does not use PyTorch or TensorRT. The engine has lossless speculative decoding and an HTTP server with OpenAI and Anthropic APIs.
+orinfer is a C++/CUDA inference engine for five MoE models on one Jetson AGX Orin 64 GB. The system uses JetPack 7.2, L4T R39.2, CUDA 13.2 and sm_87. The models are Inkling-2-Mini (26.4B), GigaChat4-37B-A4B, Ornith-1.5-35B-A3B, Qwen4-35B-A3B and Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, 95.2B total / 6.7B active). orinfer uses GGUF weights for the first four models. Mistral 5 Nano uses its own M5PK pack, built by `m5_convert` from the official Hugging Face safetensors. orinfer has hand-written CUDA kernels, whole-token CUDA graphs, lossless speculative decoding and an HTTP server with OpenAI and Anthropic APIs. It does not use PyTorch or TensorRT.
 
 ## Performance
 
@@ -26,6 +26,40 @@ The head-to-head table uses the same quant file, prompts and token counts. The o
 | orinfer server | **89.02** | **81.25** | **74.24** | **84.08** | **73.10** | **69.22** |
 | Torch server | 88.46 | 78.78 | 73.20 | 79.38 | 65.01 | 63.08 |
 
+## NemoChonk Performance
+
+Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) has 95.2B total parameters and 6.7B active parameters. It is text-only; vision is out of scope. The weights come from the official Hugging Face safetensors. Our converter `m5_convert` writes the packed M5PK format. The companion patch `m5_nano_q6sel.patch` stores dense tensors as Q6_0 or Q8_0 per tensor. Routed experts stay exact MXFP4.
+
+| Mistral 5 Nano (MAXN, jetson_clocks) | Prefill 1k | Prefill 8k | Decode greedy | Decode T=1 | KLD vs original |
+|---|---:|---:|---:|---:|---:|
+| Original BF16 + MXFP4 (full model) | 549 tok/s | 531 tok/s | 12.8 tok/s | — | 0 |
+| Q6_0 + selective Q8 (`--patch m5_nano_q6sel.patch`) | 549 tok/s | 531 tok/s | 30.3 tok/s | 25.8–28.5 tok/s | 0.0039 mean |
+
+- Arena: full model 55.68 GiB, Q6sel 50.50 GiB. Load: 32.6 s.
+- Q6sel adds 0.258 GB/token of active weights. It uses Q8_0 on GDN out and all MoE dense tensors (172 tensors) and on embeddings. The rest stays Q6_0 (270 Q6_0 + 173 Q8_0 tensors).
+- KLD gates: 10-token doc 0.0035, 2-token doc 0.0082 (<= 0.01), mean over 12 rows 0.0039.
+- MTP fixed depth 1 helps by 3–8% on high-acceptance prompts. Adaptive mode is `--mode auto`. Greedy spec output is bit-identical to plain greedy. T=1 uses exact rejection sampling and passes `--smpcheck` (TV 0.0060 at top-k 32, 100k trials).
+- Build: `make -f engine/mistral5/Makefile -j12`. Binary: `build/nc/nc`.
+
+### NemoChonk decode speed by depth
+
+Default configuration with the Q6sel patch. MTP is off, so tokens per round is 1.00. The prompt is prefilled once. Then the next 16 tokens are timed. T=1.0 uses temperature 1.0, top_p 0.95, top_k 20 and seed 11. The prompts are unique, non-repeated pseudo-word texts. The model's tekken tokenizer (through the black-box `llama-nemochonk` oracle) turns them into token files. `--ctx` is set just above the depth (1k uses `--ctx 4096` so the indexer path is active). Long prefills use `M5_PF_SCORED` to keep a larger prefill chunk (2048 at 128k, 1024 at 192k); decode is unchanged.
+
+| Depth | T=0 greedy tok/s | T=1.0 tok/s |
+|---:|---:|---:|
+| 1k (1024) | 32.24 | 30.45 |
+| 4k (4096) | 30.76 | 29.13 |
+| 8k (8192) | 30.04 | 28.29 |
+| 32k (32768) | 26.64 | 25.30 |
+| 128k (131072, pre-max standard) | 17.59 | 17.10 |
+
+The pre-max point is 128k, the next standard point below the 256k context limit. Max context is 256k (`--ctx 262144`). KV and indexer keys cost 23,040 B/token (22.5 KiB). At 256k, KV is 6.04 GB. The memory ceiling is about 310k tokens. 512k does not fit. At 256k, device free after state is 3.245 GiB and VmHWM is 59.03 GB. A long prefill at 256k crosses the 2.5 GB memguard floor, so the long prefill is verified at 192k (`--ctx 196608`): a unique 32k prompt prefills at 452.40 tok/s; decode at depth 32k is 26.63 tok/s greedy and 25.27 tok/s at T=1.
+
+| Max-context long prefill (Q6sel, MTP off) | Prefill tok/s | T=0 greedy tok/s | T=1.0 tok/s | KV |
+|---|---:|---:|---:|---:|
+| 128k depth (`--ctx 131584`) | 315.75 | 17.59 | 17.10 | 3.02 GB |
+| 192k context, 32k prompt (`--ctx 196608`) | 452.40 | 26.63 | 25.27 | 4.53 GB |
+
 ## Models
 
 | Model | Weights under `$MODELS` | Declare | Build | Binary |
@@ -34,6 +68,9 @@ The head-to-head table uses the same quant file, prompts and token counts. The o
 | GigaChat4-37B-A4B (MoE) | `gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf`, `gigachat4-fp8-gguf/GigaChat4-37B-A4B-FP8-native.gguf` | 28 / 44 GB | `make -f engine/gigachat4/Makefile -j12 all full` | `build/g4/g4_full` |
 | Ornith-1.5-35B-A3B (MoE) | `ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf`, `ornith-1.5-35b-a3b-fp8-gguf/Ornith-1.5-35B-A3B-FP8-native.gguf` | 24 / 41 GB | `make -f engine/ornith/Makefile -j12 all` | `build/orn/orn` |
 | Qwen4-35B-A3B (MoE) | `Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf` + `mtp-Qwen4-35B-A3B-Q8_0.gguf`; Swift Q4_K_XL option | 28 GB | `make -f engine/qwen4/Makefile -j12` | `build/q4/q4` |
+| Mistral 5 Nano / NemoChonk (95.2B MoE, 6.7B active) | Official HF safetensors `NemoChonk-Nano-95B-A7B-Preview` -> own `m5_convert` packs `m5_nano.m5pk`; `m5_nano_q6sel.patch` | Full 55.68 GiB / Q6sel 50.50 GiB | `make -f engine/mistral5/Makefile -j12` | `build/nc/nc` |
+
+Mistral 5 Nano packs use per-tensor Q6_0 and Q8_0 with the M5PK format. The loader reads the official safetensors or the packed M5PK file. The vision tower is out of scope; Mistral 5 Nano is text-only.
 
 Qwen4 is the current default work: UD-Q6_K_XL with the Dec-7 MTP head (`--mtp-from`). Swift-Qwen4-35B-A3B Q4_K_XL is a fine-tune and a supported option. Qwen4 split 2 holds only the per-layer token table, which the engine reads through the page cache. Pass `--ple FILE` if the file has another name. The old UD-Q4_K_XL file remains for the moved first-release tests.
 
@@ -52,6 +89,8 @@ make -j12
 ./build/g4/g4_full gen --model $MODELS/gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf --raw -p "def fact(n):" -n 128
 ./build/orn/orn gen --model $MODELS/ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf -p "Explain attention."
 ./build/q4/q4 serve --model $Q6 --mtp-from $MTP --spec adaptive --ctx 32768
+make -f engine/mistral5/Makefile -j12
+./build/nc/nc --model $MODELS/m5_nano.m5pk --patch $MODELS/m5_nano_q6sel.patch --ctx 262144 --tokens prompt.ids --gen 32 --mode auto --mtp-prompt
 bash tools/q4/make_bundle.sh
 python3 BUNDLE/serve/run_server.py --config BUNDLE/q4serve.json
 bash /mnt/ssd/pi-agx/start-qwen4.sh
@@ -61,16 +100,18 @@ The data root is `/data`; create a symlink if the models live elsewhere. The bun
 
 ## Speculative decoding
 
-- All four engines draft tokens and verify whole rows. Greedy output is bit-identical to plain decoding. Sampled output has the same distribution.
+- All five engines draft tokens and verify whole rows. Greedy output is bit-identical to plain decoding. Sampled output has the same distribution.
 - Greedy MTP uses an online acceptance EMA with cap 6 and confidence floor 0.74. A low-acceptance regime uses cap 4 and cumulative floor 0.69. At T>0 the cap is 6 with cumulative floor 0.60. `--adapt-thr` selects the old static threshold.
 - The 2-bit draft screen works for Q6_K and Q8_0 output heads. It rescores the top 384 candidates exactly.
 - The ranked draft head uses 40 960 rows from the project corpus frequency (`--dh-rank F --dh-n 40960`). For Q6_K_XL, `--mtp-from FILE` loads the Dec-7 MTP head from a separate GGUF.
 - A hybrid suffix/n-gram proposer (8-grams, up to 4 tokens) takes over on repeated text. At T>0 the drafter samples each draft token with the target temperature, top-k and top-p. Verification uses lossless rejection sampling.
 - `--drafter dflash2` uses the RadixArk DFlash2 block-8 drafter. It works with greedy output only.
+- NemoChonk MTP: fixed depth 1 gives +3–8% on high-acceptance prompts. `--mode auto` selects the depth. Greedy spec is bit-identical to plain. T>0 uses exact rejection sampling. Adaptive T>0 selects exact plain sampling because sampled verify is slower. `--smpcheck` passes with TV 0.0060 at top-k 32.
 
 ## Context and extras
 
 - The F16 KV cache extends to 262 144 tokens with `--ctx`.
+- NemoChonk context is memory-bound. KV and indexer keys cost 23,040 B/token (22.5 KiB): 8 attention layers + 1 MTP layer, each with K 256 floats, V 256 floats and indexer key 128 floats (2,560 B). Fixed state: GDN 31.7 MB, 3-row MTP snapshots 95 MB, prefill buffers 1.48 GiB (1.65 GiB with `--mtp-prompt`). The Q6sel arena is 50.50 GiB of 61.4 GiB total. Pass `--ctx N`. Maximum context: 262144 (256k); KV at 256k is 6.04 GB. Device free after state at 256k is 3.245 GiB; VmHWM is 59.03 GB. The memory ceiling is about 310k tokens; 512k does not fit.
 - `--kv fp8` halves the KV cache and enables `--ctx 1048576`. The KV cache is 1.65 GiB at 131k.
 - The prefix cache (`--prefix-memory-gib`, default 2.0 GiB) reuses prompt prefixes. The 8k TTFT falls from 8.6 s to 0.009 s on a hit. The cache uses an LRU budget.
 - For requests with prompt and max_tokens at most 2048, an indexer-off fast path is bit-identical. It adds 2.6 % at 1k greedy and cuts TTFT from 1.50 s to 0.90 s.
@@ -80,10 +121,11 @@ The data root is `/data`; create a symlink if the models live elsewhere. The bun
 
 - The target is one AGX Orin 64 GB board (sm_87). This is a development preview, not a container, and one process holds one model.
 - QSA prefill is quadratic at depth. A 512k prefill takes about 39 min, and no full 1M prefill was run.
+- Mistral 5 Nano context is limited by memory. The maximum is 256k (`--ctx 262144`); 512k does not fit. A long prefill at 256k crosses the 2.5 GB memguard floor; the long 32k prefill is verified at 192k (`--ctx 196608`). Long prefills slow down at large `--ctx` because the score buffer shrinks the prefill chunk.
 
 ## More
 
-- [STATUS.md](STATUS.md), [DESIGN.md](DESIGN.md), [PROFILE.md](PROFILE.md) and `engine/*/STATUS*.md` document the measured state and design.
+- [STATUS.md](STATUS.md), [DESIGN.md](DESIGN.md), [PROFILE.md](PROFILE.md) and `engine/*/STATUS*.md` document the measured state and design. [engine/mistral5/STATUS.md](engine/mistral5/STATUS.md) covers Mistral 5 Nano.
 - [docs/benchmarks.md](docs/benchmarks.md) holds the first-release comparison, old depth tables, footnotes and reproduction notes.
 - [docs/agentic-tests.md](docs/agentic-tests.md) holds the 75-minute agentic tests. [docs/demos.md](docs/demos.md) holds the Browser OS and horse screenshots.
 - [docs/inkling-bench.md](docs/inkling-bench.md), [docs/core-layout.md](docs/core-layout.md) and [docs/v0.2-notes.md](docs/v0.2-notes.md) hold module details.

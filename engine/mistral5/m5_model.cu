@@ -110,7 +110,7 @@ struct Planner {
         int use = fmt;
         if (packed) {
             const PEntry* pe = find_entry(name);
-            if (pe && fmt == F_BF16 && ((int) pe->e.fmt == F_FP8 || (int) pe->e.fmt == F_Q8_0)) use = (int) pe->e.fmt;
+            if (pe && fmt == F_BF16 && ((int) pe->e.fmt == F_FP8 || (int) pe->e.fmt == F_Q8_0 || (int) pe->e.fmt == F_Q6_0)) use = (int) pe->e.fmt;
             check_packed(name, use, K, rows);
         } else check_direct(name, fmt, K, rows);
         WQ w = take_wq(use, (size_t) rows, (size_t) K);
@@ -470,7 +470,7 @@ void load_model(const char* path, Model& m, uint64_t mask, int verbose) {
         if (r.store == 1) {
             use->copy_plane(en.e.off0, en.e.bytes0, (void*) r.f32);
             ++fmt_count["F32"];
-        } else if (r.fmt == F_FP8 || r.fmt == F_Q8_0) {
+        } else if (r.fmt == F_FP8 || r.fmt == F_Q8_0 || r.fmt == F_Q6_0) {
             use->copy_plane(en.e.off0, en.e.bytes0, (void*) r.w.p[0]);
             use->copy_plane(en.e.off1, en.e.bytes1, (void*) r.w.p[1]);
             ++fmt_count[fmt_name(r.fmt)];

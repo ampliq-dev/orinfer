@@ -179,3 +179,28 @@ MTP: given trunk `h` at pos-1 and token tok at pos:
 - Open: tokenizer (tekken pre-tokenizer; `--tokens` i32 for early tests), vision (out of scope),
   quant support for later (FP8 dense via qscale, community quants), long-context sparse-indexer
   validation.
+
+
+## Round 2 addendum
+
+- **Q6_0 dense companion**: own 6-bit packed format (8 groups of 4 signed 6-bit values in 24 B
+  per 32-value block + F16 scale) for 442 dense tensors (head included; embedding kept Q8_0),
+  routed experts still exact MXFP4. 50.256 GiB arena, 4.40 GB/token active bytes (Q6 dense
+  3.46 GB + MXFP4 0.94 GB), byte floor 24.9 ms at 177 GB/s -> 40.2 tok/s ceiling; measured
+  33.1 ms (30.20 tok/s) at depth 1027. Decode: `k_gemv_q6_dp4a<R>` unpack to int8 registers +
+  DP4A; prefill `k_gemm_q6_fast<64>` dequant-to-BF16. CPU ref and GPU agree on weight-only KLD
+  (0.00472 / 0.00470 on the 10-token doc); prompt2 short-doc mean is 0.0201 (combined 12-row
+  mean 0.00727 <= 0.01).
+- **Decode**: MoE up 4 rows/warp (`k_moe_up4`, shared x LDS), router top-k 2 (256-thread load +
+  warp0 select, shared arrays), up_shexp-before-routed quant-cache reuse, per-row 1024-thread
+  hyper-connection read/write kernels for all R (bit-identical spec verify). R=1 and R>1 use the
+  same GDN reg<4> kernel, RMSNorm/write kernels and router arithmetic so verify rows are
+  bit-identical to plain rows (required for the greedy spec==plain gate after Q6 head).
+- **MTP**: logsumexp from argmax partial maxima (`k_lse_part`/`k_lse_final`), draft confidence
+  floor 0.65 greedy / 0.60 sampled in adaptive mode; prompt2 fixed d=1 pays (+3.2% vs plain);
+  prompt10 low acceptance falls back to plain. Sampled `--smpcheck` TV 0.00510 (top-k 32).
+- **Prefill round-2 attempts**: BF16 activation-conversion cache, job-major MoE block order,
+  down job<2> B-streaming (-1.2 ms/layer), MoE down path; int8 TC dense (slower due per-32
+  scaling epilogue), BM256, job-block up, MMA-column skip, GDN G16, attention NW32, down4 —
+  measured and rejected. Prefill remains 528.5 tok/s (p1k) / 483.5 tok/s (p8k); MoE B duplication
+  and dequant are the main remaining barriers to 700-800.

@@ -34,6 +34,7 @@ struct LayerState {
 struct Buf {
     int *tok = nullptr, *pos = nullptr, *argmax = nullptr;
     float *argmax_pv = nullptr; int *argmax_pi = nullptr;
+    float *lse_ps = nullptr, *mtp_lp = nullptr;
     float *streams = nullptr, *streams_in = nullptr;
     float *xnorm = nullptr, *xnorm2 = nullptr, *rx = nullptr, *u = nullptr, *u2 = nullptr, *h_out = nullptr;
     float *logits = nullptr;
@@ -67,6 +68,7 @@ struct PfBuf {
     float *rlogits = nullptr, *latent = nullptr, *acc = nullptr, *rnorm = nullptr, *routed = nullptr, *shared = nullptr;
     float *moe_h = nullptr, *y_flat = nullptr, *ffn_h = nullptr;
     uint16_t *xbf = nullptr, *latent_bf16 = nullptr, *moe_h_bf16 = nullptr;
+    int8_t *xi8 = nullptr; float *xsi8 = nullptr;
     MoeJob *moe_jobs = nullptr;
     int *moe_njobs = nullptr;
     int *moe_ids = nullptr; float *moe_wts = nullptr;
@@ -154,6 +156,9 @@ struct Engine {
     unsigned long long smp_seed = 11;
     std::vector<float> hlog, hdl;
     bool spec_calib = false;
+    bool pf_i8_enable = false;
+    const float* pf_i8_src = nullptr; int pf_i8_K = 0, pf_i8_T = 0;
+    const float* pf_bf_src = nullptr; int pf_bf_K = 0, pf_bf_T = 0, pf_bf_ldx = 0;
     double cal_plain = 0.0, cal_ver[5] = {0, 0, 0, 0, 0}, cal_draft = 0.0, cal_append = 0.0;
     const float* qcache_src = nullptr; int qcache_K = 0;
     int snap_rows = 1, spec_depth = 1;
@@ -168,6 +173,7 @@ struct Engine {
         b.tok = dalloc<int>(R); b.pos = dalloc<int>(R); b.argmax = dalloc<int>(R);
         b.argmax_pv = dalloc<float>((size_t) (R + 1) * 64);
         b.argmax_pi = dalloc<int>((size_t) (R + 1) * 64);
+        b.lse_ps = dalloc<float>(64); b.mtp_lp = dalloc<float>(1);
         b.streams = dalloc<float>(n22); b.streams_in = dalloc<float>(n22);
         b.xnorm = dalloc<float>((size_t) R * E); b.xnorm2 = dalloc<float>((size_t) R * E);
         b.rx = dalloc<float>((size_t) R * E); b.u = dalloc<float>((size_t) R * E); b.u2 = dalloc<float>((size_t) R * E);
@@ -261,6 +267,8 @@ struct Engine {
         pf.scores = dalloc<float>((size_t) scored * max_ctx);
         pf.sel = dalloc<int>((size_t) PT * IDX_TOPK);
         pf.xbf = dalloc<uint16_t>((size_t) PT * FF_DENSE);
+        pf.xi8 = dalloc<int8_t>((size_t) PT * FF_DENSE);
+        pf.xsi8 = dalloc<float>((size_t) PT * (FF_DENSE / 32));
         pf.latent_bf16 = dalloc<uint16_t>((size_t) PT * LD);
         pf.moe_h_bf16 = dalloc<uint16_t>((size_t) PT * TOPK * FF_EXP);
         pf.moe_jobs = dalloc<MoeJob>(2048);
@@ -299,6 +307,10 @@ struct Engine {
             M5_CK(cudaFuncSetAttribute(k_gemm_bf16_fast<64>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm64));
             const int smq8 = 2 * (128 + 64) * 72 * 2;
             M5_CK(cudaFuncSetAttribute(k_gemm_q8_fast<64>, cudaFuncAttributeMaxDynamicSharedMemorySize, smq8));
+            M5_CK(cudaFuncSetAttribute(k_gemm_q6_fast<64>, cudaFuncAttributeMaxDynamicSharedMemorySize, smq8));
+            M5_CK(cudaFuncSetAttribute(k_moe_gemm_tc<0, MOE_TC_BN, 0, 128>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) moe_tc_smem_bytes<0, MOE_TC_BN, 128>()));
+            M5_CK(cudaFuncSetAttribute(k_moe_gemm_tc<1, MOE_TC_BN, 0, 128>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) moe_tc_smem_bytes<1, MOE_TC_BN, 128>()));
+            M5_CK(cudaFuncSetAttribute(k_moe_down_job<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) moe_down_job_smem_bytes<2>()));
         }
         if (dh_screen) build_dh_screen();
         reset_state();
@@ -375,6 +387,14 @@ struct Engine {
             k_gemv_q8_dp4a<R><<<(rows + 3) / 4, 128, 0, st>>>((const int8_t*) w.p[0], (const uint16_t*) w.p[1],
                                                              b.xq, K, b.xs, K / 32, y, ystride, K, rows, epi);
         }
+        else if (w.fmt == F_Q6_0) {
+            if (qcache_src != x || qcache_K != K) {
+                k_quant_q8_x<<<dim3((K / 32 + 7) / 8, R), 256, 0, st>>>(x, xstride, K, R, b.xq, b.xs);
+                qcache_src = x; qcache_K = K;
+            }
+            k_gemv_q6_dp4a<R><<<(rows + 3) / 4, 128, 0, st>>>((const uint8_t*) w.p[0], (const uint16_t*) w.p[1],
+                                                             b.xq, K, b.xs, K / 32, y, ystride, K, rows, 0, rows, epi);
+        }
         else if (w.fmt == F_BF16) k_gemv_bf16<R><<<(rows + 3) / 4, 128, 0, st>>>((const uint16_t*) w.p[0], x, xstride, y, ystride, K, rows, epi);
         else { fprintf(stderr, "gemv_w: bad fmt %d\n", w.fmt); exit(1); }
     }
@@ -384,6 +404,7 @@ struct Engine {
         qcache_src = nullptr;
         if (m.tok_embd.fmt == F_FP8) k_embed_fp8<<<R, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], b.tok, R, b.streams);
         else if (m.tok_embd.fmt == F_Q8_0) k_embed_q8<<<R, 256, 0, st>>>((const int8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], b.tok, R, b.streams);
+        else if (m.tok_embd.fmt == F_Q6_0) k_embed_q6<<<R, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], b.tok, R, b.streams);
         else k_embed<<<R, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], b.tok, R, b.streams);
         int gidx = 0;
         for (int il = 0; il < NL; ++il) {
@@ -396,8 +417,7 @@ struct Engine {
                 const int n = R * HC * E;
                 k_copy_streams<<<(n + 255) / 256, 256, 0, st>>>(b.streams, b.streams_in, n);
             }
-            if (R == 1) k_wr_read_rms1<<<1, 1024, 0, st>>>(b.streams, l.hc_attn.read, l.attn_norm, EPS, b.xnorm);
-            else k_wr_read_rms<<<R, 256, 0, st>>>(b.streams, l.hc_attn.read, l.attn_norm, EPS, R, b.xnorm);
+            k_wr_read_rms_fast<<<R, 1024, 0, st>>>(b.streams, l.hc_attn.read, l.attn_norm, EPS, R, b.xnorm);
             if (!l.attn) {
                 gemv_w<R>(l.gdn.q, b.xnorm, E, b.gdn_qkv, GDN_CH, E, GDN_QD, EPI_NONE);
                 gemv_w<R>(l.gdn.k, b.xnorm, E, b.gdn_qkv + GDN_QD, GDN_CH, E, GDN_KD, EPI_NONE);
@@ -407,13 +427,10 @@ struct Engine {
                 gemv_w<R>(l.gdn.gate, b.xnorm, E, b.gdn_gate, GDN_OUT, E, GDN_OUT, EPI_NONE);
                 k_gdn_conv<<<(GDN_CH + 255) / 256, 256, 0, st>>>(b.gdn_qkv, l.gdn.q_conv, l.gdn.k_conv, l.gdn.v_conv, ls[il].hist, b.gdn_conv, R, snapH, snap_count);
                 k_gdn_l2norm<<<(R * 96 + 3) / 4, 128, 0, st>>>(b.gdn_conv, R);
-                if (R == 1) k_gdn_delta_reg<4><<<GDN_H, 256, 0, st>>>(b.gdn_conv, b.gdn_gate, b.gdn_decay, b.gdn_beta, l.gdn.a, l.gdn.dt_bias,
-                                                                       l.gdn.o_norm, ls[il].S, b.gdn_o, 1, nullptr, 0);
-                else k_gdn_delta<<<GDN_H, 256, 0, st>>>(b.gdn_conv, b.gdn_gate, b.gdn_decay, b.gdn_beta, l.gdn.a, l.gdn.dt_bias,
-                                                        l.gdn.o_norm, ls[il].S, b.gdn_o, R, snapS, snap_count);
+                k_gdn_delta_reg<4><<<GDN_H, 256, 0, st>>>(b.gdn_conv, b.gdn_gate, b.gdn_decay, b.gdn_beta, l.gdn.a, l.gdn.dt_bias,
+                                                           l.gdn.o_norm, ls[il].S, b.gdn_o, R, snapS, snap_count);
                 gemv_w<R>(l.gdn.out, b.gdn_o, GDN_OUT, b.u, E, GDN_OUT, E, EPI_NONE);
-                if (R == 1) k_wr_write1<<<1, 1024, 0, st>>>(b.streams, b.u, l.hc_attn.write, l.hc_attn.retain);
-                else k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u, l.hc_attn.write, l.hc_attn.retain, R);
+                k_wr_write_fast<<<R, 1024, 0, st>>>(b.streams, b.u, l.hc_attn.write, l.hc_attn.retain, R);
             } else {
                 gemv_w<R>(l.att.q, b.xnorm, E, b.att_buf, ATT_QD + 2 * ATT_KVD, E, ATT_QD, EPI_NONE);
                 gemv_w<R>(l.att.k, b.xnorm, E, b.att_buf + ATT_QD, ATT_QD + 2 * ATT_KVD, E, ATT_KVD, EPI_NONE);
@@ -433,45 +450,39 @@ struct Engine {
                         k_idx_select<<<1, 256, 0, st>>>(b.scores + (size_t) r * max_ctx, max_ctx, b.pos + r, 1, b.sel + (size_t) r * IDX_TOPK);
                         selp = b.sel + (size_t) r * IDX_TOPK;
                     }
-                    k_attn_dense<<<ATT_H, 512, 0, st>>>(b.att_buf + (size_t) r * (ATT_QD + 2 * ATT_KVD), ls[il].kvk, ls[il].kvv,
+                    k_attn_dense<16><<<ATT_H, 512, 0, st>>>(b.att_buf + (size_t) r * (ATT_QD + 2 * ATT_KVD), ls[il].kvk, ls[il].kvv,
                                                        b.pos + r, selp, b.att_o + (size_t) r * ATT_QD);
                 }
                 gemv_w<R>(l.att.out, b.att_o, ATT_QD, b.u, E, ATT_QD, E, EPI_NONE);
-                if (R == 1) k_wr_write1<<<1, 1024, 0, st>>>(b.streams, b.u, l.hc_attn.write, l.hc_attn.retain);
-                else k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u, l.hc_attn.write, l.hc_attn.retain, R);
+                k_wr_write_fast<<<R, 1024, 0, st>>>(b.streams, b.u, l.hc_attn.write, l.hc_attn.retain, R);
             }
             if (l.ffn > 0) {
-                if (R == 1) k_wr_read_rms1<<<1, 1024, 0, st>>>(b.streams, l.hc_ffn.read, l.ffn_norm, EPS, b.xnorm);
-                else k_wr_read_rms<<<R, 256, 0, st>>>(b.streams, l.hc_ffn.read, l.ffn_norm, EPS, R, b.xnorm);
+                k_wr_read_rms_fast<<<R, 1024, 0, st>>>(b.streams, l.hc_ffn.read, l.ffn_norm, EPS, R, b.xnorm);
                 if (l.ffn == 1) {
                     gemv_w<R>(l.ffn_up, b.xnorm, E, b.ffn_h, FF_DENSE, E, FF_DENSE, EPI_SQRELU);
                     gemv_w<R>(l.ffn_down, b.ffn_h, FF_DENSE, b.u2, E, FF_DENSE, E, EPI_NONE);
-                    if (R == 1) k_wr_write1<<<1, 1024, 0, st>>>(b.streams, b.u2, l.hc_ffn.write, l.hc_ffn.retain);
-                    else k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u2, l.hc_ffn.write, l.hc_ffn.retain, R);
+                    k_wr_write_fast<<<R, 1024, 0, st>>>(b.streams, b.u2, l.hc_ffn.write, l.hc_ffn.retain, R);
                 } else {
-                    if (R == 1) k_wr_read_rms1<<<1, 1024, 0, st>>>(b.streams_in, l.hc_moe.read, l.pre_exp_norm, EPS, b.rx);
-                    else k_wr_read_rms<<<R, 256, 0, st>>>(b.streams_in, l.hc_moe.read, l.pre_exp_norm, EPS, R, b.rx);
+                    // shared expert branch uses b.xnorm (ffn norm); do it before other gemvs overwrite the quant cache
+                    gemv_w<R>(l.moe.up_shexp, b.xnorm, E, b.ffn_h, FF_EXP, E, FF_EXP, EPI_SQRELU);
+                    k_wr_read_rms_fast<<<R, 1024, 0, st>>>(b.streams_in, l.hc_moe.read, l.pre_exp_norm, EPS, R, b.rx);
                     gemv_w<R>(l.moe.gate_inp, b.rx, E, b.rlogits, NEXP, E, NEXP, EPI_NONE);
-                    if (R == 1) k_router_topk1<<<1, 32, 0, st>>>(b.rlogits, l.moe.exp_b, b.moe_ids, b.moe_wts);
-                    else k_router_topk<<<R, 256, 0, st>>>(b.rlogits, l.moe.exp_b, R, b.moe_ids, b.moe_wts);
+                    k_router_topk2r<<<R, 256, 0, st>>>(b.rlogits, l.moe.exp_b, R, b.moe_ids, b.moe_wts);
                     gemv_w<R>(l.moe.latent_down, b.rx, E, b.latent, LD, E, LD, EPI_NONE);
-                    k_moe_up<<<dim3((FF_EXP + 3) / 4, R), 128, 0, st>>>((const uint8_t*) l.moe.up_exps.p[0], (const uint8_t*) l.moe.up_exps.p[1],
-                                                                         b.latent, b.moe_ids, R, b.moe_h);
+                    k_moe_up4<<<dim3((FF_EXP + 15) / 16, R), 128, 0, st>>>((const uint8_t*) l.moe.up_exps.p[0], (const uint8_t*) l.moe.up_exps.p[1],
+                                                                          b.latent, b.moe_ids, R, b.moe_h);
                     k_moe_down_parts<<<dim3((LD + 31) / 32, R * TOPK), 256, 0, st>>>((const uint8_t*) l.moe.down_exps.p[0], (const uint8_t*) l.moe.down_exps.p[1],
                                                                            b.moe_h, b.moe_ids, b.moe_wts, R, b.moe_part);
                     k_moe_reduce_parts<<<R, 256, 0, st>>>(b.moe_part, R, b.acc);
                     k_rmsnorm<<<R, 256, 0, st>>>(b.acc, l.moe.routed_norm, EPS, LD, R, b.rnorm);
                     gemv_w<R>(l.moe.latent_up, b.rnorm, LD, b.u2, E, LD, E, EPI_NONE);
-                    gemv_w<R>(l.moe.up_shexp, b.xnorm, E, b.ffn_h, FF_EXP, E, FF_EXP, EPI_SQRELU);
                     gemv_w<R>(l.moe.down_shexp, b.ffn_h, FF_EXP, b.u2, E, FF_EXP, E, EPI_ADD);
-                    if (R == 1) k_wr_write1<<<1, 1024, 0, st>>>(b.streams, b.u2, l.hc_ffn.write, l.hc_ffn.retain);
-                    else k_wr_write<<<R, 256, 0, st>>>(b.streams, b.u2, l.hc_ffn.write, l.hc_ffn.retain, R);
+                    k_wr_write_fast<<<R, 1024, 0, st>>>(b.streams, b.u2, l.hc_ffn.write, l.hc_ffn.retain, R);
                 }
             }
             if (!l.attn) ++gidx;
         }
-        if (R == 1) k_wr_read_rms1<<<1, 1024, 0, st>>>(b.streams, m.out_hc.read, m.out_norm, EPS, b.h_out);
-        else k_wr_read_rms<<<R, 256, 0, st>>>(b.streams, m.out_hc.read, m.out_norm, EPS, R, b.h_out);
+        k_wr_read_rms_fast<<<R, 1024, 0, st>>>(b.streams, m.out_hc.read, m.out_norm, EPS, R, b.h_out);
         gemv_w<R>(m.head, b.h_out, E, b.logits, VOCAB, E, VOCAB, EPI_NONE);
         for (int r = 0; r < R; ++r) {
             k_argmax_part<<<64, 256, 0, st>>>(b.logits + (size_t) r * VOCAB, VOCAB, b.argmax_pv + r * 64, b.argmax_pi + r * 64);
@@ -524,19 +535,45 @@ struct Engine {
 
     void prefill_body(int T, int base_pos) {
         qcache_src = nullptr;
+        pf_i8_src = nullptr;
+        pf_bf_src = nullptr;
         auto gemm = [&](const WQ& w, const float* x, int ldx, float* y, int ldy, int K, int rows, int epi) {
             dim3 grid((rows + 31) / 32, (T + 255) / 256);
             if (w.fmt == F_BF16 && use_tc_prefill && ldx == K && (K % 64) == 0) {
-                const int n4 = T * (K / 4);
-                k_f32_to_bf16_rows<<<(n4 + 255) / 256, 256, 0, st>>>(x, ldx, K, T, pf.xbf);
+                if (pf_bf_src != x || pf_bf_K != K || pf_bf_T != T || pf_bf_ldx != ldx) {
+                    const int n4 = T * (K / 4);
+                    k_f32_to_bf16_rows<<<(n4 + 255) / 256, 256, 0, st>>>(x, ldx, K, T, pf.xbf);
+                    pf_bf_src = x; pf_bf_K = K; pf_bf_T = T; pf_bf_ldx = ldx;
+                }
                 const int sm = 2 * (128 + 128) * 72 * 2;
                 dim3 g((T + 127) / 128, (rows + 127) / 128);
                 k_gemm_bf16_fast<128><<<g, 256, sm, st>>>(w.p[0], pf.xbf, K, y, ldy, K, rows, T, epi);
                 return;
             }
+            if (w.fmt == F_Q6_0 && ldx == K && (K % 64) == 0) {
+                if (pf_bf_src != x || pf_bf_K != K || pf_bf_T != T || pf_bf_ldx != ldx) {
+                    const int n4 = T * (K / 4);
+                    k_f32_to_bf16_rows<<<(n4 + 255) / 256, 256, 0, st>>>(x, ldx, K, T, pf.xbf);
+                    pf_bf_src = x; pf_bf_K = K; pf_bf_T = T; pf_bf_ldx = ldx;
+                }
+                const int smq6 = 2 * (128 + 64) * 72 * 2;
+                dim3 g((T + 63) / 64, (rows + 127) / 128);
+                k_gemm_q6_fast<64><<<g, 256, smq6, st>>>((const uint8_t*) w.p[0], (const uint16_t*) w.p[1], pf.xbf, K, y, ldy, K, rows, T, epi);
+                return;
+            }
+            if (w.fmt == F_Q8_0 && ldx == K && (K % 128) == 0 && pf_i8_enable) {
+                if (pf_i8_src != x || pf_i8_K != K || pf_i8_T != T) {
+                    k_quant_i8_f32<<<dim3((K / 32 + 7) / 8, T), 256, 0, st>>>(x, ldx, K, T, pf.xi8, pf.xsi8);
+                    pf_i8_src = x; pf_i8_K = K; pf_i8_T = T;
+                }
+                if (gemm_i8_q8_dispatch(w, pf.xi8, pf.xsi8, y, ldy, K, T, epi, st)) return;
+            }
             if (w.fmt == F_Q8_0 && ldx == K && (K % 64) == 0) {
-                const int n4 = T * (K / 4);
-                k_f32_to_bf16_rows<<<(n4 + 255) / 256, 256, 0, st>>>(x, ldx, K, T, pf.xbf);
+                if (pf_bf_src != x || pf_bf_K != K || pf_bf_T != T || pf_bf_ldx != ldx) {
+                    const int n4 = T * (K / 4);
+                    k_f32_to_bf16_rows<<<(n4 + 255) / 256, 256, 0, st>>>(x, ldx, K, T, pf.xbf);
+                    pf_bf_src = x; pf_bf_K = K; pf_bf_T = T; pf_bf_ldx = ldx;
+                }
                 const int smq8 = 2 * (128 + 64) * 72 * 2;
                 dim3 g((T + 63) / 64, (rows + 127) / 128);
                 k_gemm_q8_fast<64><<<g, 256, smq8, st>>>((const int8_t*) w.p[0], (const uint16_t*) w.p[1], pf.xbf, K, y, ldy, K, rows, T, epi);
@@ -552,6 +589,7 @@ struct Engine {
         };
         if (m.tok_embd.fmt == F_FP8) k_embed_fp8<<<T, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, T, pf.streams);
         else if (m.tok_embd.fmt == F_Q8_0) k_embed_q8<<<T, 256, 0, st>>>((const int8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, T, pf.streams);
+        else if (m.tok_embd.fmt == F_Q6_0) k_embed_q6<<<T, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, T, pf.streams);
         else k_embed<<<T, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, T, pf.streams);
         for (int il = 0; il < NL; ++il) {
             const Layer& l = m.L[il];
@@ -616,14 +654,14 @@ struct Engine {
                         const int n4 = T * (LD / 4);
                         k_f32_to_bf16_rows<<<(n4 + 255) / 256, 256, 0, st>>>(pf.latent, LD, LD, T, pf.latent_bf16);
                         k_moe_jobs<<<1, 1, 0, st>>>(pf.exp_counts, pf.moe_jobs, pf.moe_njobs);
-                        k_moe_gemm_tc<0, MOE_TC_BN><<<dim3(1024, (FF_EXP + 127) / 128), 256, 0, st>>>(
+                        k_moe_gemm_tc<0, MOE_TC_BN, 0, 128><<<dim3((FF_EXP + 127) / 128, 1024), 256, moe_tc_smem_bytes<0, MOE_TC_BN, 128>(), st>>>(
                             (const uint8_t*) l.moe.up_exps.p[0], (const uint8_t*) l.moe.up_exps.p[1],
                             pf.moe_jobs, pf.moe_njobs, pf.exp_start, pf.flat_tok, pf.flat_slot, pf.flat_w,
                             pf.latent_bf16, LD, pf.moe_h_bf16, pf.y_flat);
-                        k_moe_gemm_tc<1, MOE_TC_BN><<<dim3(1024, (LD + 127) / 128), 256, 0, st>>>(
+                        k_moe_down_job<2><<<dim3(3, 1024), 256, moe_down_job_smem_bytes<2>(), st>>>(
                             (const uint8_t*) l.moe.down_exps.p[0], (const uint8_t*) l.moe.down_exps.p[1],
                             pf.moe_jobs, pf.moe_njobs, pf.exp_start, pf.flat_tok, pf.flat_slot, pf.flat_w,
-                            pf.moe_h_bf16, FF_EXP, pf.moe_h_bf16, pf.y_flat);
+                            pf.moe_h_bf16, FF_EXP, pf.y_flat);
                     } else {
                         k_moe_gemm_pf2<0><<<dim3((FF_EXP + 31) / 32, NEXP), 256, 0, st>>>((const uint8_t*) l.moe.up_exps.p[0], (const uint8_t*) l.moe.up_exps.p[1],
                             pf.exp_counts, pf.exp_start, pf.flat_tok, pf.flat_slot, pf.flat_w, pf.latent, pf.moe_h, T);
@@ -649,6 +687,12 @@ struct Engine {
                     dim3 grid((rows + 31) / 32, (n + 255) / 256);
                     if (w.fmt == F_Q8_0) {
                         k_gemm_q8<<<grid, 256, 0, st>>>((const int8_t*) w.p[0], (const uint16_t*) w.p[1], x, ldx, y, ldy, K, rows, n, epi);
+                    } else if (w.fmt == F_Q6_0 && ldx == K && (K % 64) == 0) {
+                        const int n4 = n * (K / 4);
+                        k_f32_to_bf16_rows<<<(n4 + 255) / 256, 256, 0, st>>>(x, ldx, K, n, pf.xbf);
+                        const int smq6 = 2 * (128 + 64) * 72 * 2;
+                        dim3 gq6((n + 63) / 64, (rows + 127) / 128);
+                        k_gemm_q6_fast<64><<<gq6, 256, smq6, st>>>((const uint8_t*) w.p[0], (const uint16_t*) w.p[1], pf.xbf, K, y, ldy, K, rows, n, epi);
                     } else if (w.fmt == F_FP8) {
                         if (use_tc_prefill) k_gemm_bf16_tc<<<grid, 256, 0, st>>>(w.p[0], (const uint16_t*) w.p[1], x, ldx, y, ldy, K, rows, n, epi);
                         else k_gemm_fp8<<<grid, 256, 0, st>>>((const uint8_t*) w.p[0], (const uint16_t*) w.p[1], x, ldx, y, ldy, K, rows, n, epi);
@@ -659,6 +703,7 @@ struct Engine {
                 };
                 if (m.tok_embd.fmt == F_FP8) k_embed_rows_fp8<<<n, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, base_pos, start, n, pf.mf_emb);
                 else if (m.tok_embd.fmt == F_Q8_0) k_embed_rows_q8<<<n, 256, 0, st>>>((const int8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, base_pos, start, n, pf.mf_emb);
+                else if (m.tok_embd.fmt == F_Q6_0) k_embed_rows_q6<<<n, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, base_pos, start, n, pf.mf_emb);
                 else k_embed_rows<<<n, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, base_pos, start, n, pf.mf_emb);
                 k_rmsnorm<<<n, 256, 0, st>>>(pf.mf_emb, M.enorm, EPS, E, n, pf.mf_emb);
                 k_gather_h_rows<<<n, 256, 0, st>>>(pf.h_out, pf.mtp_prev_h, base_pos, start, n, pf.mf_hprev);
@@ -793,6 +838,7 @@ struct Engine {
         if (!M.present) { fprintf(stderr, "MTP block not loaded\n"); exit(1); }
         if (m.tok_embd.fmt == F_FP8) k_embed_row_fp8<<<1, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], b.mtp_tok, b.mtp_e);
         else if (m.tok_embd.fmt == F_Q8_0) k_embed_row_q8<<<1, 256, 0, st>>>((const int8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], b.mtp_tok, b.mtp_e);
+        else if (m.tok_embd.fmt == F_Q6_0) k_embed_row_q6<<<1, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], b.mtp_tok, b.mtp_e);
         else k_embed_row<<<1, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], b.mtp_tok, b.mtp_e);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_e, M.enorm, EPS, E, 1, b.mtp_e);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_hin, M.hnorm, EPS, E, 1, b.mtp_hn);
@@ -820,16 +866,16 @@ struct Engine {
             k_idx_select<<<1, 256, 0, st>>>(b.scores, max_ctx, b.d_mtp_pos, 1, b.sel);
             mtp_sel = b.sel;
         }
-        k_attn_dense<<<ATT_H, 512, 0, st>>>(b.mtp_attbuf, mtp_kvk, mtp_kvv, b.d_mtp_pos, mtp_sel, b.mtp_atto);
+        k_attn_dense<16><<<ATT_H, 512, 0, st>>>(b.mtp_attbuf, mtp_kvk, mtp_kvv, b.d_mtp_pos, mtp_sel, b.mtp_atto);
         gemv_w<1>(M.att.out, b.mtp_atto, ATT_QD, b.mtp_y, E, ATT_QD, E, EPI_NONE);
         k_add_inplace<<<1, 256, 0, st>>>(b.mtp_x, b.mtp_y, E);
         k_rmsnorm<<<1, 256, 0, st>>>(b.mtp_x, M.ffn_norm, EPS, E, 1, b.mtp_xn);
         // MoE
         gemv_w<1>(M.moe.gate_inp, b.mtp_rx, E, b.mtp_rlogits, NEXP, E, NEXP, EPI_NONE);
-        k_router_topk1<<<1, 32, 0, st>>>(b.mtp_rlogits, M.moe.exp_b, b.mtp_ids, b.mtp_wts);
+        k_router_topk2<<<1, 256, 0, st>>>(b.mtp_rlogits, M.moe.exp_b, b.mtp_ids, b.mtp_wts);
         gemv_w<1>(M.moe.latent_down, b.mtp_rx, E, b.mtp_latent, LD, E, LD, EPI_NONE);
-        k_moe_up<<<dim3((FF_EXP + 3) / 4, 1), 128, 0, st>>>((const uint8_t*) M.moe.up_exps.p[0], (const uint8_t*) M.moe.up_exps.p[1],
-                                                            b.mtp_latent, b.mtp_ids, 1, b.mtp_hall);
+        k_moe_up4<<<dim3((FF_EXP + 15) / 16, 1), 128, 0, st>>>((const uint8_t*) M.moe.up_exps.p[0], (const uint8_t*) M.moe.up_exps.p[1],
+                                                             b.mtp_latent, b.mtp_ids, 1, b.mtp_hall);
         k_moe_down_parts<<<dim3((LD + 31) / 32, TOPK), 256, 0, st>>>((const uint8_t*) M.moe.down_exps.p[0], (const uint8_t*) M.moe.down_exps.p[1],
                                                                    b.mtp_hall, b.mtp_ids, b.mtp_wts, 1, b.moe_part);
         k_moe_reduce_parts<<<1, 256, 0, st>>>(b.moe_part, 1, b.mtp_acc);
@@ -856,6 +902,8 @@ struct Engine {
             gemv_w<1>(m.head, b.mtp_xn, E, b.mtp_logits, VOCAB, E, VOCAB, EPI_NONE);
             k_argmax_part<<<64, 256, 0, st>>>(b.mtp_logits, VOCAB, b.argmax_pv + RMAX * 64, b.argmax_pi + RMAX * 64);
             k_argmax_final<<<1, 256, 0, st>>>(b.argmax_pv + RMAX * 64, b.argmax_pi + RMAX * 64, 64, b.mtp_argmax);
+            k_lse_part<<<64, 256, 0, st>>>(b.mtp_logits, VOCAB, b.argmax_pv + RMAX * 64, b.lse_ps);
+            k_lse_final<<<1, 256, 0, st>>>(b.argmax_pv + RMAX * 64, b.lse_ps, 64, b.mtp_lp);
         }
         k_mtp_inc_pos<<<1, 1, 0, st>>>(b.d_mtp_pos);
     }
@@ -1035,6 +1083,8 @@ struct Engine {
             }
             std::vector<int> drafts(D), vtoks(D + 1), vpos(D + 1);
             std::vector<std::vector<std::pair<float, int>>> qdist(D);
+            double cum_lp = 0.0;
+            const double cfloor = sampling ? 0.60 : 0.65;
             for (int i = 0; i < D; ++i) {
                 if (i == 0) mtp_copy_hidden(hrow);
                 else mtp_copy_feedback();
@@ -1043,18 +1093,33 @@ struct Engine {
                 M5_CK(cudaMemcpyAsync(b.mtp_tok, b.h_tok, 4, cudaMemcpyHostToDevice, st));
                 M5_CK(cudaGraphLaunch(g_mtp, st));
                 M5_CK(cudaStreamSynchronize(st));
+                double lp_i = 0.0;
                 if (sampling) {
                     M5_CK(cudaMemcpy(hdl.data(), b.mtp_logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost));
                     smp.dist(hdl.data(), qdist[i]);
                     const int d = smp.draw(qdist[i]);
                     if (d < 0) { fprintf(stderr, "sampler: empty draft distribution\n"); exit(1); }
                     drafts[i] = d;
+                    double qp = 0.0;
+                    for (auto& c : qdist[i]) if (c.second == d) { qp = c.first; break; }
+                    lp_i = qp > 0.0 ? log(qp) : -80.0;
                 } else {
                     int v = -1;
                     M5_CK(cudaMemcpy(&v, b.mtp_argmax, 4, cudaMemcpyDeviceToHost));
                     drafts[i] = v;
+                    if (!dh_screen) {
+                        float lpf = 0.f;
+                        M5_CK(cudaMemcpy(&lpf, b.mtp_lp, 4, cudaMemcpyDeviceToHost));
+                        lp_i = (double) lpf;
+                    }
+                }
+                cum_lp += lp_i;
+                if (adaptive_spec && (i + 1 < D) && exp(cum_lp) < cfloor) {
+                    D = i + 1;
+                    break;
                 }
             }
+            drafts.resize(D); qdist.resize(D); vtoks.resize(D + 1); vpos.resize(D + 1);
             ++spec_rounds;
             vtoks[0] = pending;
             for (int i = 0; i < D; ++i) vtoks[i + 1] = drafts[i];

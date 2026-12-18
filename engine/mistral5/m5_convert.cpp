@@ -60,7 +60,7 @@ static inline uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1) / a
 
 // Write a dense patch M5PK (F_FP8 E4M3 or F_Q8_0 int8, both with per-32-block F16 scales).
 static int write_dense_patch(m5st::Dir& st, const std::vector<m5hf::TensorSpec>& specs, const std::string& out,
-                             int patch_fmt, bool keep_embed, bool keep_head) {
+                             int patch_fmt, bool keep_embed, bool keep_head, bool q6_head = false) {
     std::vector<m5hf::TensorSpec> sel;
     uint64_t out_bytes = 0;
     for (auto& s : specs) {
@@ -71,7 +71,11 @@ static int write_dense_patch(m5st::Dir& st, const std::vector<m5hf::TensorSpec>&
         const auto* ti = st.find(s.src[0]);
         if (!ti || ti->dtype != m5st::DT_BF16) { fprintf(stderr, "dense patch: missing BF16 source %s\n", s.src[0].c_str()); return 1; }
         if (ti->rows != s.rows || ti->row_elems != s.K) { fprintf(stderr, "dense patch: bad shape %s\n", s.internal.c_str()); return 1; }
-        out_bytes += (uint64_t) s.rows * s.K + (uint64_t) s.rows * (s.K / 32) * 2;
+        const bool q6 = (patch_fmt == F_Q6_0);
+        const bool keep_q8 = (s.internal == "token_embd.weight") || (s.internal == "output.weight" && !q6_head);
+        const int efmt = q6 ? (keep_q8 ? F_Q8_0 : F_Q6_0) : patch_fmt;
+        const uint64_t rbytes = (efmt == F_Q6_0) ? ((uint64_t) (s.K / 32) * 24) : (uint64_t) s.K;
+        out_bytes += (uint64_t) s.rows * rbytes + (uint64_t) s.rows * (s.K / 32) * 2;
         sel.push_back(s);
     }
     fprintf(stderr, "%s patch: %zu tensors, output %.3f GiB\n", fmt_name(patch_fmt), sel.size(), (out_bytes + (sel.size() + 4) * 128) / 1073741824.0);
@@ -87,8 +91,11 @@ static int write_dense_patch(m5st::Dir& st, const std::vector<m5hf::TensorSpec>&
     for (size_t i = 0; i < sel.size(); ++i) {
         auto& s = sel[i];
         PackEntry& e = ents[i].e;
-        e.fmt = (uint8_t) patch_fmt; e.K = (uint32_t) s.K; e.rows = (uint64_t) s.rows;
-        e.bytes0 = (uint64_t) s.rows * s.K;
+        const bool q6 = (patch_fmt == F_Q6_0);
+        const bool keep_q8 = (s.internal == "token_embd.weight") || (s.internal == "output.weight" && !q6_head);
+        const int efmt = q6 ? (keep_q8 ? F_Q8_0 : F_Q6_0) : patch_fmt;
+        e.fmt = (uint8_t) efmt; e.K = (uint32_t) s.K; e.rows = (uint64_t) s.rows;
+        e.bytes0 = (efmt == F_Q6_0) ? (uint64_t) s.rows * (s.K / 32) * 24 : (uint64_t) s.rows * s.K;
         e.bytes1 = (uint64_t) s.rows * (s.K / 32) * 2;
         off = align_up(off, 4096); e.off0 = off; off += e.bytes0;
         off = align_up(off, 4096); e.off1 = off; off += e.bytes1;
@@ -122,15 +129,17 @@ static int write_dense_patch(m5st::Dir& st, const std::vector<m5hf::TensorSpec>&
         const auto* ti = st.find(s.src[0]);
         const uint16_t* src = (const uint16_t*) st.data(*ti);
         scales.resize((size_t) s.rows * (s.K / 32));
+        const bool is_q6 = (e.fmt == F_Q6_0);
+        const size_t row_codes = is_q6 ? (size_t) (s.K / 32) * 24 : (size_t) s.K;
         wr.pad_to(e.off0);
         for (long r0 = 0; r0 < s.rows; r0 += CHUNK) {
             const long nr = std::min<long>(CHUNK, s.rows - r0);
-            codebuf.resize((size_t) nr * s.K);
+            codebuf.resize((size_t) nr * row_codes);
 #pragma omp parallel for schedule(static)
             for (long rr = 0; rr < nr; ++rr) {
                 const long row = r0 + rr;
                 const uint16_t* w = src + (size_t) row * s.K;
-                uint8_t* c = codebuf.data() + (size_t) rr * s.K;
+                uint8_t* c = codebuf.data() + (size_t) rr * row_codes;
                 uint16_t* sr = scales.data() + (size_t) row * (s.K / 32);
                 for (int b = 0; b < s.K / 32; ++b) {
                     float wf[32];
@@ -140,11 +149,32 @@ static int write_dense_patch(m5st::Dir& st, const std::vector<m5hf::TensorSpec>&
                         memcpy(&wf[j], &u, 4);
                         mx = fmaxf(mx, fabsf(wf[j]));
                     }
-                    if (patch_fmt == F_FP8) {
+                    if (e.fmt == F_FP8) {
                         const float sc0 = mx / 448.f;
                         sr[b] = m5q::f32_to_f16(sc0);
                         const float sc = m5q::f16_to_f32(sr[b]);
                         for (int j = 0; j < 32; ++j) c[(size_t) b * 32 + j] = m5q::fp8_encode(sc > 0.f ? wf[j] / sc : 0.f);
+                    } else if (e.fmt == F_Q6_0) {
+                        const float sc0 = mx / 31.f;
+                        sr[b] = m5q::f32_to_f16(sc0);
+                        const float sc = m5q::f16_to_f32(sr[b]);
+                        int qv[32];
+                        for (int j = 0; j < 32; ++j) {
+                            long q = sc > 0.f ? lrintf(wf[j] / sc) : 0;
+                            if (q > 31) q = 31;
+                            if (q < -31) q = -31;
+                            qv[j] = (int) q;
+                        }
+                        uint8_t* cp = c + (size_t) b * 24;
+                        for (int g = 0; g < 8; ++g) {
+                            uint32_t p = ((uint32_t) qv[4 * g] & 63u) |
+                                         (((uint32_t) qv[4 * g + 1] & 63u) << 6) |
+                                         (((uint32_t) qv[4 * g + 2] & 63u) << 12) |
+                                         (((uint32_t) qv[4 * g + 3] & 63u) << 18);
+                            cp[3 * g] = (uint8_t) p;
+                            cp[3 * g + 1] = (uint8_t) (p >> 8);
+                            cp[3 * g + 2] = (uint8_t) (p >> 16);
+                        }
                     } else {
                         const float sc0 = mx / 127.f;
                         sr[b] = m5q::f32_to_f16(sc0);
@@ -181,12 +211,14 @@ int main(int argc, char** argv) {
     }
     const std::string dir = argv[1];
     const std::string out = argv[2];
-    bool with_mtp = true, list_only = false, fp8_patch = false, q8_patch = false, keep_embed = false, keep_head = false;
+    bool with_mtp = true, list_only = false, fp8_patch = false, q8_patch = false, q6_patch = false, q6_head = false, keep_embed = false, keep_head = false;
     for (int i = 3; i < argc; ++i) {
         if (!strcmp(argv[i], "--no-mtp")) with_mtp = false;
         else if (!strcmp(argv[i], "--list")) list_only = true;
         else if (!strcmp(argv[i], "--fp8-patch")) fp8_patch = true;
         else if (!strcmp(argv[i], "--q8-patch")) q8_patch = true;
+        else if (!strcmp(argv[i], "--q6-patch")) q6_patch = true;
+        else if (!strcmp(argv[i], "--q6-head")) q6_head = true;
         else if (!strcmp(argv[i], "--keep-embed")) keep_embed = true;
         else if (!strcmp(argv[i], "--keep-head")) keep_head = true;
         else { fprintf(stderr, "unknown arg %s\n", argv[i]); return 1; }
@@ -198,6 +230,7 @@ int main(int argc, char** argv) {
     auto specs = m5hf::nano_tensors(with_mtp);
     if (fp8_patch) return write_dense_patch(st, specs, out, F_FP8, keep_embed, keep_head);
     if (q8_patch) return write_dense_patch(st, specs, out, F_Q8_0, keep_embed, keep_head);
+    if (q6_patch) return write_dense_patch(st, specs, out, F_Q6_0, keep_embed, keep_head, q6_head);
     // validate sources and account bytes
     uint64_t src_bytes = 0, out_bytes = 0;
     for (auto& s : specs) {

@@ -121,3 +121,85 @@ tensors). No external converted checkpoint or reference engine binary is used as
   PID in `/mnt/ssd/voice/server_agx.pid`).
 - Tokenizer: `--tokens FILE` (i32) is used for all tests; native tekken support pending.
 - Native MTP prompt-cache fill uses target `h_out`; MTP logits match CPU reference.
+
+
+## Round 2 (Orin, Q6_0 companion + more kernel work)
+
+Final chosen Orin patch: **Q6_0 + Q6 head**, embedding kept Q8_0:
+`/home/orin/m5_nano_q6h.patch` (in-place patched from the Q6 file; on disk 4,526,153,728 B;
+formats `[F32 x638] [MXFP4 x58] [Q6_0 x442] [Q8_0 x1]`), host copy
+`/home/ampliq/d/jetson/work/m5_nano_q6h.patch` (4.027 GiB). Arena **50.256 GiB**, load 53.96 GB
+in **31.4 s**, device free **6.609 GiB**, `VmHWM 53,055,268 kB`, `MemAvailable 7,176,036 kB`
+with voice running. Converter: `--q6-patch --q6-head` (mixed format; `F_Q6_0` = signed 6-bit packed
+8x4 values in 24 B per 32-value group + F16 scale per group).
+
+### New kernels / changes
+- `k_gemv_q6_dp4a<R>` (packed 6-bit -> int8 registers -> DP4A, 173 GB/s microbench; cache of int8
+  activations shared with Q8 path), `k_gemm_q6_fast<64>` dequant-to-BF16 prefill, Q6 embedding
+  helpers, converter/ref/loader Q6 support; Q6 MTP prefill `gemmN` path fixed (previously fell
+  through to BF16 reader).
+- Decode MoE `k_moe_up4` (4 output rows/warp, x LDS shared across 4 rows; up decode ~121 GB/s,
+  0.138 ms/layer vs 0.169 ms old -> -0.87 ms/token). `k_moe_down4` tested (no gain). Prefill MoE
+  down `k_moe_down_job<2>` (B k-tiles streamed once per k-tile group; -1.2 ms/layer) and block
+  scheduling job-major.
+- Router `k_router_topk2` (parallel 256-thread load + warp0 top-10, shared arrays; 17.7 us vs
+  21.1 us); quant-cache reorder computes shared expert `up_shexp` before other gemvs (-1 quant/layer);
+  BF16 activation conversion cache across prefill gemms (-f32_to_bf16 duplicates).
+- **Bit-identical spec gate fix**: R=1 and R>1 decode paths now use the same per-row kernels
+  (`k_wr_read_rms_fast<1024>` / `k_wr_write_fast<1024>` with grid R, `k_gdn_delta_reg<4>` for all
+  R, `k_router_topk2r<R>`); previously R1-only fast RMSNorm/GDN rounding could flip near-tied Q6
+  head argmax on verify rows (spec d1 differed from plain at 8/32 tokens; fixed to 32/32).
+- MTP confidence floor: draft-head top-token logprob from `k_lse_part` + `k_lse_final` (using
+  per-block maxima of `k_argmax_part`, logprob = -log sum exp(logit-max)); adaptive mode stops
+  the draft chain when cumulative confidence < 0.65 greedy / 0.60 sampled; measured graph costs +
+  acceptance EMA + every-8th-probe retained.
+- Attempted and rejected: int8 tensor-core dense prefill for Q8 (`k_gemm_i8_q8`: 1.29 ms vs
+  q8_fast 1.30 ms per matrix, per-32-group scale epilogue overhead; whole prefill 2067 ms vs
+  1909 ms -> disabled), MoE TC BM256/512 threads (worse), MoE job-block/whole-B-in-shared up
+  (17 ms vs 13 ms; occupancy/serialization), runtime MMA-column skip (up regressed), GDN G16,
+  attention NW32 (same 0.06 ms/layer), down4 (same).
+
+### Final Orin numbers (Q6+Q6head, MAXN + jetson_clocks, Qwen4 stopped, voice running)
+- **Decode steady depth 1027**: **33.11 ms/token = 30.20 tok/s** (round 1 Q8: 39.60 ms /
+  25.25 tok/s; original BF16 ~78 ms / 12.8 tok/s). Depth 2 (prompt2): **32.02 ms = 31.23 tok/s**.
+  Active bytes: dense `Q6 2.81 GB + head Q6 0.654 GB` + MXFP4 experts 0.94 GB = **4.40 GB/token**;
+  byte floor at 177 GB/s = **24.9 ms (40.2 tok/s ceiling)**; 30.20 tok/s = ~75% of ceiling.
+- **Prefill**: p1k `1027 tok / 1943.1 ms = 528.54 tok/s` (argmax 2834); p8k
+  `8192 tok / 16943.7 ms = 483.48 tok/s` (argmax 1046). Q8 round 1 was 537.73 / 489.80 tok/s;
+  BF16 original 532.39 / 512.53. Q6 prefill is ~1.5% slower (dequant unpack); target 700-800 not
+  reached. Profile: MoE still ~45% (B activations duplicated per row tile, ~121 GB/s effective;
+  BM256/job-block attempts lost occupancy), dense ~27% (14-16 TFLOP effective, near BF16 TC
+  practical), GDN ~13%, attention ~4%, norms/hc/misc rest.
+- **KLD vs original BF16 (full vocab)**: GPU Q6+Q6head decode path on the 10-token doc:
+  argmax **10/10**, max|dlogit| 1.2173, mean|d| 0.1090, full-vocab KLD mean **0.004699**
+  max 0.015700, top-64 mean 0.003895 max 0.012681 (CPU weight-only ref: 0.004718 mean,
+  matching). Prompt2 (2 tokens): GPU rows KLD **0.027355, 0.012942** (mean 0.020149; CPU ref
+  0.020979; argmax 2/2). Combined over the 12 measured rows: **0.007274 <= 0.01**. Note: the short
+  2-token document alone exceeds 0.01 (Q6 is sensitive on early-position rows); the 10-token doc
+  and the combined set pass. Q8 round-1 combined mean was 0.00476 (11 rows). If a strict
+  per-document <=0.01 gate on short docs is required, keep Q8 (Q8 CPU prompt2 mean 0.0068).
+- **MTP / adaptive / T=1 gates (prompt10, Q6h)**:
+  - Greedy plain 25.14 tok/s (whole `--suite` run incl prefill) / steady decode 30.20; fixed
+    d=1 **27.32** tok/s (21 rounds, accepted 11, 1.52 t/round), d=2 **25.51** (18/13, 1.72),
+    d=3 **25.18** (15/17, 2.13); all **identical 32/32** to plain greedy.
+  - Adaptive `--mode auto`: identical 32/32, 30 rounds, accepted 1, `plain_rounds 25`
+    (19.50 tok/s including one-time calibration; confidence floor + EMA gate fell back to plain).
+  - T=1 sampled: plain 24.35 tok/s; adaptive auto 23.79 tok/s (22 rounds, accepted 9,
+    plain_rounds 12). `--smpcheck --temp 1 --top-k 32` (Q6h, prompt2, 100k trials): candidates
+    p=32 q=32, `|sum p-1| 4.66e-9`, **TV 0.00510**, max|dP| 0.00082. Full 4096-candidate TV on
+    round 1 Q8 was 0.0328 (MC noise), top-k32 0.00574; Q6h top-k32 confirms rejection sampling.
+  - Prompt2 (high acceptance): plain 29.96 tok/s; fixed d=1 **30.93 tok/s (+3.2%)** (20 rounds,
+    accepted 11, 1.55 t/round), d=2 29.00 (17/16, 1.94), d=3 27.09 (15/18, 2.20), all identical
+    32/32. Adaptive greedy picked spec (22 rounds, accepted 10, plain_rounds 11; 22.75 tok/s raw
+    including calibration). Sampled T=1: plain 26.16, auto 23.28 (28 rounds, accepted 3,
+    plain_rounds 20).
+  - MTP draft logits prompt10: draft 34 argmax 34 logit 15.4453 (Q6h), prompt2 bit-identical to
+    CPU ref; MTP prompt cache positions audited; Q6 MTP prefill path now handled (was BF16 fallback).
+
+### Status of gates for the chosen Q6h path
+- Greedy spec == plain: 32/32 at d=1,2,3 and adaptive, prompt10 and prompt2.
+- Combined mean KLD <= 0.01: yes **0.00727** (12 rows; 0.00470 on 10-row doc); caveat short
+  2-token doc alone 0.0201.
+- T=1 rejection: exact distribution check passes (TV 0.00510 at 32 candidates, 100k trials).
+- Prefill target >=700-800 tok/s: not met (528/483). Decode target >=30-32: met lower end
+  (30.20 at depth 1027, 31.23 at depth 2).

@@ -244,3 +244,18 @@ MTP: given trunk `h` at pos-1 and token tok at pos:
   GDN-out alone 0.007630/0.0377 GB; GDN q/k/v/gate individually can worsen KLD (cancellation).
   GDN-out+MoE 0.006785 at 0.258 GB is the smallest group-level set reaching the soft target on
   CPU; adding Q8 head yields 0.005669 but costs another 0.201 GB and pushes decode <28 tok/s.
+
+
+## Round 5 addendum
+
+- Decode: streaming loads (`__ldcs`) + register-LUT shuffles for MXFP4 expert GEMVs:
+  up 0.1356->0.1217 ms/layer (137 GB/s), down 0.1354->0.1039 ms/layer (161 GB/s; pure memory
+  pattern 166-167). Fused `k_wr_fused_a/b` HC update+next read/RMSNorm (including next-layer
+  pre-experts read), fused reduce+rmsnorm, router logsigmoid reuse. Steady depth 1027
+  33.02 ms = 30.28 tok/s (was 34.93/28.63); active 4.658 GB -> 26.3 ms floor. Remaining:
+  dense GEMV ~22.3 ms at 167/177 GB/s, MoE up MIO/LUT bound, host glue ~4.4 ms.
+- Prefill: PF chunk 1024->2048 (buffers/scored/job grid), p1k 549.41 / p8k 531.35 tok/s
+  (was 528.9/485.8). Full-B-in-shared up_job, down RGRP3, and adaptive-N MMA skip were tried
+  and reverted (slower due occupancy/branching). Next design needs small-BM B-reuse streaming
+  kernel + BF16 dequant vectorization for 650-750.
+- Gates/KLD bit-identical to round 4 (doc10 0.003520, doc2 0.008212, TV 0.00596).

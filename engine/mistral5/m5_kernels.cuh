@@ -253,6 +253,113 @@ __global__ void __launch_bounds__(1024) k_wr_write_fast(float* __restrict__ stre
     }
 }
 
+// Fused HC stream update + next HC read/RMSNorm.  Decode only (block=1024 per row).
+__global__ void __launch_bounds__(1024) k_wr_fused_a(float* __restrict__ streams, const float* __restrict__ u,
+        const float* __restrict__ wlog, const float* __restrict__ tlog,
+        const float* __restrict__ nrlog, const float* __restrict__ nnorm, float eps, int R, float* __restrict__ xout) {
+    const int r = blockIdx.x;
+    if (r >= R) return;
+    __shared__ float sh[E];
+    __shared__ float red[32];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    float* sp = streams + (size_t) r * HC * E;
+    const float* up = u + (size_t) r * E;
+    float* op = xout + (size_t) r * E;
+    const float wk0 = 2.0f * sigmoidf(wlog[0]), wk1 = 2.0f * sigmoidf(wlog[1]), wk2 = 2.0f * sigmoidf(wlog[2]);
+    const float g0 = 1.0f - MAX_FORGET * sigmoidf(-tlog[0]);
+    const float g1 = 1.0f - MAX_FORGET * sigmoidf(-tlog[1]);
+    const float g2 = 1.0f - MAX_FORGET * sigmoidf(-tlog[2]);
+    const float nw0 = sigmoidf(nrlog[0]), nw1 = sigmoidf(nrlog[1]), nw2 = sigmoidf(nrlog[2]);
+    float ss = 0.f;
+    for (int e = tid; e < E; e += 1024) {
+        const float uv = up[e];
+        sp[e] = g0 * sp[e] + wk0 * uv;
+        sp[E + e] = g1 * sp[E + e] + wk1 * uv;
+        sp[2 * E + e] = g2 * sp[2 * E + e] + wk2 * uv;
+        const float v = nw0 * sp[e] + nw1 * sp[E + e] + nw2 * sp[2 * E + e];
+        sh[e] = v; ss += v * v;
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float t = (lane < 32) ? red[lane] : 0.f;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
+        if (lane == 0) red[0] = 1.0f / sqrtf(t / (float) E + eps);
+    }
+    __syncthreads();
+    const float inv = red[0];
+    for (int e = tid; e < E; e += 1024) op[e] = sh[e] * inv * nnorm[e];
+}
+
+// B: update streams from u, then compute next layer arm read norm (or final out norm) and, if the
+// next layer is MoE, its pre-experts read norm (streams snapshot is the updated stream itself).
+__global__ void __launch_bounds__(1024) k_wr_fused_b(float* __restrict__ streams, const float* __restrict__ u,
+        const float* __restrict__ wlog, const float* __restrict__ tlog,
+        const float* __restrict__ nrlog, const float* __restrict__ nnorm,
+        int next_moe, const float* __restrict__ mrlog, const float* __restrict__ mnorm,
+        float eps, int R, float* __restrict__ xout, float* __restrict__ rxout) {
+    const int r = blockIdx.x;
+    if (r >= R) return;
+    __shared__ float sh1[E];
+    __shared__ float sh2[E];
+    __shared__ float red[64];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    float* sp = streams + (size_t) r * HC * E;
+    const float* up = u + (size_t) r * E;
+    float* op = xout + (size_t) r * E;
+    float* rp = rxout ? (rxout + (size_t) r * E) : nullptr;
+    const float wk0 = 2.0f * sigmoidf(wlog[0]), wk1 = 2.0f * sigmoidf(wlog[1]), wk2 = 2.0f * sigmoidf(wlog[2]);
+    const float g0 = 1.0f - MAX_FORGET * sigmoidf(-tlog[0]);
+    const float g1 = 1.0f - MAX_FORGET * sigmoidf(-tlog[1]);
+    const float g2 = 1.0f - MAX_FORGET * sigmoidf(-tlog[2]);
+    const float nw0 = sigmoidf(nrlog[0]), nw1 = sigmoidf(nrlog[1]), nw2 = sigmoidf(nrlog[2]);
+    float mw0 = 0.f, mw1 = 0.f, mw2 = 0.f;
+    if (next_moe) { mw0 = sigmoidf(mrlog[0]); mw1 = sigmoidf(mrlog[1]); mw2 = sigmoidf(mrlog[2]); }
+    float ss1 = 0.f, ss2 = 0.f;
+    for (int e = tid; e < E; e += 1024) {
+        const float uv = up[e];
+        sp[e] = g0 * sp[e] + wk0 * uv;
+        sp[E + e] = g1 * sp[E + e] + wk1 * uv;
+        sp[2 * E + e] = g2 * sp[2 * E + e] + wk2 * uv;
+        const float v1 = nw0 * sp[e] + nw1 * sp[E + e] + nw2 * sp[2 * E + e];
+        sh1[e] = v1; ss1 += v1 * v1;
+        if (next_moe) {
+            const float v2 = mw0 * sp[e] + mw1 * sp[E + e] + mw2 * sp[2 * E + e];
+            sh2[e] = v2; ss2 += v2 * v2;
+        }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        ss1 += __shfl_xor_sync(0xffffffffu, ss1, o);
+        if (next_moe) ss2 += __shfl_xor_sync(0xffffffffu, ss2, o);
+    }
+    if (lane == 0) { red[warp] = ss1; red[32 + warp] = ss2; }
+    __syncthreads();
+    if (warp == 0) {
+        float t1 = (lane < 32) ? red[lane] : 0.f;
+        float t2 = (next_moe && lane < 32) ? red[32 + lane] : 0.f;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            t1 += __shfl_xor_sync(0xffffffffu, t1, o);
+            if (next_moe) t2 += __shfl_xor_sync(0xffffffffu, t2, o);
+        }
+        if (lane == 0) {
+            red[0] = 1.0f / sqrtf(t1 / (float) E + eps);
+            if (next_moe) red[32] = 1.0f / sqrtf(t2 / (float) E + eps);
+        }
+    }
+    __syncthreads();
+    const float inv1 = red[0];
+    const float inv2 = next_moe ? red[32] : 0.f;
+    for (int e = tid; e < E; e += 1024) {
+        op[e] = sh1[e] * inv1 * nnorm[e];
+        if (next_moe) rp[e] = sh2[e] * inv2 * mnorm[e];
+    }
+}
+
 __global__ void k_copy_streams(const float* __restrict__ src, float* __restrict__ dst, int n) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) dst[i] = src[i];
 }
@@ -1757,15 +1864,18 @@ __global__ void __launch_bounds__(256) k_router_topk2(const float* __restrict__ 
             __syncwarp();
         }
         if (lane == 0) {
-            float mx = logsigmoidf(s_lg[0]);
+            float lg[TOPK];
 #pragma unroll
-            for (int k = 1; k < TOPK; ++k) mx = fmaxf(mx, logsigmoidf(s_lg[k]));
+            for (int k = 0; k < TOPK; ++k) lg[k] = logsigmoidf(s_lg[k]);
+            float mx = lg[0];
+#pragma unroll
+            for (int k = 1; k < TOPK; ++k) mx = fmaxf(mx, lg[k]);
             double denom = 0.0;
             float ev[TOPK];
 #pragma unroll
             for (int k = 0; k < TOPK; ++k) {
                 ids[k] = s_ids[k];
-                ev[k] = expf(logsigmoidf(s_lg[k]) - mx);
+                ev[k] = expf(lg[k] - mx);
                 denom += (double) ev[k];
             }
 #pragma unroll
@@ -2141,8 +2251,8 @@ __global__ void k_moe_up4(const uint8_t* __restrict__ codes, const uint8_t* __re
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = blockIdx.x * 16 + warp * 4;
     __shared__ float s_lat[LD + LD / 32];
-    __shared__ float s_lut[16];
-    if (threadIdx.x < 16) s_lut[threadIdx.x] = e2m1_code(threadIdx.x);
+    const float mylut = e2m1_code(lane & 15);
+    const unsigned amask = __ballot_sync(0xffffffffu, lane < LD / 32);
     for (int i = threadIdx.x; i < LD; i += blockDim.x) {
         const int kc = i >> 5, j = i & 31;
         s_lat[kc * 33 + j] = latent[(size_t) r * LD + i];
@@ -2165,7 +2275,7 @@ __global__ void k_moe_up4(const uint8_t* __restrict__ codes, const uint8_t* __re
             float sc[4];
 #pragma unroll
             for (int rr = 0; rr < 4; ++rr) {
-                const int4 c4 = *reinterpret_cast<const int4*>(cp[rr] + kc * 16);
+                const int4 c4 = __ldcs(reinterpret_cast<const int4*>(cp[rr] + kc * 16));
                 cw[rr][0] = (uint32_t) c4.x; cw[rr][1] = (uint32_t) c4.y;
                 cw[rr][2] = (uint32_t) c4.z; cw[rr][3] = (uint32_t) c4.w;
                 sc[rr] = e8m0_f32(sp[rr][kc]);
@@ -2182,10 +2292,10 @@ __global__ void k_moe_up4(const uint8_t* __restrict__ codes, const uint8_t* __re
                     const uint32_t b1 = (cw[1][i] >> (8 * b)) & 0xFFu;
                     const uint32_t b2 = (cw[2][i] >> (8 * b)) & 0xFFu;
                     const uint32_t b3 = (cw[3][i] >> (8 * b)) & 0xFFu;
-                    s0 = fmaf(s_lut[b0 & 15u], x0, s0); s0 = fmaf(s_lut[b0 >> 4], x1, s0);
-                    s1 = fmaf(s_lut[b1 & 15u], x0, s1); s1 = fmaf(s_lut[b1 >> 4], x1, s1);
-                    s2 = fmaf(s_lut[b2 & 15u], x0, s2); s2 = fmaf(s_lut[b2 >> 4], x1, s2);
-                    s3 = fmaf(s_lut[b3 & 15u], x0, s3); s3 = fmaf(s_lut[b3 >> 4], x1, s3);
+                    s0 = fmaf(__shfl_sync(amask, mylut, b0 & 15u), x0, s0); s0 = fmaf(__shfl_sync(amask, mylut, b0 >> 4), x1, s0);
+                    s1 = fmaf(__shfl_sync(amask, mylut, b1 & 15u), x0, s1); s1 = fmaf(__shfl_sync(amask, mylut, b1 >> 4), x1, s1);
+                    s2 = fmaf(__shfl_sync(amask, mylut, b2 & 15u), x0, s2); s2 = fmaf(__shfl_sync(amask, mylut, b2 >> 4), x1, s2);
+                    s3 = fmaf(__shfl_sync(amask, mylut, b3 & 15u), x0, s3); s3 = fmaf(__shfl_sync(amask, mylut, b3 >> 4), x1, s3);
                 }
             }
             acc[0] = fmaf(sc[0], s0, acc[0]); acc[1] = fmaf(sc[1], s1, acc[1]);
@@ -2210,8 +2320,7 @@ __global__ void k_moe_down4(const uint8_t* __restrict__ codes, const uint8_t* __
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = blockIdx.x * 32 + warp * 4;
     __shared__ float s_h[FF_EXP + FF_EXP / 32];
-    __shared__ float s_lut[16];
-    if (threadIdx.x < 16) s_lut[threadIdx.x] = e2m1_code(threadIdx.x);
+    const float mylut = e2m1_code(lane & 15);
     const float* hp = h_all + ((size_t) r * TOPK + k) * FF_EXP;
     for (int i = threadIdx.x; i < FF_EXP; i += blockDim.x) {
         const int kc = i >> 5, j = i & 31;
@@ -2234,7 +2343,7 @@ __global__ void k_moe_down4(const uint8_t* __restrict__ codes, const uint8_t* __
         float sc[4];
 #pragma unroll
         for (int rr = 0; rr < 4; ++rr) {
-            const int4 c4 = *reinterpret_cast<const int4*>(cp[rr] + kc * 16);
+            const int4 c4 = __ldcs(reinterpret_cast<const int4*>(cp[rr] + kc * 16));
             cw[rr][0] = (uint32_t) c4.x; cw[rr][1] = (uint32_t) c4.y;
             cw[rr][2] = (uint32_t) c4.z; cw[rr][3] = (uint32_t) c4.w;
             sc[rr] = e8m0_f32(sp[rr][kc]);
@@ -2251,10 +2360,10 @@ __global__ void k_moe_down4(const uint8_t* __restrict__ codes, const uint8_t* __
                 const uint32_t b1 = (cw[1][i] >> (8 * b)) & 0xFFu;
                 const uint32_t b2 = (cw[2][i] >> (8 * b)) & 0xFFu;
                 const uint32_t b3 = (cw[3][i] >> (8 * b)) & 0xFFu;
-                s0 = fmaf(s_lut[b0 & 15u], x0, s0); s0 = fmaf(s_lut[b0 >> 4], x1, s0);
-                s1 = fmaf(s_lut[b1 & 15u], x0, s1); s1 = fmaf(s_lut[b1 >> 4], x1, s1);
-                s2 = fmaf(s_lut[b2 & 15u], x0, s2); s2 = fmaf(s_lut[b2 >> 4], x1, s2);
-                s3 = fmaf(s_lut[b3 & 15u], x0, s3); s3 = fmaf(s_lut[b3 >> 4], x1, s3);
+                s0 = fmaf(__shfl_sync(0xffffffffu, mylut, b0 & 15u), x0, s0); s0 = fmaf(__shfl_sync(0xffffffffu, mylut, b0 >> 4), x1, s0);
+                s1 = fmaf(__shfl_sync(0xffffffffu, mylut, b1 & 15u), x0, s1); s1 = fmaf(__shfl_sync(0xffffffffu, mylut, b1 >> 4), x1, s1);
+                s2 = fmaf(__shfl_sync(0xffffffffu, mylut, b2 & 15u), x0, s2); s2 = fmaf(__shfl_sync(0xffffffffu, mylut, b2 >> 4), x1, s2);
+                s3 = fmaf(__shfl_sync(0xffffffffu, mylut, b3 & 15u), x0, s3); s3 = fmaf(__shfl_sync(0xffffffffu, mylut, b3 >> 4), x1, s3);
             }
         }
         acc[0] = fmaf(sc[0], s0, acc[0]); acc[1] = fmaf(sc[1], s1, acc[1]);
@@ -2276,6 +2385,25 @@ __global__ void k_moe_reduce_parts(const float* __restrict__ part, int R, float*
         for (int k = 0; k < TOPK; ++k) a += part[((size_t) r * TOPK + k) * LD + row];
         out[(size_t) r * LD + row] = a;
     }
+}
+
+__global__ void k_moe_reduce_rmsnorm(const float* __restrict__ part, int R,
+                                        const float* __restrict__ w, float eps, float* __restrict__ out) {
+    const int r = blockIdx.x;
+    if (r >= R) return;
+    __shared__ float sh[LD];
+    __shared__ float red[8];
+    float ss = 0.f;
+    for (int row = threadIdx.x; row < LD; row += blockDim.x) {
+        float a = 0.f;
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k) a += part[((size_t) r * TOPK + k) * LD + row];
+        sh[row] = a;
+        ss += a * a;
+    }
+    const float tot = block_sum(ss, red);
+    const float inv = 1.0f / sqrtf(tot / (float) LD + eps);
+    for (int row = threadIdx.x; row < LD; row += blockDim.x) out[(size_t) r * LD + row] = sh[row] * inv * w[row];
 }
 
 // Prefill expert GEMM v2: block = expert x 32 output rows x up to 16 assignment entries (two per warp).

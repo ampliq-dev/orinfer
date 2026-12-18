@@ -344,3 +344,61 @@ attn+ffn+MoE+head without GDN 0.010699 (fails); GDN+attn+ffn 0.009537; GDN-out+M
 - Low-acceptance residual loss unchanged from round 3 (random prompt auto 3% below plain due to
   learning/probe rounds); not changed in round 4 because tighter prior/off thresholds risked
   prompt10/prompt2 auto staying above fixed d1.
+
+
+## Round 5 (decode glue/MoE + prefill chunk2048)
+
+### Decode: what helped (mixed Q6sel patch)
+- **MoE experts**: `k_moe_up4` now uses register-LUT shuffles (`__shfl_sync` over 16 E2M1 floats,
+  active-lane mask for LD/32=24 lanes) + `__ldcs` streaming weight loads; `k_moe_down4` (4 rows
+  per warp, shared h) + shfl + `__ldcs` replaces `k_moe_down_parts`. Microbench per layer on Orin:
+  up 0.1356 -> **0.1217 ms (137.4 GB/s)**, down 0.1354 -> **0.1039 ms (160.8 GB/s)** (pure-memory
+  pattern benchmark 166-167 GB/s). Down reaches the 160 GB/s target; up is MIO/LUT bound.
+- **Fused HC stream kernels**: `k_wr_fused_a` (attn update + same-layer ffn floor read) and
+  `k_wr_fused_b` (ffn/attn update + next-layer attn read + next MoE pre-experts read, or final
+  out norm) replace wr_write + wr_read + copy_streams in decode; no per-layer streams roundtrip.
+  `k_moe_reduce_rmsnorm` fuses reduce_parts+rmsnorm; router computes logsigmoid once per top-k.
+  Greedy/sampled outputs are bit-identical to round 4 (same KLD to 6 decimals).
+- **Steady decode depth 1027: 33.02 ms/token = 30.28 tok/s** (round4 34.93 / 28.63; +5.8%);
+  depth 2 (prompt2) 33.46 -> ~32? (suite fixed/auto 32.0 tok/s incl prefill); active bytes
+  4.658 GB/token -> read floor 26.3 ms (ceiling 38 tok/s). Per-token itemization (nsys):
+  dense Q6/Q8 GEMVs ~22.3 ms (Q6 head included; ~167 GB/s of 177 ceiling), MoE experts
+  up ~3.41 + down ~2.91 = **6.32 ms** (~149 GB/s avg; down 160.8), fused hc read/write ~0.80,
+  quant ~0.46, router ~0.51, attention ~0.70, GDN ~0.90, norms ~0.30, idx ~0.13,
+  reduce_rmsnorm ~0.16, rest ~1.2. Remaining headroom: up MoE LUT/LDS issue, quant fusion into
+  fused wr (~0.2 ms), router/logsigmoid (~0.5 ms), dense 167 vs177 GB/s. Target 32-34 not reached;
+  measured 30.3.
+- Q6 GEMV/head remain at ~167 GB/s of 177 ceiling; head is Q6_0 (0.654 GB, ~3.9 ms) and no Q5_K
+  format exists; Q5 head was not attempted (doc2 GPU KLD 0.00821 has little budget).
+
+### Prefill: chunk 2048 (helped), other trials reverted
+- `alloc_pf` PT=1024 -> **2048**, scored buffer cap 8M -> 16M floats, pinned token staging 2048,
+  MoE job grids y up to 2048. Results (suite, warm): **p1k 549.41 tok/s** (1027/1869.3 ms, +3.9%
+  vs 528.9; removes the 3-token tail chunk), **p8k 531.35 tok/s** (8192/15417.2 ms, +9.4% vs
+  485.8; halves chunk count/weight reloads). Standalone `--pp` cold first call: 505.9 tok/s (GPU
+  clock/context cold; suite numbers warm).
+- Tried and reverted: `k_moe_up_job` (full B in shared, 1 block/job, 68 KB smem): suite p1k 512.7,
+  p8k 471.5 (slower; occupancy 2 blocks/SM). `k_moe_down_job<3>` (RGRP3, gridx2): pp 493.5 vs
+  comparable 500.4/505.9 (worse). Adaptive token-count MMA skip in k_moe_gemm_tc/down_job:
+  branch/predication hurt (pp 500-505 vs warm suite 528+). All left out of final code.
+- Remaining breakdown (p1k, nsys before chunk2048): MoE up 19.0% + down 15.8% (~35-40%),
+  dense Q6/Q8 25%, GDN 11%, attention 3.6%, wr_write/read/conv/norms/etc rest. MoE dequant
+  (1.8/3.5 ms/layer) + B-token duplication (up grid32/ down3 row-tile blocks) + MMA padding
+  remain; reaching 650-750 needs the small-BM B-reuse + vectorized BF16 dequant redesign,
+  not done this round. Accepted measured ceiling 549/531 with chunk2048.
+
+### Final gates / KLD / state (round 5)
+- Greedy spec==plain **32/32** at d1/d2/d3/auto on prompt10 and prompt2. Prompt10 warm:
+  fixed d1 27.45, auto **27.48** (22/10, plain_rounds 0), d2/d3 unchanged gates; sampled
+  plain 26.71 / auto 26.72 (identical tokens). Prompt2: plain 29.72, fixed d1 **32.01**,
+  auto **32.02** (20/12, plain_rounds 0), sampled plain 28.44 / auto 28.46 (identical).
+  (Prompt10 suite plain first call showed a cold 23.49 outlier; subsequent fixed/auto runs are
+  27.45-27.48; investigate PF first-touch/cold clock if needed.)
+- KLD vs BF16 unchanged bit-for-bit by the decode changes: **doc10 mean 0.003520** (max 0.014706,
+  top64 0.003192, argmax 10/10); **doc2 rows 0.010641/0.005784, mean 0.008212**; combined
+  12 rows 0.003898.
+- `--smpcheck --temp 1 --top-k 32` (mixed patch, prompt2, 100k): `|sum p-1| 2.79e-9`,
+  **TV 0.00596**, max|dP| 0.00121.
+- Memory/load: arena 50.496 GiB, formats Q6_0 x270 / Q8_0 x173, loaded 54.22 GB in ~32.6 s,
+  device free 6.535 GiB after arena, VmHWM 53,307,640 kB, MemAvailable 6,917,796 kB with voice.
+- Qwen4 stopped, voice running. Low-acceptance residual probe loss unchanged in round 5.

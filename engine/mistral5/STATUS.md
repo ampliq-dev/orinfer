@@ -441,3 +441,80 @@ attn+ffn+MoE+head without GDN 0.010699 (fails); GDN+attn+ffn 0.009537; GDN-out+M
   - near-max long prefill (ctx 196608, 32k prompt): prefill 452.40, decode greedy 26.63, T=1 25.27
 - README.md / README.ru.md updated: five MoE models, NemoChonk Performance block, decode tables,
   max-context budget and limits. Commit hash recorded in the final report.
+
+
+## Round 7 (unsloth UD-Q4_K_XL GGUF + MTP)
+
+### GGUF files and formats found
+- unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF, UD-Q4_K_XL: shards
+  `-00001-of-00002.gguf` (49,524,185,280 B = 46.12 GiB) and `-00002-of-00002.gguf`
+  (3,858,659,584 B = 3.59 GiB), total **49.71 GiB**. There are **no Q4_K/Q5_K/Q6_K/BF16**
+  tensors in the main file: 394 Q8_0 dense matrices (including token_embd and output),
+  56 MXFP4 routed-expert matrices, 598 F32 tensors (562 vectors + 36 matrices:
+  28 ffn_gate_inp and 8 indexer.proj).
+- MTP `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (3,530,492,736 B = 3.29 GiB):
+  13 Q8_0 (11 used MTP tensors + output/token_embd duplicates), 14 F32 (12 vectors +
+  gate/indexer matrices), 2 MXFP4.
+- MTP `mtp/mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` (5,113,063,712 B = 4.76 GiB):
+  13 BF16, 14 F32, 2 MXFP4.
+- Therefore no new Q4_K/Q5_K/Q6_K GEMV/GEMM kernels were required: existing Q8_0, MXFP4
+  and BF16 GEMV, prefill tensor-core and embedding/head paths cover all formats. The GGUF
+  loader deinterleaves the GGUF block layouts into the engine planes.
+
+### Loader implementation (engine/mistral5/m5_model.cu, m5.cu)
+- Auto-detects the `GGUF` magic, parses metadata and split shards (siblings `-0000N-of-...`),
+  and loads the main file plus a separate MTP file via `--mtp FILE` (M5_MTP env).
+- Maps GGUF names to internal names: `hc_*`, `ssm_*`, `indexer.*`, `ffn_latent_*`,
+  `ffn_*_exps`, `nextn.*`, `exp_probs_b.bias`, plus the GDN projections and the combined
+  `ssm_conv1d.weight`.
+- Q8_0 blocks (scale F16 + 32 int8, 34 B) are split into codes/scales planes; MXFP4 blocks
+  (E8M0 scale + 16 packed bytes, 17 B) are split and nibble-transposed from GGUF
+  (low nibbles values 0..15, high 16..31) to the engine layout (value pairs); F32/BF16
+  vectors and F32 matrices (gate/indexer) are loaded or rounded to BF16.
+- GGUF conversion transforms applied at load: HC read=sigmoid(logit) -> inverse sigmoid,
+  write=2*sigmoid(logit) -> inverse 2*sigmoid, mix diagonal -> retention logit, ssm_a =
+  -exp(A_log) -> A_log, and per-head/per-householder permutations for the GDN k/v/beta
+  weight rows `[u][h][d] -> [h][u][d]` (the conv weights were already permuted the same
+  way). Missing row permutations initially produced garbage; after the fix all sampled
+  tensor checks match the original M5PK.
+- MTP mapping: `blk.40.attn_*`, `blk.40.indexer.*`, `blk.40.nextn.*`,
+  `blk.40.ffn_*`, `blk.40.exp_probs_b.bias`; the duplicate output/token_embd are ignored.
+- Nothing was copied from llama.cpp; the loader and transforms are our own code.
+
+### Verification on Orin (MAXN + jetson_clocks, Q4 + MTP Q8_0)
+- Arena **51.290 GiB**, load **79.1-79.7 s**; formats `[F32 x638] [F32->BF16 x38]
+  [MXFP4 x58] [Q8_0 x405]`. After arena device free 7.96-8.02 GiB.
+- Greedy gates (prompt10): plain 21.46 tok/s; d1 23.06 (rounds 24, accepted 7, 1.29 t/round),
+  d2 21.23 (1.48), d3 18.24 (1.55), auto 23.07 (1.29); all **identical 32/32** to plain.
+  Prompt2: plain 26.41; d1 29.12 (1.55); d2 30.87 (2.13); d3 25.21 (2.20); auto 29.12;
+  all identical 32/32.
+- T=1 (temp 1.0, top_p 0.95, top_k 20, seed 11): prompt10 plain 24.06, auto 24.07
+  (plain fallback), fixed d1 25.56, d2 24.79; prompt2 plain 25.59, auto 25.61, fixed d1
+  27.32, d2 25.19. `--smpcheck --temp 1.0 --top-k 32 --top-p 0.95 --seed 11` (prompt2,
+  100k trials): `|sum p-1| 1.68e-8`, TV **0.00466**, max|dP| 0.00100.
+- Prefill depth runs (MTP off, unique prompts): 1k (ctx4096) **568.07 tok/s**, 8k
+  (ctx8448) **551.37 tok/s**. Decode at depth 1k: greedy **28.24**, T=1 **26.92**; depth
+  8k: **26.50 / 25.18**; depth 32k at ctx128k: **23.84 / 22.72**. (The ctx32768 suite
+  prefills at 463.00/425.85 tok/s because its score-buffer chunk is smaller.)
+- KLD vs original BF16 reference: doc10 argmax **10/10**, max|d| 1.2336, mean|d| 0.1150,
+  mincos 0.997097, full-vocab KLD mean **0.005698** max 0.020417, top64 mean 0.004215
+  max 0.012561; doc2 argmax **2/2**, max|d| 1.7455, mean|d| 0.2099, mincos 0.996185,
+  full-vocab KLD mean **0.021747** max 0.024572, top64 mean 0.010768 max 0.012458;
+  combined 12-row mean **0.00837**. Q6sel was 0.003520 (doc10) and 0.008212 (doc2).
+  The doc2 gate (>0.01) is missed; the Q4 file is taken as requested.
+- Max context (MTP, Q4): **128k = 131072 works** with a unique 32k prompt
+  (`M5_PF_SCORED=1024`): KV 3,019.9 MB, device free 4.843 GiB, host VmHWM 56,906,928 kB,
+  prefill 70,656.5 ms = **463.76 tok/s**, decode greedy 23.84 / T=1 22.72 tok/s.
+  160k (163840) was killed by memguard at MemAvailable 2,386,840 kB; 192k (196608) at
+  2,158,688 kB (and 1,044,040 kB with M5_PF_SCORED=1024). Max standard context is **128k**;
+  the long-prefill ceiling is about 155-160k; 256k does not fit (KV 6.04 GB plus the
+  51.29 GiB arena and 2.5 GB memguard floor).
+- BF16 MTP: arena **51.358 GiB**, load 79.2 s, formats `[BF16 x11] [F32 x638]
+  [F32->BF16 x38] [MXFP4 x58] [Q8_0 x394]`; prompt2 d1 greedy produces the same tokens
+  as the Q8_0 MTP.
+
+### Disk cleanup (reported for the owner)
+- Removed `/mnt/ssd/torch-prefix` (52 GiB) and `/mnt/ssd/models/qwen4-swift-q4` (34 GiB).
+- Kept `/mnt/ssd/models/m5_nano.m5pk` (original reference) and the Q6sel patch, and kept
+  `/mnt/ssd/models/qwen4-b1`. The Q4/MTP files live in `/mnt/ssd/models/unsloth-q4/`
+  (49.71 GiB + 3.29 GiB + 4.76 GiB). Qwen4 stays off; no extra processes.

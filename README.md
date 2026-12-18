@@ -60,6 +60,17 @@ The pre-max point is 128k, the next standard point below the 256k context limit.
 | 128k depth (`--ctx 131584`) | 315.75 | 17.59 | 17.10 | 3.02 GB |
 | 192k context, 32k prompt (`--ctx 196608`) | 452.40 | 26.63 | 25.27 | 4.53 GB |
 
+### Unsloth GGUF (UD-Q4_K_XL + MTP)
+
+The GGUF loader reads the unsloth files directly: `UD-Q4_K_XL` shard 00001/00002 (49.71 GiB total) and a separate MTP file (`--mtp`, Q8_0 or BF16). The Q4_K_XL file has no Q4_K tensors: dense weights are Q8_0, routed experts MXFP4, router and indexer matrices F32. The loader maps the GGUF names to the engine tensors, deinterleaves the Q8_0 and MXFP4 blocks into the engine planes, and uses the existing Q8_0/MXFP4/BF16 GEMV, prefill and tensor-core paths. Arena: 51.29 GiB (MTP Q8_0) or 51.36 GiB (MTP BF16). Load: 79.7 s.
+
+- Prefill 1k/8k: 568.07/551.37 tok/s (Q6sel 552.26/536.04).
+- Decode depth 1k: 28.24 greedy / 26.92 T=1. Depth 8k: 26.50/25.18. Depth 32k at 128k context: 23.84/22.72.
+- KLD vs original: doc10 mean 0.00570 (max 0.0204, top64 0.00422), doc2 mean 0.02175; combined 12-row mean 0.00837. Argmax 10/10 and 2/2.
+- MTP greedy (prompt10): all fixed depths 1-3 and auto are identical 32/32 to plain. Auto 23.07 vs plain 21.46 tok/s, 1.29 tokens/round. Prompt2: plain 26.41, fixed d1 29.12 (1.55), d2 30.87 (2.13), auto 29.12.
+- MTP T=1: prompt2 plain 25.59, auto 25.61 (plain fallback), fixed d1 27.32. `--smpcheck --top-k 32` TV 0.00466. BF16 MTP runs with the same greedy tokens.
+- Max context: 128k (`--ctx 131072`) with MTP. KV is 3.02 GB; device free after state is 4.84 GiB; VmHWM 56.9 GB. A unique 32k prompt at 128k prefills at 463.76 tok/s. 160k and 192k cross the 2.5 GB memguard floor; the long-prefill ceiling is about 155–160k. 256k does not fit.
+
 ## Models
 
 | Model | Weights under `$MODELS` | Declare | Build | Binary |
@@ -68,7 +79,7 @@ The pre-max point is 128k, the next standard point below the 256k context limit.
 | GigaChat4-37B-A4B (MoE) | `gigachat4/GigaChat4-37B-A4B-Q4_K_M.gguf`, `gigachat4-fp8-gguf/GigaChat4-37B-A4B-FP8-native.gguf` | 28 / 44 GB | `make -f engine/gigachat4/Makefile -j12 all full` | `build/g4/g4_full` |
 | Ornith-1.5-35B-A3B (MoE) | `ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf`, `ornith-1.5-35b-a3b-fp8-gguf/Ornith-1.5-35B-A3B-FP8-native.gguf` | 24 / 41 GB | `make -f engine/ornith/Makefile -j12 all` | `build/orn/orn` |
 | Qwen4-35B-A3B (MoE) | `Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf` + `mtp-Qwen4-35B-A3B-Q8_0.gguf`; Swift Q4_K_XL option | 28 GB | `make -f engine/qwen4/Makefile -j12` | `build/q4/q4` |
-| Mistral 5 Nano / NemoChonk (95.2B MoE, 6.7B active) | Official HF safetensors `NemoChonk-Nano-95B-A7B-Preview` -> own `m5_convert` packs `m5_nano.m5pk`; `m5_nano_q6sel.patch` | Full 55.68 GiB / Q6sel 50.50 GiB | `make -f engine/mistral5/Makefile -j12` | `build/nc/nc` |
+| Mistral 5 Nano / NemoChonk (95.2B MoE, 6.7B active) | Official HF safetensors `NemoChonk-Nano-95B-A7B-Preview` -> own `m5_convert` packs `m5_nano.m5pk`; `m5_nano_q6sel.patch`; direct unsloth GGUF `UD-Q4_K_XL` shards + MTP (`--mtp`) | Full 55.68 GiB / Q6sel 50.50 GiB | `make -f engine/mistral5/Makefile -j12` | `build/nc/nc` |
 
 Mistral 5 Nano packs use per-tensor Q6_0 and Q8_0 with the M5PK format. The loader reads the official safetensors or the packed M5PK file. The vision tower is out of scope; Mistral 5 Nano is text-only.
 
@@ -91,6 +102,7 @@ make -j12
 ./build/q4/q4 serve --model $Q6 --mtp-from $MTP --spec adaptive --ctx 32768
 make -f engine/mistral5/Makefile -j12
 ./build/nc/nc --model $MODELS/m5_nano.m5pk --patch $MODELS/m5_nano_q6sel.patch --ctx 262144 --tokens prompt.ids --gen 32 --mode auto --mtp-prompt
+./build/nc/nc --model $MODELS/unsloth-q4/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --mtp $MODELS/unsloth-q4/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --ctx 131072 --tokens prompt.ids --gen 32 --mode auto
 bash tools/q4/make_bundle.sh
 python3 BUNDLE/serve/run_server.py --config BUNDLE/q4serve.json
 bash /mnt/ssd/pi-agx/start-qwen4.sh
@@ -107,11 +119,12 @@ The data root is `/data`; create a symlink if the models live elsewhere. The bun
 - A hybrid suffix/n-gram proposer (8-grams, up to 4 tokens) takes over on repeated text. At T>0 the drafter samples each draft token with the target temperature, top-k and top-p. Verification uses lossless rejection sampling.
 - `--drafter dflash2` uses the RadixArk DFlash2 block-8 drafter. It works with greedy output only.
 - NemoChonk MTP: fixed depth 1 gives +3–8% on high-acceptance prompts. `--mode auto` selects the depth. Greedy spec is bit-identical to plain. T>0 uses exact rejection sampling. Adaptive T>0 selects exact plain sampling because sampled verify is slower. `--smpcheck` passes with TV 0.0060 at top-k 32.
+- Unsloth UD-Q4_K_XL MTP loads with `--mtp` (Q8_0 or BF16). Greedy d1-3 and auto are identical 32/32; `--smpcheck --top-k 32` passes with TV 0.00466.
 
 ## Context and extras
 
 - The F16 KV cache extends to 262 144 tokens with `--ctx`.
-- NemoChonk context is memory-bound. KV and indexer keys cost 23,040 B/token (22.5 KiB): 8 attention layers + 1 MTP layer, each with K 256 floats, V 256 floats and indexer key 128 floats (2,560 B). Fixed state: GDN 31.7 MB, 3-row MTP snapshots 95 MB, prefill buffers 1.48 GiB (1.65 GiB with `--mtp-prompt`). The Q6sel arena is 50.50 GiB of 61.4 GiB total. Pass `--ctx N`. Maximum context: 262144 (256k); KV at 256k is 6.04 GB. Device free after state at 256k is 3.245 GiB; VmHWM is 59.03 GB. The memory ceiling is about 310k tokens; 512k does not fit.
+- NemoChonk context is memory-bound. KV and indexer keys cost 23,040 B/token (22.5 KiB): 8 attention layers + 1 MTP layer, each with K 256 floats, V 256 floats and indexer key 128 floats (2,560 B). Fixed state: GDN 31.7 MB, 3-row MTP snapshots 95 MB, prefill buffers 1.48 GiB (1.65 GiB with `--mtp-prompt`). The Q6sel arena is 50.50 GiB of 61.4 GiB total. Pass `--ctx N`. For Q6sel, maximum context is 262144 (256k); KV at 256k is 6.04 GB. Device free after state at 256k is 3.245 GiB; VmHWM is 59.03 GB. The memory ceiling is about 310k tokens; 512k does not fit. The unsloth UD-Q4_K_XL arena is 51.29 GiB with MTP Q8_0; its verified max context is 128k (`--ctx 131072`). 160k and 192k hit the memguard floor; 256k does not fit.
 - `--kv fp8` halves the KV cache and enables `--ctx 1048576`. The KV cache is 1.65 GiB at 131k.
 - The prefix cache (`--prefix-memory-gib`, default 2.0 GiB) reuses prompt prefixes. The 8k TTFT falls from 8.6 s to 0.009 s on a hit. The cache uses an LRU budget.
 - For requests with prompt and max_tokens at most 2048, an indexer-off fast path is bit-identical. It adds 2.6 % at 1k greedy and cuts TTFT from 1.50 s to 0.90 s.
@@ -121,7 +134,8 @@ The data root is `/data`; create a symlink if the models live elsewhere. The bun
 
 - The target is one AGX Orin 64 GB board (sm_87). This is a development preview, not a container, and one process holds one model.
 - QSA prefill is quadratic at depth. A 512k prefill takes about 39 min, and no full 1M prefill was run.
-- Mistral 5 Nano context is limited by memory. The maximum is 256k (`--ctx 262144`); 512k does not fit. A long prefill at 256k crosses the 2.5 GB memguard floor; the long 32k prefill is verified at 192k (`--ctx 196608`). Long prefills slow down at large `--ctx` because the score buffer shrinks the prefill chunk.
+- Q6sel Mistral 5 Nano context is limited by memory. The maximum is 256k (`--ctx 262144`); 512k does not fit. A long prefill at 256k crosses the 2.5 GB memguard floor; the long 32k prefill is verified at 192k (`--ctx 196608`). Long prefills slow down at large `--ctx` because the score buffer shrinks the prefill chunk.
+- Unsloth UD-Q4_K_XL is limited to 128k context (`--ctx 131072`). 160k and 192k cross the 2.5 GB memguard floor; the long-prefill ceiling is about 155–160k.
 
 ## More
 

@@ -1355,6 +1355,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--mode")) mode_cli = next();
         else if (!strcmp(a, "--smpcheck")) smpcheck_mode = true;
         else if (!strcmp(a, "--patch")) setenv("M5_PATCH", next(), 1);
+        else if (!strcmp(a, "--mtp")) setenv("M5_MTP", next(), 1);
         else if (!strcmp(a, "--mtp-logits-out")) mtp_logits_out = next();
         else if (!strcmp(a, "--layers")) mask = strtoull(next(), nullptr, 0);
         else { fprintf(stderr, "unknown arg %s\n", a); return 1; }

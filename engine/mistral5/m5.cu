@@ -698,7 +698,7 @@ struct Engine {
                 m5dh::k_dh_rescore_fp8<<<(m5dh::DH_CAND + 7) / 8, 256, 0, st>>>((const uint8_t*) m.head.p[0], (const uint16_t*) m.head.p[1],
                                                                                     b.mtp_xn, dh_cand_idx, m5dh::DH_CAND, dh_cand_logits);
             }
-            k_argmax<<<1, 256, 0, st>>>(dh_cand_logits, m5dh::DH_CAND, b.mtp_argmax);
+            m5dh::k_argmax_cand<<<1, 256, 0, st>>>(dh_cand_logits, dh_cand_idx, m5dh::DH_CAND, b.mtp_argmax);
         } else {
             gemv_w<1>(m.head, b.mtp_xn, E, b.mtp_logits, VOCAB, E, VOCAB, EPI_NONE);
             k_argmax<<<1, 256, 0, st>>>(b.mtp_logits, VOCAB, b.mtp_argmax);
@@ -832,7 +832,7 @@ int main(int argc, char** argv) {
     std::vector<int> prompt;
     int ctx = 4096, gen = 0, bench = 0, depth = 0;
     bool load_only = false, use_graph = false, pp = false; int spec_n = -1;
-    std::string mtp_logits_out; bool mtp_test_mode = false, dh_screen = false, mtp_prompt = false, tc_prefill = false;
+    std::string mtp_logits_out; bool mtp_test_mode = false, dh_screen = false, mtp_prompt = false, tc_prefill = true;
     int spec_depth_cli = 1;
     bool suite = false;
     std::string tokfile2, tokfile3;
@@ -859,6 +859,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--dh-screen")) dh_screen = true;
         else if (!strcmp(a, "--mtp-prompt")) mtp_prompt = true;
         else if (!strcmp(a, "--tc-prefill")) tc_prefill = true;
+        else if (!strcmp(a, "--no-tc-prefill")) tc_prefill = false;
         else if (!strcmp(a, "--spec-depth")) spec_depth_cli = atoi(next());
         else if (!strcmp(a, "--patch")) setenv("M5_PATCH", next(), 1);
         else if (!strcmp(a, "--mtp-logits-out")) mtp_logits_out = next();

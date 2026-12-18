@@ -1,5 +1,6 @@
-// m5_dh.cuh — low-bit draft head screen for the MTP step (2-bit side table of the BF16 output head,
-// built on the device at load; the exact draft token is always a rescored BF16 row).
+// m5_dh.cuh — low-bit draft head screen for the MTP step (4-bit E2M1/F16 side table for a BF16
+// head, 2-bit E8M0 table for an FP8 head, built on the device; the exact draft token is always a
+// rescored head row, mapped back from the candidate slot).
 #pragma once
 #include "m5_cfg.h"
 
@@ -279,7 +280,12 @@ __global__ void __launch_bounds__(256) k_dh_build4(const uint16_t* __restrict__ 
 __global__ void __launch_bounds__(256) k_dh_screen4(const uint8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
                                                     const float* __restrict__ h, float* __restrict__ y, long rows) {
     __shared__ float s_lut[16];
+    __shared__ float s_h[(E / 16) * 17];
     if (threadIdx.x < 16) s_lut[threadIdx.x] = dh_e2m1(threadIdx.x);
+    for (int i = threadIdx.x; i < E; i += blockDim.x) {
+        const int kc = i >> 4, j = i & 15;
+        s_h[kc * 17 + j] = h[i];
+    }
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const long row = (long) blockIdx.x * 8 + warp;
@@ -292,7 +298,7 @@ __global__ void __launch_bounds__(256) k_dh_screen4(const uint8_t* __restrict__ 
         const uint2 cw = *reinterpret_cast<const uint2*>(cr + kc * 8);
         const uint32_t u[2] = {cw.x, cw.y};
         const float sc = m5dh_f16_to_f32(sr[kc]);
-        const float* hp = h + kc * 16;
+        const float* hp = s_h + kc * 17;
         float s = 0.f;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -309,6 +315,30 @@ __global__ void __launch_bounds__(256) k_dh_screen4(const uint8_t* __restrict__ 
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
     if (lane == 0) y[row] = acc;
+}
+
+__global__ void k_argmax_cand(const float* __restrict__ v, const int* __restrict__ idx, int n, int* __restrict__ out) {
+    const int tid = threadIdx.x;
+    float best = -INFINITY; int bi = n;
+    for (int i = tid; i < n; i += blockDim.x) {
+        const float x = v[i];
+        if (x > best) { best = x; bi = i; }
+    }
+    __shared__ float wv[8];
+    __shared__ int wi[8];
+    const int lane = tid & 31, warp = tid >> 5;
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, best, o);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+        if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
+    }
+    if (lane == 0) { wv[warp] = best; wi[warp] = bi; }
+    __syncthreads();
+    if (tid == 0) {
+        float bv = wv[0]; int bix = wi[0];
+        for (int w = 1; w < 8; ++w) if (wv[w] > bv || (wv[w] == bv && wi[w] < bix)) { bv = wv[w]; bix = wi[w]; }
+        *out = (bix < n) ? idx[bix] : -1;
+    }
 }
 
 // Top-K selection by score of n floats (ties: lower index), selected indices sorted ascending.

@@ -5,6 +5,8 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include "muse_cfg.h"
 
 namespace muse {
@@ -1075,6 +1077,204 @@ __global__ void __launch_bounds__(1024) k_pack_feat(const float* __restrict__ fe
     const float* src = feat + (size_t) slot * NTAP * E;
     half* dst = act + (size_t) row * DF_FC_K;
     for (int k = tid; k < DF_FC_K; k += 1024) dst[k] = __float2half_rn(src[k]);
+}
+
+
+// ------------------------------------------------------------------------------------------------ Q4_K DP4A decode/verify GEMV
+// Activations: q8 per row, codes [T][K] int8 + float2 (da, da*sum_q) per 32-value group.
+__global__ void __launch_bounds__(256) k_quant_half_act(const half* __restrict__ X, int ldx, int K, int T,
+                                                        int8_t* __restrict__ q, float2* __restrict__ ds16) {
+    const int row = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (row >= T) return;
+    const half* x = X + (size_t) row * ldx;
+    const int ng = K / 32;
+    for (int g = warp; g < ng; g += 8) {
+        const float v = __half2float(x[g * 32 + lane]);
+        const float amax = warp_max(fabsf(v));
+        const float d = amax > 0.f ? amax / 127.f : 0.f;
+        const float id = d > 0.f ? 1.f / d : 0.f;
+        int qv = (int) rintf(v * id);
+        qv = max(-127, min(127, qv));
+        q[(size_t) row * K + g * 32 + lane] = (int8_t) qv;
+        float s16 = (float) qv;
+#pragma unroll
+        for (int o = 1; o < 16; o <<= 1) s16 += __shfl_xor_sync(0xffffffffu, s16, o);
+        if (lane == 0) ds16[(size_t) row * (K / 16) + g * 2] = make_float2(d, d * s16);
+        if (lane == 16) ds16[(size_t) row * (K / 16) + g * 2 + 1] = make_float2(d, d * s16);
+    }
+}
+struct GQ4A {
+    const uint8_t* W;      // raw GGUF Q4_K rows
+    int M;
+    const int8_t* Xq;      // [T][K]
+    const float2* Xds;     // [T][K/16] (da, da*sum of the 16-value half)
+    int T;
+    float* Y; int ldy;
+    int epi;
+};
+__device__ __forceinline__ void q4k_sm_bits(int j, unsigned A, unsigned B, unsigned C, int& sc, int& mn) {
+    if (j < 4) {
+        sc = (int) ((A >> (8 * j)) & 63u);
+        mn = (int) ((B >> (8 * j)) & 63u);
+    } else {
+        const int jj = j - 4;
+        sc = (int) (((C >> (8 * jj)) & 0xFu) | (((A >> (8 * jj) >> 6) & 3u) << 4));
+        mn = (int) (((C >> (8 * jj) >> 4) & 0xFu) | (((B >> (8 * jj) >> 6) & 3u) << 4));
+    }
+}
+// Block: 8 warps, each warp computes NR=4 output rows against T activation rows.
+// Activation tile: Ktile = 1024 values (4 Q4_K superblocks) staged in shared memory.
+// Lane l owns chunk l (16 code bytes = 32 weights) of each 1024-k tile; the tile loop stages R*1024 q8
+// bytes plus R*32 float2 scales. Per-row arithmetic is independent of T: verify rows are bit-identical
+// to plain decode rows.
+constexpr int DQ4_NR = 4, DQ4_KT = 1024, DQ4_WARPS = 8;
+template <int K, int T>
+__global__ void __launch_bounds__(256) k_gemm_q4k_dp4a(GQ4A p) {
+    static_assert(K % 256 == 0, "dp4a gemm: K % 256");
+    __shared__ __align__(16) int8_t sq[RMAX][DQ4_KT];
+    __shared__ __align__(8) float2 sds[RMAX][DQ4_KT / 16];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int m0 = blockIdx.x * (DQ4_WARPS * DQ4_NR) + warp * DQ4_NR;
+    constexpr long ROWB = (long) (K / 256) * 144;
+    constexpr int NG16 = K / 16;
+    const int nkt = (K + DQ4_KT - 1) / DQ4_KT;
+    float acc[DQ4_NR][T];
+#pragma unroll
+    for (int j = 0; j < DQ4_NR; ++j)
+#pragma unroll
+        for (int r = 0; r < T; ++r) acc[j][r] = 0.f;
+    for (int kt = 0; kt < nkt; ++kt) {
+        const int kbase = kt * DQ4_KT;
+        const int KT = min(DQ4_KT, K - kbase);
+        // stage activation tile (codes + scales)
+        {
+            const int n16 = KT / 16;
+            for (int idx = tid; idx < T * n16; idx += 256) {
+                const int r = idx / n16, c = idx % n16;
+                int4 v = *reinterpret_cast<const int4*>(p.Xq + (size_t) r * K + kbase + c * 16);
+                *reinterpret_cast<int4*>(&sq[r][c * 16]) = v;
+            }
+            const int n16s = KT / 16;
+            for (int idx = tid; idx < T * n16s; idx += 256) {
+                const int r = idx / n16s, g = idx % n16s;
+                sds[r][g] = p.Xds[(size_t) r * NG16 + kbase / 16 + g];
+            }
+        }
+        __syncthreads();
+        const int lc = lane & 7, g = lc >> 1, h = lc & 1;
+        const int sbl = lane >> 3;  // 0..3 (superblock in the tile)
+        const int gl = sbl * 8 + 2 * g, gh = gl + 1;
+        const int lb16 = gl * 2 + h, hb16 = gh * 2 + h;
+        const bool active = (lane * 32) < KT;
+        int4 cd[DQ4_NR]; int4 mt[DQ4_NR];
+        long rowbase[DQ4_NR];
+#pragma unroll
+        for (int j = 0; j < DQ4_NR; ++j) {
+            const int m = min(m0 + j, p.M - 1);
+            rowbase[j] = (long) m * ROWB;
+            cd[j] = make_int4(0, 0, 0, 0);
+            mt[j] = make_int4(0, 0, 0, 0);
+            if (active) {
+                const int sbg = kt * 4 + sbl;
+                const uint8_t* rp = p.W + rowbase[j] + (long) sbg * 144;
+                cd[j] = __ldg(reinterpret_cast<const int4*>(rp + 16 + lc * 16));
+                mt[j] = __ldg(reinterpret_cast<const int4*>(rp));
+            }
+        }
+        if (active) {
+#pragma unroll
+            for (int j = 0; j < DQ4_NR; ++j) {
+                const unsigned A = (unsigned) mt[j].y, B = (unsigned) mt[j].z, C = (unsigned) mt[j].w;
+                int sc0, mn0, sc1, mn1;
+                q4k_sm_bits(2 * g, A, B, C, sc0, mn0);
+                q4k_sm_bits(2 * g + 1, A, B, C, sc1, mn1);
+                const float2 dm = __half22float2(*reinterpret_cast<const half2*>(&mt[j].x));
+                const float ws0 = dm.x * (float) sc0, wm0 = dm.y * (float) mn0;
+                const float ws1 = dm.x * (float) sc1, wm1 = dm.y * (float) mn1;
+                const int w[4] = {cd[j].x, cd[j].y, cd[j].z, cd[j].w};
+                int lo[4], hi[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { lo[i] = w[i] & 0x0F0F0F0F; hi[i] = (w[i] >> 4) & 0x0F0F0F0F; }
+                if (m0 + j < p.M) {
+#pragma unroll
+                    for (int r = 0; r < T; ++r) {
+                        const int4 xl = *reinterpret_cast<const int4*>(&sq[r][gl * 32 + h * 16]);
+                        const int4 xh = *reinterpret_cast<const int4*>(&sq[r][gh * 32 + h * 16]);
+                        const float2 dsl = sds[r][lb16], dsh = sds[r][hb16];
+                        const int al[4] = {xl.x, xl.y, xl.z, xl.w};
+                        const int ah[4] = {xh.x, xh.y, xh.z, xh.w};
+                        int dl = 0, dh = 0;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            dl = __dp4a(lo[i], al[i], dl);
+                            dh = __dp4a(hi[i], ah[i], dh);
+                        }
+                        const float c = ((float) dl * dsl.x) * ws0 - dsl.y * wm0 +
+                                        ((float) dh * dsh.x) * ws1 - dsh.y * wm1;
+                        acc[j][r] += c;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < DQ4_NR; ++j)
+#pragma unroll
+        for (int r = 0; r < T; ++r) {
+            float v = acc[j][r];
+#pragma unroll
+            for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            acc[j][r] = v;
+        }
+    if (lane < DQ4_NR) {
+        const int j = lane, m = m0 + j;
+        if (m < p.M) {
+#pragma unroll
+            for (int r = 0; r < T; ++r) {
+                float v = acc[j][r];
+                if (p.epi == 1) {
+                    v = __fmul_rn(v, LOGIT_SCALE);
+                    v = v / LOGIT_CAP;
+                    v = tanhf(v);
+                    v = __fmul_rn(v, LOGIT_CAP);
+                }
+                p.Y[(size_t) r * p.ldy + m] = v;
+            }
+        }
+    }
+}
+template <int K, int T>
+inline void launch_gemm_q4k_a(const GQ4A& p, cudaStream_t st) {
+    if (p.T <= 0) return;
+    const int rows_per_block = DQ4_WARPS * DQ4_NR;
+    const int gx = (p.M + rows_per_block - 1) / rows_per_block;
+    k_gemm_q4k_dp4a<K, T><<<gx, 256, 0, st>>>(p);
+}
+template <int K>
+inline void gemm_q4k_a(const GQ4A& p, cudaStream_t st) {
+    switch (p.T) {
+        case 1: launch_gemm_q4k_a<K, 1>(p, st); break;
+        case 2: launch_gemm_q4k_a<K, 2>(p, st); break;
+        case 3: launch_gemm_q4k_a<K, 3>(p, st); break;
+        case 4: launch_gemm_q4k_a<K, 4>(p, st); break;
+        case 5: launch_gemm_q4k_a<K, 5>(p, st); break;
+        case 6: launch_gemm_q4k_a<K, 6>(p, st); break;
+        case 7: launch_gemm_q4k_a<K, 7>(p, st); break;
+        case 8: launch_gemm_q4k_a<K, 8>(p, st); break;
+        case 9: launch_gemm_q4k_a<K, 9>(p, st); break;
+        case 10: launch_gemm_q4k_a<K, 10>(p, st); break;
+        case 11: launch_gemm_q4k_a<K, 11>(p, st); break;
+        case 12: launch_gemm_q4k_a<K, 12>(p, st); break;
+        case 13: launch_gemm_q4k_a<K, 13>(p, st); break;
+        case 14: launch_gemm_q4k_a<K, 14>(p, st); break;
+        case 15: launch_gemm_q4k_a<K, 15>(p, st); break;
+        case 16: launch_gemm_q4k_a<K, 16>(p, st); break;
+        default: fprintf(stderr, "gemm_q4k_a: bad T %d\n", p.T); exit(1);
+    }
+}
+inline void quant_act(const half* X, int ldx, int K, int T, int8_t* q, float2* ds, cudaStream_t st) {
+    k_quant_half_act<<<T, 256, 0, st>>>(X, ldx, K, T, q, ds);
 }
 
 // ------------------------------------------------------------------------------------------------ KV commit

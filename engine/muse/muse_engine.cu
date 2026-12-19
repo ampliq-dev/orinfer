@@ -171,6 +171,10 @@ void Engine::alloc_target() {
     d_argmax = dalloc<int>(RMAX);
     topk_ids = dalloc<int>(RMAX * 64);
     topk_vals = dalloc<float>(RMAX * 64);
+    aq_h = dalloc<int8_t>((size_t) RMAX * E); ads_h = dalloc<float2>((size_t) RMAX * (E / 16));
+    aq_o = dalloc<int8_t>((size_t) RMAX * DQ); ads_o = dalloc<float2>((size_t) RMAX * (DQ / 16));
+    aq_ff = dalloc<int8_t>((size_t) RMAX * FF); ads_ff = dalloc<float2>((size_t) RMAX * (FF / 16));
+    aq_fc = dalloc<int8_t>((size_t) RMAX * DF_FC_K); ads_fc = dalloc<float2>((size_t) RMAX * (DF_FC_K / 16));
     if (!h_args) CK(cudaMallocHost(&h_args, 4096 * sizeof(int)));
 }
 
@@ -258,10 +262,18 @@ void Engine::enqueue_forward(int T, int bn, bool prefill, bool want_logits, bool
             if (ti >= 0) k_tap_copy<<<T, 512, 0, st>>>(x, T, d_pos, ti, feature);
         }
         k_rmsnorm_multi<<<T, 512, 0, st>>>(x, E, l.attn_norm, RMS_EPS, E, T, nullptr, h16, nullptr, E);
-        gemm_q4k<E>({l.wq, DQ, h16, E, T, qg, DQ, 0}, bn, st);
-        gemm_q4k<E>({l.wk, DKV, h16, E, T, kg, DKV, 0}, bn, st);
-        gemm_q4k<E>({l.wv, DKV, h16, E, T, vg, DKV, 0}, bn, st);
-        gemm_q4k<E>({l.wgate, DQ, h16, E, T, gate, DQ, 0}, bn, st);
+        if (prefill) {
+            gemm_q4k<E>({l.wq, DQ, h16, E, T, qg, DQ, 0}, bn, st);
+            gemm_q4k<E>({l.wk, DKV, h16, E, T, kg, DKV, 0}, bn, st);
+            gemm_q4k<E>({l.wv, DKV, h16, E, T, vg, DKV, 0}, bn, st);
+            gemm_q4k<E>({l.wgate, DQ, h16, E, T, gate, DQ, 0}, bn, st);
+        } else {
+            quant_act(h16, E, E, T, aq_h, ads_h, st);
+            gemm_q4k_a<E>({l.wq, DQ, aq_h, ads_h, T, qg, DQ, 0}, st);
+            gemm_q4k_a<E>({l.wk, DKV, aq_h, ads_h, T, kg, DKV, 0}, st);
+            gemm_q4k_a<E>({l.wv, DKV, aq_h, ads_h, T, vg, DKV, 0}, st);
+            gemm_q4k_a<E>({l.wgate, DQ, aq_h, ads_h, T, gate, DQ, 0}, st);
+        }
         {
             PrepQ pq{qg, l.q_norm, q16, d_pos, d_invf, T, NH, HD, local ? 1 : 0};
             k_prep_q<<<dim3(T, NH), 128, 0, st>>>(pq);
@@ -293,13 +305,29 @@ void Engine::enqueue_forward(int T, int bn, bool prefill, bool want_logits, bool
             MergeP mp{part, gate, attn16, T, S};
             k_attn_merge<<<dim3(T), 1024, 0, st>>>(mp);
         }
-        gemm_q4k<DQ>({l.wo, E, attn16, DQ, T, og, E, 0}, bn, st);
+        if (prefill) {
+            gemm_q4k<DQ>({l.wo, E, attn16, DQ, T, og, E, 0}, bn, st);
+        } else {
+            quant_act(attn16, DQ, DQ, T, aq_o, ads_o, st);
+            gemm_q4k_a<DQ>({l.wo, E, aq_o, ads_o, T, og, E, 0}, st);
+        }
         k_postnorm_add<<<T, 512, 0, st>>>(og, E, l.post_attn_norm, POST_NORM_EPS, E, x);
         k_rmsnorm_multi<<<T, 512, 0, st>>>(x, E, l.ffn_norm, RMS_EPS, E, T, nullptr, h16, nullptr, E);
-        gemm_q4k<E>({l.wff_gate, FF, h16, E, T, ff_gate, FF, 0}, bn, st);
-        gemm_q4k<E>({l.wff_up, FF, h16, E, T, ff_up, FF, 0}, bn, st);
+        if (prefill) {
+            gemm_q4k<E>({l.wff_gate, FF, h16, E, T, ff_gate, FF, 0}, bn, st);
+            gemm_q4k<E>({l.wff_up, FF, h16, E, T, ff_up, FF, 0}, bn, st);
+        } else {
+            quant_act(h16, E, E, T, aq_h, ads_h, st);
+            gemm_q4k_a<E>({l.wff_gate, FF, aq_h, ads_h, T, ff_gate, FF, 0}, st);
+            gemm_q4k_a<E>({l.wff_up, FF, aq_h, ads_h, T, ff_up, FF, 0}, st);
+        }
         k_swiglu_half<<<T, 512, 0, st>>>(ff_gate, ff_up, FF, T, swiglu16);
-        gemm_q4k<FF>({l.wff_down, E, swiglu16, FF, T, down, E, 0}, bn, st);
+        if (prefill) {
+            gemm_q4k<FF>({l.wff_down, E, swiglu16, FF, T, down, E, 0}, bn, st);
+        } else {
+            quant_act(swiglu16, FF, FF, T, aq_ff, ads_ff, st);
+            gemm_q4k_a<FF>({l.wff_down, E, aq_ff, ads_ff, T, down, E, 0}, st);
+        }
         k_postnorm_add<<<T, 512, 0, st>>>(down, E, l.post_ffw_norm, POST_NORM_EPS, E, x);
     }
     if (want_logits) {
@@ -310,7 +338,8 @@ void Engine::enqueue_forward(int T, int bn, bool prefill, bool want_logits, bool
             gemm_q4k<E>({m.output, VOCAB, resnorm16, E, 1, logits, VOCAB, 1}, 16, st);
         } else {
             k_rmsnorm_multi<<<T, 512, 0, st>>>(x, E, m.output_norm, RMS_EPS, E, T, nullptr, resnorm16, nullptr, E);
-            gemm_q4k<E>({m.output, VOCAB, resnorm16, E, T, logits, VOCAB, 1}, 16, st);
+            quant_act(resnorm16, E, E, T, aq_h, ads_h, st);
+            gemm_q4k_a<E>({m.output, VOCAB, aq_h, ads_h, T, logits, VOCAB, 1}, st);
             k_argmax_rows<<<T, 1024, 0, st>>>(logits, VOCAB, T, d_argmax);
         }
     }
@@ -423,11 +452,22 @@ void Engine::inject_draft(int base, int m) {
     if (!use_spec || !has_dflash || m <= 0) return;
     const int bn = m <= 16 ? 16 : (m > 64 ? 128 : 64);
     k_pack_feat<<<m, 1024, 0, st>>>(feature, base, m, fc_act);
-    gemm_q4k<DF_FC_K>({dw.fc, E, fc_act, DF_FC_K, m, fc_y, E, 0}, bn, st);
+    if (m <= 16) {
+        quant_act(fc_act, DF_FC_K, DF_FC_K, m, aq_fc, ads_fc, st);
+        gemm_q4k_a<DF_FC_K>({dw.fc, E, aq_fc, ads_fc, m, fc_y, E, 0}, st);
+    } else {
+        gemm_q4k<DF_FC_K>({dw.fc, E, fc_act, DF_FC_K, m, fc_y, E, 0}, bn, st);
+    }
     k_rmsnorm_multi<<<m, 512, 0, st>>>(fc_y, E, dw.enc_output_norm, RMS_EPS, E, m, nullptr, c_half, nullptr, E);
+    if (m <= 16) quant_act(c_half, E, E, m, aq_h, ads_h, st);
     for (int l = 0; l < DF_NL; ++l) {
-        gemm_q4k<E>({dw.L[l].wk, DF_DKV, c_half, E, m, dkproj, DF_DKV, 0}, bn, st);
-        gemm_q4k<E>({dw.L[l].wv, DF_DKV, c_half, E, m, dvproj, DF_DKV, 0}, bn, st);
+        if (m <= 16) {
+            gemm_q4k_a<E>({dw.L[l].wk, DF_DKV, aq_h, ads_h, m, dkproj, DF_DKV, 0}, st);
+            gemm_q4k_a<E>({dw.L[l].wv, DF_DKV, aq_h, ads_h, m, dvproj, DF_DKV, 0}, st);
+        } else {
+            gemm_q4k<E>({dw.L[l].wk, DF_DKV, c_half, E, m, dkproj, DF_DKV, 0}, bn, st);
+            gemm_q4k<E>({dw.L[l].wv, DF_DKV, c_half, E, m, dvproj, DF_DKV, 0}, bn, st);
+        }
         half* Kcl = df_kctx + (size_t) l * DF_NKV * WIN * HD;
         half* Vcl = df_vctx + (size_t) l * DF_NKV * WIN * HD;
         PrepKV pk{dkproj, dvproj, dw.L[l].k_norm, Kcl, Vcl, nullptr, nullptr, base, d_invf, m,
@@ -447,9 +487,10 @@ void Engine::enqueue_draft() {
             ConvP cp{df_norm_f, df_dyn_a, d.attn_conv_base, nullptr, nullptr, df_conv16, 0, 0};
             k_conv<<<DF_B, 512, 0, st>>>(cp);
         }
-        gemm_q4k<E>({d.wq, DF_DQ, df_conv16, E, DF_B, df_q, DF_DQ, 0}, 16, st);
-        gemm_q4k<E>({d.wk, DF_DKV, df_conv16, E, DF_B, df_k, DF_DKV, 0}, 16, st);
-        gemm_q4k<E>({d.wv, DF_DKV, df_conv16, E, DF_B, df_v, DF_DKV, 0}, 16, st);
+        quant_act(df_conv16, E, E, DF_B, aq_h, ads_h, st);
+        gemm_q4k_a<E>({d.wq, DF_DQ, aq_h, ads_h, DF_B, df_q, DF_DQ, 0}, st);
+        gemm_q4k_a<E>({d.wk, DF_DKV, aq_h, ads_h, DF_B, df_k, DF_DKV, 0}, st);
+        gemm_q4k_a<E>({d.wv, DF_DKV, aq_h, ads_h, DF_B, df_v, DF_DKV, 0}, st);
         {
             PrepQ pq{df_q, d.q_norm, df_q16, df_pos0, d_invf, DF_B, DF_NH, HD, 2};
             k_prep_q<<<dim3(DF_B, DF_NH), 128, 0, st>>>(pq);
@@ -464,7 +505,8 @@ void Engine::enqueue_draft() {
                           df_ks, df_vs, df_attn16, df_pos0};
             k_draft_attn<<<dim3(DF_B, DF_NKV), 128, 0, st>>>(ap);
         }
-        gemm_q4k<DF_DQ>({d.wo, E, df_attn16, DF_DQ, DF_B, df_o, E, 0}, 16, st);
+        quant_act(df_attn16, DF_DQ, DF_DQ, DF_B, aq_o, ads_o, st);
+        gemm_q4k_a<DF_DQ>({d.wo, E, aq_o, ads_o, DF_B, df_o, E, 0}, st);
         {
             ConvP cp{df_o, df_dyn_a, d.attn_conv_base, df_x, df_ff_inp, nullptr, 0, 1};
             cp.side = 1;
@@ -476,10 +518,12 @@ void Engine::enqueue_draft() {
             ConvP cp{df_norm_f, df_dyn_m, d.ffn_conv_base, nullptr, nullptr, df_conv16, 0, 0};
             k_conv<<<DF_B, 512, 0, st>>>(cp);
         }
-        gemm_q4k<E>({d.wff_gate, DF_FF, df_conv16, E, DF_B, df_gg, DF_FF, 0}, 16, st);
-        gemm_q4k<E>({d.wff_up, DF_FF, df_conv16, E, DF_B, df_uu, DF_FF, 0}, 16, st);
+        quant_act(df_conv16, E, E, DF_B, aq_h, ads_h, st);
+        gemm_q4k_a<E>({d.wff_gate, DF_FF, aq_h, ads_h, DF_B, df_gg, DF_FF, 0}, st);
+        gemm_q4k_a<E>({d.wff_up, DF_FF, aq_h, ads_h, DF_B, df_uu, DF_FF, 0}, st);
         k_swiglu_half<<<DF_B, 512, 0, st>>>(df_gg, df_uu, DF_FF, DF_B, df_sw16);
-        gemm_q4k<DF_FF>({d.wff_down, E, df_sw16, DF_FF, DF_B, df_down, E, 0}, 16, st);
+        quant_act(df_sw16, DF_FF, DF_FF, DF_B, aq_ff, ads_ff, st);
+        gemm_q4k_a<DF_FF>({d.wff_down, E, aq_ff, ads_ff, DF_B, df_down, E, 0}, st);
         {
             ConvP cp{df_down, df_dyn_m, d.ffn_conv_base, df_ff_inp, df_x, nullptr, 0, 1};
             cp.side = 1;
@@ -488,7 +532,8 @@ void Engine::enqueue_draft() {
     }
     k_rmsnorm_multi<<<DF_B, 512, 0, st>>>(df_x, E, dw.output_norm, RMS_EPS, E, DF_B, nullptr, df_hid_h, df_hid_bf, E);
     // draft rows 1..15 only
-    gemm_q4k<E>({m.output, VOCAB, df_hid_h + E, E, DF_KMAX, df_logits, VOCAB, 0}, 16, st);
+    quant_act(df_hid_h + E, E, E, DF_KMAX, aq_h, ads_h, st);
+    gemm_q4k_a<E>({m.output, VOCAB, aq_h, ads_h, DF_KMAX, df_logits, VOCAB, 0}, st);
     gemm_bf16(dw.sel_hidden, df_hid_bf + E, E, df_hp, DF_RANK, E, DF_RANK, DF_KMAX, st, 32);
     k_topk_rows<<<DF_KMAX, 1024, 0, st>>>(df_logits, VOCAB, DF_KMAX, DF_TOPK, df_cand, df_unary, 1);
     {

@@ -64,6 +64,8 @@ struct Engine {
     half *Kg = nullptr, *Vg = nullptr;         // [NGLB][NKV][ctx_cap][HD]
     int *d_tok = nullptr, *d_pos = nullptr, *d_argmax = nullptr;
     int *topk_ids = nullptr; float *topk_vals = nullptr;
+    int8_t *aq_h = nullptr, *aq_o = nullptr, *aq_ff = nullptr, *aq_fc = nullptr;
+    float2 *ads_h = nullptr, *ads_o = nullptr, *ads_ff = nullptr, *ads_fc = nullptr;
     double *d_invf = nullptr;
     int *h_args = nullptr; // pinned small host buffer
 

@@ -1083,7 +1083,8 @@ __global__ void __launch_bounds__(1024) k_pack_feat(const float* __restrict__ fe
 // ------------------------------------------------------------------------------------------------ Q4_K DP4A decode/verify GEMV
 // Activations: q8 per row, codes [T][K] int8 + float2 (da, da*sum_q) per 32-value group.
 __global__ void __launch_bounds__(256) k_quant_half_act(const half* __restrict__ X, int ldx, int K, int T,
-                                                        int8_t* __restrict__ q, float2* __restrict__ ds16) {
+                                                        int8_t* __restrict__ q, float2* __restrict__ ds16,
+                                                        float* __restrict__ s32, float* __restrict__ u32) {
     const int row = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (row >= T) return;
     const half* x = X + (size_t) row * ldx;
@@ -1101,6 +1102,11 @@ __global__ void __launch_bounds__(256) k_quant_half_act(const half* __restrict__
         for (int o = 1; o < 16; o <<= 1) s16 += __shfl_xor_sync(0xffffffffu, s16, o);
         if (lane == 0) ds16[(size_t) row * (K / 16) + g * 2] = make_float2(d, d * s16);
         if (lane == 16) ds16[(size_t) row * (K / 16) + g * 2 + 1] = make_float2(d, d * s16);
+        const float s32v = s16 + __shfl_xor_sync(0xffffffffu, s16, 16);
+        if (lane == 0) {
+            if (s32) s32[(size_t) row * ng + g] = d;
+            if (u32) u32[(size_t) row * ng + g] = s32v;
+        }
     }
 }
 struct GQ4A {
@@ -1127,12 +1133,12 @@ __device__ __forceinline__ void q4k_sm_bits(int j, unsigned A, unsigned B, unsig
 // Lane l owns chunk l (16 code bytes = 32 weights) of each 1024-k tile; the tile loop stages R*1024 q8
 // bytes plus R*32 float2 scales. Per-row arithmetic is independent of T: verify rows are bit-identical
 // to plain decode rows.
-constexpr int DQ4_NR = 4, DQ4_KT = 1024, DQ4_WARPS = 8;
-template <int K, int T>
+constexpr int DQ4_KT = 1024, DQ4_WARPS = 8;
+template <int K, int T, int DQ4_NR>
 __global__ void __launch_bounds__(256) k_gemm_q4k_dp4a(GQ4A p) {
     static_assert(K % 256 == 0, "dp4a gemm: K % 256");
-    __shared__ __align__(16) int8_t sq[RMAX][DQ4_KT];
-    __shared__ __align__(8) float2 sds[RMAX][DQ4_KT / 16];
+    __shared__ __align__(16) int8_t sq[RMAX][DQ4_KT];      // [r]: xl blocks [32][16], then xh blocks [32][16]
+    __shared__ __align__(16) float4 sds[RMAX][32];          // [r][lane] = (dsl.x, dsl.y, dsh.x, dsh.y)
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int m0 = blockIdx.x * (DQ4_WARPS * DQ4_NR) + warp * DQ4_NR;
     constexpr long ROWB = (long) (K / 256) * 144;
@@ -1146,25 +1152,34 @@ __global__ void __launch_bounds__(256) k_gemm_q4k_dp4a(GQ4A p) {
     for (int kt = 0; kt < nkt; ++kt) {
         const int kbase = kt * DQ4_KT;
         const int KT = min(DQ4_KT, K - kbase);
-        // stage activation tile (codes + scales)
+        // stage activation tile into the lane-major conflict-free layout
         {
-            const int n16 = KT / 16;
-            for (int idx = tid; idx < T * n16; idx += 256) {
-                const int r = idx / n16, c = idx % n16;
-                int4 v = *reinterpret_cast<const int4*>(p.Xq + (size_t) r * K + kbase + c * 16);
-                *reinterpret_cast<int4*>(&sq[r][c * 16]) = v;
+            const int lc = lane & 7, g = lc >> 1, h = lc & 1;
+            const int sbl = lane >> 3;
+            const int gl = sbl * 8 + 2 * g, gh = gl + 1;
+            const int lb16 = gl * 2 + h, hb16 = gh * 2 + h;
+            const int l16 = lane * 16;
+            for (int idx = tid; idx < T * 32; idx += 256) {
+                const int r = idx >> 5, ln = idx & 31;
+                if (ln * 32 < KT) {
+                    const int ilc = ln & 7, ig = ilc >> 1, ih = ilc & 1, isbl = ln >> 3;
+                    const int igl = isbl * 8 + 2 * ig, igh = igl + 1;
+                    const int kl = kbase + igl * 32 + ih * 16;
+                    const int kh = kbase + igh * 32 + ih * 16;
+                    const int4 xl = *reinterpret_cast<const int4*>(p.Xq + (size_t) r * K + kl);
+                    const int4 xh = *reinterpret_cast<const int4*>(p.Xq + (size_t) r * K + kh);
+                    *reinterpret_cast<int4*>(&sq[r][ln * 16]) = xl;
+                    *reinterpret_cast<int4*>(&sq[r][512 + ln * 16]) = xh;
+                    const float2 dl = p.Xds[(size_t) r * NG16 + (kbase / 16 + igl * 2 + ih)];
+                    const float2 dh = p.Xds[(size_t) r * NG16 + (kbase / 16 + igh * 2 + ih)];
+                    sds[r][ln] = make_float4(dl.x, dl.y, dh.x, dh.y);
+                }
             }
-            const int n16s = KT / 16;
-            for (int idx = tid; idx < T * n16s; idx += 256) {
-                const int r = idx / n16s, g = idx % n16s;
-                sds[r][g] = p.Xds[(size_t) r * NG16 + kbase / 16 + g];
-            }
+            (void) lc; (void) g; (void) h; (void) sbl; (void) gl; (void) gh; (void) lb16; (void) hb16; (void) l16;
         }
         __syncthreads();
         const int lc = lane & 7, g = lc >> 1, h = lc & 1;
-        const int sbl = lane >> 3;  // 0..3 (superblock in the tile)
-        const int gl = sbl * 8 + 2 * g, gh = gl + 1;
-        const int lb16 = gl * 2 + h, hb16 = gh * 2 + h;
+        const int sbl = lane >> 3;
         const bool active = (lane * 32) < KT;
         int4 cd[DQ4_NR]; int4 mt[DQ4_NR];
         long rowbase[DQ4_NR];
@@ -1182,6 +1197,9 @@ __global__ void __launch_bounds__(256) k_gemm_q4k_dp4a(GQ4A p) {
             }
         }
         if (active) {
+            int wlo[DQ4_NR][4], whi[DQ4_NR][4];
+            float ws0a[DQ4_NR], wm0a[DQ4_NR], ws1a[DQ4_NR], wm1a[DQ4_NR];
+            bool valid[DQ4_NR];
 #pragma unroll
             for (int j = 0; j < DQ4_NR; ++j) {
                 const unsigned A = (unsigned) mt[j].y, B = (unsigned) mt[j].z, C = (unsigned) mt[j].w;
@@ -1189,28 +1207,35 @@ __global__ void __launch_bounds__(256) k_gemm_q4k_dp4a(GQ4A p) {
                 q4k_sm_bits(2 * g, A, B, C, sc0, mn0);
                 q4k_sm_bits(2 * g + 1, A, B, C, sc1, mn1);
                 const float2 dm = __half22float2(*reinterpret_cast<const half2*>(&mt[j].x));
-                const float ws0 = dm.x * (float) sc0, wm0 = dm.y * (float) mn0;
-                const float ws1 = dm.x * (float) sc1, wm1 = dm.y * (float) mn1;
+                ws0a[j] = dm.x * (float) sc0; wm0a[j] = dm.y * (float) mn0;
+                ws1a[j] = dm.x * (float) sc1; wm1a[j] = dm.y * (float) mn1;
                 const int w[4] = {cd[j].x, cd[j].y, cd[j].z, cd[j].w};
-                int lo[4], hi[4];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) { lo[i] = w[i] & 0x0F0F0F0F; hi[i] = (w[i] >> 4) & 0x0F0F0F0F; }
-                if (m0 + j < p.M) {
+                for (int i = 0; i < 4; ++i) {
+                    wlo[j][i] = w[i] & 0x0F0F0F0F;
+                    whi[j][i] = (w[i] >> 4) & 0x0F0F0F0F;
+                }
+                valid[j] = (m0 + j) < p.M;
+            }
 #pragma unroll
-                    for (int r = 0; r < T; ++r) {
-                        const int4 xl = *reinterpret_cast<const int4*>(&sq[r][gl * 32 + h * 16]);
-                        const int4 xh = *reinterpret_cast<const int4*>(&sq[r][gh * 32 + h * 16]);
-                        const float2 dsl = sds[r][lb16], dsh = sds[r][hb16];
-                        const int al[4] = {xl.x, xl.y, xl.z, xl.w};
-                        const int ah[4] = {xh.x, xh.y, xh.z, xh.w};
+            for (int r = 0; r < T; ++r) {
+                const int4 xl = *reinterpret_cast<const int4*>(&sq[r][lane * 16]);
+                const int4 xh = *reinterpret_cast<const int4*>(&sq[r][512 + lane * 16]);
+                const float4 ds4 = sds[r][lane];
+                const float2 dsl = make_float2(ds4.x, ds4.y), dsh = make_float2(ds4.z, ds4.w);
+                const int al[4] = {xl.x, xl.y, xl.z, xl.w};
+                const int ah[4] = {xh.x, xh.y, xh.z, xh.w};
+#pragma unroll
+                for (int j = 0; j < DQ4_NR; ++j) {
+                    if (valid[j]) {
                         int dl = 0, dh = 0;
 #pragma unroll
                         for (int i = 0; i < 4; ++i) {
-                            dl = __dp4a(lo[i], al[i], dl);
-                            dh = __dp4a(hi[i], ah[i], dh);
+                            dl = __dp4a(wlo[j][i], al[i], dl);
+                            dh = __dp4a(whi[j][i], ah[i], dh);
                         }
-                        const float c = ((float) dl * dsl.x) * ws0 - dsl.y * wm0 +
-                                        ((float) dh * dsh.x) * ws1 - dsh.y * wm1;
+                        const float c = ((float) dl * dsl.x) * ws0a[j] - dsl.y * wm0a[j] +
+                                        ((float) dh * dsh.x) * ws1a[j] - dsh.y * wm1a[j];
                         acc[j][r] += c;
                     }
                 }
@@ -1227,29 +1252,33 @@ __global__ void __launch_bounds__(256) k_gemm_q4k_dp4a(GQ4A p) {
             for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
             acc[j][r] = v;
         }
-    if (lane < DQ4_NR) {
-        const int j = lane, m = m0 + j;
-        if (m < p.M) {
 #pragma unroll
-            for (int r = 0; r < T; ++r) {
-                float v = acc[j][r];
-                if (p.epi == 1) {
-                    v = __fmul_rn(v, LOGIT_SCALE);
-                    v = v / LOGIT_CAP;
-                    v = tanhf(v);
-                    v = __fmul_rn(v, LOGIT_CAP);
+    for (int j = 0; j < DQ4_NR; ++j) {
+        if (lane == j) {
+            const int m = m0 + j;
+            if (m < p.M) {
+#pragma unroll
+                for (int r = 0; r < T; ++r) {
+                    float v = acc[j][r];
+                    if (p.epi == 1) {
+                        v = __fmul_rn(v, LOGIT_SCALE);
+                        v = v / LOGIT_CAP;
+                        v = tanhf(v);
+                        v = __fmul_rn(v, LOGIT_CAP);
+                    }
+                    p.Y[(size_t) r * p.ldy + m] = v;
                 }
-                p.Y[(size_t) r * p.ldy + m] = v;
             }
         }
     }
 }
 template <int K, int T>
 inline void launch_gemm_q4k_a(const GQ4A& p, cudaStream_t st) {
+    constexpr int DQ4_NR = T <= 2 ? 4 : 2;
     if (p.T <= 0) return;
     const int rows_per_block = DQ4_WARPS * DQ4_NR;
     const int gx = (p.M + rows_per_block - 1) / rows_per_block;
-    k_gemm_q4k_dp4a<K, T><<<gx, 256, 0, st>>>(p);
+    k_gemm_q4k_dp4a<K, T, DQ4_NR><<<gx, 256, 0, st>>>(p);
 }
 template <int K>
 inline void gemm_q4k_a(const GQ4A& p, cudaStream_t st) {
@@ -1273,8 +1302,190 @@ inline void gemm_q4k_a(const GQ4A& p, cudaStream_t st) {
         default: fprintf(stderr, "gemm_q4k_a: bad T %d\n", p.T); exit(1);
     }
 }
-inline void quant_act(const half* X, int ldx, int K, int T, int8_t* q, float2* ds, cudaStream_t st) {
-    k_quant_half_act<<<T, 256, 0, st>>>(X, ldx, K, T, q, ds);
+inline void quant_act(const half* X, int ldx, int K, int T, int8_t* q, float2* ds, float* s32, float* u32,
+                      cudaStream_t st) {
+    k_quant_half_act<<<T, 256, 0, st>>>(X, ldx, K, T, q, ds, s32, u32);
+}
+
+
+// ------------------------------------------------------------------------------------------------ Q4_K int8 tensor-core dense GEMM
+// mma.m16n8k32 s8xs8->s32 per 32-value group, scale/min correction in the f32 epilogue. Weight tiles are
+// the same staged 80-byte rows as the f16 FD kernel; activations are q8 codes plus per-32-group float scale
+// and sum. Column arithmetic is independent of BN/T, so R=1 and R=16 are bit-identical.
+struct GQ4I {
+    const uint8_t* W;      // raw GGUF Q4_K rows
+    int M;
+    const int8_t* Xq;      // [T][K] q8 codes
+    const float* Xs;       // [T][K/32] activation scales
+    const float* Xu;       // [T][K/32] activation code sums
+    int T;
+    float* Y; int ldy;
+    int epi;
+};
+__device__ __forceinline__ void mma_i8(int (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void i8w_q4k(const uint8_t* row, int st, int gl, int tig,
+                                        unsigned& alo, unsigned& ahi, float& wsc, float& wmn) {
+    const int off = (gl >> 1) * 32, nib = gl & 1;
+    const unsigned w0 = *reinterpret_cast<const unsigned*>(row + off + 4 * tig);
+    const unsigned w1 = *reinterpret_cast<const unsigned*>(row + off + 16 + 4 * tig);
+    alo = (w0 >> (4 * nib)) & 0x0F0F0F0Fu;
+    ahi = (w1 >> (4 * nib)) & 0x0F0F0F0Fu;
+    const int j = ((st & 1) * 4) + gl;
+    const int4 mm = *reinterpret_cast<const int4*>(row + 64);
+    const unsigned A = (unsigned) mm.y, B = (unsigned) mm.z, C = (unsigned) mm.w;
+    const int sh = 8 * (j & 3);
+    const unsigned a = (A >> sh) & 0xFF, b = (B >> sh) & 0xFF, cc = (C >> sh) & 0xFF;
+    const int sc = j < 4 ? (int) (a & 63) : (int) ((cc & 0xF) | ((a >> 6) << 4));
+    const int mni = j < 4 ? (int) (b & 63) : (int) ((cc >> 4) | ((b >> 6) << 4));
+    const float2 dm = __half22float2(*reinterpret_cast<const half2*>(&mm.x));
+    wsc = dm.x * (float) sc;
+    wmn = dm.y * (float) mni;
+}
+template <int BN_, int NS>
+inline constexpr size_t i8q_smem() {
+    constexpr int RAW = Q4BM * Q4RS;
+    constexpr int ACT = BN_ * 144;
+    return (size_t) NS * (RAW + ACT + 2 * BN_ * 16);
+}
+template <int K, int BN_, int NS = 3>
+__global__ void __launch_bounds__(256) k_gemm_q4k_i8(GQ4I p) {
+    constexpr int KS = 128, RS = 80, LDS = 144, NST = K / KS;
+    static_assert(K % KS == 0, "q4k i8 gemm: K % 128");
+    constexpr int RAW = Q4BM * RS, ACT = BN_ * LDS, SCS = BN_ * 16;
+    constexpr int STAGE = RAW + ACT + 2 * SCS;
+    constexpr int NT = BN_ / 8;
+    constexpr long ROWB = (long) (K / 256) * 144;
+    extern __shared__ __align__(16) unsigned char ism[];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
+    const int n0 = blockIdx.x * BN_, cnt = min(BN_, p.T - n0);
+    if (cnt <= 0) return;
+    const int m0 = blockIdx.y * Q4BM;
+    const uint8_t* rowq[2];
+    const uint8_t* rowm = nullptr;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int r = (tid >> 2) + 64 * j;
+        rowq[j] = p.W + (long) min(m0 + r, p.M - 1) * ROWB;
+    }
+    if (tid < Q4BM) rowm = p.W + (long) min(m0 + tid, p.M - 1) * ROWB;
+    auto issue = [&](int st, int buf) {
+        if (st < NST) {
+            unsigned char* raw = ism + buf * STAGE;
+            const int sb = st >> 1, hf = st & 1;
+            const long boff = (long) sb * 144 + 16 + hf * 64 + (tid & 3) * 16;
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+                cp16(raw + ((tid >> 2) + 64 * j) * RS + (tid & 3) * 16, rowq[j] + boff, true);
+            if (tid < Q4BM) cp16(raw + tid * RS + 64, rowm + (long) sb * 144, true);
+            unsigned char* act = raw + RAW;
+            if (tid < BN_ * 8) {
+                const int r = tid >> 3, ch = tid & 7;
+                const bool ok = r < cnt;
+                const int sr = ok ? (n0 + r) : 0;
+                cp16(act + r * LDS + ch * 16, p.Xq + (long) sr * K + st * 128 + ch * 16, ok);
+            }
+            if (tid < BN_) {
+                const bool ok = tid < cnt;
+                const int sr = ok ? (n0 + tid) : 0;
+                float* asc = reinterpret_cast<float*>(raw + RAW + ACT);
+                float* asu = reinterpret_cast<float*>(asc + BN_ * 4);
+                cp16(asc + tid * 4, p.Xs + (long) sr * (K / 32) + st * 4, ok);
+                cp16(asu + tid * 4, p.Xu + (long) sr * (K / 32) + st * 4, ok);
+            }
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    float acc[NT][4];
+#pragma unroll
+    for (int b = 0; b < NT; ++b)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[b][c] = 0.f;
+    issue(0, 0);
+    if (NS > 1) issue(1, 1);
+#pragma unroll 1
+    for (int st = 0; st < NST; ++st) {
+        asm volatile("cp.async.wait_group %0;" ::"n"(NS - 2));
+        __syncthreads();
+        issue(st + NS - 1, (st + NS - 1) % NS);
+        const unsigned char* raw = ism + (st % NS) * STAGE;
+        const unsigned char* r0 = raw + (warp * 16 + gid) * RS;
+        const unsigned char* r1 = r0 + 8 * RS;
+        const unsigned char* act = raw + RAW;
+        const float* asc = reinterpret_cast<const float*>(raw + RAW + ACT);
+        const float* asu = reinterpret_cast<const float*>(raw + RAW + ACT + SCS);
+#pragma unroll
+        for (int gl = 0; gl < 4; ++gl) {
+            unsigned alo0, ahi0, alo1, ahi1;
+            float wsc0, wmn0, wsc1, wmn1;
+            i8w_q4k(r0, st, gl, tig, alo0, ahi0, wsc0, wmn0);
+            i8w_q4k(r1, st, gl, tig, alo1, ahi1, wsc1, wmn1);
+            const unsigned a[4] = {alo0, alo1, ahi0, ahi1};
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                const int brow = nt * 8 + gid;
+                const unsigned char* rb = act + brow * LDS + gl * 32;
+                const unsigned b0 = *reinterpret_cast<const unsigned*>(rb + 4 * tig);
+                const unsigned b1 = *reinterpret_cast<const unsigned*>(rb + 16 + 4 * tig);
+                const int t0 = nt * 8 + 2 * tig, t1 = t0 + 1;
+                const float da0 = asc[t0 * 4 + gl], da1 = asc[t1 * 4 + gl];
+                const float sq0 = asu[t0 * 4 + gl], sq1 = asu[t1 * 4 + gl];
+                int iv[4] = {0, 0, 0, 0};
+                mma_i8(iv, a, b0, b1);
+                const float alpha00 = wsc0 * da0, alpha01 = wsc0 * da1;
+                const float alpha10 = wsc1 * da0, alpha11 = wsc1 * da1;
+                const float beta00 = wmn0 * da0 * sq0, beta01 = wmn0 * da1 * sq1;
+                const float beta10 = wmn1 * da0 * sq0, beta11 = wmn1 * da1 * sq1;
+                acc[nt][0] = __fsub_rn(__fmaf_rn((float) iv[0], alpha00, acc[nt][0]), beta00);
+                acc[nt][1] = __fsub_rn(__fmaf_rn((float) iv[1], alpha01, acc[nt][1]), beta01);
+                acc[nt][2] = __fsub_rn(__fmaf_rn((float) iv[2], alpha10, acc[nt][2]), beta10);
+                acc[nt][3] = __fsub_rn(__fmaf_rn((float) iv[3], alpha11, acc[nt][3]), beta11);
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;");
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+            const int m = m0 + warp * 16 + gid + hf * 8;
+            if (m >= p.M) continue;
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int tl = nt * 8 + tig * 2 + c;
+                if (tl >= cnt) continue;
+                float v = acc[nt][2 * hf + c];
+                if (p.epi == 1) {
+                    v = __fmul_rn(v, LOGIT_SCALE);
+                    v = v / LOGIT_CAP;
+                    v = tanhf(v);
+                    v = __fmul_rn(v, LOGIT_CAP);
+                }
+                p.Y[(size_t) (n0 + tl) * p.ldy + m] = v;
+            }
+        }
+    }
+}
+template <int K, int BN_>
+inline void launch_gemm_q4k_i8(const GQ4I& p, cudaStream_t st) {
+    constexpr int NS = 3;
+    static bool init = false;
+    if (!init) {
+        cudaFuncSetAttribute(k_gemm_q4k_i8<K, BN_, NS>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             (int) i8q_smem<BN_, NS>());
+        init = true;
+    }
+    const int gx = (p.T + BN_ - 1) / BN_;
+    const int gy = (p.M + Q4BM - 1) / Q4BM;
+    k_gemm_q4k_i8<K, BN_, NS><<<dim3(gx, gy), 256, i8q_smem<BN_, NS>(), st>>>(p);
+}
+template <int K>
+inline void gemm_q4k_i8(const GQ4I& p, int bn, cudaStream_t st) {
+    if (bn <= 8) launch_gemm_q4k_i8<K, 8>(p, st);
+    else launch_gemm_q4k_i8<K, 16>(p, st);
 }
 
 // ------------------------------------------------------------------------------------------------ KV commit

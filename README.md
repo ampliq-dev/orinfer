@@ -73,23 +73,24 @@ The GGUF loader reads the unsloth files directly: `UD-Q4_K_XL` shard 00001/00002
 
 ## Muse Glimmer 1.5 30B
 
-Muse Glimmer 1.5 30B is a dense 29.6B transformer with 52 layers (text model only; the ViT-G/14 perception encoder is out of scope). orinfer reads the unsloth `UD-Q4_K_XL` GGUF (14.61 GiB) and the DFlash2 drafter GGUF (1.75 GiB) directly. Weights are Q4_K; the loader maps the GGUF data region into the GPU arena with no relayout. There are 39 local layers (SWA 2048, NORM RoPE theta 500000) and 13 global layers (NoPE), gated attention, QK RMSNorm, SwiGLU 19968. Prefill uses fragment-direct Q4_K f16 tensor-core GEMMs (BN=128) and f16 flash attention; decode uses one CUDA graph per batch width with the same row arithmetic as verify. KV is 13 KiB/token on the global layers (1.625 GiB at 128k, 13.0 GiB at 1M) plus a fixed 78.0 MiB local ring. DFlash2 is a block-16 drafter: 5 layers, conv kernel 2 / group 16, selector rank 256 / top 16, target taps at layer inputs 2, 14, 26, 38 and 50. Build: `make -f engine/muse/Makefile -j12`. Binary: `build/muse/muse`.
+Muse Glimmer 1.5 30B is a dense 29.6B transformer with 52 layers (text model only; the ViT-G/14 perception encoder is out of scope). orinfer reads the unsloth `UD-Q4_K_XL` GGUF (14.61 GiB) and the DFlash2 drafter GGUF (1.75 GiB) directly. Weights are Q4_K; the loader maps the GGUF data region into the GPU arena with no relayout. There are 39 local layers (SWA 2048, NORM RoPE theta 500000) and 13 global layers (NoPE), gated attention, QK RMSNorm, SwiGLU 19968. Prefill uses fragment-direct Q4_K f16 tensor-core GEMMs (BN=128) and f16 flash attention. Decode and verify use an int8 tensor-core Q4_K GEMM (`mma.m16n8k32`, per-32-group scale/min epilogue, q8 activations); column arithmetic is identical for R=1 and R=16, and each batch width has one CUDA graph. The DFlash2 Q4_K projections use the same int8 TC path. KV is 13 KiB/token on the global layers (1.625 GiB at 128k, 13.0 GiB at 1M) plus a fixed 78.0 MiB local ring. DFlash2 is a block-16 drafter: 5 layers, conv kernel 2 / group 16, selector rank 256 / top 16, target taps at layer inputs 2, 14, 26, 38 and 50. Build: `make -f engine/muse/Makefile -j12`. Binary: `build/muse/muse`.
 
 | Muse Glimmer 1.5 30B (MAXN, jetson_clocks, exclusive GPU) | Value |
 |---|---:|
-| Load: plain / with DFlash2 | 7.0-8.5 s / 7.5-9.0 s |
+| Load: plain / with DFlash2 | 7.0-8.5 s / 7.4-9.1 s |
 | Arena: plain / with DFlash2 | 14.597 GiB / 16.339 GiB |
-| Device used: ctx 131072 plain / ctx 8192 spec / ctx 1M spec | 18.9 / 21.4 / 34.4 GiB |
+| Device used: ctx 131072 plain / ctx 8192 spec / ctx 1M spec | 18.9 / 19.0 / 33.6 GiB |
 | Prefill 1k / 8k (plain) | 281.1 / 292.5 tok/s |
 | Prefill 1k / 8k with DFlash2 injection | 276.9 / 289.2 tok/s |
-| Plain decode greedy / T=1 (1k depth) | 4.62 / 4.61 tok/s |
-| DFlash2 decode greedy / T=1 (1k depth, repo-code prompt) | 11.88 / 10.75 tok/s |
-| DFlash2 decode greedy (high-acceptance prompt p1) | 48.02 tok/s, 12.80 tok/round, accept 0.797 |
+| Plain decode greedy / T=1 (1k depth) | 8.23 / 8.21 tok/s |
+| DFlash2 decode greedy / T=1 (1k depth, repo-code prompt) | 17.61 / 12.74 tok/s |
+| DFlash2 decode greedy (high-acceptance prompt p1) | 70.71 tok/s, 12.80 tok/round, accept 0.797 |
+| Near-max 1M decode plain / spec greedy (timing only) | 4.57 / 8.39 tok/s |
 | Max context | 1,048,576 (fits; near-max decode measured at 1,048,000) |
 
-- Correctness: tokenizer parity 404,096 pieces + 46,752-token corpus, 0 mismatches; greedy tokens vs `llama-nemochonk` oracle IDENTICAL on short prompts and on 1027/4096-token prompts; Orin binary p1 greedy IDENTICAL 32/32; logits KLD 4e-5..1e-3, max|dlogit| 0.18-0.75; `smpcheck` TV 0.00102 (200k trials, T=1, top_p 0.95, top_k 20, seed 11).
+- Correctness: tokenizer parity 404,096 pieces + 46,752-token corpus, 0 mismatches. Greedy vs `llama-nemochonk` oracle on the final int8 TC path: IDENTICAL 32/32 on all three short prompts and IDENTICAL 16/16 on the 1027/4096-token prompts. Logits KLD 4e-5..5e-4 (prefill), max|dlogit| 0.18-0.75; `smpcheck` TV 0.00115 (200k trials, T=1, top_p 0.95, top_k 20, seed 11).
 - Greedy spec==plain: IDENTICAL 64/64 at every measured depth (1k/4k/8k/32k/128k) and on the short prompt. Spec decode is lossless: T=1 uses exact rejection sampling with the target top-k/top-p distribution.
-- Plain decode is below the ~12 tok/s byte floor on the Orin because the Q4_K fragment-direct kernel at BN=16 is dequant-ALU bound. Verify R=16 amortises the same tile over 16 rows, so spec speed scales with accepted tokens per round (48 tok/s high-acceptance greedy; 30.8 tok/s at 128k with 59.4% acceptance).
+- Plain decode is 7.35-8.25 tok/s on the Orin, below the ~12 tok/s byte floor (the int8 TC GEMM is weight-bandwidth and epilogue bound). Verify uses the same int8 TC kernel for all 16 rows, so spec speed scales with accepted tokens per round: 70.7 tok/s on the high-acceptance prompt, 44.1 tok/s at 128k with 59.4% acceptance, 17.6 tok/s on the low-acceptance 1k code prompt.
 
 ### Muse Glimmer 1.5 decode speed by depth
 
@@ -97,12 +98,12 @@ The prompt is prefilled once in one process; a state snapshot then restores the 
 
 | Depth | Prefill tok/s | Plain greedy | Plain T=1 | Spec greedy | tok/round | accept | Spec T=1 | tok/round | accept | Greedy spec==plain |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 1k (1027) | 276.9 | 4.62 | 4.61 | 11.88 | 3.20 | 0.160 | 10.75 | 2.86 | 0.138 | IDENTICAL 64/64 |
-| 4k (4096) | 292.4 | 4.60 | 4.58 | 13.00 | 3.56 | 0.187 | 13.74 | 3.71 | 0.203 | IDENTICAL 64/64 |
-| 8k (8169) | 289.2 | 4.59 | 4.58 | 11.12 | 3.05 | 0.146 | 8.94 | 2.42 | 0.105 | IDENTICAL 64/64 |
-| 32k (32768) | 277.8 | 4.53 | 4.52 | 19.05 | 5.33 | 0.323 | 12.04 | 3.32 | 0.177 | IDENTICAL 64/64 |
-| 128k (131072) | 240.2 | 4.35 | 4.34 | 30.80 | 9.14 | 0.594 | 15.37 | 4.57 | 0.244 | IDENTICAL 64/64 |
-| near-max 1M* | - | 3.25 | 3.24 | 6.83 | 3.20 | 0.186 | 4.81 | 2.29 | 0.118 | timing only |
+| 1k (1027) | 278.0 | 8.23 | 8.21 | 17.61 | 3.20 | 0.169 | 12.74 | 2.29 | 0.094 | IDENTICAL 64/64 |
+| 4k (4096) | 292.4 | 8.14 | 8.11 | 19.19 | 3.56 | 0.187 | 20.38 | 3.71 | 0.203 | IDENTICAL 64/64 |
+| 8k (8169) | 289.3 | 8.12 | 8.09 | 16.56 | 3.05 | 0.146 | 13.94 | 2.56 | 0.120 | IDENTICAL 64/64 |
+| 32k (32768) | 278.2 | 7.94 | 7.90 | 25.68 | 4.92 | 0.290 | 17.02 | 3.15 | 0.158 | IDENTICAL 64/64 |
+| 128k (131072) | 240.3 | 7.38 | 7.35 | 44.07 | 9.14 | 0.594 | 31.34 | 6.40 | 0.478 | IDENTICAL 64/64 |
+| near-max 1M* | - | 4.57 | 4.56 | 8.39 | 3.20 | 0.183 | 5.89 | 2.14 | 0.099 | timing only |
 
 \* ctx 1,048,576, `--start-pos 1048000`, 16 tokens, KV beyond the prompt zeroed: timing only, not real context. The prefill column is the `mbench` prefill with DFlash2 injection; plain prefill is in the table above. Near-max decode was run with separate CLI processes.
 
@@ -160,7 +161,7 @@ The data root is `/data`; create a symlink if the models live elsewhere. The bun
 - `--drafter dflash2` uses the RadixArk DFlash2 block-8 drafter. It works with greedy output only.
 - NemoChonk MTP: fixed depth 1 gives +3–8% on high-acceptance prompts. `--mode auto` selects the depth. Greedy spec is bit-identical to plain. T>0 uses exact rejection sampling. Adaptive T>0 selects exact plain sampling because sampled verify is slower. `--smpcheck` passes with TV 0.0060 at top-k 32.
 - Unsloth UD-Q4_K_XL MTP loads with `--mtp` (Q8_0 or BF16). Greedy d1-3 and auto are identical 32/32; `--smpcheck --top-k 32` passes with TV 0.00466.
-- Muse Glimmer 1.5 loads its DFlash2 drafter with `--dflash` (block 16, 5 layers, selector rank 256/top 16, loaded directly from the drafter GGUF). Greedy spec==plain is identical 64/64 at every measured depth; T=1 uses exact rejection sampling (`--smpcheck` TV 0.00102 at 200k trials, temp 1, top_p 0.95, top_k 20, seed 11). One `mbench` process runs plain/spec x greedy/T=1 on a snapshot of one prefill.
+- Muse Glimmer 1.5 loads its DFlash2 drafter with `--dflash` (block 16, 5 layers, selector rank 256/top 16, loaded directly from the drafter GGUF). Greedy spec==plain is identical 64/64 at every measured depth; T=1 uses exact rejection sampling (`--smpcheck` TV 0.00115 at 200k trials, temp 1, top_p 0.95, top_k 20, seed 11). One `mbench` process runs plain/spec x greedy/T=1 on a snapshot of one prefill.
 
 ## Context and extras
 
@@ -177,7 +178,7 @@ The data root is `/data`; create a symlink if the models live elsewhere. The bun
 - QSA prefill is quadratic at depth. A 512k prefill takes about 39 min, and no full 1M prefill was run.
 - Q6sel Mistral 5 Nano context is limited by memory. The maximum is 256k (`--ctx 262144`); 512k does not fit. A long prefill at 256k crosses the 2.5 GB memguard floor; the long 32k prefill is verified at 192k (`--ctx 196608`). Long prefills slow down at large `--ctx` because the score buffer shrinks the prefill chunk.
 - Unsloth UD-Q4_K_XL is limited to 128k context (`--ctx 131072`). 160k and 192k cross the 2.5 GB memguard floor; the long-prefill ceiling is about 155–160k.
-- Muse Glimmer 1.5 context is 1,048,576 tokens and fits: global KV 13.0 GiB + fixed local ring 78 MiB; device used 34.4 GiB at ctx 1M with the drafter. A full 1M prefill was not run; 131k prefill is 240 tok/s. Plain decode is dequant-ALU bound (4.6 tok/s at 1k, 4.35 at 128k); DFlash2 spec reaches 48 tok/s on a high-acceptance prompt and 30.8 tok/s at 128k.
+- Muse Glimmer 1.5 context is 1,048,576 tokens and fits: global KV 13.0 GiB + fixed local ring 78 MiB; device used 33.6 GiB at ctx 1M with the drafter. A full 1M prefill was not run; 131k prefill is 240 tok/s. Plain decode is 7.35-8.25 tok/s (1k..128k); DFlash2 spec reaches 70.7 tok/s on a high-acceptance prompt and 44.1 tok/s at 128k.
 
 ## More
 

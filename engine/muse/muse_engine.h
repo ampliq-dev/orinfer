@@ -66,6 +66,8 @@ struct Engine {
     int *topk_ids = nullptr; float *topk_vals = nullptr;
     int8_t *aq_h = nullptr, *aq_o = nullptr, *aq_ff = nullptr, *aq_fc = nullptr;
     float2 *ads_h = nullptr, *ads_o = nullptr, *ads_ff = nullptr, *ads_fc = nullptr;
+    float *as_h = nullptr, *au_h = nullptr, *as_o = nullptr, *au_o = nullptr;
+    float *as_ff = nullptr, *au_ff = nullptr, *as_fc = nullptr, *au_fc = nullptr;
     double *d_invf = nullptr;
     int *h_args = nullptr; // pinned small host buffer
 

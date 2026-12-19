@@ -90,6 +90,14 @@ struct Engine {
     void *h_draft = nullptr; // pinned host: cand[240] + scores[3840]
     int *h_draft_i = nullptr; float *h_draft_f = nullptr;
 
+    // state snapshot for multi-mode measurements (KV, feature ring, drafter context, logits row 0)
+    uint8_t* snap_kg = nullptr; uint8_t* snap_vg = nullptr;
+    uint8_t* snap_kl = nullptr; uint8_t* snap_vl = nullptr;
+    uint8_t* snap_feat = nullptr;
+    uint8_t* snap_dfk = nullptr; uint8_t* snap_dfv = nullptr;
+    float* snap_logits = nullptr;
+    size_t snap_bytes = 0;
+
     // graphs
     std::map<int, cudaGraphExec_t> g_dec;
     cudaGraphExec_t g_draft = nullptr;
@@ -103,6 +111,9 @@ struct Engine {
     void load_weights(const char* path, bool draft);
     void capture_decode(int R);
     void capture_draft();
+    void snapshot_save();
+    void snapshot_load();
+    void snapshot_free();
     void launch_target(int R, int pos0, const int* toks);
     void prefill(const int* toks, int N, int pos0);
     void commit_kv(int pos0, int kept);

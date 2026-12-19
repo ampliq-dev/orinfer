@@ -345,6 +345,63 @@ void Engine::commit_kv(int pos0, int kept) {
     k_kv_commit<<<dim3(kept, NL, NKV), 128, 0, st>>>(p);
 }
 
+void Engine::snapshot_free() {
+    if (snap_kg) { cudaFree(snap_kg); snap_kg = nullptr; }
+    if (snap_vg) { cudaFree(snap_vg); snap_vg = nullptr; }
+    if (snap_kl) { cudaFree(snap_kl); snap_kl = nullptr; }
+    if (snap_vl) { cudaFree(snap_vl); snap_vl = nullptr; }
+    if (snap_feat) { cudaFree(snap_feat); snap_feat = nullptr; }
+    if (snap_dfk) { cudaFree(snap_dfk); snap_dfk = nullptr; }
+    if (snap_dfv) { cudaFree(snap_dfv); snap_dfv = nullptr; }
+    if (snap_logits) { cudaFree(snap_logits); snap_logits = nullptr; }
+}
+
+void Engine::snapshot_save() {
+    const size_t kg = (size_t) NGLB * NKV * ctx_cap * HD * sizeof(half);
+    const size_t kl = (size_t) NLOC * NKV * WIN * HD * sizeof(half);
+    const size_t ft = feature ? (size_t) FRING * NTAP * E * sizeof(float) : 0;
+    const size_t dk = df_kctx ? (size_t) DF_NL * DF_NKV * WIN * HD * sizeof(half) : 0;
+    if (!snap_kg) {
+        snap_bytes = 2 * kg + 2 * kl + ft + 2 * dk + VOCAB * sizeof(float);
+        fprintf(stderr, "muse: snapshot %.3f GiB\n", snap_bytes / (double) (1ull << 30));
+        CK(cudaMalloc(&snap_kg, kg)); CK(cudaMalloc(&snap_vg, kg));
+        CK(cudaMalloc(&snap_kl, kl)); CK(cudaMalloc(&snap_vl, kl));
+        if (ft) { CK(cudaMalloc(&snap_feat, ft)); }
+        if (dk) { CK(cudaMalloc(&snap_dfk, dk)); CK(cudaMalloc(&snap_dfv, dk)); }
+        CK(cudaMalloc(&snap_logits, VOCAB * sizeof(float)));
+    }
+    CK(cudaMemcpyAsync(snap_kg, Kg, kg, cudaMemcpyDeviceToDevice, st));
+    CK(cudaMemcpyAsync(snap_vg, Vg, kg, cudaMemcpyDeviceToDevice, st));
+    CK(cudaMemcpyAsync(snap_kl, Kl, kl, cudaMemcpyDeviceToDevice, st));
+    CK(cudaMemcpyAsync(snap_vl, Vl, kl, cudaMemcpyDeviceToDevice, st));
+    if (feature) CK(cudaMemcpyAsync(snap_feat, feature, ft, cudaMemcpyDeviceToDevice, st));
+    if (df_kctx) {
+        CK(cudaMemcpyAsync(snap_dfk, df_kctx, dk, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(snap_dfv, df_vctx, dk, cudaMemcpyDeviceToDevice, st));
+    }
+    CK(cudaMemcpyAsync(snap_logits, logits, VOCAB * sizeof(float), cudaMemcpyDeviceToDevice, st));
+    CK(cudaStreamSynchronize(st));
+}
+
+void Engine::snapshot_load() {
+    if (!snap_kg) { fprintf(stderr, "snapshot_load: no snapshot\n"); exit(1); }
+    const size_t kg = (size_t) NGLB * NKV * ctx_cap * HD * sizeof(half);
+    const size_t kl = (size_t) NLOC * NKV * WIN * HD * sizeof(half);
+    const size_t ft = feature ? (size_t) FRING * NTAP * E * sizeof(float) : 0;
+    const size_t dk = df_kctx ? (size_t) DF_NL * DF_NKV * WIN * HD * sizeof(half) : 0;
+    CK(cudaMemcpyAsync(Kg, snap_kg, kg, cudaMemcpyDeviceToDevice, st));
+    CK(cudaMemcpyAsync(Vg, snap_vg, kg, cudaMemcpyDeviceToDevice, st));
+    CK(cudaMemcpyAsync(Kl, snap_kl, kl, cudaMemcpyDeviceToDevice, st));
+    CK(cudaMemcpyAsync(Vl, snap_vl, kl, cudaMemcpyDeviceToDevice, st));
+    if (feature) CK(cudaMemcpyAsync(feature, snap_feat, ft, cudaMemcpyDeviceToDevice, st));
+    if (df_kctx) {
+        CK(cudaMemcpyAsync(df_kctx, snap_dfk, dk, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(df_vctx, snap_dfv, dk, cudaMemcpyDeviceToDevice, st));
+    }
+    CK(cudaMemcpyAsync(logits, snap_logits, VOCAB * sizeof(float), cudaMemcpyDeviceToDevice, st));
+    CK(cudaStreamSynchronize(st));
+}
+
 void Engine::prefill(const int* toks, int N, int pos0) {
     const int chunk = tmax;
     for (int c0 = 0; c0 < N; c0 += chunk) {

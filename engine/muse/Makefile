@@ -26,6 +26,12 @@ $(B)/unicode.o: $(T)/unicode.cpp $(T)/*.h $(T)/unicode_tables.inc | $(B)
 $(B)/muse: $(B)/muse.o $(B)/muse_engine.o $(TOKO)
 	$(NVCC) $(NVFLAGS) $^ -o $@
 
+mbench: $(B)/mbench
+$(B)/mbench.o: tools/muse/mbench.cpp $(HDR) | $(B)
+	g++ $(CXXFLAGS) -I/usr/local/cuda/include -c $< -o $@
+$(B)/mbench: $(B)/mbench.o $(B)/muse_engine.o
+	$(NVCC) $(NVFLAGS) $^ -o $@
+
 $(B):
 	mkdir -p $(B)
 

@@ -153,7 +153,7 @@ The data root is `/data`; create a symlink if the models live elsewhere. The bun
 
 ## Speculative decoding
 
-- All five engines draft tokens and verify whole rows. Greedy output is bit-identical to plain decoding. Sampled output has the same distribution.
+- All six engines draft tokens and verify whole rows. Greedy output is bit-identical to plain decoding. Sampled output has the same distribution.
 - Greedy MTP uses an online acceptance EMA with cap 6 and confidence floor 0.74. A low-acceptance regime uses cap 4 and cumulative floor 0.69. At T>0 the cap is 6 with cumulative floor 0.60. `--adapt-thr` selects the old static threshold.
 - The 2-bit draft screen works for Q6_K and Q8_0 output heads. It rescores the top 384 candidates exactly.
 - The ranked draft head uses 40 960 rows from the project corpus frequency (`--dh-rank F --dh-n 40960`). For Q6_K_XL, `--mtp-from FILE` loads the Dec-7 MTP head from a separate GGUF.

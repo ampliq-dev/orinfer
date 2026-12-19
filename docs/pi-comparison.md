@@ -208,3 +208,17 @@ Raw vision inputs are in `tasks/V*/input/`; raw transcripts/results in `runs/<mo
 - Vision assets: `tasks/V*/input/` (V26 is a live Wikipedia screenshot; all others synthetic with known ground truth).
 - Server scripts/logs on Orin: `/mnt/ssd/pi-compare/serve.sh`, `/mnt/ssd/pi-compare/logs/`, `/mnt/ssd/pi-compare-llama/` (fork build), model files in `/mnt/ssd/models/pi-compare/`.
 - `outputs/model_files.json` and `outputs/hf_file_hashes.json` list file names/sizes/SHA-256 source hashes; `outputs/pc_sha256.json` (if present) hashes PC downloads.
+
+## 10. Long-horizon follow-up (2026-12-19)
+
+A separate long-horizon comparison was run after this 80-task battery, preserving the original report above. Two long-horizon agentic tasks were run for all three models through Pi: the repository's calibrated embedded C11 task (`proto.h`/`proto.c`, 29 hidden checks, 75 min cap) and a new 6-DOF aircraft flight-simulation task (`sim.py`/`trajectory.csv`/plots/report, 14 auto checks + reference RMSE + blind physics/process review, 60 min cap).
+
+| Long-horizon result | Qwen4 | Mistral 5 Nano | Muse Glimmer 1.5 |
+|---|---:|---:|---:|
+| `emb` hidden checks (29) | 26/29 | **29/29** | 27/29 |
+| `emb` blind process/code (2 judges, 1–5) | 3.50 | **5.00** | 2.50 |
+| `aircraft` auto checks (14) | **14/14** | **14/14** | **14/14** |
+| `aircraft` blind physics/process (2 judges, 1–5) | **4.50** | **4.50** | 3.00 |
+
+Long-horizon ranking: **Mistral > Qwen4 > Muse**. Full protocol, per-model wall/turns/tool calls/tokens/compactions, failure notes, reference RMSE values, judge comments, harness/context caveats and files are in [LONG_HORIZON.md](LONG_HORIZON.md) and `long/` (blinded bundles in `long/blind/`, keys in `long/blind_key/`, raw logs in `long/runs/`).
+

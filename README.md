@@ -185,6 +185,6 @@ The data root is `/data`; create a symlink if the models live elsewhere. The bun
 - [STATUS.md](STATUS.md), [DESIGN.md](DESIGN.md), [PROFILE.md](PROFILE.md) and `engine/*/STATUS*.md` document the measured state and design. [engine/mistral5/STATUS.md](engine/mistral5/STATUS.md) covers Mistral 5 Nano and [engine/muse/STATUS.md](engine/muse/STATUS.md) covers Muse Glimmer 1.5 30B.
 - [docs/benchmarks.md](docs/benchmarks.md) holds the first-release comparison, old depth tables, footnotes and reproduction notes.
 - [docs/agentic-tests.md](docs/agentic-tests.md) holds the 75-minute agentic tests. [docs/demos.md](docs/demos.md) holds the Browser OS and horse screenshots.
-- [docs/pi-comparison.md](docs/pi-comparison.md) holds a three-model quality comparison through the Pi harness.
+- [docs/pi-comparison.md](docs/pi-comparison.md) holds a three-model quality comparison through the Pi harness. [docs/long-horizon.md](docs/long-horizon.md) holds the long-horizon engineering tasks (embedded library and aircraft simulation).
 - [docs/inkling-bench.md](docs/inkling-bench.md), [docs/core-layout.md](docs/core-layout.md) and [docs/v0.2-notes.md](docs/v0.2-notes.md) hold module details.
 - Regression checks: `tools/check.sh`, `tools/g4/reg4.sh`, `tools/orn/job_regress.sh`, `tools/orn/spec_check.py` and `serve/tests/`. Run them after kernel changes.

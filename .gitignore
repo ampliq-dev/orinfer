@@ -10,3 +10,4 @@ build_*/
 tools/vref/vref
 .scratch/
 logs/
+tools/muse/oracle

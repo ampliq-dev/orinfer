@@ -1,6 +1,6 @@
 # orinfer — русская версия
 
-orinfer — движок вывода на C++/CUDA для пяти MoE-моделей на одной Jetson AGX Orin 64 ГБ. Система: JetPack 7.2, L4T R39.2, CUDA 13.2, sm_87. Модели: Inkling-2-Mini (26.4B), GigaChat4-37B-A4B, Ornith-1.5-35B-A3B, Qwen4-35B-A3B и Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, 95.2B всего / 6.7B активно). Первые четыре модели используют GGUF. Mistral 5 Nano использует свой формат M5PK: его собирает `m5_convert` из официальных safetensors Hugging Face. В движке собственные CUDA-ядра, CUDA-графы на весь токен, lossless-спекулятивное декодирование и HTTP-сервер с API OpenAI и Anthropic. PyTorch и TensorRT не используются.
+orinfer — движок вывода на C++/CUDA для шести моделей на одной Jetson AGX Orin 64 ГБ. Система: JetPack 7.2, L4T R39.2, CUDA 13.2, sm_87. Модели: Inkling-2-Mini (26.4B), GigaChat4-37B-A4B, Ornith-1.5-35B-A3B, Qwen4-35B-A3B, Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, 95.2B всего / 6.7B активно) и Muse Glimmer 1.5 30B (плотная, текст). Первые четыре модели и Muse Glimmer 1.5 используют GGUF. Mistral 5 Nano использует свой формат M5PK: его собирает `m5_convert` из официальных safetensors Hugging Face. В движке собственные CUDA-ядра, CUDA-графы на весь токен, lossless-спекулятивное декодирование и HTTP-сервер с API OpenAI и Anthropic. PyTorch и TensorRT не используются.
 
 Полная английская версия — [README.md](README.md).
 
@@ -70,6 +70,42 @@ Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) — 95.2 млрд парамет
 - MTP T=1: prompt2 обычный 25.59, auto 25.61 (откат в обычный), фиксированный d1 27.32. `--smpcheck --top-k 32` TV 0.00466. BF16 MTP даёт те же greedy-токены.
 - Максимальный контекст: 128k (`--ctx 131072`) с MTP. KV — 3.02 ГБ; свободно 4.84 GiB после состояния; VmHWM 56.9 ГБ. Уникальный промпт 32k на 128k префилится на 463.76 т/с. 160k и 192k срабатывают на порог memguard 2.5 ГБ; потолок длинного prefill — около 155–160k. 256k не помещается.
 
+## Muse Glimmer 1.5 30B
+
+Muse Glimmer 1.5 30B — плотный трансформер на 29.6B параметров, 52 слоя (только текст; зрительный энкодер ViT-G/14 вне рамок). orinfer читает GGUF `UD-Q4_K_XL` от unsloth (14.61 GiB) и GGUF драфтера DFlash2 (1.75 GiB) напрямую. Веса Q4_K; лоадер переносит область данных GGUF в GPU-арену без перекладки. 39 локальных слоёв (SWA 2048, NORM RoPE theta 500000) и 13 глобальных (NoPE), gated attention, QK RMSNorm, SwiGLU 19968. Prefill — fragment-direct Q4_K GEMM на f16 тензорных ядрах (BN=128) и f16 flash attention; декод — один CUDA-граф на ширину батча с той же арифметикой строк, что и verify. KV — 13 КиБ/токен на глобальных слоях (1.625 GiB на 128k, 13.0 GiB на 1M) плюс фиксированное локальное кольцо 78.0 MiB. DFlash2 — блочный драфтер на 16 токенов: 5 слоёв, conv kernel 2 / group 16, selector rank 256 / top 16, тапы со входов слоёв 2, 14, 26, 38 и 50. Сборка: `make -f engine/muse/Makefile -j12`. Бинарник: `build/muse/muse`.
+
+| Muse Glimmer 1.5 30B (MAXN, jetson_clocks, эксклюзивный GPU) | Значение |
+|---|---:|
+| Загрузка: обычно / с DFlash2 | 7.0-8.5 с / 7.5-9.0 с |
+| Арена: обычно / с DFlash2 | 14.597 GiB / 16.339 GiB |
+| Занято GPU: ctx 131072 обычно / ctx 8192 спека / ctx 1M спека | 18.9 / 21.4 / 34.4 GiB |
+| Prefill 1k / 8k (обычный) | 281.1 / 292.5 т/с |
+| Prefill 1k / 8k с инъекцией DFlash2 | 276.9 / 289.2 т/с |
+| Обычный декод greedy / T=1 (глубина 1k) | 4.62 / 4.61 т/с |
+| Декод DFlash2 greedy / T=1 (глубина 1k, промпт-код) | 11.88 / 10.75 т/с |
+| Декод DFlash2 greedy (промпт p1 с высокой приёмкой) | 48.02 т/с, 12.80 ток/раунд, accept 0.797 |
+| Максимальный контекст | 1,048,576 (помещается; near-max декод замерен на 1,048,000) |
+
+- Корректность: паритет токенизатора 404 096 кусков + корпус 46 752 токена, 0 расхождений; greedy-токены против оракула `llama-nemochonk` IDENTICAL на коротких промптах и на 1027/4096 токенах; p1 greedy на Orin IDENTICAL 32/32; KLD логтов 4e-5..1e-3, max|dlogit| 0.18-0.75; `smpcheck` TV 0.00102 (200 тыс. испытаний, T=1, top_p 0.95, top_k 20, seed 11).
+- Greedy спека == обычному декоду: IDENTICAL 64/64 на каждой глубине (1k/4k/8k/32k/128k) и на коротком промпте. Спека lossless: T=1 использует точное rejection-сэмплирование с целевым распределением top-k/top-p.
+- Обычный декод ниже полосового предела ~12 т/с на Orin, потому что fragment-direct ядро Q4_K при BN=16 упирается в ALU деквантования. Verify R=16 амортизирует ту же плитку на 16 строк, поэтому скорость спеки растёт с числом принятых токенов за раунд (48 т/с на промпте с высокой приёмкой; 30.8 т/с на 128k при приёмке 59.4%).
+
+### Скорость декода Muse Glimmer 1.5 по глубине
+
+Промпт префилится один раз в одном процессе; снимок состояния затем восстанавливает KV, кольцо признаков и контекст драфтера после prefill для каждого режима (обычный/спека × greedy/T=1), по 64 токена. Промпты — фрагменты исходников репозитория. T=1: temperature 1, top_p 0.95, top_k 20, seed 11. DFlash2 использует 15 черновиков.
+
+| Глубина | Prefill т/с | Обычный greedy | Обычный T=1 | Спека greedy | ток/раунд | accept | Спека T=1 | ток/раунд | accept | Greedy спека==обычный |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 1k (1027) | 276.9 | 4.62 | 4.61 | 11.88 | 3.20 | 0.160 | 10.75 | 2.86 | 0.138 | IDENTICAL 64/64 |
+| 4k (4096) | 292.4 | 4.60 | 4.58 | 13.00 | 3.56 | 0.187 | 13.74 | 3.71 | 0.203 | IDENTICAL 64/64 |
+| 8k (8169) | 289.2 | 4.59 | 4.58 | 11.12 | 3.05 | 0.146 | 8.94 | 2.42 | 0.105 | IDENTICAL 64/64 |
+| 32k (32768) | 277.8 | 4.53 | 4.52 | 19.05 | 5.33 | 0.323 | 12.04 | 3.32 | 0.177 | IDENTICAL 64/64 |
+| 128k (131072) | 240.2 | 4.35 | 4.34 | 30.80 | 9.14 | 0.594 | 15.37 | 4.57 | 0.244 | IDENTICAL 64/64 |
+| near-max 1M* | - | 3.25 | 3.24 | 6.83 | 3.20 | 0.186 | 4.81 | 2.29 | 0.118 | только тайминг |
+
+\* ctx 1,048,576, `--start-pos 1048000`, 16 токенов, KV за пределами промпта нулевой: только тайминг, не реальный контекст. В колонке Prefill — prefill из `mbench` с инъекцией DFlash2; обычный prefill — в таблице выше. Near-max декод запускался отдельными процессами CLI.
+
+
 ## Модели
 
 | Модель | Веса в `$MODELS` | Память | Сборка | Бинарник |
@@ -79,8 +115,9 @@ Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) — 95.2 млрд парамет
 | Ornith-1.5-35B-A3B | `ornith-1.5-35b-a3b/...Q4_K_M.gguf`, `...fp8-gguf/...FP8-native.gguf` | 24 / 41 ГБ | `make -f engine/ornith/Makefile -j12 all` | `build/orn/orn` |
 | Qwen4-35B-A3B | `Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf` + `mtp-Qwen4-35B-A3B-Q8_0.gguf`; опция Swift Q4_K_XL | 28 ГБ | `make -f engine/qwen4/Makefile -j12` | `build/q4/q4` |
 | Mistral 5 Nano / NemoChonk (95.2B MoE, 6.7B активно) | Официальные safetensors HF `NemoChonk-Nano-95B-A7B-Preview` -> свой `m5_convert` собирает `m5_nano.m5pk`; `m5_nano_q6sel.patch`; GGUF unsloth `UD-Q4_K_XL` напрямую + MTP (`--mtp`) | Полная 55.68 GiB / Q6sel 50.50 GiB | `make -f engine/mistral5/Makefile -j12` | `build/nc/nc` |
+| Muse Glimmer 1.5 30B (плотная, текст) | `muse/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` + `muse/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` | 18.9 GiB на 128k обычно; 34.4 GiB на 1M с драфтером | `make -f engine/muse/Makefile -j12` | `build/muse/muse` |
 
-Пакеты Mistral 5 Nano используют M5PK с Q6_0 и Q8_0 по каждому тензору. Лоадер читает официальные safetensors или упакованный M5PK. Vision-башня вне рамок; Mistral 5 Nano — только текст.
+Пакеты Mistral 5 Nano используют M5PK с Q6_0 и Q8_0 по каждому тензору. Лоадер читает официальные safetensors или упакованный M5PK. Vision-башня вне рамок; Mistral 5 Nano — только текст. Muse Glimmer 1.5 30B в orinfer — только текст (его `mmproj` не реализован); драфтер DFlash2 грузится из своего GGUF через `--dflash`.
 
 Qwen4 — текущая основная работа: UD-Q6_K_XL + Dec-7 MTP (`--mtp-from`). Swift Q4_K_XL — файнтюн и поддерживаемая опция. Второй сплит Qwen4 хранит только таблицу токенов по слоям (PLE); её можно задать через `--ple FILE`.
 

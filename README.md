@@ -1,6 +1,6 @@
 # orinfer
 
-orinfer is a C++/CUDA inference engine for five MoE models on one Jetson AGX Orin 64 GB. The system uses JetPack 7.2, L4T R39.2, CUDA 13.2 and sm_87. The models are Inkling-2-Mini (26.4B), GigaChat4-37B-A4B, Ornith-1.5-35B-A3B, Qwen4-35B-A3B and Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, 95.2B total / 6.7B active). orinfer uses GGUF weights for the first four models. Mistral 5 Nano uses its own M5PK pack, built by `m5_convert` from the official Hugging Face safetensors. orinfer has hand-written CUDA kernels, whole-token CUDA graphs, lossless speculative decoding and an HTTP server with OpenAI and Anthropic APIs. It does not use PyTorch or TensorRT.
+orinfer is a C++/CUDA inference engine for six models on one Jetson AGX Orin 64 GB. The system uses JetPack 7.2, L4T R39.2, CUDA 13.2 and sm_87. The models are Inkling-2-Mini (26.4B), GigaChat4-37B-A4B, Ornith-1.5-35B-A3B, Qwen4-35B-A3B, Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, 95.2B total / 6.7B active) and Muse Glimmer 1.5 30B (dense, text). orinfer uses GGUF weights for the first four models and for Muse Glimmer 1.5. Mistral 5 Nano uses its own M5PK pack, built by `m5_convert` from the official Hugging Face safetensors. orinfer has hand-written CUDA kernels, whole-token CUDA graphs, lossless speculative decoding and an HTTP server with OpenAI and Anthropic APIs. It does not use PyTorch or TensorRT.
 
 ## Performance
 
@@ -71,6 +71,42 @@ The GGUF loader reads the unsloth files directly: `UD-Q4_K_XL` shard 00001/00002
 - MTP T=1: prompt2 plain 25.59, auto 25.61 (plain fallback), fixed d1 27.32. `--smpcheck --top-k 32` TV 0.00466. BF16 MTP runs with the same greedy tokens.
 - Max context: 128k (`--ctx 131072`) with MTP. KV is 3.02 GB; device free after state is 4.84 GiB; VmHWM 56.9 GB. A unique 32k prompt at 128k prefills at 463.76 tok/s. 160k and 192k cross the 2.5 GB memguard floor; the long-prefill ceiling is about 155–160k. 256k does not fit.
 
+## Muse Glimmer 1.5 30B
+
+Muse Glimmer 1.5 30B is a dense 29.6B transformer with 52 layers (text model only; the ViT-G/14 perception encoder is out of scope). orinfer reads the unsloth `UD-Q4_K_XL` GGUF (14.61 GiB) and the DFlash2 drafter GGUF (1.75 GiB) directly. Weights are Q4_K; the loader maps the GGUF data region into the GPU arena with no relayout. There are 39 local layers (SWA 2048, NORM RoPE theta 500000) and 13 global layers (NoPE), gated attention, QK RMSNorm, SwiGLU 19968. Prefill uses fragment-direct Q4_K f16 tensor-core GEMMs (BN=128) and f16 flash attention; decode uses one CUDA graph per batch width with the same row arithmetic as verify. KV is 13 KiB/token on the global layers (1.625 GiB at 128k, 13.0 GiB at 1M) plus a fixed 78.0 MiB local ring. DFlash2 is a block-16 drafter: 5 layers, conv kernel 2 / group 16, selector rank 256 / top 16, target taps at layer inputs 2, 14, 26, 38 and 50. Build: `make -f engine/muse/Makefile -j12`. Binary: `build/muse/muse`.
+
+| Muse Glimmer 1.5 30B (MAXN, jetson_clocks, exclusive GPU) | Value |
+|---|---:|
+| Load: plain / with DFlash2 | 7.0-8.5 s / 7.5-9.0 s |
+| Arena: plain / with DFlash2 | 14.597 GiB / 16.339 GiB |
+| Device used: ctx 131072 plain / ctx 8192 spec / ctx 1M spec | 18.9 / 21.4 / 34.4 GiB |
+| Prefill 1k / 8k (plain) | 281.1 / 292.5 tok/s |
+| Prefill 1k / 8k with DFlash2 injection | 276.9 / 289.2 tok/s |
+| Plain decode greedy / T=1 (1k depth) | 4.62 / 4.61 tok/s |
+| DFlash2 decode greedy / T=1 (1k depth, repo-code prompt) | 11.88 / 10.75 tok/s |
+| DFlash2 decode greedy (high-acceptance prompt p1) | 48.02 tok/s, 12.80 tok/round, accept 0.797 |
+| Max context | 1,048,576 (fits; near-max decode measured at 1,048,000) |
+
+- Correctness: tokenizer parity 404,096 pieces + 46,752-token corpus, 0 mismatches; greedy tokens vs `llama-nemochonk` oracle IDENTICAL on short prompts and on 1027/4096-token prompts; Orin binary p1 greedy IDENTICAL 32/32; logits KLD 4e-5..1e-3, max|dlogit| 0.18-0.75; `smpcheck` TV 0.00102 (200k trials, T=1, top_p 0.95, top_k 20, seed 11).
+- Greedy spec==plain: IDENTICAL 64/64 at every measured depth (1k/4k/8k/32k/128k) and on the short prompt. Spec decode is lossless: T=1 uses exact rejection sampling with the target top-k/top-p distribution.
+- Plain decode is below the ~12 tok/s byte floor on the Orin because the Q4_K fragment-direct kernel at BN=16 is dequant-ALU bound. Verify R=16 amortises the same tile over 16 rows, so spec speed scales with accepted tokens per round (48 tok/s high-acceptance greedy; 30.8 tok/s at 128k with 59.4% acceptance).
+
+### Muse Glimmer 1.5 decode speed by depth
+
+The prompt is prefilled once in one process; a state snapshot then restores the post-prefill KV, feature ring and drafter context for each mode (plain/spec x greedy/T=1), 64 tokens per mode. Prompt files are slices of the repository source text. T=1 uses temperature 1, top_p 0.95, top_k 20, seed 11. DFlash2 uses 15 drafts.
+
+| Depth | Prefill tok/s | Plain greedy | Plain T=1 | Spec greedy | tok/round | accept | Spec T=1 | tok/round | accept | Greedy spec==plain |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 1k (1027) | 276.9 | 4.62 | 4.61 | 11.88 | 3.20 | 0.160 | 10.75 | 2.86 | 0.138 | IDENTICAL 64/64 |
+| 4k (4096) | 292.4 | 4.60 | 4.58 | 13.00 | 3.56 | 0.187 | 13.74 | 3.71 | 0.203 | IDENTICAL 64/64 |
+| 8k (8169) | 289.2 | 4.59 | 4.58 | 11.12 | 3.05 | 0.146 | 8.94 | 2.42 | 0.105 | IDENTICAL 64/64 |
+| 32k (32768) | 277.8 | 4.53 | 4.52 | 19.05 | 5.33 | 0.323 | 12.04 | 3.32 | 0.177 | IDENTICAL 64/64 |
+| 128k (131072) | 240.2 | 4.35 | 4.34 | 30.80 | 9.14 | 0.594 | 15.37 | 4.57 | 0.244 | IDENTICAL 64/64 |
+| near-max 1M* | - | 3.25 | 3.24 | 6.83 | 3.20 | 0.186 | 4.81 | 2.29 | 0.118 | timing only |
+
+\* ctx 1,048,576, `--start-pos 1048000`, 16 tokens, KV beyond the prompt zeroed: timing only, not real context. The prefill column is the `mbench` prefill with DFlash2 injection; plain prefill is in the table above. Near-max decode was run with separate CLI processes.
+
+
 ## Models
 
 | Model | Weights under `$MODELS` | Declare | Build | Binary |
@@ -80,8 +116,9 @@ The GGUF loader reads the unsloth files directly: `UD-Q4_K_XL` shard 00001/00002
 | Ornith-1.5-35B-A3B (MoE) | `ornith-1.5-35b-a3b/Ornith-1.5-35B-Q4_K_M.gguf`, `ornith-1.5-35b-a3b-fp8-gguf/Ornith-1.5-35B-A3B-FP8-native.gguf` | 24 / 41 GB | `make -f engine/ornith/Makefile -j12 all` | `build/orn/orn` |
 | Qwen4-35B-A3B (MoE) | `Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf` + `mtp-Qwen4-35B-A3B-Q8_0.gguf`; Swift Q4_K_XL option | 28 GB | `make -f engine/qwen4/Makefile -j12` | `build/q4/q4` |
 | Mistral 5 Nano / NemoChonk (95.2B MoE, 6.7B active) | Official HF safetensors `NemoChonk-Nano-95B-A7B-Preview` -> own `m5_convert` packs `m5_nano.m5pk`; `m5_nano_q6sel.patch`; direct unsloth GGUF `UD-Q4_K_XL` shards + MTP (`--mtp`) | Full 55.68 GiB / Q6sel 50.50 GiB | `make -f engine/mistral5/Makefile -j12` | `build/nc/nc` |
+| Muse Glimmer 1.5 30B (dense, text) | `muse/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` + `muse/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` | 18.9 GiB at 128k plain; 34.4 GiB at 1M with drafter | `make -f engine/muse/Makefile -j12` | `build/muse/muse` |
 
-Mistral 5 Nano packs use per-tensor Q6_0 and Q8_0 with the M5PK format. The loader reads the official safetensors or the packed M5PK file. The vision tower is out of scope; Mistral 5 Nano is text-only.
+Mistral 5 Nano packs use per-tensor Q6_0 and Q8_0 with the M5PK format. The loader reads the official safetensors or the packed M5PK file. The vision tower is out of scope; Mistral 5 Nano is text-only. Muse Glimmer 1.5 30B is text-only in orinfer (its `mmproj` vision encoder is not implemented); the DFlash2 drafter loads from its own GGUF.
 
 Qwen4 is the current default work: UD-Q6_K_XL with the Dec-7 MTP head (`--mtp-from`). Swift-Qwen4-35B-A3B Q4_K_XL is a fine-tune and a supported option. Qwen4 split 2 holds only the per-layer token table, which the engine reads through the page cache. Pass `--ple FILE` if the file has another name. The old UD-Q4_K_XL file remains for the moved first-release tests.
 
@@ -103,6 +140,9 @@ make -j12
 make -f engine/mistral5/Makefile -j12
 ./build/nc/nc --model $MODELS/m5_nano.m5pk --patch $MODELS/m5_nano_q6sel.patch --ctx 262144 --tokens prompt.ids --gen 32 --mode auto --mtp-prompt
 ./build/nc/nc --model $MODELS/unsloth-q4/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --mtp $MODELS/unsloth-q4/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --ctx 131072 --tokens prompt.ids --gen 32 --mode auto
+make -f engine/muse/Makefile -j12
+./build/muse/muse gen --model $MODELS/muse/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --dflash $MODELS/muse/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --tokens prompt.ids --gen 128 --temp 0
+./build/muse/muse gen --model $MODELS/muse/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --tokens prompt.ids --gen 128 --temp 1 --top-p 0.95 --top-k 20 --seed 11
 bash tools/q4/make_bundle.sh
 python3 BUNDLE/serve/run_server.py --config BUNDLE/q4serve.json
 bash /mnt/ssd/pi-agx/start-qwen4.sh
@@ -120,6 +160,7 @@ The data root is `/data`; create a symlink if the models live elsewhere. The bun
 - `--drafter dflash2` uses the RadixArk DFlash2 block-8 drafter. It works with greedy output only.
 - NemoChonk MTP: fixed depth 1 gives +3–8% on high-acceptance prompts. `--mode auto` selects the depth. Greedy spec is bit-identical to plain. T>0 uses exact rejection sampling. Adaptive T>0 selects exact plain sampling because sampled verify is slower. `--smpcheck` passes with TV 0.0060 at top-k 32.
 - Unsloth UD-Q4_K_XL MTP loads with `--mtp` (Q8_0 or BF16). Greedy d1-3 and auto are identical 32/32; `--smpcheck --top-k 32` passes with TV 0.00466.
+- Muse Glimmer 1.5 loads its DFlash2 drafter with `--dflash` (block 16, 5 layers, selector rank 256/top 16, loaded directly from the drafter GGUF). Greedy spec==plain is identical 64/64 at every measured depth; T=1 uses exact rejection sampling (`--smpcheck` TV 0.00102 at 200k trials, temp 1, top_p 0.95, top_k 20, seed 11). One `mbench` process runs plain/spec x greedy/T=1 on a snapshot of one prefill.
 
 ## Context and extras
 
@@ -136,10 +177,11 @@ The data root is `/data`; create a symlink if the models live elsewhere. The bun
 - QSA prefill is quadratic at depth. A 512k prefill takes about 39 min, and no full 1M prefill was run.
 - Q6sel Mistral 5 Nano context is limited by memory. The maximum is 256k (`--ctx 262144`); 512k does not fit. A long prefill at 256k crosses the 2.5 GB memguard floor; the long 32k prefill is verified at 192k (`--ctx 196608`). Long prefills slow down at large `--ctx` because the score buffer shrinks the prefill chunk.
 - Unsloth UD-Q4_K_XL is limited to 128k context (`--ctx 131072`). 160k and 192k cross the 2.5 GB memguard floor; the long-prefill ceiling is about 155–160k.
+- Muse Glimmer 1.5 context is 1,048,576 tokens and fits: global KV 13.0 GiB + fixed local ring 78 MiB; device used 34.4 GiB at ctx 1M with the drafter. A full 1M prefill was not run; 131k prefill is 240 tok/s. Plain decode is dequant-ALU bound (4.6 tok/s at 1k, 4.35 at 128k); DFlash2 spec reaches 48 tok/s on a high-acceptance prompt and 30.8 tok/s at 128k.
 
 ## More
 
-- [STATUS.md](STATUS.md), [DESIGN.md](DESIGN.md), [PROFILE.md](PROFILE.md) and `engine/*/STATUS*.md` document the measured state and design. [engine/mistral5/STATUS.md](engine/mistral5/STATUS.md) covers Mistral 5 Nano.
+- [STATUS.md](STATUS.md), [DESIGN.md](DESIGN.md), [PROFILE.md](PROFILE.md) and `engine/*/STATUS*.md` document the measured state and design. [engine/mistral5/STATUS.md](engine/mistral5/STATUS.md) covers Mistral 5 Nano and [engine/muse/STATUS.md](engine/muse/STATUS.md) covers Muse Glimmer 1.5 30B.
 - [docs/benchmarks.md](docs/benchmarks.md) holds the first-release comparison, old depth tables, footnotes and reproduction notes.
 - [docs/agentic-tests.md](docs/agentic-tests.md) holds the 75-minute agentic tests. [docs/demos.md](docs/demos.md) holds the Browser OS and horse screenshots.
 - [docs/inkling-bench.md](docs/inkling-bench.md), [docs/core-layout.md](docs/core-layout.md) and [docs/v0.2-notes.md](docs/v0.2-notes.md) hold module details.

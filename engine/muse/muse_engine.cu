@@ -410,7 +410,7 @@ void Engine::prefill(const int* toks, int N, int pos0) {
         CK(cudaMemcpy(d_pos, &p0, sizeof(int), cudaMemcpyHostToDevice));
         CK(cudaMemcpy(d_tok, toks + c0, T * sizeof(int), cudaMemcpyHostToDevice));
         const bool last = (c0 + T >= N);
-        const int bn = T > 16 ? 64 : 16;
+        const int bn = T > 64 ? 128 : (T > 16 ? 64 : 16);
         enqueue_forward(T, bn, true, last, feature != nullptr);
         commit_kv(p0, T);
         if (use_spec) inject_draft(p0, T);
@@ -421,7 +421,7 @@ void Engine::prefill(const int* toks, int N, int pos0) {
 // ------------------------------------------------------------------------------------------------ drafter
 void Engine::inject_draft(int base, int m) {
     if (!use_spec || !has_dflash || m <= 0) return;
-    const int bn = m <= 16 ? 16 : 64;
+    const int bn = m <= 16 ? 16 : (m > 64 ? 128 : 64);
     k_pack_feat<<<m, 1024, 0, st>>>(feature, base, m, fc_act);
     gemm_q4k<DF_FC_K>({dw.fc, E, fc_act, DF_FC_K, m, fc_y, E, 0}, bn, st);
     k_rmsnorm_multi<<<m, 512, 0, st>>>(fc_y, E, dw.enc_output_norm, RMS_EPS, E, m, nullptr, c_half, nullptr, E);

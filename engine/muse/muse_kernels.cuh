@@ -151,8 +151,9 @@ __global__ void __launch_bounds__(Q4FD_T) k_gemm_q4k(GQ4 p) {
             if (tid < Q4BM)
                 cp16(raw + tid * RS + 64, rowm + (long) sb * 144, true);
             unsigned char* act = raw + RAW;
+            constexpr int NACT_T = (BN_ * APR + Q4FD_T - 1) / Q4FD_T;
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < NACT_T; ++j) {
                 const int id = tid + Q4FD_T * j;
                 if (id < BN_ * APR) {
                     const int r = id / APR, pc = id % APR;
@@ -235,8 +236,9 @@ inline void launch_gemm_q4k(const GQ4& p, cudaStream_t st) {
 }
 template <int K>
 inline void gemm_q4k(const GQ4& p, int bn, cudaStream_t st) {
-    if (bn <= 16) launch_gemm_q4k<K, 16, 4>(p, st);
-    else          launch_gemm_q4k<K, 64, 2>(p, st);
+    if (bn <= 16)      launch_gemm_q4k<K, 16, 4>(p, st);
+    else if (bn <= 64) launch_gemm_q4k<K, 64, 2>(p, st);
+    else               launch_gemm_q4k<K, 128, 2>(p, st);
 }
 inline void set_q4k_attrs() {
     cudaFuncSetAttribute(k_gemm_q4k<4096, 16, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) q4_smem<16, 4>());
@@ -247,6 +249,10 @@ inline void set_q4k_attrs() {
     cudaFuncSetAttribute(k_gemm_q4k<6656, 64, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) q4_smem<64, 2>());
     cudaFuncSetAttribute(k_gemm_q4k<19968, 64, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) q4_smem<64, 2>());
     cudaFuncSetAttribute(k_gemm_q4k<33280, 64, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) q4_smem<64, 2>());
+    cudaFuncSetAttribute(k_gemm_q4k<4096, 128, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) q4_smem<128, 2>());
+    cudaFuncSetAttribute(k_gemm_q4k<6656, 128, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) q4_smem<128, 2>());
+    cudaFuncSetAttribute(k_gemm_q4k<19968, 128, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) q4_smem<128, 2>());
+    cudaFuncSetAttribute(k_gemm_q4k<33280, 128, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) q4_smem<128, 2>());
 }
 
 // ------------------------------------------------------------------------------------------------ BF16 GEMM (f16/bf16 tensor cores)

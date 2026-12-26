@@ -518,3 +518,28 @@ attn+ffn+MoE+head without GDN 0.010699 (fails); GDN+attn+ffn 0.009537; GDN-out+M
 - Kept `/mnt/ssd/models/m5_nano.m5pk` (original reference) and the Q6sel patch, and kept
   `/mnt/ssd/models/qwen4-b1`. The Q4/MTP files live in `/mnt/ssd/models/unsloth-q4/`
   (49.71 GiB + 3.29 GiB + 4.76 GiB). Qwen4 stays off; no extra processes.
+
+## Round 8 (external RTX 3080, experimental two-worker split)
+
+- Added `--egpu-worker prefix|suffix` to `nc`, layer-range forward/prefill, external
+  HC-stream input, and an AF_UNIX protocol in `engine/mistral5/m5.cu`; `tools/egpu_run.py`
+  orchestrates the two processes. Build is now a sm_87 + sm_86 fatbin. Normal single-GPU
+  defaults are unchanged.
+- Tested split 33: prefix Orin holds layers 0–32 (41.919 GiB arena, ~17.06 GiB free);
+  suffix RTX 3080 holds layers 33–39 + output head (8.330 GiB arena, ~1.04 GiB free before
+  prefill buffers). Suffix owns all weights, routed experts, KV/indexer cache and GDN
+  state of those layers. This is a fixed block split, not a dynamic hot-expert cache.
+- Decode benchmark (`--ctx 4096 --bench 32 --depth 1027`, Q6sel, MAXN/jetson_clocks):
+  original single Orin 32.986 ms/token = 30.32 tok/s; hybrid 27.301 ms/token = 36.63 tok/s
+  (+20.8% throughput, −17.2% latency). Stage wall means: prefix 24.615 ms, suffix 2.685 ms.
+- Prompt 1024, chunk 1024, suffix pf cap 1024: prefill 1751.2 ms = 584.73 tok/s;
+  decode 5 steps 136.89 ms = 36.53 tok/s. Baseline single Orin total for 6 tokens
+  2005.4 ms vs hybrid prefill+decode 1888.09 ms.
+- Greedy parity vs untouched baseline: prompt10 32/32 tokens identical; prompt1024
+  6/6 identical. Modified `main` single-GPU default also reproduces baseline 32/32.
+- Scope: plain greedy, single request, ctx 4096, no MTP/sampling/server. Runtime openrm +
+  parked UVM nodes (`dgpu-run`) required; setup, raw logs and measurements are in the
+  sibling experimental repository `orinfer-egpu`. Engine details: `EGPU.md`.
+- Downloaded `ISTA-DASLab/...-IQ3_S.gguf` for reference (39,965,122,144 B, sha256
+  39f1a2f2...76409 matches HF LFS OID); not used by this path: M5 loader does not implement
+  its GSQ-RCO IQ formats.

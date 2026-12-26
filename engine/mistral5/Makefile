@@ -1,7 +1,8 @@
 # Mistral 5 Nano module. From the repo root:  make -f engine/mistral5/Makefile -j6
 # Targets: nc (engine binary build/nc/nc), convert (host packer build/nc/m5_convert), ref (CPU reference build/nc/m5_ref)
 NVCC = /usr/local/cuda/bin/nvcc
-NVFLAGS = -O3 -arch=sm_87 -std=c++17 -lineinfo -Xcudafe --diag_suppress=177
+NVFLAGS = -O3 -std=c++17 -lineinfo -Xcudafe --diag_suppress=177 \
+          -gencode arch=compute_87,code=sm_87 -gencode arch=compute_86,code=sm_86
 CXXFLAGS = -O2 -std=c++17 -I/usr/local/cuda/include
 B = build/nc
 D = engine/mistral5

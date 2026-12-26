@@ -4,12 +4,20 @@
 #include "m5_dh.cuh"
 
 #include <chrono>
+#include <cerrno>
+#include <csignal>
 #include <cstring>
 #include <string>
 #include <vector>
 #include <algorithm>
 #include <random>
 #include <unordered_map>
+#include <array>
+
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 using namespace m5;
 using namespace m5k;
@@ -174,6 +182,14 @@ struct Engine {
     Model m;
     cudaStream_t st = nullptr;
     int max_ctx = 4096;
+    // Dual-GPU worker configuration. Defaults are the original single-process engine.
+    // The prefix worker executes [first_layer, last_layer) and returns its HC streams;
+    // the suffix worker starts from those streams and owns all state of its layers
+    // (including each attention layer's KV/indexer cache and each GDN layer's state).
+    int first_layer = 0, last_layer = NL;
+    bool external_streams = false;    // b.streams already holds the rows to process
+    bool skip_head = false;           // prefix worker: stop after last_layer
+    int pf_cap = 2048;                // prefill staging capacity (reduced for the 10 GB dGPU)
     Buf b;
     PfBuf pf;
     std::vector<LayerState> ls;
@@ -274,7 +290,7 @@ struct Engine {
     }
 
     void alloc_pf() {
-        const int PT = 2048;
+        const int PT = pf_cap;
         int scored = (16 << 20) / max_ctx;
         if (scored < 1) scored = 1;
         if (scored > PT) scored = PT;
@@ -341,6 +357,14 @@ struct Engine {
         max_ctx = ctx;
         M5_CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         auto t0 = std::chrono::steady_clock::now();
+        {
+            cudaDeviceProp dp {};
+            M5_CK(cudaGetDeviceProperties(&dp, 0));
+            printf("engine device: %s cc=%d.%d pci=%04x:%02x:%02x layers=[%d,%d) pf_cap=%d\n",
+                   dp.name, dp.major, dp.minor, dp.pciDomainID, dp.pciBusID, dp.pciDeviceID,
+                   first_layer, last_layer, pf_cap);
+            fflush(stdout);
+        }
         load_model(path, m, mask, 1);
         alloc_all();
         {
@@ -445,29 +469,36 @@ struct Engine {
     template <int R>
     void forward_body() {
         qcache_src = nullptr;
-        if (m.tok_embd.fmt == F_FP8) k_embed_fp8<<<R, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], b.tok, R, b.streams);
-        else if (m.tok_embd.fmt == F_Q8_0) k_embed_q8<<<R, 256, 0, st>>>((const int8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], b.tok, R, b.streams);
-        else if (m.tok_embd.fmt == F_Q6_0) k_embed_q6<<<R, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], b.tok, R, b.streams);
-        else k_embed<<<R, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], b.tok, R, b.streams);
+        if (!external_streams) {
+            if (m.tok_embd.fmt == F_FP8) k_embed_fp8<<<R, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], b.tok, R, b.streams);
+            else if (m.tok_embd.fmt == F_Q8_0) k_embed_q8<<<R, 256, 0, st>>>((const int8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], b.tok, R, b.streams);
+            else if (m.tok_embd.fmt == F_Q6_0) k_embed_q6<<<R, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], b.tok, R, b.streams);
+            else k_embed<<<R, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], b.tok, R, b.streams);
+        }
         int gidx = 0;
-        if (NL > 0) {
-            const Layer& l0 = m.L[0];
+        if (last_layer > first_layer) {
+            const Layer& l0 = m.L[first_layer];
             k_wr_read_rms_fast<<<R, 1024, 0, st>>>(b.streams, l0.hc_attn.read, l0.attn_norm, EPS, R, b.xnorm);
             if (l0.ffn == 2)
                 k_wr_read_rms_fast<<<R, 1024, 0, st>>>(b.streams, l0.hc_moe.read, l0.pre_exp_norm, EPS, R, b.rx);
         }
         auto fused_b_next = [&](int il, const float* wlog, const float* tlog, const float* up) {
-            if (il + 1 < NL) {
+            if (il + 1 < last_layer) {
                 const Layer& nl = m.L[il + 1];
                 const int next_moe = (nl.ffn == 2) ? 1 : 0;
                 k_wr_fused_b<<<R, 1024, 0, st>>>(b.streams, up, wlog, tlog, nl.hc_attn.read, nl.attn_norm,
                                                  next_moe, nl.hc_moe.read, nl.pre_exp_norm, EPS, R, b.xnorm, b.rx);
+            } else if (last_layer < NL) {
+                // Prefix boundary: persist the updated HC streams for the suffix worker.
+                // Its first layer will perform the read/RMSNorm after the PCIe hand-off.
+                k_wr_write_fast<<<R, 1024, 0, st>>>(b.streams, up, wlog, tlog, R);
+                (void) il;
             } else {
                 k_wr_fused_b<<<R, 1024, 0, st>>>(b.streams, up, wlog, tlog, m.out_hc.read, m.out_norm,
                                                  0, nullptr, nullptr, EPS, R, b.h_out, nullptr);
             }
         };
-        for (int il = 0; il < NL; ++il) {
+        for (int il = first_layer; il < last_layer; ++il) {
             qcache_src = nullptr;
             const Layer& l = m.L[il];
             float* snapS = (R > 1) ? (b.snap_S + (size_t) gidx * snap_rows * GDN_S_ELEMS) : nullptr;
@@ -540,10 +571,12 @@ struct Engine {
             }
             if (!l.attn) ++gidx;
         }
-        gemv_w<R>(m.head, b.h_out, E, b.logits, VOCAB, E, VOCAB, EPI_NONE);
-        for (int r = 0; r < R; ++r) {
-            k_argmax_part<<<64, 256, 0, st>>>(b.logits + (size_t) r * VOCAB, VOCAB, b.argmax_pv + r * 64, b.argmax_pi + r * 64);
-            k_argmax_final<<<1, 256, 0, st>>>(b.argmax_pv + r * 64, b.argmax_pi + r * 64, 64, b.argmax + r);
+        if (!skip_head) {
+            gemv_w<R>(m.head, b.h_out, E, b.logits, VOCAB, E, VOCAB, EPI_NONE);
+            for (int r = 0; r < R; ++r) {
+                k_argmax_part<<<64, 256, 0, st>>>(b.logits + (size_t) r * VOCAB, VOCAB, b.argmax_pv + r * 64, b.argmax_pi + r * 64);
+                k_argmax_final<<<1, 256, 0, st>>>(b.argmax_pv + r * 64, b.argmax_pi + r * 64, 64, b.argmax + r);
+            }
         }
     }
 
@@ -645,11 +678,13 @@ struct Engine {
                 k_gemm_bf16_tc128<<<g2, 512, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, T, epi);
             } else k_gemm_bf16<<<grid, 256, 0, st>>>(w.p[0], x, ldx, y, ldy, K, rows, T, epi);
         };
-        if (m.tok_embd.fmt == F_FP8) k_embed_fp8<<<T, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, T, pf.streams);
-        else if (m.tok_embd.fmt == F_Q8_0) k_embed_q8<<<T, 256, 0, st>>>((const int8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, T, pf.streams);
-        else if (m.tok_embd.fmt == F_Q6_0) k_embed_q6<<<T, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, T, pf.streams);
-        else k_embed<<<T, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, T, pf.streams);
-        for (int il = 0; il < NL; ++il) {
+        if (!external_streams) {
+            if (m.tok_embd.fmt == F_FP8) k_embed_fp8<<<T, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, T, pf.streams);
+            else if (m.tok_embd.fmt == F_Q8_0) k_embed_q8<<<T, 256, 0, st>>>((const int8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, T, pf.streams);
+            else if (m.tok_embd.fmt == F_Q6_0) k_embed_q6<<<T, 256, 0, st>>>((const uint8_t*) m.tok_embd.p[0], (const uint16_t*) m.tok_embd.p[1], pf.tok, T, pf.streams);
+            else k_embed<<<T, 256, 0, st>>>((const uint16_t*) m.tok_embd.p[0], pf.tok, T, pf.streams);
+        }
+        for (int il = first_layer; il < last_layer; ++il) {
             const Layer& l = m.L[il];
             if (l.ffn == 2) {
                 const int n = T * HC * E;
@@ -735,6 +770,8 @@ struct Engine {
                 }
             }
         }
+        // A prefix worker returns its final HC streams instead of producing logits.
+        if (last_layer < NL) return;
         k_wr_read_rms<<<T, 256, 0, st>>>(pf.streams, m.out_hc.read, m.out_norm, EPS, T, pf.h_out);
         if (pf_fill_mtp && m.has_mtp && pf.mf_emb) {
             const int start = (base_pos == 0) ? 1 : base_pos;
@@ -798,6 +835,24 @@ struct Engine {
         prefill_body(T, base_pos);
         M5_CK(cudaGetLastError());
         // keep the shared pf buffers and pinned input staging safe across chunks
+        M5_CK(cudaStreamSynchronize(st));
+    }
+
+    // Suffix-worker prefill: the prefix worker already produced the HC streams for
+    // positions [base_pos, base_pos+T). No embedding lookup is done here.
+    void prefill_external_streams(const float* host_streams, int T, int base_pos) {
+        if (T <= 0) return;
+        if (!pf.streams) alloc_pf();
+        if (T > 2048 || T > pf.pf_tmax) {
+            fprintf(stderr, "external prefill chunk %d > limit %d\n", T, std::min(2048, pf.pf_tmax));
+            exit(1);
+        }
+        for (int i = 0; i < T; ++i) b.pf_h_pos[i] = base_pos + i;
+        M5_CK(cudaMemcpyAsync(pf.pos, b.pf_h_pos, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        M5_CK(cudaMemcpyAsync(pf.streams, host_streams, (size_t) T * HC * E * 4,
+                              cudaMemcpyHostToDevice, st));
+        prefill_body(T, base_pos);
+        M5_CK(cudaGetLastError());
         M5_CK(cudaStreamSynchronize(st));
     }
 
@@ -1286,6 +1341,169 @@ struct Engine {
 
 };
 
+// ---------------------------------------------------------------------------------------------
+// Experimental two-process bridge. Each CUDA driver stack gets its own process and address space.
+// Wire payloads are little-endian host floats/ints on an AF_UNIX socket (same machine).
+// The prefix worker returns HC streams streamed in float32; the suffix worker returns argmax
+// (and, in the *_LOGITS opcodes, the full fp32 logits row for numerical validation).
+namespace egpu {
+constexpr uint32_t WIRE_MAGIC = 0x4d354547u;  // "M5GE"
+enum WireOp : uint32_t {
+    OP_STEP = 1,
+    OP_PREFILL = 2,
+    OP_RESET = 3,
+    OP_STEP_LOGITS = 4,
+    OP_PREFILL_LOGITS = 5,
+    OP_QUIT = 99,
+};
+struct Header {
+    uint32_t magic;
+    uint32_t op;
+    int32_t a;
+    int32_t b;
+    uint32_t nfloats;
+};
+
+static bool read_full(int fd, void* dst, size_t n) {
+    uint8_t* p = (uint8_t*) dst;
+    while (n) {
+        ssize_t r = ::read(fd, p, n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        p += r;
+        n -= (size_t) r;
+    }
+    return true;
+}
+
+static bool write_full(int fd, const void* src, size_t n) {
+    const uint8_t* p = (const uint8_t*) src;
+    while (n) {
+        ssize_t r = ::write(fd, p, n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        p += r;
+        n -= (size_t) r;
+    }
+    return true;
+}
+
+static int listen_unix(const char* path) {
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) { perror("socket"); return -1; }
+    struct sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(addr.sun_path)) { fprintf(stderr, "socket path too long\n"); ::close(fd); return -1; }
+    strcpy(addr.sun_path, path);
+    ::unlink(path);
+    if (::bind(fd, (struct sockaddr*) &addr, sizeof(addr)) != 0) { perror("bind"); ::close(fd); return -1; }
+    ::chmod(path, 0777);
+    if (::listen(fd, 1) != 0) { perror("listen"); ::close(fd); return -1; }
+    return fd;
+}
+
+static int serve_prefix(Engine& e, const char* path) {
+    int lfd = listen_unix(path);
+    if (lfd < 0) return 1;
+    printf("EGPU prefix ready socket=%s layers=[%d,%d)\n", path, e.first_layer, e.last_layer);
+    fflush(stdout);
+    int fd = ::accept(lfd, nullptr, nullptr);
+    if (fd < 0) { perror("accept prefix"); ::close(lfd); return 1; }
+    std::vector<int> toks;
+    std::vector<float> payload;
+    Header h {};
+    int rc = 0;
+    while (read_full(fd, &h, sizeof(h))) {
+        if (h.magic != WIRE_MAGIC || h.op == OP_QUIT) break;
+        if (h.op == OP_RESET) {
+            e.reset_state();
+            int32_t ok = 0;
+            if (!write_full(fd, &ok, sizeof(ok))) break;
+        } else if (h.op == OP_STEP) {
+            if (h.nfloats != (uint32_t) (HC * E)) { rc = 2; break; }
+            e.step_plain(h.a, h.b);
+            M5_CK(cudaStreamSynchronize(e.st));
+            payload.resize((size_t) HC * E);
+            M5_CK(cudaMemcpy(payload.data(), e.b.streams, payload.size() * 4, cudaMemcpyDeviceToHost));
+            if (!write_full(fd, payload.data(), payload.size() * 4)) break;
+        } else if (h.op == OP_PREFILL) {
+            const int T = h.a;
+            if (T <= 0 || T > 2048 || h.nfloats != (uint32_t) ((size_t) T * HC * E)) { rc = 3; break; }
+            toks.resize((size_t) T);
+            if (!read_full(fd, toks.data(), toks.size() * 4)) break;
+            e.prefill_chunk(toks.data(), T, h.b);
+            payload.resize((size_t) T * HC * E);
+            M5_CK(cudaMemcpy(payload.data(), e.pf.streams, payload.size() * 4, cudaMemcpyDeviceToHost));
+            if (!write_full(fd, payload.data(), payload.size() * 4)) break;
+        } else {
+            fprintf(stderr, "prefix: bad op %u\n", h.op);
+            rc = 4;
+            break;
+        }
+    }
+    ::close(fd);
+    ::close(lfd);
+    ::unlink(path);
+    return rc;
+}
+
+static int serve_suffix(Engine& e, const char* path) {
+    int lfd = listen_unix(path);
+    if (lfd < 0) return 1;
+    printf("EGPU suffix ready socket=%s layers=[%d,%d)\n", path, e.first_layer, e.last_layer);
+    fflush(stdout);
+    int fd = ::accept(lfd, nullptr, nullptr);
+    if (fd < 0) { perror("accept suffix"); ::close(lfd); return 1; }
+    std::vector<float> payload;
+    std::vector<float> logits(VOCAB);
+    Header h {};
+    int rc = 0;
+    while (read_full(fd, &h, sizeof(h))) {
+        if (h.magic != WIRE_MAGIC || h.op == OP_QUIT) break;
+        if (h.op == OP_RESET) {
+            e.reset_state();
+            int32_t ok = 0;
+            if (!write_full(fd, &ok, sizeof(ok))) break;
+        } else if (h.op == OP_STEP || h.op == OP_STEP_LOGITS) {
+            if (h.nfloats != (uint32_t) (HC * E)) { rc = 2; break; }
+            payload.resize((size_t) HC * E);
+            if (!read_full(fd, payload.data(), payload.size() * 4)) break;
+            M5_CK(cudaMemcpyAsync(e.b.streams, payload.data(), payload.size() * 4,
+                                  cudaMemcpyHostToDevice, e.st));
+            e.step_plain(h.a, h.b);
+            M5_CK(cudaStreamSynchronize(e.st));
+            int32_t arg = e.argmax_to_host();
+            if (!write_full(fd, &arg, sizeof(arg))) break;
+            if (h.op == OP_STEP_LOGITS) {
+                M5_CK(cudaMemcpy(logits.data(), e.b.logits, logits.size() * 4, cudaMemcpyDeviceToHost));
+                if (!write_full(fd, logits.data(), logits.size() * 4)) break;
+            }
+        } else if (h.op == OP_PREFILL || h.op == OP_PREFILL_LOGITS) {
+            const int T = h.a;
+            const size_t nf = (size_t) T * HC * E;
+            if (T <= 0 || T > 2048 || h.nfloats != (uint32_t) nf) { rc = 3; break; }
+            payload.resize(nf);
+            if (!read_full(fd, payload.data(), nf * 4)) break;
+            e.prefill_external_streams(payload.data(), T, h.b);
+            int32_t arg = e.argmax_to_host();
+            if (!write_full(fd, &arg, sizeof(arg))) break;
+            if (h.op == OP_PREFILL_LOGITS) {
+                M5_CK(cudaMemcpy(logits.data(), e.b.logits, logits.size() * 4, cudaMemcpyDeviceToHost));
+                if (!write_full(fd, logits.data(), logits.size() * 4)) break;
+            }
+        } else {
+            fprintf(stderr, "suffix: bad op %u\n", h.op);
+            rc = 4;
+            break;
+        }
+    }
+    ::close(fd);
+    ::close(lfd);
+    ::unlink(path);
+    return rc;
+}
+}  // namespace egpu
+
 static std::vector<int> read_tokens_file(const std::string& p) {
     FILE* f = fopen(p.c_str(), "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", p.c_str()); exit(1); }
@@ -1323,6 +1541,8 @@ int main(int argc, char** argv) {
     bool suite = false;
     std::string tokfile2, tokfile3;
     uint64_t mask = ALL_LAYERS;
+    std::string worker_role, worker_socket;
+    int split_layer = 33, worker_pf_cap = 2048;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
         auto next = [&]() -> const char* { if (i + 1 >= argc) { fprintf(stderr, "missing arg for %s\n", a); exit(1); } return argv[++i]; };
@@ -1358,6 +1578,10 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--mtp")) setenv("M5_MTP", next(), 1);
         else if (!strcmp(a, "--mtp-logits-out")) mtp_logits_out = next();
         else if (!strcmp(a, "--layers")) mask = strtoull(next(), nullptr, 0);
+        else if (!strcmp(a, "--egpu-worker")) worker_role = next();
+        else if (!strcmp(a, "--egpu-socket")) worker_socket = next();
+        else if (!strcmp(a, "--egpu-split")) split_layer = atoi(next());
+        else if (!strcmp(a, "--egpu-pf-cap")) worker_pf_cap = atoi(next());
         else { fprintf(stderr, "unknown arg %s\n", a); return 1; }
     }
     if (model.empty()) { fprintf(stderr, "usage: nc --model PATH [--ctx N] --tokens FILE | --tokens-csv LIST ...\n"); return 1; }
@@ -1384,7 +1608,37 @@ int main(int argc, char** argv) {
     e.smp_temp = temp_cli; e.smp_topk = top_k_cli; e.smp_topp = top_p_cli; e.smp_seed = seed_cli;
     e.snap_rows = suite ? 3 : spec_depth_cli;
     if (suite) e.dh_screen = false;   // suite enables screen after baseline tests
+    const bool worker = !worker_role.empty();
+    if (worker) {
+        if (worker_role != "prefix" && worker_role != "suffix") {
+            fprintf(stderr, "--egpu-worker must be prefix or suffix\n");
+            return 1;
+        }
+        if (worker_socket.empty()) { fprintf(stderr, "--egpu-worker needs --egpu-socket\n"); return 1; }
+        if (split_layer < 1 || split_layer >= NL) { fprintf(stderr, "bad --egpu-split %d\n", split_layer); return 1; }
+        const uint64_t low = (1ull << split_layer) - 1, high = TRUNK_LAYERS & ~low;
+        const uint64_t expect_mask = worker_role == "prefix" ? low : high;
+        if (mask != expect_mask) {
+            fprintf(stderr, "--egpu-worker %s needs --layers 0x%llx (got 0x%llx)\n",
+                    worker_role.c_str(), (unsigned long long) expect_mask, (unsigned long long) mask);
+            return 1;
+        }
+        if (worker_pf_cap < 1 || worker_pf_cap > 2048) { fprintf(stderr, "bad --egpu-pf-cap\n"); return 1; }
+        e.pf_cap = worker_pf_cap;
+        e.first_layer = worker_role == "prefix" ? 0 : split_layer;
+        e.last_layer = worker_role == "prefix" ? split_layer : NL;
+        e.external_streams = worker_role == "suffix";
+        e.skip_head = worker_role == "prefix";
+        e.adaptive_spec = false;
+        e.enable_mtp_prompt = false;
+        e.smp_temp = 0.f;
+    }
     e.init(model.c_str(), ctx, mask);
+    if (worker) {
+        e.capture_plain();
+        return worker_role == "prefix" ? egpu::serve_prefix(e, worker_socket.c_str())
+                                       : egpu::serve_suffix(e, worker_socket.c_str());
+    }
     if (e.m.has_mtp) e.prepare_spec_runtime();
     if (load_only) return 0;
     if (!tokfile.empty()) prompt = read_tokens_file(tokfile);

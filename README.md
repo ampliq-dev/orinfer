@@ -41,6 +41,10 @@ Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) has 95.2B total parameters and 6
 - MTP fixed depth 1 helps by 3–8% on high-acceptance prompts. Adaptive mode is `--mode auto`. Greedy spec output is bit-identical to plain greedy. T=1 uses exact rejection sampling and passes `--smpcheck` (TV 0.0060 at top-k 32, 100k trials).
 - Build: `make -f engine/mistral5/Makefile -j12`. Binary: `build/nc/nc`.
 
+### Experimental external GPU (RTX 3080 via OCuLink)
+
+`main` also has an experimental two-worker mode for Mistral 5 Nano. Layers 0–32 stay on the Orin iGPU; layers 33–39 and the output head run on an RTX 3080, with their weights, routed-expert work, KV/indexer cache and GDN state in the card's VRAM. The workers exchange only HC streams over an AF_UNIX socket. On the tested machine a 32-token decode benchmark improved from **30.32 to 36.63 tok/s (+20.8%)**, and greedy output matched the one-GPU build 32/32 tokens. This is plain greedy only (no MTP/speculation or server yet), requires the runtime openrm/nvgpu setup and an external-powered card. Build, launch, measurements and limits: [engine/mistral5/EGPU.md](engine/mistral5/EGPU.md). Hardware bring-up, raw logs and the standalone experiment live in the sibling `orinfer-egpu` repository; orinfer `main` is the only engine source.
+
 ### NemoChonk decode speed by depth
 
 Default configuration with the Q6sel patch. MTP is off, so tokens per round is 1.00. The prompt is prefilled once. Then the next 16 tokens are timed. T=1.0 uses temperature 1.0, top_p 0.95, top_k 20 and seed 11. The prompts are unique, non-repeated pseudo-word texts. The model's tekken tokenizer (through the black-box `llama-nemochonk` oracle) turns them into token files. `--ctx` is set just above the depth (1k uses `--ctx 4096` so the indexer path is active). Long prefills use `M5_PF_SCORED` to keep a larger prefill chunk (2048 at 128k, 1024 at 192k); decode is unchanged.

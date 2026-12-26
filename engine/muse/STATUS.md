@@ -87,3 +87,37 @@ make -f engine/muse/Makefile -j12                 # sm_87 binary build/muse/muse
 - Vision is not implemented (text-only). No HTTP server integration yet.
 - Drafter proposals use raw head logits (the drafter GGUF carries no logit scale/softcap metadata) and the selector has no post-softcap; matches the reference DFlash2 graph.
 - Near-max decode timing uses `--start-pos` with zeroed KV beyond the prompt (`mbench` synthetic start) unless a full long prefill was run; noted in the table.
+
+## eGPU experiment (RTX 3080 over OCuLink, 2026-12-26)
+
+Worktree `/mnt/ssd/orinfer-main`, `main`; build is now sm_87+sm_86 fatbin.
+This is a separate plain-target worker path, not a change to the existing
+single-GPU defaults or DFlash2.
+
+- Added partial-range Engine loading/execution (`first_layer,last_layer,
+  external_x,skip_head`), compact GGUF loader for selected layers, AF_UNIX
+  workers in `engine/muse/muse_egpu.cu`, CLI `egpu-worker`/`tokenize`, and
+  `tools/egpu_muse.py`. Only x[T,E] crosses between GPUs; state stays local.
+- Chosen split **20**: Orin prefix has token_embd + layers 0–19 (compact arena
+  5.777 GiB); RTX 3080 suffix has layers 20–51 + output head/norm (8.820 GiB
+  arena), 0.237 GiB free of 9.646 GiB after graph capture. Each layer is
+  272,311,296 B; output head is 756,467,712 B; full model 14.597 GiB.
+- Muse Q4_K_XL, ctx 4096, MAXN/jetson_clocks, plain target, same binary for both:
+  decode emitted32 after prompt6: baseline 8.43 tok/s (31 steps/3794.9 ms =
+  122.42 ms/step), hybrid **12.99 tok/s** (31 steps/2462.9 ms = 79.448 ms/step)
+  = **+54.1% speedup, −35.1% per-step latency**. Stage means: prefix 45.70 ms,
+  suffix 33.75 ms. A smaller split28 gave only 90.56 ms/step.
+- Prefill prompt1024: baseline 3424.3 ms = 299.04 tok/s, hybrid 2171.0 ms =
+  **471.66 tok/s (+57.7%)**. Decode after 1k prompt/gen16: baseline8.63 vs
+  hybrid13.24 tok/s (+53.4%). Prompt6 prefill:26.67 →47.21 tok/s (+77%).
+- Gates: greedy tokens identical to one-GPU baseline **32/32** (prompt6) and
+  **16/16** (prompt1024). Modified main default mode still gives original
+  32/32 and same timing within0.03%. Worker logs report Orin cc8.7 pci0000 vs
+  NVIDIA GeForce RTX3080 cc8.6 pci0005:01:00.
+- **DFlash2 on Orin is still much faster in absolute terms** on the short prompt:
+  59.77 tok/s, 3 rounds, 10.67 tok/round, accept0.659, same32 tokens. eGPU is
+  target-only plain here; combining DFlash2 feature taps/drafter/verify with
+  the split is required before claiming the fastest Muse mode.
+- Scope: only target plain greedy, ctx<=4096 tested; no sampling, server, or
+  long-context testing. Details `EGPU.md`; raw logs and model-selection
+  analysis in sibling experiment repo `orinfer-egpu`.

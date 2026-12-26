@@ -189,6 +189,24 @@ int main(int argc, char** argv) {
     const bool bench = a.has("--bench") || mode == "bench";
     const bool smpcheck = a.has("--smpcheck") || mode == "smpcheck";
 
+    if (mode == "egpu-worker") {
+        const std::string role = a.str("--egpu-role");
+        const std::string socket_path = a.str("--egpu-socket");
+        const int split = a.num("--egpu-split", 28);
+        if ((role != "prefix" && role != "suffix") || socket_path.empty()) {
+            fprintf(stderr, "muse egpu-worker needs --egpu-role prefix|suffix --egpu-socket PATH --egpu-split K --ctx N --model M\n");
+            return 1;
+        }
+        if (split < 1 || split >= NL) { fprintf(stderr, "bad --egpu-split %d\n", split); return 1; }
+        Engine w;
+        w.first_layer = role == "prefix" ? 0 : split;
+        w.last_layer = role == "prefix" ? split : NL;
+        w.external_x = role == "suffix";
+        w.skip_head = role == "prefix";
+        w.init(ctx_cap, false, model_path.c_str(), nullptr);
+        return run_egpu_worker(w, role.c_str(), socket_path.c_str());
+    }
+
     // tokenizer
     std::unique_ptr<otok::Tokenizer> toker;
     if (!a.str("--tokens").empty() || a.str("--prompt").empty() || a.has("--print-text") || a.has("--ignore-eog") || true) {
@@ -205,6 +223,11 @@ int main(int argc, char** argv) {
         prompt = toker->tokenize(text, !a.has("--no-bos"), true);
     }
     if (prompt.empty()) { fprintf(stderr, "empty prompt\n"); return 1; }
+    if (mode == "tokenize") {
+        for (size_t i = 0; i < prompt.size(); ++i) printf("%s%d", i ? " " : "", prompt[i]);
+        printf("\n");
+        return 0;
+    }
 
     Engine e;
     const double t_load0 = now_s();

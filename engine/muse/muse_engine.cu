@@ -6,6 +6,8 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdlib>
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace muse {
 
@@ -41,6 +43,64 @@ static uint8_t* load_data_region(const char* path, const gguf::File& gf, cudaStr
     return d;
 }
 
+// Compact loader for an eGPU worker: keep only token_embd (prefix) or output head
+// (suffix) plus the GGUF tensors of layers [first,last). The original small loader
+// maps every tensor by file offset; after this function gf's offsets and data_start
+// describe the compact device arena instead.
+static uint8_t* load_selected_region(const char* path, gguf::File& gf, cudaStream_t st, size_t& out_bytes,
+                                     int first, int last, bool load_embedding, bool load_head) {
+    struct Item { std::string name; uint64_t orig; uint64_t bytes; };
+    std::vector<Item> items;
+    size_t total = 0;
+    for (auto it = gf.tensors.begin(); it != gf.tensors.end();) {
+        const std::string& n = it->first;
+        bool keep = false;
+        if (n == "token_embd.weight") keep = load_embedding;
+        else if (n == "output.weight" || n == "output_norm.weight") keep = load_head;
+        else if (n.rfind("blk.", 0) == 0) {
+            size_t dot = n.find('.', 4);
+            if (dot != std::string::npos) {
+                int il = atoi(n.substr(4, dot - 4).c_str());
+                keep = il >= first && il < last;
+            }
+        }
+        if (!keep) {
+            it = gf.tensors.erase(it);
+            continue;
+        }
+        const size_t noff = (total + 255) & ~size_t(255);
+        items.push_back({n, it->second.offset, it->second.bytes});
+        it->second.offset = noff;
+        total = noff + it->second.bytes;
+        ++it;
+    }
+    if (total == 0) { fprintf(stderr, "muse partial loader selected no tensors\n"); exit(1); }
+    gf.data_start = 0;
+    out_bytes = total;
+    uint8_t* d = nullptr;
+    CK(cudaMalloc(&d, total));
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { perror("open gguf partial"); exit(1); }
+    const size_t CH = 64ull << 20;
+    std::vector<uint8_t> buf(CH);
+    for (const auto& item : items) {
+        const auto& nt = gf.get(item.name);
+        size_t done = 0;
+        while (done < item.bytes) {
+            const size_t n = std::min(CH, (size_t) (item.bytes - done));
+            ssize_t r = pread(fd, buf.data(), n, (off_t) (item.orig + done));
+            if (r <= 0) { fprintf(stderr, "gguf partial read failed for %s\n", item.name.c_str()); exit(1); }
+            CK(cudaMemcpyAsync(d + nt.offset + done, buf.data(), (size_t) r, cudaMemcpyHostToDevice, st));
+            CK(cudaStreamSynchronize(st));
+            done += (size_t) r;
+        }
+    }
+    close(fd);
+    fprintf(stderr, "muse partial arena: %.3f GiB, %zu/%llu tensors, layers [%d,%d)\n",
+            total / (double) (1ull << 30), items.size(), (unsigned long long) gf.tensors.size(), first, last);
+    return d;
+}
+
 static const uint8_t* tptr(const gguf::File& gf, const uint8_t* base, const std::string& name,
                            uint32_t ty, int64_t k, int64_t rows) {
     const auto& t = gf.get(name);
@@ -73,13 +133,18 @@ void Engine::load_weights(const char* path, bool draft) {
             (int) gf.num["muse-glimmer.attention.head_count_kv"] != NKV || (int) gf.num["muse-glimmer.attention.key_length"] != HD) {
             fprintf(stderr, "muse-glimmer: unexpected hyper-parameters\n"); exit(1);
         }
-        wbase = load_data_region(path, gf, st, bytes);
+        const bool partial = first_layer != 0 || last_layer != NL || external_x || skip_head;
+        wbase = partial ? load_selected_region(path, gf, st, bytes, first_layer, last_layer,
+                                               !external_x, !skip_head)
+                        : load_data_region(path, gf, st, bytes);
         wbytes = bytes;
         const uint8_t* b = wbase;
-        m.tok_embd = tptr(gf, b, "token_embd.weight", gguf::Q4_K, E, VOCAB);
-        m.output = tptr(gf, b, "output.weight", gguf::Q4_K, E, VOCAB);
-        m.output_norm = (const float*) tptr(gf, b, "output_norm.weight", gguf::F32, -1, E);
-        for (int il = 0; il < NL; ++il) {
+        if (!external_x) m.tok_embd = tptr(gf, b, "token_embd.weight", gguf::Q4_K, E, VOCAB);
+        if (!skip_head) {
+            m.output = tptr(gf, b, "output.weight", gguf::Q4_K, E, VOCAB);
+            m.output_norm = (const float*) tptr(gf, b, "output_norm.weight", gguf::F32, -1, E);
+        }
+        for (int il = first_layer; il < last_layer; ++il) {
             const std::string p = "blk." + std::to_string(il) + ".";
             LayerW& l = m.L[il];
             l.attn_norm = (const float*) tptr(gf, b, p + "attn_norm.weight", gguf::F32, -1, E);
@@ -258,8 +323,8 @@ void Engine::init(int ctx_cap_, bool spec, const char* model_path, const char* d
 void Engine::enqueue_forward(int T, int bn, bool prefill, bool want_logits, bool tap) {
     CK(cudaGetLastError());
     const bool use_dp4a = !prefill;
-    k_embed_q4k<<<T, 256, 0, st>>>(m.tok_embd, d_tok, T, x, 1, RMS_EPS, nullptr, 0, 0);
-    for (int il = 0; il < NL; ++il) {
+    if (!external_x) k_embed_q4k<<<T, 256, 0, st>>>(m.tok_embd, d_tok, T, x, 1, RMS_EPS, nullptr, 0, 0);
+    for (int il = first_layer; il < last_layer; ++il) {
         const LayerW& l = m.L[il];
         const bool local = is_local_layer(il);
         if (tap) {
@@ -335,7 +400,7 @@ void Engine::enqueue_forward(int T, int bn, bool prefill, bool want_logits, bool
         }
         k_postnorm_add<<<T, 512, 0, st>>>(down, E, l.post_ffw_norm, POST_NORM_EPS, E, x);
     }
-    if (want_logits) {
+    if (want_logits && !skip_head) {
         if (prefill) {
             // only the last row's logits
             k_rmsnorm_multi<<<1, 512, 0, st>>>(x + (size_t) (T - 1) * E, E, m.output_norm, RMS_EPS, E, 1,
@@ -359,7 +424,7 @@ void Engine::capture_decode(int R) {
     CK(cudaStreamSynchronize(st));
     cudaGraph_t gr;
     CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-    enqueue_forward(R, 16, false, true, feature != nullptr);
+    enqueue_forward(R, 16, false, !skip_head, feature != nullptr);
     CK(cudaStreamEndCapture(st, &gr));
     cudaGraphExec_t ex;
     CK(cudaGraphInstantiate(&ex, gr, 0));

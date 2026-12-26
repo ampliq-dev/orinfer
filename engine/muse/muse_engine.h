@@ -45,6 +45,13 @@ struct Engine {
     cudaStream_t st = nullptr;
     bool use_spec = false;
     bool has_dflash = false;
+    // Experimental eGPU range worker. Defaults are the original whole-model engine.
+    // prefix: executes [first_layer,last_layer) from token ids, returns final x.
+    // suffix: external_x=true, starts with x from prefix, includes output head.
+    int first_layer = 0;
+    int last_layer = NL;
+    bool external_x = false;
+    bool skip_head = false;
 
     Weights m{};
     DfWeights dw{};
@@ -145,5 +152,6 @@ void launch_argmax_rows(const float* L, int stride, int nrows, int* out, cudaStr
 void finish_probs(const SamplerCfg& c, const float* vals, int K, std::vector<double>& p);
 void make_dist(const SamplerCfg& c, const int* ids, const float* vals, int K, HostDist& D);
 int draw_dist(const HostDist& D, std::mt19937_64& rng);
+int run_egpu_worker(Engine& e, const char* role, const char* socket_path);
 
 } // namespace muse

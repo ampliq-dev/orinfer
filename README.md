@@ -17,6 +17,8 @@ The Swift row uses the same text-prompt method. Swift token-file results are sep
 
 The Q6_K_XL text-prompt prefill is 1 077–1 214 tok/s; TTFT is 0.94 / 7.1 / 1.35 s at 1k / 8k / code. Swift Q4_K_XL token-file prefill is 1 311 / 1 415 / 1 299 tok/s at 1k / 2k / 8k. At 64k / 128k / 256k it is 934 / 817 / 663 tok/s. Swift token-file TTFT is 0.88 s at 1k and 6.9 s at 8k. The Q6_K_XL 1k greedy text-prompt window is 43.15 ms (66 windows). Gates: `q4 vtest` passes 81/81, and `q4 spec --check` is IDENTICAL 256/256.
 
+![Qwen4-35B-A3B on Orinfer](docs/figures/qwen4-orinfer.png)
+
 The head-to-head table uses the same quant file, prompts and token counts. The orinfer rows use the Dec-7 MTP head, the 2-bit screen and the 40 960-row ranked draft head. Torch is a black box. Each cell has one warm-up and one timed request.
 
 | Q6_K_XL, text prompts (tok/s) | 1k greedy | 8k greedy | code greedy | 1k T=1 | 8k T=1 | code T=1 |
@@ -40,6 +42,8 @@ Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) has 95.2B total parameters and 6
 - KLD gates: 10-token doc 0.0035, 2-token doc 0.0082 (<= 0.01), mean over 12 rows 0.0039.
 - MTP fixed depth 1 helps by 3–8% on high-acceptance prompts. Adaptive mode is `--mode auto`. Greedy spec output is bit-identical to plain greedy. T=1 uses exact rejection sampling and passes `--smpcheck` (TV 0.0060 at top-k 32, 100k trials).
 - Build: `make -f engine/mistral5/Makefile -j12`. Binary: `build/nc/nc`.
+
+![Mistral 5 Nano on Orinfer](docs/figures/nemochonk-orinfer.png)
 
 ### Experimental external GPU (RTX 3080 via OCuLink)
 
@@ -192,5 +196,6 @@ The data root is `/data`; create a symlink if the models live elsewhere. The bun
 - [docs/benchmarks.md](docs/benchmarks.md) holds the first-release comparison, old depth tables, footnotes and reproduction notes.
 - [docs/agentic-tests.md](docs/agentic-tests.md) holds the 75-minute agentic tests. [docs/demos.md](docs/demos.md) holds the Browser OS and horse screenshots.
 - [docs/pi-comparison.md](docs/pi-comparison.md) holds a three-model quality comparison through the Pi harness. [docs/long-horizon.md](docs/long-horizon.md) holds the long-horizon engineering tasks (embedded library and aircraft simulation).
+- Social cards: [Qwen4](docs/figures/qwen4-orinfer-reddit.png), [Mistral 5 Nano](docs/figures/nemochonk-orinfer-reddit.png).
 - [docs/inkling-bench.md](docs/inkling-bench.md), [docs/core-layout.md](docs/core-layout.md) and [docs/v0.2-notes.md](docs/v0.2-notes.md) hold module details.
 - Regression checks: `tools/check.sh`, `tools/g4/reg4.sh`, `tools/orn/job_regress.sh`, `tools/orn/spec_check.py` and `serve/tests/`. Run them after kernel changes.
